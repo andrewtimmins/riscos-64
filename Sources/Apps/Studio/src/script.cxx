@@ -1,0 +1,281 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* script.cxx: !Studio -script <file>: the program worked by a list of
+ * clicks and keys instead of by a person, on a real machine, so that
+ * what is on the screen can be checked (a screenshot after each step)
+ * before anybody is asked to try it (Doc.Plans.DevTools 11.6).
+ *
+ * Nothing here calls the program's own routines: a click is a Mouse_Click
+ * event sent to the window with Wimp_SendMessage, so it comes back from
+ * Wimp_Poll and goes down the same path as a person's; the same for keys
+ * and menu choices.  The pointer is not moved, so the script can run
+ * while somebody is using the machine.  What it cannot do is prove that
+ * the Wimp would have sent the click to that window (something on top of
+ * it): the screenshot is for that.
+ *
+ * One line is run each fifth of a second.  What is asked about goes to
+ * the report, <file>-out.  The lines (numbers decimal, or &hex):
+ *
+ *   tool <command>            click the toolbar button that runs it
+ *   tab <n> | tabclose <n>    click a tab, or its cross
+ *   side <row> [menu]         click a row of the folder list (-1: heading)
+ *   strip <n>                 click a panel's name
+ *   click <window> <x> <y> [<buttons> [<icon>]]
+ *                             in a window by name (frame, side, editor,
+ *                             tab, palette...) or handle: x, y from the
+ *                             top left of its work area, y downwards
+ *   bar [menu]                click the icon on the icon bar
+ *   menu <a> [<b>...]         choose from the menu that is open
+ *   menuclose
+ *   key <code> | type <text>  to the window with the caret
+ *   do <command>              a command by its id, as the palette runs it
+ *   drop <path> [<window>]    Message_DataLoad, as a drag from the Filer
+ *   help <window> <x> <y>     Message_HelpRequest; the reply is reported
+ *   open <x0> <y0> <x1> <y1>  move and size the frame
+ *   wait <centiseconds>
+ *   state                     what is showing, into the report
+ *   say <text>                into the report
+ *   quit
+ *
+ * and whatever verbs the parts have registered (the Designer's: p_design).
+ */
+
+#include "studio.h"
+#include "wimp.h"
+
+namespace script {
+
+namespace {
+
+std::vector<std::string> lines;
+size_t at = 0;
+long due = 0;
+bool running = false;
+std::string reportFile;
+std::vector<bool (*)(const std::vector<std::string> &, std::string &)> verbs;
+
+long Now() {
+	long t = 0;
+	(void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+	return t;
+}
+
+long Number(const std::string &s) {
+	if (s.empty())
+		return 0;
+	if (s[0] == '&')
+		return static_cast<long>(strtoul(s.c_str() + 1, nullptr, 16));
+	return strtol(s.c_str(), nullptr, 0);
+}
+
+int32_t Window(const std::string &name) {
+	const int32_t named = frame::WindowNamed(name);
+	if (named != 0)
+		return named;
+	return static_cast<int32_t>(Number(name));
+}
+
+void Click(int32_t window, int x, int y, int buttons, int icon) {
+	int32_t b[8] = { x, y, buttons, window, icon, 0, 0, 0 };
+	if (window == -2)
+		(void)_swix(Wimp_SendMessage, _INR(0, 3), 6L, b, -2L, static_cast<long>(icon));
+	else
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 6L, b, static_cast<long>(window));
+}
+
+/* A place in a window's work area (y downwards) on the screen. */
+bool OnScreen(int32_t window, int wx, int wy, int *x, int *y) {
+	wimp::State s {};
+	if (!wimp::GetState(window, s))
+		return false;
+	*x = s.x0 - s.sx + wx;
+	*y = s.y1 - s.sy - wy;
+	return true;
+}
+
+void Key(int code) {
+	int32_t caret[6] = {};
+	if (_swix(Wimp_GetCaretPosition, _IN(1), caret) != nullptr || caret[0] <= 0) {
+		Say("key: no window has the caret");
+		return;
+	}
+	int32_t b[8] = { caret[0], caret[1], caret[2], caret[3], caret[4], caret[5], code, 0 };
+	(void)_swix(Wimp_SendMessage, _INR(0, 2), 8L, b, static_cast<long>(caret[0]));
+}
+
+void Drop(const std::string &path, int32_t window) {
+	int32_t b[64] = {};
+	int type = 0, filetype = 0xFFF;
+	long size = 0;
+	(void)FileInfo(path, &type, &size, &filetype);
+	wimp::State s {};
+	(void)wimp::GetState(window, s);
+	b[0] = 256;
+	b[4] = 3;                                       /* Message_DataLoad */
+	b[5] = window;
+	b[6] = -1;
+	b[7] = (s.x0 + s.x1) / 2;
+	b[8] = (s.y0 + s.y1) / 2;
+	b[9] = static_cast<int32_t>(size);
+	b[10] = type == 2 ? (path.find(".!") != std::string::npos ? 0x2000 : 0x1000) : filetype;
+	snprintf(reinterpret_cast<char *>(b + 11), 200, "%s", path.c_str());
+	(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, static_cast<long>(taskHandle));
+}
+
+void Run(const std::string &line) {
+	std::vector<std::string> w;
+	size_t i = 0;
+	while (i < line.size()) {
+		while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+			i++;
+		size_t e = i;
+		while (e < line.size() && line[e] != ' ' && line[e] != '\t')
+			e++;
+		if (e > i)
+			w.push_back(line.substr(i, e - i));
+		i = e;
+	}
+	if (w.empty() || w[0][0] == '#' || w[0][0] == '|')
+		return;
+	const std::string &v = w[0];
+	auto arg = [&](size_t n) { return n < w.size() ? w[n] : std::string(); };
+	const std::string rest = line.size() > v.size() + 1 ? line.substr(line.find(v) + v.size() + 1) : std::string();
+	int x = 0, y = 0;
+	if (v == "wait") {
+		due = Now() + Number(arg(1));
+	} else if (v == "tool" || v == "tab" || v == "tabclose" || v == "strip") {
+		const bool tool = v == "tool";
+		if (frame::PlaceOf(tool ? arg(1) : v, tool ? 0 : static_cast<int>(Number(arg(1))), &x, &y))
+			Click(frame::Handle(), x, y, 4, -1);
+		else
+			Say(v + " " + arg(1) + ": not there");
+	} else if (v == "side") {
+		if (frame::PlaceOf("side", static_cast<int>(Number(arg(1))), &x, &y))
+			Click(frame::WindowNamed("side"), x, y, arg(2) == "menu" ? 2 : 4, -1);
+		else
+			Say("side: the folder list is not open");
+	} else if (v == "click") {
+		const int32_t win = Window(arg(1));
+		if (win != 0 && OnScreen(win, static_cast<int>(Number(arg(2))), static_cast<int>(Number(arg(3))), &x, &y))
+			Click(win, x, y, w.size() > 4 ? static_cast<int>(Number(arg(4))) : 4, w.size() > 5 ? static_cast<int>(Number(arg(5))) : -1);
+		else
+			Say("click " + arg(1) + ": no such window open");
+	} else if (v == "bar") {
+		int32_t st[10] = { -2, barIconHandle };
+		(void)_swix(Wimp_GetIconState, _IN(1), st);
+		Click(-2, (st[2] + st[4]) / 2, 40, arg(1) == "menu" ? 2 : 4, barIconHandle);
+	} else if (v == "menu") {
+		int32_t b[12];
+		size_t k = 0;
+		for (; k + 1 < w.size() && k < 10; k++)
+			b[k] = static_cast<int32_t>(Number(w[k + 1]));
+		b[k] = -1;
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 9L, b, static_cast<long>(taskHandle));
+	} else if (v == "menuclose") {
+		wimp::MenuClose();
+	} else if (v == "key") {
+		Key(static_cast<int>(Number(arg(1))));
+	} else if (v == "type") {
+		for (char c : rest)
+			Key(static_cast<unsigned char>(c));
+	} else if (v == "do") {
+		if (!RunCommand(arg(1).c_str()))
+			frame::Do(arg(1).c_str());
+	} else if (v == "drop") {
+		Drop(arg(1), w.size() > 2 ? Window(arg(2)) : frame::Handle());
+	} else if (v == "help") {
+		const int32_t win = Window(arg(1));
+		int32_t b[64] = {};
+		if (win != 0 && OnScreen(win, static_cast<int>(Number(arg(2))), static_cast<int>(Number(arg(3))), &x, &y)) {
+			b[0] = 40;
+			b[4] = 0x502;
+			b[5] = x;
+			b[6] = y;
+			b[8] = win;
+			b[9] = -1;
+			(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, static_cast<long>(taskHandle));
+		}
+	} else if (v == "open") {
+		int32_t b[8] = { frame::Handle(), static_cast<int32_t>(Number(arg(1))), static_cast<int32_t>(Number(arg(2))),
+				 static_cast<int32_t>(Number(arg(3))), static_cast<int32_t>(Number(arg(4))), 0, 0, -1 };
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 2L, b, static_cast<long>(b[0]));
+	} else if (v == "state") {
+		Say(frame::Describe());
+	} else if (v == "say") {
+		Say(rest);
+	} else if (v == "quit") {
+		quitNow = true;
+	} else {
+		std::string report;
+		for (auto verb : verbs)
+			if (verb(w, report)) {
+				if (!report.empty())
+					Say(report);
+				return;
+			}
+		Say("not understood: " + line);
+	}
+}
+
+}
+
+void Register(bool (*verb)(const std::vector<std::string> &, std::string &)) { verbs.push_back(verb); }
+
+void Say(const std::string &line) {
+	if (reportFile.empty())
+		return;
+	std::string all;
+	(void)FileRead(reportFile, all, nullptr);
+	all += line;
+	if (all.empty() || all.back() != '\n')
+		all += '\n';
+	(void)FileWrite(reportFile, all, 0xFFF);
+}
+
+void Start(const std::string &file) {
+	std::string text;
+	if (!FileRead(file, text, nullptr))
+		return;
+	size_t i = 0;
+	while (i < text.size()) {
+		size_t e = text.find_first_of("\r\n", i);
+		if (e == std::string::npos)
+			e = text.size();
+		lines.push_back(text.substr(i, e - i));
+		i = e + 1;
+	}
+	reportFile = file + "-out";
+	(void)FileWrite(reportFile, std::string(), 0xFFF);
+	running = !lines.empty();
+	due = Now() + 100;
+}
+
+bool Running() { return running; }
+
+void Tick() {
+	if (!running || Now() - due < 0)
+		return;
+	if (at >= lines.size()) {
+		running = false;
+		Say("end");
+		return;
+	}
+	due = Now() + 20;
+	Run(lines[at++]);
+}
+
+}

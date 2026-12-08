@@ -62,6 +62,7 @@ void git_names_use_system(void) { git_name_resolvers(ToPosix, ToRiscos); }
 }
 
 int32_t taskHandle = 0x4001;
+int32_t barIconHandle = -1;
 volatile uint32_t pollWord = 0;
 bool quitNow = false;
 std::string studioDir = "studio";
@@ -1019,7 +1020,9 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 	Key(13);
 	int editors = 0;
 	for (const FakeWindow *w : fake::OpenWindows())
-		if (w->parent == fw->handle && (w->flags & (1u << 28)))
+		/* a vertical scroll bar and scroll requests: an editor (the folder
+		 * list, always there now, scrolls itself) */
+		if (w->parent == fw->handle && (w->flags & (1u << 28)) && (w->flags & (1u << 8)))
 			editors++;
 	CHECK(editors == 2, "the palette ran Split: two editors");
 	frame::Do("view.unsplit");

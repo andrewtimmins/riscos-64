@@ -52,6 +52,15 @@ typedef struct studio_tabkind {
 	const char *(*title)(void *instance);           /* on the tab; NULL for the leaf name */
 	bool (*modified)(void *instance);               /* NULL: never */
 	bool (*save)(void *instance);                   /* NULL: nothing to save */
+	/* One of !Studio's commands while this tab is in front ("edit.undo",
+	 * "edit.redo", "edit.selectall"...): true if the tab did it.  And two
+	 * questions the toolbar asks: "can.undo" and "can.redo".  NULL: none. */
+	bool (*command)(void *instance, const char *id);
+	/* What interactive help and the tip say at a place on the screen
+	 * over one of the tab's windows; NULL or "" for nothing. */
+	const char *(*help)(void *instance, int32_t window, int x, int y);
+	/* Save to a new name (the save box): NULL if it cannot. */
+	bool (*save_as)(void *instance, const char *path);
 } studio_tabkind;
 
 void studio_tabkind_register(const studio_tabkind *kind);

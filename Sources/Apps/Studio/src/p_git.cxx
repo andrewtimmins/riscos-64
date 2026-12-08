@@ -374,7 +374,7 @@ void DiffTheme(void *instance) { wimp::ForceRedraw(static_cast<DiffTab *>(instan
 const char *DiffTitle(void *instance) { return static_cast<DiffTab *>(instance)->title.c_str(); }
 
 const studio_tabkind diffKind = { "Diff", nullptr, DiffOpen, DiffClose, DiffOwns, DiffEvent, nullptr, DiffShown, DiffTheme,
-				  DiffTitle, nullptr, nullptr };
+				  DiffTitle, nullptr, nullptr, nullptr, nullptr, nullptr };
 
 void OpenDiff(const std::string &path) {
 	studio_tab_open(&diffKind, ("diff:" + path).c_str());

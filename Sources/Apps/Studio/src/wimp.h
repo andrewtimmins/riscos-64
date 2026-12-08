@@ -118,10 +118,14 @@ void SetCaret(int32_t window) noexcept;
 bool Held(int internalKey) noexcept;               /* 0 Shift, 1 Ctrl, 2 Alt */
 void Report(const char *text) noexcept;
 
-/* A menu of up to 24 plain items at the pointer; '>' before an item's
+/* A menu of up to 24 plain items at the pointer (a text of any length up
+ * to 63); '>' before an item's
  * text ticks it, '-' shades it, '|' at its end puts a line under it. */
 /* sub0, if not -1, is a window that is the first item's submenu. */
 void Menu(const char *title, const char *const *items, int count, int x, int y, int32_t sub0 = -1);
+void MenuClose() noexcept;
+/* A filled triangle, OS units. */
+void Triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t rgb) noexcept;
 
 }
 

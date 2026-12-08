@@ -64,7 +64,7 @@ FONTS    := $(wildcard Resources/Fonts/*)
 .PHONY: all scintilla hosttest clean
 .SECONDARY:
 
-all: $(APP)/!RunImage,e1f $(APP)/Choices,e1f $(APP)/Templates,fec $(APP)/resources $(APP)/APIIndex,fff
+all: $(APP)/!RunImage,e1f $(APP)/Choices,e1f $(APP)/Templates,fec $(APP)/Tools,ff9 $(APP)/resources $(APP)/APIIndex,fff
 
 scintilla:
 	@$(MAKE) -s -C $(SCIDIR)
@@ -128,6 +128,11 @@ $(APP)/Choices,e1f: $(WORK)/Choices.elf
 $(APP)/Templates,fec: mkapp ../../../Tools/mk/wimpgrid.py ../../SystemRes/DesktopBoot/Themes/mkpaper
 	@mkdir -p $(APP)
 	python3 mkapp $(APP)/Templates,fec $(APP)/!Sprites22,ff9 $(APP)/!Sprites,ff9 $(WORK)/icons.png
+
+# The toolbars' pictures (src/toolbar.cxx), in a file of their own.
+$(APP)/Tools,ff9: mktools
+	@mkdir -p $(APP)
+	python3 mktools $(APP)/Tools,ff9 $(APP)/Tools22,ff9 $(APP)/Tools11,ff9 $(WORK)/tools.png
 
 $(APP)/resources: Resources/!Run,feb Resources/!Boot,feb Resources/!Help Resources/Messages $(THEMES) $(FONTS)
 	@mkdir -p $(APP)/Themes $(APP)/Fonts

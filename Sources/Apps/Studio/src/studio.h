@@ -192,7 +192,14 @@ void Do(const char *what);                     /* the commands' bodies (commands
 void StartParts();
 void Quit();                                   /* tell the parts: children are ended */
 void EachView(const std::function<void(View &)> &fn);
+/* For the script: where things are on the screen, and what is showing. */
+bool PlaceOf(const std::string &what, int index, int *x, int *y);
+int32_t WindowNamed(const std::string &name);
+std::string Describe();
+bool WantsTick();                              /* a null every tenth of a second */
+void NewTemplates();
 }
+extern int32_t barIconHandle;
 
 /* --- the shell's smaller pieces (shell.cxx) -------------------------------------- */
 namespace shell {
@@ -206,6 +213,44 @@ extern int32_t saveWin;
 extern char saveName[256];                     /* the save box's writable icon */
 }
 constexpr int M_STUDIO_CHOICES = 0x831C1;      /* Doc.Plans.Allocations */
+
+/* --- toolbars (toolbar.cxx) ------------------------------------------------------ */
+
+namespace toolbar {
+struct Button {
+	const char *sprite;            /* "save": tb_save and td_save in <Studio$Dir>.Tools */
+	const char *command;           /* a command's id, or the owner's own word */
+	const char *help;              /* its first sentence is the tip */
+	bool gap;                      /* a new group starts here */
+};
+constexpr int H = 76, BTN = 60, GAP = 24, PAD = 12;
+enum { NORMAL, ON, OFF };
+int Width(const Button *b, int n);
+bool Place(const Button *b, int n, int index, int *x0, int *x1);
+/* The button at a place in the bar (from its top left, y down), or -1. */
+int Hit(const Button *b, int n, int x, int y);
+/* In a redraw loop: the bar's top left at ox, oy on the screen, which is
+ * wx, wy in the window's work area. */
+void Draw(const Button *b, int n, int ox, int oy, int width, const std::function<int(int)> &state, int wx = 0, int wy = 0);
+void Rest(const std::string &help, int x, int y);
+void TipClose();
+bool Resting();
+bool TipShowing();
+std::string TipText();
+bool Event(int reason, int32_t *block);
+void Help(int32_t *block, const std::string &text);
+}
+
+/* --- the script (script.cxx): -script <file> ------------------------------------- */
+
+namespace script {
+void Start(const std::string &file);
+bool Running();
+void Tick();                                   /* on a null event */
+/* A part's own verbs: true if the line was its. */
+void Register(bool (*verb)(const std::vector<std::string> &words, std::string &report));
+void Say(const std::string &line);             /* into the report */
+}
 
 /* --- clipboard ------------------------------------------------------------------- */
 

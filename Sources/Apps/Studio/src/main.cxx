@@ -18,7 +18,10 @@
  * bar, the poll loop and the messages (Doc.Plans.DevTools 10.7).
  *
  *   !Studio [-folder <directory>] [-choices <file>] [-speed <report file>]
- *           [-keylog <file>] [<file> ...]
+ *           [-keylog <file>] [-script <file>] [<file> ...]
+ *
+ * -script works the program from a file of clicks and keys (script.cxx),
+ * for checking it on a real screen.
  *
  * -choices names a file to keep the choices in instead of Choices:Studio
  * (tests); -speed runs the speed test (speed.cxx), its files beside the
@@ -41,6 +44,7 @@ int32_t taskHandle = 0;
 volatile uint32_t pollWord = 0;
 bool quitNow = false;
 std::string studioDir;
+int32_t barIconHandle = -1;
 
 namespace {
 
@@ -83,14 +87,33 @@ int32_t LoadInfo() {
 void BarIcon() {
 	struct { int32_t window, x0, y0, x1, y1; uint32_t flags; char name[12]; } icon = {
 		-1, 0, 0, 68, 68, 0x301Au, "!studio" };        /* a sprite, centred, clicks */
-	(void)_swix(Wimp_CreateIcon, _INR(0, 1), 0L, &icon);
+	long handle = -1;
+	if (_swix(Wimp_CreateIcon, _INR(0, 1) | _OUT(0), 0L, &icon, &handle) == nullptr)
+		barIconHandle = static_cast<int32_t>(handle);
 }
 
+/* The icon's menu (Doc.Plans.DevTools 11.2).  Select on the icon opens
+ * the window, Menu this, Adjust nothing. */
+const char *const barItems[] = { "Info", "Choices...|", "Open folder...", "New file", "New templates|", "Quit" };
+constexpr int BAR_ITEMS = 6;
+
 void BarMenu(int x) {
-	/* Info, Help..., Quit: the menu every native program's icon has */
-	static const char *const items[3] = { "Info", "Help...", "Quit" };
 	barMenu = true;
-	wimp::Menu("Studio", items, 3, x, 96 + 3 * 44, infoWindow != 0 ? infoWindow : -1);
+	wimp::Menu("Studio", barItems, BAR_ITEMS, x, 96 + BAR_ITEMS * 44, infoWindow != 0 ? infoWindow : -1);
+}
+
+void BarChoice(int item) {
+	switch (item) {
+	case 1: frame::Do("app.choices"); break;
+	case 2: frame::Do("file.openfolder"); break;
+	case 3: frame::NewFile(); break;
+	case 4: frame::Show(); frame::Do("file.newtemplates"); break;
+	case 5:
+		if (frame::MayQuit())
+			quitNow = true;
+		break;
+	default: break;
+	}
 }
 
 void Ack(int32_t *b, int action) {
@@ -114,8 +137,16 @@ void UserMessage(int reason, int32_t *b) {
 	case M_DATALOAD:
 		if (clip::Message(reason, b))
 			return;
+		/* a file or a directory dragged to the icon or to any of our
+		 * windows that does not take it itself (a panel, a Design tab) */
+		if (frame::Message(reason, b))
+			return;
 		frame::OpenFile(reinterpret_cast<const char *>(b + 11));
 		Ack(b, M_DATALOADACK);
+		return;
+	case 0x503:                                    /* the answer to the script's own help request */
+		if (script::Running())
+			script::Say(std::string("help: ") + reinterpret_cast<const char *>(b + 5));
 		return;
 	default:
 		break;
@@ -132,11 +163,11 @@ int main(int argc, char *argv[]) {
 	/* the desktop's; DataOpen; the parts': a task has gone and the
 	 * TaskWindow protocol (parts/term), throwback and our position
 	 * extension; Choices changed (Doc.Plans.Allocations) */
-	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0x400C3,
+	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0x400C3, 0x502, 0x503,
 					    0x808C0, 0x808C1, 0x808C2, 0x808C3, 0x808C4, 0x808C5, 0x808C6, 0x808C7,
 					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x831C0,
 					    M_STUDIO_CHOICES, 0 };
-	std::string speedFile;
+	std::string speedFile, scriptFile;
 	std::vector<std::string> files;
 	studioDir = Var("Studio$Dir");
 	if (studioDir.empty())
@@ -154,6 +185,8 @@ int main(int argc, char *argv[]) {
 			i++;
 		else if (strcmp(argv[i], "-folder") == 0 && i + 1 < argc)
 			settings.folder = argv[++i];
+		else if (strcmp(argv[i], "-script") == 0 && i + 1 < argc)
+			scriptFile = argv[++i];
 		else
 			files.push_back(argv[i]);
 	}
@@ -179,16 +212,27 @@ int main(int argc, char *argv[]) {
 			shell::SessionRestore();
 		if (!files.empty() || !speedFile.empty())
 			frame::Show();
+		if (!scriptFile.empty())
+			script::Start(scriptFile);
 		if (!speedFile.empty()) {
 			speed::Run(speedFile);
 			quitNow = true;
 		}
 		while (!quitNow) {
 			long reason = 0;
-			/* no nulls unless something wants them; never pointer
-			 * entering or leaving; the poll word is looked at */
-			const long mask = (frame::WantsIdle() ? 0 : 1) | (1 << 4) | (1 << 5) | (1 << 22);
-			if (_swix(Wimp_Poll, _INR(0, 1) | _IN(3) | _OUT(0), mask, block, &pollWord, &reason) != nullptr)
+			/* no nulls unless something wants them (a drag: all of
+			 * them; the pointer resting over a toolbar, the script: one
+			 * a tenth of a second); the poll word is looked at */
+			const bool idle = frame::WantsIdle(), tick = !idle && frame::WantsTick();
+			const long mask = (idle || tick ? 0 : 1) | (1 << 22);
+			_kernel_oserror *pe;
+			if (tick) {
+				long now = 0;
+				(void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+				pe = _swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), mask, block, now + 10, &pollWord, &reason);
+			} else
+				pe = _swix(Wimp_Poll, _INR(0, 1) | _IN(3) | _OUT(0), mask, block, &pollWord, &reason);
+			if (pe != nullptr)
 				break;
 			switch (reason) {
 			case 13: {
@@ -205,6 +249,7 @@ int main(int argc, char *argv[]) {
 				break;
 			case 6:
 				if (block[3] == -2) {
+					/* Select the window, Menu the menu, Adjust nothing */
 					if (block[2] & 2)
 						BarMenu(block[0]);
 					else if (block[2] & 4)
@@ -216,10 +261,7 @@ int main(int argc, char *argv[]) {
 				break;
 			case 9:
 				if (barMenu) {
-					if (block[0] == 1)
-						(void)_swix(Wimp_StartTask, _IN(0), ("Filer_Run " + studioDir + ".!Help").c_str());
-					else if (block[0] == 2 && frame::MayQuit())
-						quitNow = true;
+					BarChoice(block[0]);
 					break;
 				}
 				(void)frame::Event(9, block);

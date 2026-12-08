@@ -581,7 +581,7 @@ bool Save(void *instance) {
 }
 
 const studio_tabkind designKind = { "Design", Claims, Open, Close, Owns, Event, nullptr, Shown, ThemeChanged, nullptr, Modified,
-				    Save };
+				    Save, nullptr, nullptr, nullptr };
 
 bool WantsNull() {
 	for (const Tab *t : tabs)

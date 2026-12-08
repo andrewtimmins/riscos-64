@@ -167,9 +167,15 @@ void Sprite(int x0, int y0, int x1, int y1, const char *name, bool half) noexcep
 }
 
 void Menu(const char *title, const char *const *items, int count, int x, int y, int32_t sub0) {
-	/* the menu block: a 28 byte header and 24 bytes an item, the texts in
-	 * the items themselves (twelve characters at most) */
+	/* the menu block: a 28 byte header and 24 bytes an item; a text of
+	 * twelve characters or fewer is in the item itself, a longer one is
+	 * indirected, in application space as every pointer the Wimp is
+	 * given is */
 	static int32_t menu[7 + 24 * 6];
+	static char *longText = nullptr;
+	constexpr int LONG = 64;
+	if (longText == nullptr)
+		longText = static_cast<char *>(appspace_malloc(24 * LONG));
 	if (count > 24)
 		count = 24;
 	memset(menu, 0, sizeof menu);
@@ -190,18 +196,39 @@ void Menu(const char *title, const char *const *items, int count, int x, int y, 
 			flags |= 2;
 			t.pop_back();
 		}
-		char buf[13] = {};
-		snprintf(buf, sizeof buf, "%s", t.c_str());
 		if (i == count - 1)
 			flags |= 0x80;
 		item[0] = static_cast<int32_t>(flags);
 		item[1] = i == 0 ? sub0 : -1;
-		item[2] = static_cast<int32_t>(icon);
-		memcpy(item + 3, buf, 12);
-		width = std::max(width, TextWidth(buf));
+		if (t.size() > 12 && longText != nullptr) {
+			char *at = longText + i * LONG;
+			snprintf(at, LONG, "%s", t.c_str());
+			item[2] = static_cast<int32_t>(icon | 0x100u);
+			item[3] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(at));
+			item[4] = -1;
+			item[5] = LONG;
+			width = std::max(width, TextWidth(at));
+		} else {
+			char buf[13] = {};
+			snprintf(buf, sizeof buf, "%s", t.c_str());
+			item[2] = static_cast<int32_t>(icon);
+			memcpy(item + 3, buf, 12);
+			width = std::max(width, TextWidth(buf));
+		}
 	}
 	menu[4] = width + 32;
 	(void)_swix(Wimp_CreateMenu, _INR(1, 3), menu, static_cast<long>(x - 64), static_cast<long>(y));
+}
+
+void MenuClose() noexcept {
+	(void)_swix(Wimp_CreateMenu, _IN(1), -1L);
+}
+
+void Triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t rgb) noexcept {
+	Colour(rgb);
+	(void)_swix(OS_Plot, _INR(0, 2), 4L, static_cast<long>(x0), static_cast<long>(y0));
+	(void)_swix(OS_Plot, _INR(0, 2), 4L, static_cast<long>(x1), static_cast<long>(y1));
+	(void)_swix(OS_Plot, _INR(0, 2), 85L, static_cast<long>(x2), static_cast<long>(y2));
 }
 
 }
