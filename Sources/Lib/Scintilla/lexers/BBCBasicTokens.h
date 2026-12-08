@@ -22,6 +22,8 @@ enum : unsigned char {
 	TESCCOM = 0xC7,	// hdr/Tokens:97
 	TESCSTMT = 0xC8,	// hdr/Tokens:98
 	TPTR2 = 0xCF,	// hdr/Tokens:107
+	TTO = 0xB8,	// hdr/Tokens:81
+	TNOT = 0xAC,	// hdr/Tokens:69
 	TDATA = 0xDC,	// hdr/Tokens:121
 	TDEF = 0xDD,	// hdr/Tokens:122
 	TPROC = 0xF2,	// hdr/Tokens:143
