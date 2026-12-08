@@ -305,8 +305,8 @@ void ApplyStyle(View &v, const Doc *doc, bool minimap) {
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_ADDITIONAL, Rgba(theme.col[C_CARET]));
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST, Rgba(theme.col[C_PANELTEXT]));
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, Rgba(theme.col[C_PANEL]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, Rgba(theme.col[C_STATUSTEXT]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, Rgba(theme.col[C_STATUS]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, Rgba(theme.col[C_BACK]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, Rgba(theme.col[C_ACCENT]));
 	v.Send(SCI_SETCARETLINELAYER, SC_LAYER_BASE);
 	if (settings.highlightLine && !minimap)
 		v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_LINE_BACK, Rgba(theme.col[C_CURRENTLINE]));
@@ -498,6 +498,8 @@ void ShowDoc(Pane &p, Doc *d) {
 	SaveState(p);
 	p.doc = d;
 	dirtyTabs = dirtyStatus = dirtyMap = true;
+	if (sideWin != 0)
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);         /* the row of the file in front */
 	if (d->kind == nullptr) {
 		p.view->Send(SCI_SETDOCPOINTER, 0, reinterpret_cast<sptr_t>(d->sdoc));
 		if (!d->lexed)
@@ -1094,6 +1096,7 @@ void DrawFrame(int32_t *b) {
 		}
 		/* the status bar */
 		F(rStatus, theme.col[C_STATUS]);
+		F({ rStatus.x0, rStatus.y0, rStatus.x1, rStatus.y0 + 2 }, theme.col[C_BORDER]);
 		T(rStatus.x0 + 16, rStatus, wimp::Fit(statusText, rStatus.W() - wimp::TextWidth(statusRight.c_str()) - 64),
 		  theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
 		T(rStatus.x1 - 16 - wimp::TextWidth(statusRight.c_str()), rStatus, statusRight, theme.col[C_STATUSTEXT],
@@ -1104,15 +1107,18 @@ void DrawFrame(int32_t *b) {
 			const bool on[4] = { fCase, fWord, fRegex, fSel };
 			F(rFind, theme.col[C_PANEL]);
 			for (int i = 0; i < 4; i++) {
-				const uint32_t bg = on[i] ? theme.col[C_STATUS] : theme.col[C_TAB];
-				const uint32_t fg = on[i] ? theme.col[C_STATUSTEXT] : theme.col[C_TABTEXT];
+				const uint32_t bg = on[i] ? theme.col[C_ACCENT] : theme.col[C_TAB];
+				const uint32_t fg = on[i] ? theme.col[C_BACK] : theme.col[C_TABTEXT];
 				F(g.tog[i], bg);
 				T(g.tog[i].x0 + (g.tog[i].W() - wimp::TextWidth(togText[i])) / 2, g.tog[i], togText[i], fg, bg);
 			}
 			for (int i = 0; i < 5; i++) {
 				F(g.btn[i], theme.col[C_TAB]);
-				T(g.btn[i].x0 + (g.btn[i].W() - wimp::TextWidth(btnText[i])) / 2, g.btn[i], btnText[i],
-				  theme.col[C_TABACTIVETEXT], theme.col[C_TAB]);
+				if (i == 4)
+					Cross(ox + (g.btn[i].x0 + g.btn[i].x1) / 2, oy - (g.btn[i].y0 + g.btn[i].y1) / 2, theme.col[C_TABACTIVETEXT]);
+				else
+					T(g.btn[i].x0 + (g.btn[i].W() - wimp::TextWidth(btnText[i])) / 2, g.btn[i], btnText[i],
+					  theme.col[C_TABACTIVETEXT], theme.col[C_TAB]);
 			}
 		}
 		/* the panel strip */
@@ -1566,8 +1572,8 @@ void DrawPalette(int32_t *b) {
 		for (int row = 0; row < PAL_ROWS && palTop + row < static_cast<int>(palItems.size()); row++) {
 			const PalItem &it = palItems[static_cast<size_t>(palTop + row)];
 			const bool sel = palTop + row == palSel;
-			const uint32_t bg = sel ? theme.col[C_STATUS] : theme.col[C_PANEL];
-			const uint32_t fg = sel ? theme.col[C_STATUSTEXT] : theme.col[C_PANELTEXT];
+			const uint32_t bg = sel ? theme.col[C_ACCENT] : theme.col[C_PANEL];
+			const uint32_t fg = sel ? theme.col[C_BACK] : theme.col[C_PANELTEXT];
 			const int y1 = oy - row * ROW_H, y0 = y1 - ROW_H;
 			if (sel)
 				wimp::Fill(ox, y0, ox + w, y1, bg);
@@ -2331,8 +2337,26 @@ std::string HelpAt(int32_t window, int x, int y) {
 	return std::string();
 }
 
+/* The script's pointer: where it says the pointer is resting, since it
+ * may not move the real one. */
+int32_t fakePtr[5];
+bool fakePtrSet = false;
+void FakePointer(int32_t window, int x, int y) {
+	fakePtr[0] = x;
+	fakePtr[1] = y;
+	fakePtr[2] = 0;
+	fakePtr[3] = window;
+	fakePtrSet = window != 0;
+	if (!fakePtrSet)
+		toolbar::TipClose();
+}
+
 void Hover() {
 	int32_t ptr[5] = {};
+	if (fakePtrSet) {
+		toolbar::Rest(HelpAt(fakePtr[3], fakePtr[0], fakePtr[1]), fakePtr[0], fakePtr[1]);
+		return;
+	}
 	if (!pointerIn || _swix(Wimp_GetPointerInfo, _IN(1), ptr) != nullptr || (ptr[2] & 7) != 0) {
 		toolbar::Rest(std::string(), 0, 0);
 		return;

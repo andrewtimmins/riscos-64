@@ -1103,7 +1103,7 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 	frame::Do("theme.Nothing");
 	CHECK(studio_theme_colour("background") == 0xFFFFFF, "a theme that is not there leaves the built-in one");
 	frame::Do("theme.");
-	CHECK(studio_theme_colour("status") == 0x0B5CAD, "following the desktop: Light");
+	CHECK(studio_theme_colour("sidebar") == 0xF0F2F4, "following the desktop: Light");
 
 	/* the clipboard */
 	fake::messages.clear();

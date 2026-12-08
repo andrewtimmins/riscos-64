@@ -342,18 +342,23 @@ void FillIconBox(Tab &t) {
 	const bool font = (i.flags & TF_IF_FANCYFONT) != 0;
 	Set(iconWin, IE_FG, font ? "(in the font)" : colourNames[(i.flags >> TF_IF_FCOL_SHIFT) & 15]);
 	Set(iconWin, IE_BG, font ? "(in the font)" : colourNames[(i.flags >> TF_IF_BCOL_SHIFT) & 15]);
-	wimp::SetTitle(iconWin, "Icon");
 	char title[80];
 	snprintf(title, sizeof title, "Icon %d in %s: %s", dlgIcon, EntryName(t, dm_current(t.m)).c_str(), dm_icon_kind(&i));
 	int size = 0;
 	int32_t info[23] = { iconWin };
 	if (_swix(Wimp_GetWindowInfo, _IN(1), reinterpret_cast<int32_t *>(reinterpret_cast<uintptr_t>(info) | 1)) == nullptr &&
-	    (info[14] & 0x100) != 0) {
-		char *at = reinterpret_cast<char *>(static_cast<uintptr_t>(static_cast<uint32_t>(info[18])));
-		size = info[20];
+	    (info[15] & 0x100) != 0) {
+		/* the title's own buffer (the block's words 19 to 21), and the
+		 * title bar drawn again: from the top of the visible area to the
+		 * top of the outline, as wimp::SetTitle does */
+		char *at = reinterpret_cast<char *>(static_cast<uintptr_t>(static_cast<uint32_t>(info[19])));
+		size = info[21];
+		int32_t o[5] = { iconWin, 0, 0, 0, 0 };
 		if (at != nullptr && size > 1 && strcmp(at, title) != 0) {
 			snprintf(at, static_cast<size_t>(size), "%s", title);
-			(void)_swix(Wimp_ForceRedraw, _INR(0, 2), static_cast<long>(iconWin), 0x4B534154L, 3L);
+			if ((info[8] & (1 << 16)) != 0 && _swix(Wimp_GetWindowOutline, _IN(1), o) == nullptr)
+				(void)_swix(Wimp_ForceRedraw, _INR(0, 4), -1L, static_cast<long>(o[1]), static_cast<long>(info[4]),
+					    static_cast<long>(o[3]), static_cast<long>(o[4]));
 		}
 	}
 }

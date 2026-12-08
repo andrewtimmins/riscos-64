@@ -671,7 +671,8 @@ extern "C" void studio_part_term_init(void) {
 	buildView.panel = &buildPanel;
 	const char *why = nullptr;
 	/* another editor has throwback: said, and left alone (Q6) */
-	if (!term_throwback_register(task, &why) && why != nullptr)
+	/* (no DDEUtils at all, "SWI not known", is nobody's business) */
+	if (!term_throwback_register(task, &why) && why != nullptr && strstr(why, "not known") == nullptr)
 		studio_status((std::string("Throwback is not ours: ") + why).c_str());
 	studio_panel_register(&terminalPanel);
 	studio_panel_register(&buildPanel);

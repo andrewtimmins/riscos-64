@@ -99,7 +99,13 @@ constexpr int BAR_ITEMS = 6;
 
 void BarMenu(int x) {
 	barMenu = true;
-	wimp::Menu("Studio", barItems, BAR_ITEMS, x, 96 + BAR_ITEMS * 44, infoWindow != 0 ? infoWindow : -1);
+	/* its bottom just above the icon bar: an item is 44 high, 52 in the
+	 * Modern look (Wimp_ReadSysInfo 64 bit 0), and a dotted line 24 */
+	long look = 0;
+	if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 64L, &look) != nullptr)
+		look = 0;
+	wimp::Menu("Studio", barItems, BAR_ITEMS, x, 96 + BAR_ITEMS * ((look & 1) ? 52 : 44) + 2 * 24,
+		   infoWindow != 0 ? infoWindow : -1);
 }
 
 void BarChoice(int item) {

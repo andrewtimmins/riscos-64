@@ -47,6 +47,7 @@
  *   help <window> <x> <y>     Message_HelpRequest; the reply is reported
  *   open <x0> <y0> <x1> <y1>  move and size the frame
  *   wait <centiseconds>
+ *   rest <command> | off      as if the pointer rested on that toolbar button
  *   shot <leaf>               *ScreenShot (RemoteDebug.s) beside the script: the screen now
  *   state                     what is showing, into the report
  *   say <text>                into the report
@@ -214,6 +215,15 @@ void Run(const std::string &line) {
 		int32_t b[8] = { frame::Handle(), static_cast<int32_t>(Number(arg(1))), static_cast<int32_t>(Number(arg(2))),
 				 static_cast<int32_t>(Number(arg(3))), static_cast<int32_t>(Number(arg(4))), 0, 0, -1 };
 		(void)_swix(Wimp_SendMessage, _INR(0, 2), 2L, b, static_cast<long>(b[0]));
+	} else if (v == "rest") {
+		/* as if the pointer rested on a toolbar button (the tip): "rest
+		 * off" lets the real pointer say again */
+		if (arg(1) == "off")
+			frame::FakePointer(0, 0, 0);
+		else if (frame::PlaceOf(arg(1), 0, &x, &y))
+			frame::FakePointer(frame::Handle(), x, y);
+		else if (w.size() > 3 && OnScreen(Window(arg(1)), static_cast<int>(Number(arg(2))), static_cast<int>(Number(arg(3))), &x, &y))
+			frame::FakePointer(Window(arg(1)), x, y);
 	} else if (v == "shot") {
 		/* the screen as it is now, a sprite file beside the script */
 		const std::string to = Parent(reportFile) + "." + arg(1);

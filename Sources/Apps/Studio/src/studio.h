@@ -197,6 +197,7 @@ bool PlaceOf(const std::string &what, int index, int *x, int *y);
 int32_t WindowNamed(const std::string &name);
 std::string Describe();
 bool WantsTick();                              /* a null every tenth of a second */
+void FakePointer(int32_t window, int x, int y);   /* the script's: 0 for the real one again */
 void OnTick(void (*fn)());                     /* called on each of those */
 void NewTemplates();
 }
