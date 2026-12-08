@@ -39,6 +39,7 @@
 #include "../parts/tabkind.h"
 
 extern "C" {
+#include "appspace.h"
 #include "designer.h"
 #include "export.h"
 }
@@ -72,7 +73,9 @@ struct Tab {
 	int w = 0, h = 0;
 	bool visible = false, grid = true;
 	int32_t field[FIELDS];
-	char text[FIELDS][256];
+	/* the fields' texts: indirected icons point at them through 32-bit
+	 * words, so they are in application space (appspace.h), not the heap */
+	char (*text)[256] = nullptr;
 };
 std::vector<Tab *> tabs;
 int menuIcon = -1;
@@ -90,8 +93,8 @@ int Selected(const Tab &t) { return dm_selection_count(t.m) > 0 ? dm_selection_f
 void Load(Tab &t) {
 	tf_window_t *w = dm_window(t.m);
 	const int icon = Selected(t);
-	for (auto &f : t.text)
-		f[0] = 0;
+	for (int k = 0; k < FIELDS; k++)
+		t.text[k][0] = 0;
 	if (w != nullptr && icon >= 0 && static_cast<uint32_t>(icon) < w->nicons) {
 		const tf_icon_t &i = w->icons[icon];
 		char name[DM_NAME_MAX + 1] = "";
@@ -387,9 +390,11 @@ void *Open(const char *path, int32_t *window) {
 		return nullptr;
 	}
 	t->m = designer_model(t->d);
-	t->pane = wimp::Create(wimp::WF_NEW, 3, 8192, 8192, 255);
+	t->text = static_cast<char (*)[256]>(appspace_calloc(FIELDS, 256));
+	t->pane = t->text != nullptr ? wimp::Create(wimp::WF_NEW, 3, 8192, 8192, 255) : 0;
 	if (t->pane == 0) {
 		designer_close(t->d);
+		appspace_free(t->text);
 		return nullptr;
 	}
 	for (int k = 0; k < FIELDS; k++) {
@@ -421,6 +426,7 @@ void Close(void *instance) {
 	designer_close(t->d);
 	if (t->pane != 0)
 		(void)_swix(Wimp_DeleteWindow, _IN(1), &t->pane);
+	appspace_free(t->text);
 	delete t;
 }
 

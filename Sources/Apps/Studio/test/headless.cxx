@@ -693,6 +693,21 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 			seen = seen || strstr(line, "gcc -c c.main") != nullptr;
 		}
 		CHECK(seen, "the build's output is on the Build panel's screen");
+		/* a click on a problem in the panel */
+		RunCommand("panel.problems");
+		{
+			const int32_t pw = NewestWindow();
+			const FakeWindow *w = fake::Window(pw);
+			frame::OpenFile("proj.h.defs");
+			memset(block, 0, sizeof block);
+			block[0] = w->x0 - w->sx + 100;
+			block[1] = w->y1 - w->sy - 44 - 10;             /* the row under the first file's heading */
+			block[2] = 4;
+			block[3] = pw;
+			block[4] = -1;
+			frame::Event(6, block);
+			CHECK(frame::ActivePath(nullptr) == "proj.c.main" && LineNow() == 3, "a click on a problem in the panel opens its place");
+		}
 		RunCommand("problem.clear");
 		CHECK(studio_marks_on("problems", "proj.c.main", STUDIO_MARK_ERROR) == 0, "clearing the problems clears their marks");
 	}
