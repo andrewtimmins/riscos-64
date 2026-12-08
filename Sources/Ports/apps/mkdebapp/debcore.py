@@ -892,6 +892,27 @@ def build(a):
                     if os.path.exists(cp):
                         os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
                         shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
+    # "together": a Debian library carried with one that is the same build
+    # as it, in place of ours of the same soname (see the file).
+    paired = []
+    for line in words(os.path.join(HERE, "together")):
+        so, pkg, with_so, sub = line.split()
+        if with_so in needed and with_so not in provided and so in provided and pkg in ar.pk:
+            x = os.path.join(work, "together-" + pkg)
+            if not os.path.isdir(x):
+                purepy.deb_extract(ar.deb(pkg), x)
+            f = next((q for q in sorted(glob.glob(os.path.join(x, "**", so + "*"), recursive=True))
+                      if not os.path.islink(q) and (elf_info(q) or ("",))[0] == so), None)
+            if f:
+                paired.append((so, pkg, f, with_so, sub))
+                if pkg not in order:
+                    order.append(pkg)
+                    why[pkg] = "one build with " + with_so
+                    files[pkg] = []
+                    cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
+                    if os.path.exists(cp):
+                        os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
+                        shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
     cxx = "libstdc++.so.6" in needed
     if cxx:
         o2, _ = closure(ar, [p for p in CXX_PACKAGES if p not in order], set(order), skips)
@@ -1030,6 +1051,10 @@ def build(a):
         shutil.copy(f, os.path.join(A, "lib", so))
         kept.append(so)
         note("%s: Debian's, from %s (borrow)" % (so, pkg))
+    for so, pkg, f, with_so, sub in paired:
+        os.makedirs(os.path.join(A, "lib", sub), exist_ok=True)
+        shutil.copy(f, os.path.join(A, "lib", sub, so))
+        note("lib/%s/%s: Debian's, from %s, the same build as %s (together)" % (sub, so, pkg, with_so))
     for so, f in sorted(aliases.items()):
         if so in needed and not os.path.exists(os.path.join(A, "lib", so)):
             shutil.copy(f, os.path.join(A, "lib", so))
