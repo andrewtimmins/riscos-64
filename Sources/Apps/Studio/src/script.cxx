@@ -172,6 +172,16 @@ void Run(const std::string &line) {
 	auto arg = [&](size_t n) { return n < w.size() ? w[n] : std::string(); };
 	const std::string rest = line.size() > v.size() + 1 ? line.substr(line.find(v) + v.size() + 1) : std::string();
 	int x = 0, y = 0;
+	/* a place given as +n, +n is from the top left of the menu that is
+	 * open: n to the right and n down */
+	auto place = [&](size_t n, bool isY) {
+		const std::string a = arg(n);
+		int mx = 0, my = 0;
+		wimp::MenuPlace(&mx, &my);
+		if (!a.empty() && a[0] == '+')
+			return isY ? my - static_cast<int>(Number(a.substr(1))) : mx + static_cast<int>(Number(a.substr(1)));
+		return static_cast<int>(Number(a));
+	};
 	if (v == "wait") {
 		due = Now() + Number(arg(1));
 	} else if (v == "tool" || v == "tab" || v == "tabclose" || v == "strip") {
@@ -210,14 +220,14 @@ void Run(const std::string &line) {
 		b[0] = 64;
 		b[4] = 0x400C0;
 		b[5] = 1;
-		b[6] = static_cast<int32_t>(Number(arg(1)));
-		b[7] = static_cast<int32_t>(Number(arg(2)));
+		b[6] = place(1, false);
+		b[7] = place(2, true);
 		for (; k + 3 < w.size() && k < 8; k++)
 			b[8 + k] = static_cast<int32_t>(Number(w[k + 3]));
 		b[8 + k] = -1;
 		(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, static_cast<long>(taskHandle));
 	} else if (v == "sub") {
-		wimp::MenuSub(arg(3), static_cast<int>(Number(arg(1))), static_cast<int>(Number(arg(2))));
+		wimp::MenuSub(arg(3), place(1, false), place(2, true));
 	} else if (v == "menuplace") {
 		wimp::MenuPlace(&x, &y);
 		Say("menu at " + std::to_string(x) + "," + std::to_string(y) + " item height " + std::to_string(wimp::MenuItemHeight()));

@@ -1493,7 +1493,7 @@ void BuildSidebar() {
 }
 
 /* The folder list's heading has small buttons at its right. */
-constexpr int SIDE_ACTIONS = 4, SIDE_ACT_W = 44;
+constexpr int SIDE_ACTIONS = 4, SIDE_ACT_W = 52;
 const struct { const char *picture, *command, *help; } sideActions[SIDE_ACTIONS] = {
 	{ "new", "file.new", "New file. A new, empty tab; save it into the folder with the save box" },
 	{ "newfolder", "folder.newdir", "New directory. Type its name; it is made in the folder" },
@@ -1525,7 +1525,7 @@ void DrawSidebar(int32_t *b) {
 		 * directory, refresh, close every directory */
 		for (int i = 0; i < SIDE_ACTIONS; i++) {
 			const int x1 = rSide.W() - SIDE_SCROLL - 8 - (SIDE_ACTIONS - 1 - i) * SIDE_ACT_W;
-			Glyph(x1 - SIDE_ACT_W + 4, -SIDE_HEAD + 8, x1 - 4, -8, sideActions[i].picture, true, folder.empty() && i != 0);
+			Glyph(x1 - SIDE_ACT_W, -SIDE_HEAD + 6, x1, -6, sideActions[i].picture, false, folder.empty() && i != 0);
 		}
 		if (folder.empty()) {
 			for (int i = 0; i < 6; i++)
