@@ -108,7 +108,8 @@ struct PalItem {
 	int score;
 };
 
-int32_t frameWin = 0, sideWin = 0, palListWin = 0;
+int32_t frameWin = 0, sideWin = 0, palListWin = 0, findWin = 0;
+int findCount = -1;                             /* the matches marked, or -1 with nothing to find */
 wimp::State fs {};
 std::vector<std::unique_ptr<Doc>> docs;
 Pane panes[2];
@@ -835,37 +836,41 @@ void OpenView(View &v, int32_t win, const Rect &r) {
 }
 
 struct FindPlaces {
-	Rect find, repl, tog[4], btn[5];
+	Rect find, repl, tog[4], btn[5], count;
 };
 const char *const togText[4] = { "Aa", "Word", ".*", "Sel" };
 const char *const btnText[5] = { "<", ">", "Replace", "All", "x" };
 
+/* The find widget floats over the top right of the text (Doc.Plans.
+ * DevTools 13): the field, the four switches, how many were found, back,
+ * on and a cross; under them the replacement, Replace and All. */
+constexpr int FIND_W = 1100, FIND_WH = 124, FIND_COUNT_W = 170;
 FindPlaces FindGeometry() {
 	FindPlaces g;
-	static const int btnW[5] = { 56, 56, 150, 80, 48 };
-	const int y0 = rFind.y0 + 8, y1 = rFind.y1 - 8;
-	const int fixed = 12 + 4 * 84 + 56 + 56 + 150 + 80 + 48 + 12 * 8 + 12;
-	const int field = std::clamp((rFind.W() - fixed) / 2, 100, 480);
+	const int r1 = rFind.y0 + 10, r1b = r1 + 48, r2 = r1b + 8, r2b = r2 + 48;
+	const int fixed = 12 + 8 + 4 * 84 + FIND_COUNT_W + 56 + 8 + 56 + 8 + 48 + 12;
+	const int field = std::max(120, rFind.W() - fixed);
 	int x = rFind.x0 + 12;
-	g.find = { x, y0, x + field, y1 };
+	g.find = { x, r1, x + field, r1b };
+	g.repl = { x, r2, x + field, r2b };
 	x += field + 8;
 	for (int i = 0; i < 4; i++) {
-		g.tog[i] = { x, y0, x + 80, y1 };
+		g.tog[i] = { x, r1, x + 80, r1b };
 		x += 84;
 	}
-	for (int i = 0; i < 2; i++) {
-		g.btn[i] = { x, y0, x + btnW[i], y1 };
-		x += btnW[i] + 8;
-	}
-	g.repl = { x, y0, x + field, y1 };
-	x += field + 8;
-	for (int i = 2; i < 5; i++) {
-		g.btn[i] = { x, y0, x + btnW[i], y1 };
-		x += btnW[i] + 8;
-	}
+	g.count = { x, r1, x + FIND_COUNT_W, r1b };
+	x += FIND_COUNT_W;
+	g.btn[0] = { x, r1, x + 56, r1b };
+	x += 64;
+	g.btn[1] = { x, r1, x + 56, r1b };
+	x += 64;
+	g.btn[4] = { x, r1, x + 48, r1b };
+	x = g.repl.x1 + 8;
+	g.btn[2] = { x, r2, x + 150, r2b };
+	x += 158;
+	g.btn[3] = { x, r2, x + 80, r2b };
 	return g;
 }
-
 std::vector<Rect> TabRects() {
 	std::vector<Rect> out;
 	int x = rTabs.x0 - tabScroll;
@@ -1025,11 +1030,11 @@ void Layout() {
 		rPanel = { ex0, bottom - ph + STRIP_H, W, bottom };
 		bottom -= ph + GAP;
 	}
-	if (findOpen) {
-		rFind = { ex0, bottom - FIND_H, W, bottom };
-		bottom -= FIND_H;
-	}
 	rEditors = { ex0, rBread.y1, W, std::max(bottom, rBread.y1 + 44) };
+	if (findOpen) {
+		const int fw = std::min(FIND_W, rEditors.W() - 80);
+		rFind = { rEditors.x1 - 60 - fw, rEditors.y0 + 6, rEditors.x1 - 60, rEditors.y0 + 6 + FIND_WH };
+	}
 	if (side && sideMode < 0) {
 		/* never less work area than the window is high, or the Wimp
 		 * would open it short */
@@ -1117,10 +1122,13 @@ void Layout() {
 	/* the find bar's fields */
 	if (findOpen) {
 		const FindPlaces g = FindGeometry();
+		OpenAt(findWin, rFind);
+		wimp::ForceRedraw(findWin, 0, -8192, 8192, 0);
 		OpenView(*findIn.view, findIn.win, g.find);
 		OpenView(*replIn.view, replIn.win, g.repl);
 		findIn.open = replIn.open = true;
 	} else if (findIn.open) {
+		wimp::Close(findWin);
 		wimp::Close(findIn.win);
 		wimp::Close(replIn.win);
 		findIn.open = replIn.open = false;
@@ -1153,7 +1161,7 @@ void Layout() {
 		RedrawPlace(rBread);
 		RedrawPlace(rAct);
 		RedrawPlace(rSideHead);
-		RedrawPlace(rFind);
+		wimp::ForceRedraw(findWin, 0, -8192, 8192, 0);
 		RedrawPlace(rStrip);
 	}
 	dirtyMap = dirtyStatus = true;
@@ -1263,6 +1271,48 @@ void Cross(int cx, int cy, uint32_t rgb) {
 		(void)_swix(OS_Plot, _INR(0, 2), 5L, static_cast<long>(cx + 6 + k * 2), static_cast<long>(cy + 6));
 		(void)_swix(OS_Plot, _INR(0, 2), 4L, static_cast<long>(cx - 8 + k * 2), static_cast<long>(cy + 6));
 		(void)_swix(OS_Plot, _INR(0, 2), 5L, static_cast<long>(cx + 6 + k * 2), static_cast<long>(cy - 8));
+	}
+}
+
+/* The find widget: a window of its own over the text; its two fields are
+ * windows over it.  Places are the frame's, as everywhere. */
+void DrawFind(int32_t *b) {
+	long more = 0;
+	b[0] = findWin;
+	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
+		return;
+	while (more != 0) {
+		const int ox = b[1] - b[5] - rFind.x0, oy = b[4] - b[6] + rFind.y0;
+		auto F = [&](const Rect &r, uint32_t c) { wimp::Fill(ox + r.x0, oy - r.y1, ox + r.x1, oy - r.y0, c); };
+		auto T = [&](int x, const Rect &r, const std::string &s, uint32_t fg, uint32_t bg) {
+			wimp::Text(ox + x, oy - (r.y0 + r.y1) / 2, s.c_str(), fg, bg);
+		};
+		const FindPlaces g = FindGeometry();
+		const bool on[4] = { fCase, fWord, fRegex, fSel };
+		F(rFind, theme.col[C_BORDER]);
+		F({ rFind.x0 + 2, rFind.y0, rFind.x1 - 2, rFind.y1 - 2 }, theme.col[C_PANEL]);
+		F({ rFind.x0, rFind.y0, rFind.x0 + 6, rFind.y1 }, theme.col[C_ACCENT]);
+		for (int i = 0; i < 4; i++) {
+			const uint32_t bg = on[i] ? theme.col[C_ACCENT] : theme.col[C_TAB];
+			const uint32_t fg = on[i] ? theme.col[C_BACK] : theme.col[C_TABTEXT];
+			F(g.tog[i], bg);
+			T(g.tog[i].x0 + (g.tog[i].W() - wimp::TextWidth(togText[i])) / 2, g.tog[i], togText[i], fg, bg);
+		}
+		{
+			const std::string n = findCount < 0 ? std::string() : findCount == 0 ? "No results" : findCount >= 2000 ? "2000+ found"
+								    : std::to_string(findCount) + " found";
+			T(g.count.x0 + 12, g.count, n, findCount == 0 ? theme.tok[T_ERROR].fg : theme.col[C_PANELTEXT], theme.col[C_PANEL]);
+		}
+		for (int i = 0; i < 5; i++) {
+			F(g.btn[i], theme.col[C_TAB]);
+			if (i == 4)
+				Cross(ox + (g.btn[i].x0 + g.btn[i].x1) / 2, oy - (g.btn[i].y0 + g.btn[i].y1) / 2, theme.col[C_TABACTIVETEXT]);
+			else
+				T(g.btn[i].x0 + (g.btn[i].W() - wimp::TextWidth(btnText[i])) / 2, g.btn[i], btnText[i],
+				  theme.col[C_TABACTIVETEXT], theme.col[C_TAB]);
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
+			break;
 	}
 }
 
@@ -1388,26 +1438,6 @@ void DrawFrame(int32_t *b) {
 				if (g.r.x0 > rStatus.W() / 2)
 					right = std::min(right, g.r.x0);
 			T(left, rStatus, wimp::Fit(statusText, std::max(0, right - left - 32)), theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
-		}
-		/* the find bar: its fields are windows over it */
-		if (findOpen) {
-			const FindPlaces g = FindGeometry();
-			const bool on[4] = { fCase, fWord, fRegex, fSel };
-			F(rFind, theme.col[C_PANEL]);
-			for (int i = 0; i < 4; i++) {
-				const uint32_t bg = on[i] ? theme.col[C_ACCENT] : theme.col[C_TAB];
-				const uint32_t fg = on[i] ? theme.col[C_BACK] : theme.col[C_TABTEXT];
-				F(g.tog[i], bg);
-				T(g.tog[i].x0 + (g.tog[i].W() - wimp::TextWidth(togText[i])) / 2, g.tog[i], togText[i], fg, bg);
-			}
-			for (int i = 0; i < 5; i++) {
-				F(g.btn[i], theme.col[C_TAB]);
-				if (i == 4)
-					Cross(ox + (g.btn[i].x0 + g.btn[i].x1) / 2, oy - (g.btn[i].y0 + g.btn[i].y1) / 2, theme.col[C_TABACTIVETEXT]);
-				else
-					T(g.btn[i].x0 + (g.btn[i].W() - wimp::TextWidth(btnText[i])) / 2, g.btn[i], btnText[i],
-					  theme.col[C_TABACTIVETEXT], theme.col[C_TAB]);
-			}
 		}
 		/* the panel strip */
 		if (rStrip.W() > 0) {
@@ -1656,6 +1686,10 @@ void MarkAll() {
 		return;
 	int found = 0;
 	sptr_t at = 0;
+	findCount = -1;
+	wimp::ForceRedraw(findWin, 0, -8192, 8192, 0);
+	if (InputText(findIn).empty())
+		return;
 	while (found < 2000 && at <= length && Search(v, at, length) >= 0) {
 		const sptr_t a = v.Send(SCI_GETTARGETSTART), e = v.Send(SCI_GETTARGETEND);
 		if (e > a)
@@ -1663,6 +1697,7 @@ void MarkAll() {
 		at = e > a ? e : e + 1;
 		found++;
 	}
+	findCount = found;
 	if (!InputText(findIn).empty())
 		frame::Status(found == 0 ? "Not found" : found >= 2000 ? "2000 or more matches"
 								       : std::to_string(found) + (found == 1 ? " match" : " matches"));
@@ -2460,7 +2495,7 @@ void FrameClick(int x, int y, int buttons) {
 		for (int i = 0; i < 4; i++)
 			if (g.tog[i].Has(x, y)) {
 				*tog[i] = !*tog[i];
-				RedrawPlace(rFind);
+				wimp::ForceRedraw(findWin, 0, -8192, 8192, 0);
 				MarkAll();
 			}
 		static const char *const what[5] = { "find.previous", "find.next", "find.replace", "find.replaceall", "find.close" };
@@ -2767,6 +2802,7 @@ void Start() {
 				3, 8192, 8192, 255);
 	sideWin = wimp::Create(wimp::WF_NEW | wimp::WF_VSCROLL, 3, 4096, ROW_H, 255);
 	palListWin = wimp::Create(wimp::WF_NEW, 3, 8192, 8192, 255);
+	findWin = wimp::Create(wimp::WF_NEW, 3, 8192, 8192, 255);
 	for (int i = 0; i < 2; i++) {
 		Pane &p = panes[i];
 		p.win = MakeViewWindow(true);
@@ -3069,10 +3105,56 @@ void FakePointer(int32_t window, int x, int y) {
 		toolbar::TipClose();
 }
 
+/* The pointer resting on a word of the text for half a second: what the
+ * API index says of it (a function's prototype, a SWI's registers), as a
+ * call tip there.  It goes when the pointer moves on. */
+int tipX = 0, tipY = 0, tipRest = 0;
+bool tipUp = false;
+
+void HoverTip(const int32_t *ptr) {
+	Pane &p = Act();
+	if (ptr[0] != tipX || ptr[1] != tipY) {
+		tipX = ptr[0];
+		tipY = ptr[1];
+		tipRest = 0;
+		if (tipUp && p.view) {
+			p.view->Send(SCI_CALLTIPCANCEL);
+			p.view->Flush();
+		}
+		tipUp = false;
+		return;
+	}
+	if (tipUp || ++tipRest != 5 || p.doc == nullptr || p.doc->kind != nullptr || ptr[3] != p.win || p.view->Send(SCI_CALLTIPACTIVE) ||
+	    p.view->Send(SCI_AUTOCACTIVE))
+		return;
+	wimp::State s {};
+	if (!wimp::GetState(p.win, s))
+		return;
+	View &v = *p.view;
+	const int px = (ptr[0] - s.x0) >> Scintilla::Internal::RiscOS::XEig(), py = (s.y1 - 1 - ptr[1]) >> Scintilla::Internal::RiscOS::YEig();
+	const sptr_t pos = v.Send(SCI_POSITIONFROMPOINTCLOSE, static_cast<uptr_t>(px), py);
+	if (pos < 0)
+		return;
+	const sptr_t ws = v.Send(SCI_WORDSTARTPOSITION, static_cast<uptr_t>(pos), 1), we = v.Send(SCI_WORDENDPOSITION, static_cast<uptr_t>(pos), 1);
+	if (we <= ws || we - ws > 80)
+		return;
+	const std::string word = Range(v, ws, we);
+	for (const studio_completion *c : completions) {
+		const char *tip = c->calltip ? c->calltip(c->data, p.doc->lang ? p.doc->lang->name : "", word.c_str()) : nullptr;
+		if (tip != nullptr && *tip) {
+			v.Send(SCI_CALLTIPSHOW, static_cast<uptr_t>(ws), reinterpret_cast<sptr_t>(tip));
+			v.Flush();
+			tipUp = true;
+			break;
+		}
+	}
+}
+
 void Hover() {
 	int32_t ptr[5] = {};
 	if (fakePtrSet) {
 		toolbar::Rest(HelpAt(fakePtr[3], fakePtr[0], fakePtr[1]), fakePtr[0], fakePtr[1]);
+		HoverTip(fakePtr);
 		return;
 	}
 	if (!pointerIn || _swix(Wimp_GetPointerInfo, _IN(1), ptr) != nullptr || (ptr[2] & 7) != 0) {
@@ -3097,6 +3179,7 @@ void Hover() {
 			RedrawPlace(rTabs);
 		}
 	}
+	HoverTip(ptr);
 	toolbar::Rest(HelpAt(ptr[3], ptr[0], ptr[1]), ptr[0], ptr[1]);
 }
 
@@ -3280,6 +3363,7 @@ bool Event(int reason, int32_t *b) {
 		break;
 	case 1:
 		if (b[0] == frameWin) DrawFrame(b);
+		else if (b[0] == findWin) DrawFind(b);
 		else if (b[0] == sideWin) DrawSidebar(b);
 		else if (b[0] == palListWin) DrawPalette(b);
 		else {
@@ -3299,7 +3383,7 @@ bool Event(int reason, int32_t *b) {
 			if (t.view != nullptr) {
 				t.view->Open(b);
 				dirtyMap = true;
-			} else if (b[0] == sideWin || b[0] == palListWin)
+			} else if (b[0] == sideWin || b[0] == palListWin || b[0] == findWin)
 				(void)_swix(Wimp_OpenWindow, _IN(1), b);
 			else
 				taken = false;
@@ -3313,7 +3397,7 @@ bool Event(int reason, int32_t *b) {
 		break;
 	case 6: {
 		const int32_t win = b[3];
-		if (win == frameWin)
+		if (win == frameWin || win == findWin)
 			FrameClick(b[0] - fs.x0, fs.y1 - b[1], b[2]);
 		else if (win == sideWin)
 			SideClick(b);
@@ -3652,6 +3736,7 @@ int32_t WindowNamed(const std::string &name) {
 	if (name == "palette") return palIn.win;
 	if (name == "palettelist") return palListWin;
 	if (name == "find") return findIn.win;
+	if (name == "findbar") return findWin;
 	if (name == "replace") return replIn.win;
 	if (name == "save") return shell::saveWin;
 	if (name == "tab") return Act().doc != nullptr && Act().doc->kind != nullptr ? Act().doc->kindWindow : Act().win;
