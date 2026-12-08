@@ -52,6 +52,8 @@ test: headers
 	$(HOSTCC) $(HOSTCFLAGS) -x c c/tfile -x c c/model -x c c/export -x c test/modeltest.c \
 	  -o $(WORK)/test/modeltest
 	$(WORK)/test/modeltest $(MODEL_FILES)
+	$(HOSTCC) -O2 -Wall -Wextra -Werror -fsyntax-only -Itest/stub -I$(WORK)/inc -x c c/designer
+	@echo "designer: c.designer compiles (against test/stub; not run)"
 
 clean:
 	rm -rf work
