@@ -878,7 +878,10 @@ def build(a):
         order += o2
         unpack(o2)
     borrowed = []
-    for line in words(os.path.join(HERE, "borrow")):
+    # (quirks/<package>/borrow: the same for one application alone.)
+    for line in words(os.path.join(HERE, "borrow")) + \
+            (words(os.path.join(HERE, "quirks", a.package, "borrow"))
+             if os.path.isfile(os.path.join(HERE, "quirks", a.package, "borrow")) else []):
         so, pkg = line.split()
         if so in needed and pkg in ar.pk:
             x = os.path.join(work, "borrow-" + pkg)
