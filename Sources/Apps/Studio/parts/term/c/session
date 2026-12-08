@@ -1,0 +1,729 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* session.c: terminal sessions.  Each is a task window child (the
+ * TaskWindow module's, 5.30's or ours) that this program is the editor
+ * of: the child's output comes as Wimp messages and goes to a screen
+ * (c.vt), what is typed goes back as messages.  h.term has the protocol
+ * and where each part of it was read. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "internal.h"
+
+#define HISTORY_MAX 200u
+#define FIRST_ID    0x100u        /* not 0 or 1: s.Taskman:2103 uses txt 1 as a mark */
+
+struct term_session {
+  term_manager_t *m;
+  uint32_t        id;
+  int32_t         task;
+  term_state_t    state;
+  char            name[64];
+  char            title[128];
+  term_screen_t  *screen;
+  bool            kill_at_ego;
+
+  char           *pending;        /* typed before the child said Ego */
+  size_t          pending_length;
+
+  char           *line;           /* the input line, always ended by 0 */
+  size_t          length, room, cursor;
+  bool            raw, latin1;
+  char          **history;
+  unsigned        history_count;
+  int             history_at;     /* -1: not looking through it */
+  char           *stash;          /* the line as it was before looking */
+
+  void          (*tap_bytes)(void *context, const char *bytes, size_t count);
+  void          (*tap_state)(void *context, term_state_t state);
+  void           *tap_context;
+};
+
+struct term_manager {
+  rlock_t          lock;
+  int32_t          me;
+  term_port_t      port;
+  term_events_t    events;
+  void            *context;
+  term_session_t **sessions;
+  unsigned         count;
+  uint32_t         next_id;
+};
+
+void term_lock(term_manager_t *m)   { rlock_lock(&m->lock); }
+void term_unlock(term_manager_t *m) { rlock_unlock(&m->lock); }
+
+/* --- messages out ---------------------------------------------------------- */
+
+static void send_plain(term_session_t *s, uint32_t action)
+{
+  uint32_t block[5] = { 20, 0, 0, 0, action };
+
+  if (s->task != 0)
+    (void)s->m->port.send(s->m->port.context, 17, s->task, block);
+}
+
+/* Input: the size rounded to a word, the count, the bytes (EditApp
+ * c.message:132-151). */
+static void send_input(term_session_t *s, const char *bytes, size_t count)
+{
+  while (count > 0) {
+    uint32_t block[64];
+    size_t   n = count > TERM_MESSAGE_DATA ? TERM_MESSAGE_DATA : count;
+
+    memset(block, 0, sizeof block);
+    block[0] = (uint32_t)(24 + ((n + 3) & ~(size_t)3));
+    block[4] = Message_TaskWindowInput;
+    block[5] = (uint32_t)n;
+    memcpy(&block[6], bytes, n);
+    if (!s->m->port.send(s->m->port.context, 17, s->task, block))
+      return;
+    bytes += n;
+    count -= n;
+  }
+}
+
+static void set_state(term_session_t *s, term_state_t state)
+{
+  if (s->state == state)
+    return;
+  s->state = state;
+  if (state == TERM_ENDED) {
+    s->task = 0;
+    free(s->pending);
+    s->pending = NULL;
+    s->pending_length = 0;
+  }
+  if (s->tap_state != NULL)
+    s->tap_state(s->tap_context, state);
+  if (s->m->events.state != NULL)
+    s->m->events.state(s->m->context, s, state);
+}
+
+/* --- the screen's events --------------------------------------------------- */
+
+static void screen_changed(void *context, uint64_t first, uint64_t end)
+{
+  term_session_t *s = context;
+
+  if (s->m->events.output != NULL)
+    s->m->events.output(s->m->context, s, first, end);
+}
+
+static void screen_bell(void *context)
+{
+  term_session_t *s = context;
+
+  if (s->m->events.bell != NULL)
+    s->m->events.bell(s->m->context, s);
+}
+
+static void screen_title(void *context, const char *title)
+{
+  term_session_t *s = context;
+
+  snprintf(s->title, sizeof s->title, "%s", title);
+  if (s->m->events.title != NULL)
+    s->m->events.title(s->m->context, s, s->title);
+}
+
+static void screen_reply(void *context, const char *bytes, size_t count)
+{
+  term_session_send(context, bytes, count);
+}
+
+static const term_screen_events_t screen_events = {
+  screen_changed, screen_bell, screen_title, screen_reply
+};
+
+/* --- the manager ----------------------------------------------------------- */
+
+term_manager_t *term_manager_new(int32_t my_task, const term_port_t *port,
+                                 const term_events_t *events, void *context)
+{
+  term_manager_t *m = calloc(1, sizeof *m);
+
+  if (m == NULL || port == NULL || port->send == NULL || port->start == NULL) {
+    free(m);
+    return NULL;
+  }
+  m->me = my_task;
+  m->port = *port;
+  if (events != NULL)
+    m->events = *events;
+  m->context = context;
+  m->next_id = FIRST_ID;
+  return m;
+}
+
+static void session_free(term_session_t *s)
+{
+  unsigned i;
+
+  term_screen_free(s->screen);
+  for (i = 0; i < s->history_count; i++)
+    free(s->history[i]);
+  free(s->history);
+  free(s->stash);
+  free(s->line);
+  free(s->pending);
+  free(s);
+}
+
+void term_manager_free(term_manager_t *m)
+{
+  unsigned i;
+
+  if (m == NULL)
+    return;
+  for (i = 0; i < m->count; i++) {
+    send_plain(m->sessions[i], Message_TaskWindowMorite);
+    session_free(m->sessions[i]);
+  }
+  free(m->sessions);
+  free(m);
+}
+
+const uint32_t *term_manager_messages(void)
+{
+  static const uint32_t list[] = {
+    Message_TaskWindowOutput, Message_TaskWindowEgo, Message_TaskWindowMorio,
+    Message_TaskWindowNewTask, Message_TaskCloseDown, 0
+  };
+
+  return list;
+}
+
+static term_session_t *by_task(term_manager_t *m, int32_t task)
+{
+  unsigned i;
+
+  for (i = 0; task != 0 && i < m->count; i++)
+    if (m->sessions[i]->task == task)
+      return m->sessions[i];
+  return NULL;
+}
+
+static term_session_t *by_id(term_manager_t *m, uint32_t id)
+{
+  unsigned i;
+
+  for (i = 0; i < m->count; i++)
+    if (m->sessions[i]->id == id)
+      return m->sessions[i];
+  return NULL;
+}
+
+static term_session_t *session_new(term_manager_t *m, const term_options_t *o)
+{
+  term_session_t  *s = calloc(1, sizeof *s);
+  term_session_t **list;
+
+  if (s == NULL)
+    return NULL;
+  s->m = m;
+  s->id = m->next_id++;
+  s->state = TERM_STARTING;
+  s->history_at = -1;
+  s->latin1 = o->latin1;
+  snprintf(s->name, sizeof s->name, "%s", o->name != NULL && o->name[0] != 0 ? o->name : "Terminal");
+  snprintf(s->title, sizeof s->title, "%s", s->name);
+  s->screen = term_screen_new(o->columns, o->rows, o->scrollback != 0 ? o->scrollback : 5000);
+  s->line = calloc(1, 64);
+  list = realloc(m->sessions, (m->count + 1) * sizeof *list);
+  if (list != NULL)
+    m->sessions = list;
+  if (s->screen == NULL || s->line == NULL || list == NULL) {
+    session_free(s);
+    return NULL;
+  }
+  s->room = 64;
+  term_screen_set_utf8(s->screen, !o->latin1);
+  term_screen_watch(s->screen, &screen_events, s);
+  m->sessions[m->count++] = s;
+  return s;
+}
+
+static void session_remove(term_session_t *s)
+{
+  term_manager_t *m = s->m;
+  unsigned        i;
+
+  for (i = 0; i < m->count; i++)
+    if (m->sessions[i] == s) {
+      memmove(&m->sessions[i], &m->sessions[i + 1], (m->count - i - 1) * sizeof *m->sessions);
+      m->count--;
+      break;
+    }
+  session_free(s);
+}
+
+/* The command for a session with a command of its own.  OS_ReadArgs
+ * (s.Taskman:1555) takes "" inside a quoted string as one quote.
+ * False: it did not fit. */
+static bool command_line(char *line, size_t size, const term_manager_t *m,
+                         const term_session_t *s, const term_options_t *o)
+{
+  size_t      at = 0;
+  const char *c;
+  int         n;
+
+#define PUT(ch) do { if (at + 1 >= size) return false; line[at++] = (ch); } while (0)
+  n = snprintf(line, size, "TaskWindow \"");
+  at = (size_t)n;
+  for (c = o->command; *c != 0; c++) {
+    if ((unsigned char)*c < ' ')
+      return false;
+    if (*c == '"')
+      PUT('"');
+    PUT(*c);
+  }
+  PUT('"');
+  if (o->wimpslot != 0) {
+    n = snprintf(line + at, size - at, " -wimpslot %uK", o->wimpslot);
+    if (n < 0 || (size_t)n >= size - at)
+      return false;
+    at += (size_t)n;
+  }
+  n = snprintf(line + at, size - at, " -name \"");
+  if (n < 0 || (size_t)n >= size - at)
+    return false;
+  at += (size_t)n;
+  for (c = s->name; *c != 0; c++)
+    if (*c != '"' && (unsigned char)*c >= ' ')
+      PUT(*c);
+  /* -ctrl: without it the module takes the control characters out and
+   * no colour arrives (s.Taskman:320, 2804). */
+  n = snprintf(line + at, size - at, "\" -ctrl%s -task &%08X -txt &%08X", o->quit ? " -quit" : "",
+               (unsigned)m->me, (unsigned)s->id);
+#undef PUT
+  return n >= 0 && (size_t)n < size - at;
+}
+
+term_session_t *term_session_open(term_manager_t *m, const term_options_t *options)
+{
+  static const term_options_t none;
+  term_session_t *s;
+  char            line[1024];
+  bool            ok;
+
+  if (options == NULL)
+    options = &none;
+  term_lock(m);
+  s = session_new(m, options);
+  if (s != NULL) {
+    if (options->command != NULL && options->command[0] != 0)
+      ok = command_line(line, sizeof line, m, s, options);
+    else
+      ok = snprintf(line, sizeof line, "ShellCLI_Task %08X %08X", (unsigned)m->me,
+                    (unsigned)s->id) > 0;
+    if (!ok || !m->port.start(m->port.context, line)) {
+      session_remove(s);
+      s = NULL;
+    }
+  }
+  term_unlock(m);
+  return s;
+}
+
+void term_session_close(term_session_t *s)
+{
+  term_manager_t *m = s->m;
+
+  term_lock(m);
+  send_plain(s, Message_TaskWindowMorite);
+  session_remove(s);
+  term_unlock(m);
+}
+
+unsigned term_session_count(term_manager_t *m)
+{
+  return m->count;
+}
+
+term_session_t *term_session_at(term_manager_t *m, unsigned index)
+{
+  return index < m->count ? m->sessions[index] : NULL;
+}
+
+uint32_t       term_session_id(const term_session_t *s)     { return s->id; }
+int32_t        term_session_task(const term_session_t *s)   { return s->task; }
+term_state_t   term_session_state(const term_session_t *s)  { return s->state; }
+const char    *term_session_name(const term_session_t *s)   { return s->name; }
+const char    *term_session_title(const term_session_t *s)  { return s->title; }
+term_screen_t *term_session_screen(term_session_t *s)       { return s->screen; }
+
+void session_tap(term_session_t *s, void (*bytes)(void *context, const char *bytes, size_t count),
+                 void (*state)(void *context, term_state_t state), void *context)
+{
+  s->tap_bytes = bytes;
+  s->tap_state = state;
+  s->tap_context = context;
+}
+
+/* --- messages in ----------------------------------------------------------- */
+
+/* A task window with no editor asks for one: acknowledge, then start
+ * its command with our handle and a new session's (EditApp
+ * c.message:377-383 and 118-129, the "%s %08X %08X " its own). */
+static void new_task(term_manager_t *m, const uint32_t *block, size_t size)
+{
+  char            command[240], line[280];
+  size_t          n = size - 20;
+  uint32_t        ack[64];
+  term_options_t  options = { 0 };
+  term_session_t *s;
+
+  if (m->events.adopt == NULL || (int32_t)block[1] == m->me)
+    return;
+  if (n > sizeof command - 1)
+    n = sizeof command - 1;
+  memcpy(command, &block[5], n);
+  command[n] = 0;
+  if (command[0] == 0 || !m->events.adopt(m->context, command))
+    return;
+  memset(ack, 0, sizeof ack);
+  memcpy(ack, block, size);
+  ack[3] = block[2];
+  (void)m->port.send(m->port.context, 19, (int32_t)block[1], ack);
+  s = session_new(m, &options);
+  if (s == NULL)
+    return;
+  snprintf(line, sizeof line, "%s %08X %08X ", command, (unsigned)m->me, (unsigned)s->id);
+  if (!m->port.start(m->port.context, line))
+    session_remove(s);
+}
+
+bool term_manager_message(term_manager_t *m, int event, const uint32_t *block)
+{
+  size_t          size = block[0];
+  int32_t         sender = (int32_t)block[1];
+  term_session_t *s;
+  bool            ours = true;
+
+  if ((event != 17 && event != 18) || size < 20)
+    return false;
+  if (size > 256)
+    size = 256;
+  term_lock(m);
+  switch (block[4]) {
+  case Message_TaskWindowOutput:
+    s = by_task(m, sender);
+    if (s != NULL && size >= 24) {
+      size_t n = block[5];
+
+      if (n > size - 24)
+        n = size - 24;
+      if (s->tap_bytes != NULL)
+        s->tap_bytes(s->tap_context, (const char *)&block[6], n);
+      term_screen_write(s->screen, (const char *)&block[6], n);
+    }
+    break;
+  case Message_TaskWindowEgo:
+    s = size >= 24 ? by_id(m, block[5]) : NULL;
+    if (s != NULL && s->state != TERM_ENDED) {
+      s->task = sender;
+      set_state(s, TERM_RUNNING);
+      if (s->kill_at_ego) {
+        send_plain(s, Message_TaskWindowMorite);
+      } else if (s->pending_length != 0) {
+        send_input(s, s->pending, s->pending_length);
+        free(s->pending);
+        s->pending = NULL;
+        s->pending_length = 0;
+      }
+    }
+    break;
+  case Message_TaskWindowMorio:
+  case Message_TaskCloseDown:
+    s = by_task(m, sender);
+    if (s != NULL)
+      set_state(s, TERM_ENDED);
+    else
+      ours = block[4] == Message_TaskWindowMorio;
+    break;
+  case Message_TaskWindowNewTask:
+    new_task(m, block, size);
+    break;
+  default:
+    ours = false;
+    break;
+  }
+  term_unlock(m);
+  return ours;
+}
+
+void term_session_send(term_session_t *s, const char *bytes, size_t count)
+{
+  term_lock(s->m);
+  if (s->state == TERM_STARTING) {          /* kept until it says who it is */
+    char *pending = realloc(s->pending, s->pending_length + count);
+
+    if (pending != NULL) {
+      memcpy(pending + s->pending_length, bytes, count);
+      s->pending = pending;
+      s->pending_length += count;
+    }
+  } else if (s->state != TERM_ENDED && s->task != 0) {
+    send_input(s, bytes, count);
+  }
+  term_unlock(s->m);
+}
+
+void term_session_escape(term_session_t *s)
+{
+  term_session_send(s, "\033", 1);
+}
+
+void term_session_kill(term_session_t *s)
+{
+  term_lock(s->m);
+  if (s->state == TERM_STARTING)
+    s->kill_at_ego = true;
+  else
+    send_plain(s, Message_TaskWindowMorite);
+  term_unlock(s->m);
+}
+
+/* Edit marks it suspended itself; the child says nothing back
+ * (c.message:432). */
+void term_session_suspend(term_session_t *s)
+{
+  term_lock(s->m);
+  if (s->state == TERM_RUNNING) {
+    send_plain(s, Message_TaskWindowSuspend);
+    set_state(s, TERM_SUSPENDED);
+  }
+  term_unlock(s->m);
+}
+
+void term_session_resume(term_session_t *s)
+{
+  term_lock(s->m);
+  if (s->state == TERM_SUSPENDED) {
+    send_plain(s, Message_TaskWindowResume);
+    set_state(s, TERM_RUNNING);
+  }
+  term_unlock(s->m);
+}
+
+/* --- the input line -------------------------------------------------------- */
+
+static void input_changed(term_session_t *s)
+{
+  if (s->m->events.input != NULL)
+    s->m->events.input(s->m->context, s);
+}
+
+static bool input_room(term_session_t *s, size_t length)
+{
+  if (length + 1 > s->room) {
+    size_t room = s->room * 2;
+    char  *line;
+
+    while (room < length + 1)
+      room *= 2;
+    line = realloc(s->line, room);
+    if (line == NULL)
+      return false;
+    s->line = line;
+    s->room = room;
+  }
+  return true;
+}
+
+static void input_set(term_session_t *s, const char *text)
+{
+  size_t length = strlen(text);
+
+  if (!input_room(s, length))
+    return;
+  memcpy(s->line, text, length + 1);
+  s->length = s->cursor = length;
+}
+
+/* One character back or forward: a whole UTF-8 sequence. */
+static size_t before(const term_session_t *s, size_t at)
+{
+  if (at > 0)
+    at--;
+  while (!s->latin1 && at > 0 && ((unsigned char)s->line[at] & 0xC0) == 0x80)
+    at--;
+  return at;
+}
+
+static size_t after(const term_session_t *s, size_t at)
+{
+  if (at < s->length)
+    at++;
+  while (!s->latin1 && at < s->length && ((unsigned char)s->line[at] & 0xC0) == 0x80)
+    at++;
+  return at;
+}
+
+static void remember(term_session_t *s)
+{
+  char *copy;
+
+  if (s->length == 0 ||
+      (s->history_count != 0 && strcmp(s->history[s->history_count - 1], s->line) == 0))
+    return;
+  if (s->history_count == HISTORY_MAX) {
+    free(s->history[0]);
+    memmove(&s->history[0], &s->history[1], (HISTORY_MAX - 1) * sizeof *s->history);
+    s->history_count--;
+  } else {
+    char **history = realloc(s->history, (s->history_count + 1) * sizeof *history);
+
+    if (history == NULL)
+      return;
+    s->history = history;
+  }
+  copy = malloc(s->length + 1);
+  if (copy == NULL)
+    return;
+  memcpy(copy, s->line, s->length + 1);
+  s->history[s->history_count++] = copy;
+}
+
+static void enter(term_session_t *s)
+{
+  remember(s);
+  if (input_room(s, s->length + 1)) {
+    s->line[s->length] = '\r';
+    term_session_send(s, s->line, s->length + 1);
+  }
+  s->line[0] = 0;
+  s->length = s->cursor = 0;
+  s->history_at = -1;
+  free(s->stash);
+  s->stash = NULL;
+}
+
+void term_input_set_raw(term_session_t *s, bool raw)
+{
+  s->raw = raw;
+}
+
+void term_input_type(term_session_t *s, const char *bytes, size_t count)
+{
+  size_t i;
+
+  term_lock(s->m);
+  if (s->raw) {
+    term_session_send(s, bytes, count);
+  } else {
+    for (i = 0; i < count; i++) {
+      unsigned char c = (unsigned char)bytes[i];
+
+      if (c == '\r' || c == '\n') {         /* pasted lines: each is entered */
+        if (c == '\n' && i > 0 && bytes[i - 1] == '\r')
+          continue;
+        enter(s);
+      } else if (c >= ' ' && c != 127 && input_room(s, s->length + 1)) {
+        memmove(s->line + s->cursor + 1, s->line + s->cursor, s->length - s->cursor + 1);
+        s->line[s->cursor++] = (char)c;
+        s->length++;
+      }
+    }
+    input_changed(s);
+  }
+  term_unlock(s->m);
+}
+
+void term_input_key(term_session_t *s, term_key_t key)
+{
+  static const char *const raw[] = {
+    "\r", "\177", "\033[3~", "\033[D", "\033[C", "\033[H", "\033[F", "\033[A", "\033[B", "\025"
+  };
+  size_t to;
+
+  term_lock(s->m);
+  if (s->raw) {
+    term_session_send(s, raw[key], strlen(raw[key]));
+    term_unlock(s->m);
+    return;
+  }
+  switch (key) {
+  case TERM_KEY_ENTER:
+    enter(s);
+    break;
+  case TERM_KEY_BACKSPACE:
+    to = before(s, s->cursor);
+    memmove(s->line + to, s->line + s->cursor, s->length - s->cursor + 1);
+    s->length -= s->cursor - to;
+    s->cursor = to;
+    break;
+  case TERM_KEY_DELETE:
+    to = after(s, s->cursor);
+    memmove(s->line + s->cursor, s->line + to, s->length - to + 1);
+    s->length -= to - s->cursor;
+    break;
+  case TERM_KEY_LEFT:  s->cursor = before(s, s->cursor); break;
+  case TERM_KEY_RIGHT: s->cursor = after(s, s->cursor); break;
+  case TERM_KEY_HOME:  s->cursor = 0; break;
+  case TERM_KEY_END:   s->cursor = s->length; break;
+  case TERM_KEY_UP:
+    if (s->history_count == 0 || s->history_at == 0)
+      break;
+    if (s->history_at < 0) {
+      free(s->stash);
+      s->stash = malloc(s->length + 1);
+      if (s->stash != NULL)
+        memcpy(s->stash, s->line, s->length + 1);
+      s->history_at = (int)s->history_count;
+    }
+    input_set(s, s->history[--s->history_at]);
+    break;
+  case TERM_KEY_DOWN:
+    if (s->history_at < 0)
+      break;
+    if (++s->history_at >= (int)s->history_count) {
+      s->history_at = -1;
+      input_set(s, s->stash != NULL ? s->stash : "");
+    } else {
+      input_set(s, s->history[s->history_at]);
+    }
+    break;
+  case TERM_KEY_CLEAR:
+    s->line[0] = 0;
+    s->length = s->cursor = 0;
+    s->history_at = -1;
+    break;
+  }
+  input_changed(s);
+  term_unlock(s->m);
+}
+
+const char *term_input_text(const term_session_t *s, size_t *cursor)
+{
+  if (cursor != NULL)
+    *cursor = s->cursor;
+  return s->line;
+}
+
+unsigned term_history_count(const term_session_t *s)
+{
+  return s->history_count;
+}
+
+const char *term_history_at(const term_session_t *s, unsigned index)
+{
+  return index < s->history_count ? s->history[index] : NULL;
+}
