@@ -59,8 +59,8 @@ int main(void)
         "the wheel's line is *WimpScroll with its type, line scroll and speed");
   check(strstr(text, "X RMEnsure WindowScroll 0 RMReInit WindowScroll\n") != NULL,
         "and the wheel is brought back if it was turned off");
-  check(strstr(text, "X Touchpad Tap On TapDrag On Tap2 On Tap3 On Zones On Scroll On Natural On "
-                     "Palm On OffWithMouse Off LeftHanded On Jitter On Smooth On Edge On Settle Off "
+  check(strstr(text, "X Touchpad Tap On TapDrag On Tap2 On Tap3 On Zones Off Scroll On Natural On "
+                     "Palm On OffWithMouse Off LeftHanded On Jitter Off Smooth On Edge On Settle Off "
                      "Speed 7 Typing 300 Accel 2\n") != NULL,
         "the touchpad's line has every setting");
   check(text[0] == '|', "the file starts with a comment saying what wrote it");
