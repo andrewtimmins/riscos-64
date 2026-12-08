@@ -797,6 +797,9 @@ def build(a):
             if os.environ.get("MKDEBAPP_DROP_DEBS") and n not in getattr(ar, "local", {}):
                 os.remove(debs[n])          # the machine: not kept, to halve what the work needs
 
+    # Whose build it is, for the texts written below: Debian's, or the
+    # maker's own .deb (--deb: not Debian's archive, nor Debian's licence).
+    whose = "its maker's own arm64 .deb of" if deb else "Debian 13's own arm64"
     say("%s %s: %d packages" % (a.package, top["Version"], len(order)))
     unpack(order)
 
@@ -988,6 +991,9 @@ def build(a):
         interp = head[2:].split(b"\n")[0].strip().decode(errors="replace")
         note("the program is a script for %s" % interp)
     priv = re.match(r"usr/lib/(?:aarch64-linux-gnu/)?([^/]+)/(.+)$", relreal)
+    share_priv = None if interp else re.match(r"usr/share/([^/]+/.+)$", relreal)
+    if share_priv and (share_priv.group(1).split("/")[0] in DROP or head[:4] != b"\x7fELF"):
+        share_priv = None
     if priv and priv.group(1) != "aarch64-linux-gnu":
         pdir = re.match(r"(usr/lib/(?:aarch64-linux-gnu/)?[^/]+)/", relreal).group(1)
         inside = os.path.relpath(real, os.path.join(root, pdir))
@@ -995,6 +1001,16 @@ def build(a):
             f.write("#!/bin/sh\n# %s: Debian's %s, run where it is in the application's lib (mkdebapp).\n"
                     'exec "$(dirname "$0")/../lib/%s/%s" "$@"\n' % (prog, "/" + relreal, os.path.basename(pdir), inside))
         os.chmod(os.path.join(A, "bin", prog), 0o755)
+    elif share_priv:
+        # A program among its own files in /usr/share/<x> (Electron: Visual
+        # Studio Code's /usr/share/code/code finds its .pak files, snapshots
+        # and resources beside /proc/self/exe): run where it is in share,
+        # which is carried whole below, not copied to bin without them.
+        with open(os.path.join(A, "bin", prog), "w") as f:
+            f.write("#!/bin/sh\n# %s: the package's %s, run where it is in the application's share (mkdebapp).\n"
+                    'exec "$(dirname "$0")/../share/%s" "$@"\n' % (prog, "/" + relreal, share_priv.group(1)))
+        os.chmod(os.path.join(A, "bin", prog), 0o755)
+        note("the program is run where it is, in share/%s" % os.path.dirname(share_priv.group(1)))
     else:
         stage(root, real, os.path.join(A, "bin", prog))
     if terminal and os.path.exists(os.path.join(root, "usr/bin/foot")):
@@ -1293,7 +1309,7 @@ def build(a):
 
     # Launch.
     L = ["# !%s.Launch: read by !UnixGUI's launcher (Doc.Plans.Packages 9.1).  Made by" % name,
-         "# mkdebapp from Debian 13's %s %s, unchanged; the Debian libraries" % (a.package, top["Version"]),
+         "# mkdebapp from %s %s %s, unchanged; the Debian libraries" % (whose, a.package, top["Version"]),
          "# it needs that RiscOS-64 does not give are in lib.", "prepare() {",
          "  export LD_LIBRARY_PATH=$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"]
     if preload:
@@ -1407,7 +1423,7 @@ def build(a):
             B.append('If "<Alias$@RunType_%s>" = "" Then Set Alias$@RunType_%s Run <%s$Dir>.!Run %%%%*0' % (t, t, name))
     open(os.path.join(A, "!Boot,feb"), "w").write("\n".join(B) + "\n")
     R = ["| !%s.!Run: %s" % (name, comment[:70]),
-         "| Debian 13's own arm64 %s %s, unchanged, run on CLib's glibc front door" % (a.package, top["Version"]),
+         "| %s %s %s, unchanged, run on CLib's glibc front door" % (whose[0].upper() + whose[1:], a.package, top["Version"]),
          "| and the shared libraries in !Unix.lib, !UnixGUI.lib and its own lib,",
          "| through !UnixGUI's launcher (its output goes to %s.log).  Made by mkdebapp." % name,
          "/<Obey$Dir>.!Boot",
@@ -1419,8 +1435,10 @@ def build(a):
     long = "\n".join(l[1:] for l in ctl.split("\nDescription:", 1)[-1].split("\n")[1:] if l.startswith(" "))
     long = re.sub(r"(?m)^\.$", "", long).strip()
     H = ["%s" % keys.get("Name", name), "", comment, "", long, "",
-         "This is Debian 13's own arm64 build (%s %s), unchanged," % (a.package, top["Version"]),
-         "with the Debian libraries it needs that RiscOS-64 does not give in its",
+         ("This is its maker's own arm64 build (%s %s, from a .deb file, not" if deb else
+          "This is Debian 13's own arm64 build (%s %s), unchanged,") % (a.package, top["Version"]),
+         ("Debian's archive), unchanged, under its maker's licence, with the" if deb else "with the") +
+         " Debian libraries it needs that RiscOS-64 does not give in its",
          "lib directory.  It runs on the desktop's Wayland server; what it prints",
          "goes to %s.log in your runtime directory." % name, "",
          "Its licences, and those of every Debian package it carries, are in",
