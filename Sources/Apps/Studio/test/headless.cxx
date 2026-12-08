@@ -763,10 +763,14 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 		m[0] = 64; m[1] = 0x6001; m[2] = 55; m[4] = 5; m[10] = 0xFEB;
 		strcpy(reinterpret_cast<char *>(m + 11), "proj.Run");
 		fake::messages.clear();
-		CHECK(frame::Message(17, m), "a double click on an Obey file is ours while we are loaded");
+		CHECK(!frame::Message(17, m), "a double click on an Obey file runs it, as RISC OS always has (default opentypes)");
+		m[10] = 0xFFF;
+		strcpy(reinterpret_cast<char *>(m + 11), "proj.h.defs");
+		fake::messages.clear();
+		CHECK(frame::Message(17, m), "a double click on a Text file is ours while we are loaded");
 		CHECK(fake::messages.size() == 1 && fake::messages[0].block[4] == 4 && fake::messages[0].to == 0x6001 &&
 			      fake::messages[0].block[3] == 55, "acknowledged with DataLoadAck");
-		CHECK(frame::ActivePath(nullptr) == "proj.Run", "and the file is opened");
+		CHECK(frame::ActivePath(nullptr) == "proj.h.defs", "and the file is opened");
 		memset(m, 0, sizeof m);
 		m[0] = 64; m[1] = 0x6001; m[2] = 56; m[4] = 5; m[10] = 0xFF9;
 		strcpy(reinterpret_cast<char *>(m + 11), "proj.Sprites");

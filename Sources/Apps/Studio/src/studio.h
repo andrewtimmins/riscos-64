@@ -118,7 +118,7 @@ struct Settings {
 	std::string folder;              /* the folder last open */
 	/* The file types a double click in the Filer opens here while
 	 * !Studio is loaded (Message_DataOpen): hexadecimal, between spaces. */
-	std::string openTypes = "FFF FFB FEB FEC";
+	std::string openTypes = "FFF FEC";	/* BASIC and Obey run on a double-click, as RISC OS always has */
 	bool restoreTabs = true;         /* open again what was open */
 	std::string buildCommand;        /* "" for make -C <folder> */
 	std::string runTarget = "run";
