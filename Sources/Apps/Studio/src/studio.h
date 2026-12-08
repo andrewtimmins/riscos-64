@@ -108,7 +108,7 @@ Tok TokOfTags(const char *tags);
 struct Settings {
 	std::string theme = "";          /* "" follows the desktop: Light or Dark */
 	std::string font = "JetBrainsMono";
-	int fontSize = 11;
+	int fontSize = 10;
 	std::string keymap = "Edit";     /* Edit (RISC OS Edit's keys) or Modern */
 	bool lineNumbers = true, minimap = true, sidebar = true, wrap = false, useTabs = false;
 	bool autoComplete = true, trimOnSave = false, finalNewline = true, whitespace = false;

@@ -569,6 +569,24 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 			/* undo goes through the model too */
 			studio_design_set(1, "Stop");
 			CHECK(dm_modified(dm) && dm_undo(dm) == DM_OK && !dm_modified(dm), "a property set can be undone");
+			/* the frame's own Undo and Redo reach a Design tab (the tab
+			 * kind's command hook), as its toolbar's buttons do */
+			dm_select(dm, action, DM_SELECT_ONLY);
+			studio_design_set(1, "Halt");
+			frame::Do("edit.undo");
+			CHECK(!dm_modified(dm), "the frame's Undo undoes in a Design tab");
+			frame::Do("edit.redo");
+			tf_icon_text(&dm_window(dm)->icons[action], text, sizeof text);
+			CHECK(strcmp(text, "Halt") == 0 && dm_modified(dm), "and its Redo redoes");
+			frame::Do("edit.undo");
+			CHECK(strcmp(dm_icon_kind(&dm_window(dm)->icons[action]), "Action") == 0, "the browser calls the button an Action");
+			/* a window deleted without a question comes back with Undo */
+			const uint32_t entries = dm_file(dm)->nentries;
+			fake::reportErrors = 0;
+			CHECK(dm_window_delete(dm) == DM_OK && dm_file(dm)->nentries == entries - 1, "a window is deleted");
+			frame::Do("edit.undo");
+			CHECK(dm_file(dm)->nentries == entries && dm_window(dm) != nullptr && fake::reportErrors == 0,
+			      "and Undo brings it back, the window edited again");
 		}
 	}
 
@@ -1060,6 +1078,24 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		printf("  file starts [%s], text starts [%s], status?\n", Slurp(fake::root + "/proj/c/main").substr(0, 20).c_str(), Text().substr(0, 20).c_str());
 	CHECK(Slurp(fake::root + "/proj/c/main").compare(0, 9, "// saved\n") == 0, "F3 saves the file");
 	Spit(fake::root + "/proj/c/main", source);
+
+	/* the folder list is there with no folder open, and the toolbar's
+	 * buttons are found where they are drawn */
+	{
+		int tx = 0, ty = 0;
+		CHECK(fake::Window(frame::WindowNamed("side")) != nullptr && fake::Window(frame::WindowNamed("side"))->open,
+		      "the folder list is shown whether or not a folder is open");
+		CHECK(frame::PlaceOf("file.save", 0, &tx, &ty) && frame::PlaceOf("view.split", 0, &tx, &ty),
+		      "the toolbar has Save and Split");
+		int32_t click[8] = { tx, ty, 4, frame::Handle(), -1, 0, 0, 0 };
+		frame::Event(6, click);
+		int two = 0;
+		for (const FakeWindow *w : fake::OpenWindows())
+			if (w->parent == frame::Handle() && (w->flags & (1u << 28)) && (w->flags & (1u << 8)))
+				two++;
+		CHECK(two == 2, "a click on the toolbar's Split button splits");
+		frame::Event(6, click);
+	}
 
 	/* the folder: sidebar, quick open */
 	frame::OpenFolder("proj");

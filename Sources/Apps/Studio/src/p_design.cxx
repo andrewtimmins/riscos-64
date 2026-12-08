@@ -621,12 +621,15 @@ void NameGiven(Tab &t) {
 	Refreshed(t);
 }
 
+/* No question is asked: Undo brings the window back, and says so. */
 void DeleteWindow(Tab &t) {
 	if (dm_window(t.m) == nullptr)
 		return;
-	if (!Offer(("Delete the window '" + EntryName(t, dm_current(t.m)) + "' from this file? Undo brings it back.").c_str()))
-		return;
-	Said(dm_window_delete(t.m));
+	const std::string name = EntryName(t, dm_current(t.m));
+	const dm_error_t e = dm_window_delete(t.m);
+	Said(e);
+	if (e == DM_OK)
+		studio_status(("Deleted the window '" + name + "'. Undo brings it back").c_str());
 	if (dm_current(t.m) < 0 && dm_file(t.m)->nentries > 0)
 		(void)dm_choose(t.m, 0);
 	Refreshed(t);
