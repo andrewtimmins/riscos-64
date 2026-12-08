@@ -28,6 +28,11 @@
 REFERENCE ?= /projects/riscos-64/Reference/HardDisc4-5.30
 RISCOS    ?= /projects/riscos-64/RiscOS
 
+# Real files the model test edits and undoes.
+MODEL_FILES ?= "$(REFERENCE)/HardDisc4/Apps/!Squash/Templates,fec" \
+               "$(REFERENCE)/HardDisc4/Apps/!Maestro/Templates,fec" \
+               "$(REFERENCE)/HardDisc4/Apps/!Omni/Templates,fec"
+
 WORK   := work
 HOSTCC ?= cc
 HOSTCFLAGS := -O2 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/inc
@@ -44,6 +49,9 @@ test: headers
 	if [ -d $(RISCOS) ]; then \
 	  find $(RISCOS) -iname '*,fec' -not -name '._*' -print0 | xargs -0 $(WORK)/test/tfiletest; \
 	fi
+	$(HOSTCC) $(HOSTCFLAGS) -x c c/tfile -x c c/model -x c c/export -x c test/modeltest.c \
+	  -o $(WORK)/test/modeltest
+	$(WORK)/test/modeltest $(MODEL_FILES)
 
 clean:
 	rm -rf work
