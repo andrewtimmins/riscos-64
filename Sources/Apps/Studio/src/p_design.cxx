@@ -1307,7 +1307,7 @@ void ListClick(Tab &t, const int32_t *b) {
 		if (what == 2 && index >= 0) {
 			if (!dm_selected(t.m, static_cast<uint32_t>(index)))
 				dm_select(t.m, static_cast<uint32_t>(index), DM_SELECT_ONLY);
-			(void)designer_refresh(t.d);
+			designer_reselect(t.d);
 			OnSelection(&t);
 			OnMenu(&t, b[0], b[1], index);
 		} else
@@ -1318,7 +1318,7 @@ void ListClick(Tab &t, const int32_t *b) {
 		EditWindow(t);
 	else if (what == 2 && (buttons & (0x400 | 0x100))) {
 		dm_select(t.m, static_cast<uint32_t>(index), (buttons & 0x100) ? DM_SELECT_TOGGLE : DM_SELECT_ONLY);
-		(void)designer_refresh(t.d);
+		designer_reselect(t.d);
 		OnSelection(&t);
 	} else if (what == 2 && (buttons & 0x4))
 		EditIcon(t, index);
@@ -1430,7 +1430,7 @@ bool Event(void *instance, int reason, int32_t *b) {
 					OnMenu(&t, b[0], b[1], -1);
 				else if (!designer_testing(t.d)) {
 					dm_select_none(t.m);
-					(void)designer_refresh(t.d);
+					designer_reselect(t.d);
 					OnSelection(&t);
 				}
 				break;

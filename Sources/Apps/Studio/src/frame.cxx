@@ -1094,6 +1094,12 @@ void DrawFrame(int32_t *b) {
 				T(r.x0 + 20, r, wimp::Fit((changed ? "* " : "") + title, r.W() - 76), fg, bg);
 			Cross(ox + r.x1 - 30, oy - (r.y0 + r.y1) / 2, theme.col[C_TABTEXT]);
 		}
+		/* a plus after the last tab: a new file */
+		if (!tabs.empty() && tabs.back().x1 + 56 < rTabs.x1) {
+			const int cx = ox + tabs.back().x1 + 30, cy = oy - (rTabs.y0 + 6 + rTabs.y1) / 2;
+			wimp::Fill(cx - 10, cy - 1, cx + 10, cy + 1, theme.col[C_TABTEXT]);
+			wimp::Fill(cx - 1, cy - 10, cx + 1, cy + 10, theme.col[C_TABTEXT]);
+		}
 		/* the status bar */
 		F(rStatus, theme.col[C_STATUS]);
 		F({ rStatus.x0, rStatus.y0, rStatus.x1, rStatus.y0 + 2 }, theme.col[C_BORDER]);
@@ -1854,6 +1860,8 @@ void FrameClick(int x, int y, int buttons) {
 			}
 			return;
 		}
+		if (!tabs.empty() && x >= tabs.back().x1 && x < tabs.back().x1 + 60)
+			frame::NewFile();
 		return;
 	}
 	if (findOpen && rFind.Has(x, y)) {
