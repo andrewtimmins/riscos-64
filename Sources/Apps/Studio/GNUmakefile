@@ -125,7 +125,7 @@ $(APP)/Choices,e1f: $(WORK)/Choices.elf
 	$(CROSS)strip -o $@ $<
 
 # --- Templates and sprites (mkapp), and what is copied ---------------------------
-$(APP)/Templates,fec: mkapp ../../../Tools/mk/wimpgrid.py
+$(APP)/Templates,fec: mkapp ../../../Tools/mk/wimpgrid.py ../../SystemRes/DesktopBoot/Themes/mkpaper
 	@mkdir -p $(APP)
 	python3 mkapp $(APP)/Templates,fec $(APP)/!Sprites22,ff9 $(APP)/!Sprites,ff9 $(WORK)/icons.png
 
