@@ -61,6 +61,18 @@ PNG2SPRITE = os.path.join(TREE, "Sources/Ports/apps/png2sprite.py")
 PAPER_THEME = os.path.join(TREE, "Sources/SystemRes/DesktopBoot/Themes/Modern")
 CROSS = os.environ.get("CROSS", "aarch64-elf-")
 MULTI = "usr/lib/aarch64-linux-gnu"
+
+
+def ro_name(rel):
+    """A path in the application as RISC OS writes it, for a UnixFS$ variable
+    in !Boot: "." and "/" change places, so lib/webkit2gtk-4.1 is
+    lib.webkit2gtk-4/1.  (Written "lib.webkit2gtk-4.1" it named a directory
+    1 inside lib.webkit2gtk-4, and WebKitGTK's processes, which it runs by
+    their compiled-in /usr/lib/aarch64-linux-gnu/webkit2gtk-4.1, were not
+    found: WasIstLos on the Pinebook, 08/12/2026.)"""
+    return rel.replace(".", "\0").replace("/", ".").replace("\0", "/")
+
+
 # The C++ runtime a Debian C++ program gets from Debian, whatever we give.
 CXX_SONAMES = ("libstdc++.so.6", "libgcc_s.so.1")
 CXX_PACKAGES = ("libstdc++6", "libgcc-s1")
@@ -1178,13 +1190,13 @@ def build(a):
         if pre == "/usr/share/":
             if x in SHARED or not os.path.isdir(os.path.join(A, "share", x)):
                 continue
-            maps[posix] = "share." + x
+            maps[posix] = ro_name("share/" + x)
         elif pre in ("/usr/lib/aarch64-linux-gnu/", "/usr/lib/", "/usr/libexec/"):
             dest = privdirs.get(posix)
             if dest and x not in ("qt5", "qt6", "gstreamer-1.0", "gtk-4.0", "aarch64-linux-gnu"):
-                maps[posix] = dest.replace("/", ".")
+                maps[posix] = ro_name(dest)
         elif pre == "/etc/" and posix in etcdirs:
-            maps[posix] = etcdirs[posix].replace("/", ".")
+            maps[posix] = ro_name(etcdirs[posix])
 
     # 6. Missing pieces, and the environment.
     app_libs = {os.path.basename(p): p for p in glob.glob(os.path.join(A, "lib", "*.so*"))}
