@@ -31,6 +31,7 @@
 #define PLATRISCOS_H
 
 #include <cstdint>
+#include <functional>
 
 namespace Scintilla::Internal {
 
@@ -67,8 +68,10 @@ int ScreenHeightPx() noexcept;
 /* Monotonic time. */
 uint64_t NowNs() noexcept;
 
-/* Counters for the measurement harness: calls and nanoseconds spent in
- * the Font Manager and in plotting since the last reset. */
+/* Counters for the measurement harness: calls, and (only while timing is
+ * set, since reading the clock twice a call is not free) nanoseconds
+ * spent in the Font Manager and in plotting since the last reset. */
+extern bool timing;
 struct Counters {
 	uint64_t paintCalls, paintNs;
 	uint64_t scanCalls, scanNs;
@@ -81,7 +84,44 @@ void ResetCounters() noexcept;
 /* The graphics window (VDU 24) in OS units, x1 and y1 exclusive. */
 void SetGraphicsWindow(const int32_t clip[4]) noexcept;
 
+/* The events of the pop-up windows (the completion list, the call tip):
+ * the program offers each Redraw_Window_Request (1), Open_Window_Request
+ * (2), Close_Window_Request (3) and Mouse_Click (6) here first; true if
+ * the window was a pop-up's and the event has been dealt with. */
+bool PopupEvent(int reason, int32_t *block);
+
 }
+
+/* A Wimp window without furniture, above the others, that something
+ * paints with a Surface: the completion list and the call tip.  It never
+ * takes the caret; the keys stay the editor's. */
+class RiscOSPopup : public RiscOSView {
+public:
+	std::function<void(Surface *, PRectangle)> paint;
+	/* a click at a pixel; buttons as Mouse_Click gives them */
+	std::function<void(Point, int)> click;
+
+	RiscOSPopup();
+	~RiscOSPopup() override;
+	RiscOSPopup(const RiscOSPopup &) = delete;
+	RiscOSPopup &operator=(const RiscOSPopup &) = delete;
+
+	int32_t Handle() const noexcept { return window; }
+	bool Shown() const noexcept { return shown; }
+	void Redraw(int32_t *block, bool update);
+
+	PRectangle ViewClient() const override;
+	PRectangle ViewScreen() const override;
+	void ViewInvalidate(PRectangle rc) override;
+	void ViewInvalidateAll() override;
+	void ViewSetPosition(PRectangle rc) override;       /* screen pixels, y down */
+	void ViewShow(bool show) override;
+
+private:
+	int32_t window = 0;
+	bool shown = false;
+	PRectangle place;
+};
 
 }
 

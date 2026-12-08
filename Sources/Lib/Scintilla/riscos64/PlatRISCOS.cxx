@@ -78,6 +78,10 @@ namespace {
 int xeig = 1, yeig = 1, screenW = 1920, screenH = 1080;
 RiscOS::Counters counters;
 
+/* The clock, only while the harness is timing. */
+inline uint64_t T0() noexcept { return RiscOS::timing ? RiscOS::NowNs() : 0; }
+inline void T1(uint64_t &sum, uint64_t t0) noexcept { if (RiscOS::timing) sum += RiscOS::NowNs() - t0; }
+
 long ModeVar(long n, long dflt) {
 	long v = dflt;
 	if (_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, n, &v) != nullptr)
@@ -88,6 +92,8 @@ long ModeVar(long n, long dflt) {
 }
 
 namespace Scintilla::Internal::RiscOS {
+
+bool timing = false;
 
 void ReadMode() noexcept {
 	xeig = static_cast<int>(ModeVar(4, 1));
@@ -207,12 +213,12 @@ public:
 		long x = 0;
 		if (handle == 0 || n == 0)
 			return 0;
-		const uint64_t t0 = RiscOS::NowNs();
+		const uint64_t t0 = T0();
 		if (_swix(Font_ScanString, _INR(0, 4) | _IN(7) | _OUT(3), handle, s, (1L << 8) | (1L << 7),
 			  0x7FFFFFFFL, 0x7FFFFFFFL, static_cast<long>(n), &x) != nullptr)
 			x = 0;
 		RiscOS::Count().scanCalls++;
-		RiscOS::Count().scanNs += RiscOS::NowNs() - t0;
+		T1(RiscOS::Count().scanNs, t0);
 		return static_cast<double>(x) / 400.0 / static_cast<double>(1 << xeig);
 	}
 
@@ -381,11 +387,11 @@ public:
 		const long t = static_cast<long>(std::floor(rc.top)), b = static_cast<long>(std::ceil(rc.bottom));
 		if (r <= l || b <= t)
 			return;
-		const uint64_t t0 = RiscOS::NowNs();
+		const uint64_t t0 = T0();
 		Colour(c);
 		Plot(4, target->ox + (l << xeig), target->oy - (b << yeig));
 		Plot(96 + 5, target->ox + (r << xeig) - 1, target->oy - (t << yeig) - 1);
-		RiscOS::Count().plotNs += RiscOS::NowNs() - t0;
+		T1(RiscOS::Count().plotNs, t0);
 	}
 
 	void Line(Point a, Point b, ColourRGBA c) {
@@ -476,7 +482,7 @@ public:
 		const FontRISCOS *f = FontOf(font_);
 		if (f->handle == 0)
 			return;
-		const uint64_t t0 = RiscOS::NowNs();
+		const uint64_t t0 = T0();
 		const uint32_t fp = PaletteOf(fore);
 		const uint32_t bp = back ? PaletteOf(*back) : PaletteOf(fore);
 		if (fontColourHandle != f->handle || fontFore != fp || fontBack != bp) {
@@ -508,7 +514,7 @@ public:
 		}
 		(void)_swix(Font_Paint, _INR(0, 4) | _IN(7), f->handle, s, flags, xm, ym, static_cast<long>(n));
 		RiscOS::Count().paintCalls++;
-		RiscOS::Count().paintNs += RiscOS::NowNs() - t0;
+		T1(RiscOS::Count().paintNs, t0);
 	}
 
 	void DrawTextNoClip(PRectangle rc, const Font *font_, XYPOSITION ybase, std::string_view text, ColourRGBA fore,
@@ -633,6 +639,14 @@ RiscOSView *ViewOf(WindowID wid) noexcept {
 Window::~Window() noexcept = default;
 
 void Window::Destroy() noexcept {
+	/* A pop-up (the completion list, the call tip) leaves the screen; its
+	 * owner keeps the Wimp window for the next time. */
+	if (wid) {
+		try {
+			ViewOf(wid)->ViewShow(false);
+		} catch (...) {
+		}
+	}
 	wid = nullptr;
 }
 
@@ -680,27 +694,250 @@ PRectangle Window::GetMonitorRect(Point) {
 	return PRectangle(0, 0, RiscOS::ScreenWidthPx(), RiscOS::ScreenHeightPx());
 }
 
-/* --- the list box: the completion list comes with step 2c ----------------------- */
+/* --- pop-up windows -------------------------------------------------------------- */
+
+namespace {
+
+std::vector<RiscOSPopup *> &Popups() {
+	static std::vector<RiscOSPopup *> all;
+	return all;
+}
+
+}
+
+RiscOSPopup::RiscOSPopup() {
+	/* Wimp_CreateWindow's block: no furniture, painted here; the work
+	 * area is never scrolled, so its extent only has to be big enough. */
+	int32_t def[23] = {};
+	def[2] = 200;
+	def[3] = 200;
+	def[6] = -1;
+	def[7] = static_cast<int32_t>(0x80000000u | (1u << 6));
+	unsigned char *colours = reinterpret_cast<unsigned char *>(def) + 32;
+	colours[0] = 7; colours[1] = 2; colours[2] = 7; colours[3] = 255;
+	colours[4] = 3; colours[5] = 1; colours[6] = 12;
+	def[10] = 0;
+	def[11] = -8192;
+	def[12] = 8192;
+	def[13] = 0;
+	def[15] = 3 << 12;                                 /* clicks */
+	def[16] = 1;
+	long h = 0;
+	if (_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), def, &h) == nullptr)
+		window = static_cast<int32_t>(h);
+	Popups().push_back(this);
+}
+
+RiscOSPopup::~RiscOSPopup() {
+	auto &all = Popups();
+	all.erase(std::remove(all.begin(), all.end(), this), all.end());
+	if (window != 0) {
+		int32_t b[1] = { window };
+		(void)_swix(Wimp_DeleteWindow, _IN(1), b);
+	}
+}
+
+PRectangle RiscOSPopup::ViewClient() const {
+	return PRectangle(0, 0, place.Width(), place.Height());
+}
+
+PRectangle RiscOSPopup::ViewScreen() const {
+	return place;
+}
+
+void RiscOSPopup::ViewInvalidate(PRectangle rc) {
+	if (!shown || window == 0)
+		return;
+	(void)_swix(Wimp_ForceRedraw, _INR(0, 4), static_cast<long>(window),
+		    static_cast<long>(std::floor(rc.left)) << xeig, -(static_cast<long>(std::ceil(rc.bottom)) << yeig),
+		    static_cast<long>(std::ceil(rc.right)) << xeig, -(static_cast<long>(std::floor(rc.top)) << yeig));
+}
+
+void RiscOSPopup::ViewInvalidateAll() {
+	ViewInvalidate(ViewClient());
+}
+
+void RiscOSPopup::ViewSetPosition(PRectangle rc) {
+	place = PRectangle(std::floor(rc.left), std::floor(rc.top), std::ceil(rc.right), std::ceil(rc.bottom));
+	if (shown)
+		ViewShow(true);
+}
+
+void RiscOSPopup::ViewShow(bool show) {
+	if (window == 0)
+		return;
+	if (!show) {
+		if (shown) {
+			int32_t b[1] = { window };
+			(void)_swix(Wimp_CloseWindow, _IN(1), b);
+		}
+		shown = false;
+		return;
+	}
+	const int32_t h = static_cast<int32_t>(screenH);
+	int32_t b[8] = { window,
+		static_cast<int32_t>(place.left) << xeig, (h - static_cast<int32_t>(place.bottom)) << yeig,
+		static_cast<int32_t>(place.right) << xeig, (h - static_cast<int32_t>(place.top)) << yeig,
+		0, 0, -1 };
+	(void)_swix(Wimp_OpenWindow, _IN(1), b);
+	shown = true;
+}
+
+void RiscOSPopup::Redraw(int32_t *block, bool update) {
+	long more = 0;
+	block[0] = window;
+	if (_swix(update ? Wimp_UpdateWindow : Wimp_RedrawWindow, _IN(1) | _OUT(0), block, &more) != nullptr)
+		return;
+	while (more != 0) {
+		RiscOSDrawTarget target;
+		target.ox = block[1] - block[5];
+		target.oy = block[4] - block[6];
+		for (int i = 0; i < 4; i++)
+			target.clip[i] = block[7 + i];
+		if (paint) {
+			std::unique_ptr<Surface> surface = Surface::Allocate(Technology::Default);
+			surface->Init(&target, this);
+			surface->SetMode(SurfaceMode(CpUtf8, false));
+			paint(surface.get(), ViewClient());
+			surface->Release();
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), block, &more) != nullptr)
+			break;
+	}
+}
+
+bool RiscOS::PopupEvent(int reason, int32_t *block) {
+	const int32_t handle = reason == 6 ? block[3] : block[0];
+	if (reason != 1 && reason != 2 && reason != 3 && reason != 6)
+		return false;
+	for (RiscOSPopup *p : Popups()) {
+		if (p->Handle() != handle || handle == 0)
+			continue;
+		if (reason == 1)
+			p->Redraw(block, false);
+		else if (reason == 2)
+			(void)_swix(Wimp_OpenWindow, _IN(1), block);
+		else if (reason == 3)
+			p->ViewShow(false);
+		else if (p->click) {
+			const PRectangle at = p->ViewScreen();
+			const Point pt(static_cast<XYPOSITION>(block[0] >> xeig) - at.left,
+				       static_cast<XYPOSITION>(screenH - 1 - (block[1] >> yeig)) - at.top);
+			p->click(pt, block[2]);
+		}
+		return true;
+	}
+	return false;
+}
+
+/* --- the list box: the completion list ------------------------------------------- */
 
 namespace {
 
 class ListBoxRISCOS : public ListBox {
 	std::vector<std::string> items;
 	int selected = -1;
+	int top = 0;
 	int visibleRows = 8;
+	int lineHeight = 16;
+	int aveCharWidth = 8;
+	const Font *font = nullptr;
 	IListBoxDelegate *delegate = nullptr;
+	std::unique_ptr<RiscOSPopup> popup;
+	ListOptions options;
+
+	int Rows() const noexcept {
+		return std::max(1, std::min(visibleRows, static_cast<int>(items.size())));
+	}
+	void Show() {
+		if (selected >= 0) {
+			if (selected < top)
+				top = selected;
+			if (selected >= top + Rows())
+				top = selected - Rows() + 1;
+		}
+		top = std::max(0, std::min(top, static_cast<int>(items.size()) - Rows()));
+		if (popup)
+			popup->ViewInvalidateAll();
+	}
+	void PaintList(Surface *surface, PRectangle rc) {
+		const ColourRGBA back = options.back.value_or(ColourRGBA(0xFF, 0xFF, 0xFF));
+		const ColourRGBA fore = options.fore.value_or(ColourRGBA(0, 0, 0));
+		const ColourRGBA backSel = options.backSelected.value_or(ColourRGBA(0x26, 0x4F, 0x9B));
+		const ColourRGBA foreSel = options.foreSelected.value_or(ColourRGBA(0xFF, 0xFF, 0xFF));
+		surface->FillRectangle(rc, Fill(back));
+		if (font == nullptr)
+			return;
+		const XYPOSITION ascent = surface->Ascent(font);
+		for (int row = 0; row < Rows(); row++) {
+			const int n = top + row;
+			if (n >= static_cast<int>(items.size()))
+				break;
+			const PRectangle line(rc.left + 1, rc.top + static_cast<XYPOSITION>(row * lineHeight), rc.right - 1,
+					      rc.top + static_cast<XYPOSITION>((row + 1) * lineHeight));
+			const bool sel = n == selected;
+			PRectangle text = line;
+			text.left += 4;
+			if (sel)
+				surface->FillRectangle(line, Fill(backSel));
+			surface->DrawTextNoClipUTF8(text, font, line.top + ascent, items[static_cast<size_t>(n)],
+						    sel ? foreSel : fore, sel ? backSel : back);
+		}
+		surface->RectangleFrame(rc, Stroke(ColourRGBA(0x80, 0x80, 0x80)));
+	}
 public:
-	void SetFont(const Font *) override {}
-	void Create(Window &, int, Point, int, bool, Technology) override {}
-	void SetAverageCharWidth(int) override {}
-	void SetVisibleRows(int rows) override { visibleRows = rows; }
+	void SetFont(const Font *font_) override { font = font_; }
+	void Create(Window &, int, Point, int lineHeight_, bool, Technology) override {
+		lineHeight = std::max(lineHeight_, 4);
+		if (!popup) {
+			popup = std::make_unique<RiscOSPopup>();
+			popup->paint = [this](Surface *s, PRectangle rc) { PaintList(s, rc); };
+			popup->click = [this](Point pt, int buttons) {
+				const int n = top + static_cast<int>(pt.y) / lineHeight;
+				if ((buttons & (4 | 1)) == 0 || n < 0 || n >= static_cast<int>(items.size()))
+					return;
+				Select(n);
+				if (delegate != nullptr) {
+					ListBoxEvent event(ListBoxEvent::EventType::doubleClick);
+					delegate->ListNotify(&event);
+				}
+			};
+		}
+		wid = static_cast<RiscOSView *>(popup.get());
+	}
+	void SetAverageCharWidth(int width) override { aveCharWidth = std::max(width, 1); }
+	void SetVisibleRows(int rows) override { visibleRows = std::max(rows, 1); }
 	int GetVisibleRows() const override { return visibleRows; }
-	PRectangle GetDesiredRect() override { return PRectangle(0, 0, 200, 16 * visibleRows); }
-	int CaretFromEdge() override { return 0; }
-	void Clear() noexcept override { items.clear(); selected = -1; }
+	PRectangle GetDesiredRect() override {
+		double widest = 0;
+		FontRISCOS *f = FontOf(const_cast<Font *>(font));
+		for (const std::string &item : items) {
+			double w = 0;
+			const unsigned char *s = reinterpret_cast<const unsigned char *>(item.data());
+			for (size_t i = 0; i < item.size();) {
+				size_t len = 1;
+				const unsigned int cp = DecodeUTF8(s + i, item.size() - i, len);
+				w += f != nullptr ? f->Advance(cp) : aveCharWidth;
+				i += len;
+			}
+			widest = std::max(widest, w);
+		}
+		const double width = std::max(widest + 12, static_cast<double>(aveCharWidth * 12));
+		return PRectangle(0, 0, static_cast<XYPOSITION>(std::ceil(width)),
+				  static_cast<XYPOSITION>(Rows() * lineHeight + 1));
+	}
+	int CaretFromEdge() override { return 5; }
+	void Clear() noexcept override { items.clear(); selected = -1; top = 0; }
 	void Append(char *s, int = -1) override { items.emplace_back(s); }
 	int Length() override { return static_cast<int>(items.size()); }
-	void Select(int n) override { selected = n; }
+	void Select(int n) override {
+		selected = n;
+		Show();
+		if (delegate != nullptr) {
+			ListBoxEvent event(ListBoxEvent::EventType::selectionChange);
+			delegate->ListNotify(&event);
+		}
+	}
 	int GetSelection() override { return selected; }
 	int Find(const char *prefix) override {
 		const size_t n = strlen(prefix);
@@ -733,7 +970,7 @@ public:
 				cur += *p;
 		}
 	}
-	void SetOptions(ListOptions) override {}
+	void SetOptions(ListOptions options_) override { options = options_; }
 };
 
 }

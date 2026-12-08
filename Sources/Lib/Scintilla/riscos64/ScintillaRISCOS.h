@@ -148,8 +148,15 @@ public:
 
 	/* For the measurement harness: invalidate everything and paint it now. */
 	void PaintAllNow();
-	/* Process-wide text clipboard until the Global Clipboard (2b). */
+	/* The clipboard.  What was last copied here is kept for the whole
+	 * program; the program that speaks the Global Clipboard protocol
+	 * sets onCopy (to claim it: Message_ClaimEntity) and onPaste (true if
+	 * another program owns it and has been asked: PasteText is called
+	 * when its data arrives; false to paste what was copied here). */
 	static std::string clipboard;
+	static std::function<void(const std::string &)> onCopy;
+	static std::function<bool(ScintillaRISCOS *)> onPaste;
+	void PasteText(std::string_view text);
 
 private:
 	int32_t window;
@@ -171,6 +178,7 @@ private:
 	Sci::Line vMax = 0;
 	int hMax = 0;
 	int32_t extentNow[2] = { 0, 0 };
+	std::unique_ptr<RiscOSPopup> callTip;
 	std::string utf8Pending;                     /* a UTF-8 character arriving a byte at a time */
 
 	/* RiscOSView */

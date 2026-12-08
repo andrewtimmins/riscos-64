@@ -36,6 +36,8 @@ using namespace Scintilla::Internal;
 #endif
 
 std::string ScintillaRISCOS::clipboard;
+std::function<void(const std::string &)> ScintillaRISCOS::onCopy;
+std::function<bool(ScintillaRISCOS *)> ScintillaRISCOS::onPaste;
 
 /* --- the timer thread ------------------------------------------------------------ */
 
@@ -198,6 +200,9 @@ ScintillaRISCOS::ScintillaRISCOS(int32_t window_) : window(window_) {
 ScintillaRISCOS::~ScintillaRISCOS() {
 	Tickers().Cancel(this, -1);
 	Finalise();
+	/* nothing below this may reach the views through a Window */
+	ct.wCallTip = nullptr;
+	wMain = nullptr;
 }
 
 void ScintillaRISCOS::Initialise() {
@@ -655,7 +660,7 @@ void ScintillaRISCOS::QueueIdleWork(WorkItems items, Sci::Position upTo) {
 	idleWorkPending = true;
 }
 
-/* --- the clipboard: this program's own until 2b ---------------------------------- */
+/* --- the clipboard (ScintillaRISCOS.h) ---------------------------------------- */
 
 void ScintillaRISCOS::Copy() {
 	if (!sel.Empty()) {
@@ -667,14 +672,22 @@ void ScintillaRISCOS::Copy() {
 
 void ScintillaRISCOS::CopyToClipboard(const SelectionText &selectedText) {
 	clipboard.assign(selectedText.Data(), selectedText.Length());
+	if (onCopy)
+		onCopy(clipboard);
 }
 
 void ScintillaRISCOS::Paste() {
-	if (clipboard.empty())
+	if (onPaste && onPaste(this))
+		return;
+	PasteText(clipboard);
+}
+
+void ScintillaRISCOS::PasteText(std::string_view text) {
+	if (text.empty() || pdoc->IsReadOnly())
 		return;
 	UndoGroup ug(pdoc);
 	ClearSelection(multiPasteMode == MultiPaste::Each);
-	InsertPasteShape(clipboard, PasteShape::stream);
+	InsertPasteShape(text, PasteShape::stream);
 	EnsureCaretVisible();
 }
 
@@ -708,7 +721,18 @@ std::string ScintillaRISCOS::CaseMapString(const std::string &s, CaseMapping cas
 	return Editor::CaseMapString(s, caseMapping);
 }
 
-void ScintillaRISCOS::CreateCallTipWindow(PRectangle) {}
+void ScintillaRISCOS::CreateCallTipWindow(PRectangle) {
+	if (!callTip) {
+		callTip = std::make_unique<RiscOSPopup>();
+		callTip->paint = [this](Surface *s, PRectangle) { ct.PaintCT(s); };
+		callTip->click = [this](Point pt, int) {
+			ct.MouseClick(pt);
+			CallTipClick();
+			Flush();
+		};
+	}
+	ct.wCallTip = static_cast<RiscOSView *>(callTip.get());
+}
 
 void ScintillaRISCOS::AddToPopUp(const char *, int, bool) {}
 
