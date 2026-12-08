@@ -47,6 +47,7 @@
  *   help <window> <x> <y>     Message_HelpRequest; the reply is reported
  *   open <x0> <y0> <x1> <y1>  move and size the frame
  *   wait <centiseconds>
+ *   shot <leaf>               *ScreenShot (RemoteDebug.s) beside the script: the screen now
  *   state                     what is showing, into the report
  *   say <text>                into the report
  *   quit
@@ -213,6 +214,13 @@ void Run(const std::string &line) {
 		int32_t b[8] = { frame::Handle(), static_cast<int32_t>(Number(arg(1))), static_cast<int32_t>(Number(arg(2))),
 				 static_cast<int32_t>(Number(arg(3))), static_cast<int32_t>(Number(arg(4))), 0, 0, -1 };
 		(void)_swix(Wimp_SendMessage, _INR(0, 2), 2L, b, static_cast<long>(b[0]));
+	} else if (v == "shot") {
+		/* the screen as it is now, a sprite file beside the script */
+		const std::string to = Parent(reportFile) + "." + arg(1);
+		if (_swix(OS_CLI, _IN(0), ("ScreenShot " + to).c_str()) != nullptr)
+			Say("shot " + arg(1) + ": *ScreenShot failed");
+		else
+			Say("shot " + arg(1));
 	} else if (v == "state") {
 		Say(frame::Describe());
 	} else if (v == "say") {

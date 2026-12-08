@@ -40,6 +40,7 @@
  * Numbers are decimal, or hexadecimal after &.
  */
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,7 +51,32 @@
 
 #define TASK_WORD 0x4B534154L
 
-static FILE *report;
+/* The report is kept in memory and the file written again after each
+ * line (OS_File 10: the C library's files are not used, so that a RISC OS
+ * name is taken as it is). */
+static char        report_text[65536];
+static size_t      report_used;
+static const char *report_name;
+#define report 0
+
+static int say(int unused, const char *format, ...)
+{
+  va_list ap;
+  int     n;
+
+  (void)unused;
+  va_start(ap, format);
+  n = vsnprintf(report_text + report_used, sizeof report_text - report_used, format, ap);
+  va_end(ap);
+  if (n > 0 && report_used + (size_t)n < sizeof report_text)
+    report_used += (size_t)n;
+  return n;
+}
+
+static void report_write(void)
+{
+  (void)_swix(OS_File, _INR(0, 5), 10L, report_name, 0xFFFL, 0L, report_text, report_text + report_used);
+}
 
 static long number(const char *s)
 {
@@ -91,7 +117,7 @@ static void describe(long window, int depth)
   if (_swix(Wimp_GetWindowState, _IN(1), s) == NULL) {
     long task = owner_of(window, 0);
 
-    fprintf(report, "%*swindow &%lX task &%lX %s box %d %d %d %d scroll %d %d flags &%X\n", depth * 2, "",
+    say(report, "%*swindow &%lX task &%lX %s box %d %d %d %d scroll %d %d flags &%X\n", depth * 2, "",
             (unsigned long)(uint32_t)window, (unsigned long)(uint32_t)task, task_name(task), s[1], s[2], s[3], s[4],
             s[5], s[6], (unsigned)s[8]);
   }
@@ -114,7 +140,7 @@ static void list(void)
   long w = -1;
 
   if (_swix(Wimp_Extend, _INR(0, 1) | _OUT(1), 7L, -1L, &w) != NULL || w == -1) {
-    fprintf(report, "list: no windows\n");
+    say(report, "list: no windows\n");
     return;
   }
   for (int n = 0; n < 400 && w != -1; n++) {
@@ -134,11 +160,11 @@ static void icons(long window)
 
   b[0] = (int32_t)window;
   if (_swix(Wimp_GetWindowInfo, _IN(1), b) != NULL) {
-    fprintf(report, "icons &%lX: no such window\n", (unsigned long)window);
+    say(report, "icons &%lX: no such window\n", (unsigned long)window);
     return;
   }
   n = b[22];
-  fprintf(report, "icons &%lX: %d, extent %d %d %d %d\n", (unsigned long)window, n, b[11], b[12], b[13], b[14]);
+  say(report, "icons &%lX: %d, extent %d %d %d %d\n", (unsigned long)window, n, b[11], b[12], b[13], b[14]);
   for (int i = 0; i < n && i < 400; i++) {
     const int32_t *ic = b + 23 + i * 8;
     char           text[13] = "";
@@ -148,7 +174,7 @@ static void icons(long window)
     for (char *p = text; *p; p++)
       if (*p < 32)
         *p = 0;
-    fprintf(report, "  %d box %d %d %d %d flags &%X %s\n", i, ic[0], ic[1], ic[2], ic[3], (unsigned)ic[4], text);
+    say(report, "  %d box %d %d %d %d flags &%X %s\n", i, ic[0], ic[1], ic[2], ic[3], (unsigned)ic[4], text);
   }
 }
 
@@ -161,7 +187,7 @@ static void bar(void)
     if (_swix(Wimp_GetIconState, _IN(1), b) != NULL || (b[6] & (1 << 23)) != 0 || b[4] <= b[2])
       continue;
     task = owner_of(-2, i);
-    fprintf(report, "bar icon %ld task &%lX %s box %d %d %d %d\n", i, (unsigned long)(uint32_t)task, task_name(task),
+    say(report, "bar icon %ld task &%lX %s box %d %d %d %d\n", i, (unsigned long)(uint32_t)task, task_name(task),
             b[2], b[3], b[4], b[5]);
   }
 }
@@ -199,7 +225,7 @@ static void run(char *line)
     b[4] = (int32_t)number(w[2]);
     b[5] = 0;
     (void)_swix(Wimp_SendMessage, _INR(0, 3), 6L, b, window, (long)b[4]);
-    fprintf(report, "click &%lX icon %d at %d,%d buttons &%X\n", (unsigned long)window, b[4], b[0], b[1], (unsigned)b[2]);
+    say(report, "click &%lX icon %d at %d,%d buttons &%X\n", (unsigned long)window, b[4], b[0], b[1], (unsigned)b[2]);
   } else if (strcmp(w[0], "menu") == 0 && n >= 3) {
     int32_t b[12];
     int     k;
@@ -208,7 +234,7 @@ static void run(char *line)
       b[k] = (int32_t)number(w[k + 2]);
     b[k] = -1;
     (void)_swix(Wimp_SendMessage, _INR(0, 2), 9L, b, number(w[1]));
-    fprintf(report, "menu to &%lX\n", (unsigned long)number(w[1]));
+    say(report, "menu to &%lX\n", (unsigned long)number(w[1]));
   } else if (strcmp(w[0], "key") == 0 && n >= 4) {
     int32_t b[8] = { (int32_t)number(w[1]), (int32_t)number(w[2]), 0, 0, 0, 0, (int32_t)number(w[3]) };
 
@@ -225,7 +251,7 @@ static void run(char *line)
   } else if (strcmp(w[0], "wait") == 0) {
     /* handled by the caller */
   } else {
-    fprintf(report, "not understood: %s\n", w[0]);
+    say(report, "not understood: %s\n", w[0]);
   }
 }
 
@@ -233,20 +259,29 @@ int main(int argc, char *argv[])
 {
   static int32_t block[64];
   static int32_t messages[] = { 0 };
-  static char    line[256];
-  FILE          *script;
-  long           handle = 0, now = 0, due = 0;
-  int            quit = 0;
+  static char    script[16384];
+  char          *next = script;
+  long           handle = 0, now = 0, due = 0, kind = 0, length = 0;
 
-  if (argc < 3 || (script = fopen(argv[1], "r")) == NULL)
+  if (argc < 3)
     return 1;
-  if ((report = fopen(argv[2], "w")) == NULL)
+  report_name = argv[2];
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, argv[1], &kind, &length) != NULL || kind != 1 ||
+      length >= (long)sizeof script || _swix(OS_File, _INR(0, 3), 16L, argv[1], script, 0L) != NULL) {
+    say(report, "the script %s could not be read\n", argv[1]);
+    report_write();
     return 1;
-  if (_swix(Wimp_Initialise, _INR(0, 3) | _OUT(1), 380L, TASK_WORD, "WimpEv", messages, &handle) != NULL)
+  }
+  script[length] = 0;
+  if (_swix(Wimp_Initialise, _INR(0, 3) | _OUT(1), 380L, TASK_WORD, "WimpEv", messages, &handle) != NULL) {
+    say(report, "Wimp_Initialise failed\n");
+    report_write();
     return 1;
+  }
   (void)_swix(OS_ReadMonotonicTime, _OUT(0), &due);
-  while (!quit) {
-    long reason = 0;
+  for (;;) {
+    long  reason = 0;
+    char *line, *end;
 
     if (_swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0x3830L, block, due, &reason) != NULL)
       break;
@@ -257,18 +292,20 @@ int main(int argc, char *argv[])
     (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
     if (now - due < 0)
       continue;
-    if (fgets(line, sizeof line, script) == NULL) {
-      quit = 1;
+    if (*next == 0)
       break;
-    }
+    line = next;
+    end = line + strcspn(line, "\r\n");
+    next = *end != 0 ? end + 1 : end;
+    *end = 0;
     due = now + 10;
     if (strncmp(line, "wait", 4) == 0)
       due = now + number(line + 5);
     run(line);
-    fflush(report);
+    report_write();
   }
-  fprintf(report, "end\n");
-  fclose(report);
+  say(report, "end\n");
+  report_write();
   (void)_swix(Wimp_CloseDown, _INR(0, 1), handle, TASK_WORD);
   return 0;
 }

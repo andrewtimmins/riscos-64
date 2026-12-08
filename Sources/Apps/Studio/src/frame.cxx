@@ -201,6 +201,7 @@ struct NullHook {
 	void (*null)(int32_t *);
 };
 std::vector<NullHook> nullHooks;
+std::vector<void (*)()> tickHooks;
 void (*menuChosen)(void *, int) = nullptr;
 void *menuData = nullptr;
 
@@ -737,6 +738,17 @@ void OpenAt(int32_t win, const Rect &r) {
 }
 
 void OpenView(View &v, int32_t win, const Rect &r) {
+	/* The Wimp opens no window bigger than its work area, and a view keeps
+	 * its work area to what it shows and what there is to scroll to
+	 * (ScintillaRISCOS::Flush).  So before a view is given more room its
+	 * work area is made big enough for it; the view sets it again once it
+	 * has its new size.  (Seen on the board, 08/12/2026: every editor
+	 * stayed 800 by 600, the size its window was made.) */
+	wimp::State now {};
+	if (wimp::GetState(win, now) && (r.W() > now.x1 - now.x0 || r.H() > now.y1 - now.y0 || (now.flags & (1u << 16)) == 0)) {
+		int32_t e[4] = { 0, -(1 << 26), std::max(r.W() + 64, 16384), 0 };
+		(void)_swix(Wimp_SetExtent, _INR(0, 1), static_cast<long>(win), e);
+	}
 	OpenAt(win, r);
 	wimp::State s {};
 	if (!wimp::GetState(win, s))
@@ -793,6 +805,8 @@ void RedrawPlace(const Rect &r) {
 		wimp::ForceRedraw(frameWin, r.x0, -r.y1, r.x1, -r.y0);
 }
 
+int SideHeight();
+
 void SyncMap(Pane &p) {
 	if (!p.mapOpen || p.doc == nullptr || p.doc->kind != nullptr)
 		return;
@@ -837,9 +851,12 @@ void Layout() {
 		bottom -= FIND_H;
 	}
 	rEditors = { ex0, rTabs.y1, W, std::max(bottom, rTabs.y1 + 44) };
-	if (side)
+	if (side) {
+		/* never less work area than the window is high, or the Wimp
+		 * would open it short */
+		wimp::SetExtent(sideWin, 4096, std::max(SideHeight(), rSide.H()));
 		OpenAt(sideWin, rSide);
-	else
+	} else
 		wimp::Close(sideWin);
 	/* the panes */
 	for (int i = 0; i < 2; i++) {
@@ -1137,12 +1154,14 @@ void AddRows(const std::string &dir, int depth) {
 	}
 }
 
+int SideHeight() { return SIDE_HEAD + 4 + static_cast<int>(sideRows.size()) * ROW_H + 8; }
+
 void BuildSidebar() {
 	sideRows.clear();
 	if (!folder.empty())
 		AddRows(folder, 0);
 	if (sideWin != 0) {
-		wimp::SetExtent(sideWin, 4096, std::max((static_cast<int>(sideRows.size()) + 1) * ROW_H + SIDE_HEAD - ROW_H + 8, 8 * ROW_H));
+		wimp::SetExtent(sideWin, 4096, std::max(SideHeight(), rSide.H()));
 		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
 	}
 }
@@ -2321,6 +2340,8 @@ void Hover() {
 	toolbar::Rest(HelpAt(ptr[3], ptr[0], ptr[1]), ptr[0], ptr[1]);
 }
 
+void OnTick(void (*fn)()) { tickHooks.push_back(fn); }
+
 bool WantsTick() { return (pointerIn && Visible()) || toolbar::TipShowing() || script::Running(); }
 
 bool WantsIdle() {
@@ -2402,14 +2423,24 @@ std::string Folder() { return folder; }
 std::string ActivePath(int *filetype) {
 	const Doc *d = Act().doc;
 	if (filetype != nullptr)
-		*filetype = d != nullptr && d->kind == nullptr ? d->filetype : -1;
+		*filetype = d == nullptr ? -1 : d->kind == nullptr ? d->filetype : d->kind->save_as != nullptr ? 0xFEC : -1;
 	return d != nullptr ? d->path : std::string();
 }
 
 bool SaveAs(const std::string &q) {
 	Pane &p = Act();
-	if (q.empty() || p.doc == nullptr || p.doc->kind != nullptr)
+	if (q.empty() || p.doc == nullptr)
 		return false;
+	if (p.doc->kind != nullptr) {
+		/* a part's tab writes itself (the Designer's Templates file) */
+		if (p.doc->kind->save_as == nullptr || !p.doc->kind->save_as(p.doc->instance, q.c_str()))
+			return false;
+		p.doc->path = q;
+		p.doc->title = Leaf(q);
+		dirtyTabs = true;
+		BuildSidebar();
+		return true;
+	}
 	SetDocPath(*p.doc, q);
 	if (!p.doc->lexed) {
 		SetLexer(*p.view, *p.doc);
@@ -2483,6 +2514,8 @@ bool Event(int reason, int32_t *b) {
 			if (h.wants())
 				h.null(b);
 		Hover();
+		for (auto fn : tickHooks)
+			fn();
 		script::Tick();
 		break;
 	case 1:
@@ -2692,12 +2725,12 @@ void Do(const char *what) {
 			studio_panel_show(panels[0].panel);
 	} else if (w == "view.split") Do(nPanes == 2 ? "view.unsplit" : "view.splitright");
 	else if (w == "file.save") {
-		if (editor && p.doc->path.empty())
+		if (p.doc != nullptr && p.doc->path.empty() && (editor || p.doc->kind->save_as != nullptr))
 			shell::SaveBox();
 		else
 			SaveDoc(p);
 	} else if (w == "file.savebox") {
-		if (editor)
+		if (editor || (p.doc != nullptr && p.doc->kind->save_as != nullptr))
 			shell::SaveBox();
 	} else if (w == "file.saveas") {
 		if (editor)

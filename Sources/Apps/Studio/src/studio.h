@@ -197,6 +197,7 @@ bool PlaceOf(const std::string &what, int index, int *x, int *y);
 int32_t WindowNamed(const std::string &name);
 std::string Describe();
 bool WantsTick();                              /* a null every tenth of a second */
+void OnTick(void (*fn)());                     /* called on each of those */
 void NewTemplates();
 }
 extern int32_t barIconHandle;
