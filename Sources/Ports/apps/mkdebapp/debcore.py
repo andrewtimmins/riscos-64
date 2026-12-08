@@ -1437,13 +1437,13 @@ def build(a):
     H = ["%s" % keys.get("Name", name), "", comment, "", long, "",
          ("This is its maker's own arm64 build (%s %s, from a .deb file, not" if deb else
           "This is Debian 13's own arm64 build (%s %s), unchanged,") % (a.package, top["Version"]),
-         ("Debian's archive), unchanged, under its maker's licence, with the" if deb else "with the") +
-         " Debian libraries it needs that RiscOS-64 does not give in its",
+         "Debian's archive), unchanged, under its maker's licence," if deb else None,
+         "with the Debian libraries it needs that RiscOS-64 does not give in its",
          "lib directory.  It runs on the desktop's Wayland server; what it prints",
          "goes to %s.log in your runtime directory." % name, "",
          "Its licences, and those of every Debian package it carries, are in",
          "Copyright."]
-    open(os.path.join(A, "!Help,fff"), "w").write("\n".join(H) + "\n")
+    open(os.path.join(A, "!Help,fff"), "w").write("\n".join(l for l in H if l is not None) + "\n")
     png = icon_png(root, keys.get("Icon", a.package), work)
     if png:
         try:
