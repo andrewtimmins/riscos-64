@@ -815,8 +815,8 @@ static void test_build(void)
   CHECK(term_screen_text(term_session_screen(s), 1, command, sizeof command) > 0 &&
         strncmp(command, "c/hello.c:47:5: error: expected", 31) == 0);
   /* throwback from the same tools lands in the same list */
-  play(t, 2);
-  play(t, 7 - 0);                           /* the serious error in h.hello */
+  play(t, 6);                               /* the serious error in h.hello */
+  play(t, 7);
   output(m, 0x5010, "make: *** [Makefile:9: o/hello.o] Error 1");
   CHECK(build_finished == 0);
   word = 0;
