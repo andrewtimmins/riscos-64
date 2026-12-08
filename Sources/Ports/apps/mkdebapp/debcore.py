@@ -496,6 +496,55 @@ def desktop_keys(path):
     return keys
 
 
+def entry_score(package, entry, keys):
+    """How well a desktop entry stands for its package: the higher the better.
+    A suite's package has an entry for each of its programs, all named after
+    it (kicad: org.kicad.bitmap2component, .eeschema, .gerbview, .kicad,
+    .pcbcalculator, .pcbnew), and the first by name is not the application:
+    !Kicad ran the image converter.  So the entry that is the package itself
+    comes first: its program (the Exec's, past any "env VAR=...") or its own
+    name (the last part of a reverse-DNS name) is the package's."""
+    words = keys["Exec"].replace('"', "").split()
+    if words and words[0] == "env":
+        words = [w for w in words[1:] if "=" not in w or w.startswith("-")]
+    prog = os.path.basename(words[0]) if words else ""
+    base = os.path.basename(entry)[:-len(".desktop")]
+    own = package in (prog, base, base.rsplit(".", 1)[-1])
+    return own * 4 + (package in base) * 2 + any(c in keys["Exec"] for c in ("%f", "%F", "%u", "%U"))
+
+
+# GTK 3 on X (Doc.Plans.Wayland 16.7).  Our GTK 3 is Wayland only, so a
+# GTK 3 program that must draw on X carries Debian's, with its cairo (the
+# Xlib surfaces ours lacks) and whatever those need that RiscOS-64 does not
+# give, in lib/x11: used only with an X display (the Launch's X11=yes).
+X11_GTK3 = ("libgtk-3.so.0", "libgdk-3.so.0", "libcairo.so.2")
+
+
+def forces_gdk_x11(paths):
+    """Whether one of a program's own files sets GDK's backend to X itself:
+    it holds the two strings "GDK_BACKEND" and "x11", each whole, as C or
+    wide (wxWidgets') strings.  KiCad does (libs/kiplatform's
+    KIPLATFORM::ENV::Init: wxSetEnv("GDK_BACKEND", "x11"), whenever its
+    wxWidgets has no EGL canvas, as Debian's has not), after the launcher
+    has set the environment, so nothing outside the program can stop it;
+    on a GTK 3 with no X backend gtk_init then fails and the program ends
+    before it has drawn anything.  Only its own packages' files are read:
+    libwx_gtk3u_core names GDK_BACKEND=x11 in a message's text, which is
+    not this (one string, not two)."""
+    def has(data, word):
+        return (b"\0" + word.encode() + b"\0") in data or \
+               (b"\0\0\0\0" + word.encode("utf-32-le") + b"\0\0\0\0") in data
+    for q in paths:
+        try:
+            with open(q, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if data[:4] == b"\x7fELF" and has(data, "GDK_BACKEND") and has(data, "x11"):
+            return os.path.basename(q)
+    return None
+
+
 # Directories of /usr/share that are the system's (ours in !Unix or
 # !UnixGUI, or nobody's on RiscOS-64) or that mkdebapp handles itself:
 # never mapped, and the ones in DROP not carried at all.
@@ -914,7 +963,7 @@ def build(a):
         k = desktop_keys(os.path.join(root, e))
         if k.get("Type", "Application") != "Application" or k.get("NoDisplay") == "true" or not k.get("Exec"):
             continue
-        score = (a.package in os.path.basename(e)) * 2 + any(c in k["Exec"] for c in ("%f", "%F", "%u", "%U"))
+        score = entry_score(a.package, e, k)
         if best is None or score > best[0]:
             best = (score, e, k)
     if not best:
@@ -1240,6 +1289,80 @@ def build(a):
                                                                flags["qt6"] or flags["sdl"])
     if x11_only:
         note("X11 only: the program draws through Xlib, on the WaylandServer's Xwayland (X11=yes)")
+    # GTK 3 on X: a program whose own code sets GDK_BACKEND=x11 (KiCad), or
+    # whose quirks ask (quirks/<package>/x11: FreetuxTV hands VLC its window's
+    # X id), gets lib/x11 (X11_GTK3, above).  From Debian's packages: each of
+    # the three, then what they need that neither we nor the application's
+    # lib give (libXcursor, libcloudproviders), by soname.
+    own_base = {os.path.basename(f) for n in own for f in files[n]}
+    forced = flags["gtk3"] and forces_gdk_x11(sorted(p for p in app_elves if os.path.basename(p) in own_base))
+    gtk_x11 = bool(forced) or os.path.exists(os.path.join(HERE, "quirks", a.package, "x11"))
+    if gtk_x11:
+        X = os.path.join(A, "lib", "x11")
+        os.makedirs(X, exist_ok=True)
+        todo, seen, xlibs = list(X11_GTK3), set(), {}
+        while todo:
+            so = todo.pop(0)
+            if so in seen:
+                continue
+            seen.add(so)
+            pkg = next((n for n in sorted(ar.sonames.get(so, ())) if n in ar.pk), None)
+            if not pkg:
+                note("MISSING soname %s (GTK 3 on X needs it; no Debian package has it)" % so)
+                continue
+            x = os.path.join(work, "x11-" + pkg)
+            if not os.path.isdir(x):
+                purepy.deb_extract(ar.deb(pkg), x)
+            f = next((resolve(x, c) for c in sorted(glob.glob(os.path.join(x, "**", so), recursive=True))), None)
+            if not f or not os.path.isfile(f):
+                note("MISSING soname %s (not in Debian's %s)" % (so, pkg))
+                continue
+            shutil.copy(f, os.path.join(X, so))
+            os.chmod(os.path.join(X, so), 0o644)
+            xlibs[so] = os.path.join(X, so)
+            if pkg not in order:
+                order.append(pkg)
+                why[pkg] = "GTK 3 on X (lib/x11)"
+                files.setdefault(pkg, [])
+                cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
+                if os.path.exists(cp):
+                    os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
+                    shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
+            for n in (elf_info(f) or (None, []))[1]:
+                if n not in provided and n not in CLIB_SONAMES and n not in app_libs and \
+                        not any(os.path.exists(os.path.join(d, n)) for d in ours):
+                    todo.append(n)
+        # The GLX names our libepoxy lacks (compat/epoxyglx.c).
+        eg = os.path.join(X, "libepoxyglx.so")
+        if cc:
+            run(cc + ["-Wl,-soname=libepoxyglx.so", "-o", eg, os.path.join(HERE, "compat/epoxyglx.c")])
+        elif prebuilt and os.path.exists(os.path.join(prebuilt, "libepoxyglx.so")):
+            shutil.copy(os.path.join(prebuilt, "libepoxyglx.so"), eg)
+        else:
+            note("MISSING libepoxyglx.so (no compiler and no prebuilt one): Debian's GDK will not load")
+        note("GTK 3 on X (%s): lib/x11 has Debian's %s" % (
+            "%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package,
+            " ".join(sorted(xlibs))))
+        # What those ask for that nothing gives is stubbed with the rest.
+        # What they define is not taken out of the stubs: without X the
+        # application's own libraries still import it.  With X the launcher
+        # preloads lib/x11's libraries before libdebstubs.so, so theirs win
+        # (cairo_xlib_surface_create: a stub of it once hid cairo's).
+        if checked and xlibs:
+            xl = dict(app_libs)
+            xl.update(xlibs)
+            if os.path.exists(eg):
+                xl["libepoxyglx.so"] = eg
+            msos, miss, gver = symbol_check(sorted(xlibs.values()), xl, ours, libc)
+            for so in sorted(msos):
+                note("MISSING soname %s (needed by lib/x11)" % so)
+            have = {x for x, _ in stubs}
+            for sname, (typ, who, vers) in sorted(miss.items()):
+                note("MISSING symbol %s (%s) in lib/x11's %s" % (sname, typ, ", ".join(sorted(who))[:160]))
+                if stubbable(sname, typ) and sname not in have:
+                    stubs.append((sname, typ))
+            for sname, who in sorted(gver.items()):
+                note("MISSING glibc version %s (lib/x11's %s)" % (sname, ", ".join(sorted(who))[:160]))
     if flags["glx"]:
         note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX itself fails (no X server)")
     if flags["pulse"]:
@@ -1354,11 +1477,14 @@ def build(a):
           '  if [ "${X11:-no}" = yes ]; then',
           "    export DISPLAY=${XWAYLAND_DISPLAY:-:0} QT_QPA_PLATFORM=xcb GDK_BACKEND=x11",
           "    unset SDL_VIDEODRIVER",
-          "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo for FreetuxTV),",
-          "    # first; libepoxyglx.so, the GLX names our libepoxy lacks, preloaded.",
+          "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo), first, and",
+          "    # preloaded before everything else: libepoxyglx.so, the GLX names our",
+          "    # libepoxy lacks, and the libraries themselves, so that what they define",
+          "    # (cairo's Xlib surfaces) is theirs and not libdebstubs.so's stub of it.",
           "    if [ -d $A/lib/x11 ]; then",
           "      export LD_LIBRARY_PATH=$A/lib/x11:$LD_LIBRARY_PATH",
-          '      [ -f $A/lib/x11/libepoxyglx.so ] && export LD_PRELOAD="$A/lib/x11/libepoxyglx.so${LD_PRELOAD:+ $LD_PRELOAD}"',
+          "      p=; for l in $A/lib/x11/libepoxyglx.so $A/lib/x11/lib*.so.[0-9]*; do [ -f $l ] && p=\"$p $l\"; done",
+          '      export LD_PRELOAD="${p# }${LD_PRELOAD:+ $LD_PRELOAD}"',
           "      # lib/x11's own libdebstubs.so, without the stubs of what lib/x11 defines",
           "      # (cairo_xlib_surface_create: the application's, preloaded, hid cairo's).",
           "      if [ -f $A/lib/x11/libdebstubs.so ]; then",
@@ -1371,6 +1497,15 @@ def build(a):
           "  fi", "}"]
     if x11_only:
         L.insert(L.index("prepare() {"), "X11=yes")
+    if gtk_x11:
+        # Only with an X display (the WaylandServer publishes
+        # PosixEnv$XWAYLAND_DISPLAY); the launcher says so in the log if not.
+        i = L.index("prepare() {")
+        L[i:i] = ["# GTK 3 on X, through the WaylandServer's Xwayland (lib/x11).",
+                  '[ -n "$XWAYLAND_DISPLAY" ] && X11=yes']
+        if forced:
+            L[i + 2:i + 2] = ['[ -n "$XWAYLAND_DISPLAY" ] || echo "%s: the program sets GDK_BACKEND=x11 itself and '
+                              'there is no X display (PosixEnv\\$XWAYLAND_DISPLAY): it cannot open a window"' % name]
     if flags["electron"]:
         L += ["start() {", '  "$BIN" --no-sandbox --ozone-platform=wayland --disable-gpu --no-zygote "$@"', "}"]
     q = os.path.join(HERE, "quirks", a.package)
