@@ -1430,7 +1430,7 @@ def build(a):
             for sname, who in sorted(gver.items()):
                 note("MISSING glibc version %s (lib/x11's %s)" % (sname, ", ".join(sorted(who))[:160]))
     if flags["glx"]:
-        note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX itself fails (no X server)")
+        note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX only on X, through libglxegl.so")
     if flags["pulse"]:
         note("PulseAudio client (libpulse.so.0): ours in !UnixGUI.lib, on SoundStream (no server)")
     if flags["qt5"] or flags["qt6"]:
@@ -1450,6 +1450,21 @@ def build(a):
     if interp and not re.match(r"(/usr)?/bin/(ba|da)?sh\b", interp):
         note("the program needs the interpreter %s (Debian's; ours is native and its modules differ)" % interp)
 
+    # GLX for a program that may run on X (compat/glxegl.c: GLX on our EGL,
+    # the GPU's, read back into the X window; Xwayland has no GLX and
+    # libGL.so.1's glX* are stubs that fail).  In lib/x11, preloaded in the
+    # Launch's X branch with the rest of it.
+    qx = os.path.join(HERE, "quirks", a.package, "Launch")
+    may_x = x11_only or gtk_x11 or (os.path.isfile(qx) and "X11=yes" in open(qx).read())
+    if flags["glx"] and may_x:
+        os.makedirs(os.path.join(A, "lib", "x11"), exist_ok=True)
+        gx = os.path.join(A, "lib", "x11", "libglxegl.so")
+        if cc:
+            run(cc + ["-fvisibility=hidden", "-Wl,-soname=libglxegl.so", "-o", gx, os.path.join(HERE, "compat/glxegl.c")])
+        elif prebuilt and os.path.exists(os.path.join(prebuilt, "libglxegl.so")):
+            shutil.copy(os.path.join(prebuilt, "libglxegl.so"), gx)
+        if os.path.exists(gx):
+            note("GLX on X: lib/x11/libglxegl.so (GLX on our EGL, compat/glxegl.c)")
     if (not checked or (stubs and not cc)) and prebuilt and os.path.exists(os.path.join(prebuilt, "libdebstubs.so")):
         # No symbol check here (the machine): the stubs the host's checks of
         # the tested applications found, all in one (mkappstore).
@@ -1557,11 +1572,11 @@ def build(a):
           "    unset SDL_VIDEODRIVER",
           "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo), first, and",
           "    # preloaded before everything else: libepoxyglx.so, the GLX names our",
-          "    # libepoxy lacks, and the libraries themselves, so that what they define",
+          "    # libepoxy lacks, libglxegl.so (GLX on our EGL), and the libraries themselves, so that what they define",
           "    # (cairo's Xlib surfaces) is theirs and not libdebstubs.so's stub of it.",
           "    if [ -d $A/lib/x11 ]; then",
           "      export LD_LIBRARY_PATH=$A/lib/x11:$LD_LIBRARY_PATH",
-          "      p=; for l in $A/lib/x11/libepoxyglx.so $A/lib/x11/lib*.so.[0-9]*; do [ -f $l ] && p=\"$p $l\"; done",
+          "      p=; for l in $A/lib/x11/libglxegl.so $A/lib/x11/libepoxyglx.so $A/lib/x11/lib*.so.[0-9]*; do [ -f $l ] && p=\"$p $l\"; done",
           '      export LD_PRELOAD="${p# }${LD_PRELOAD:+ $LD_PRELOAD}"',
           "      # lib/x11's own libdebstubs.so, without the stubs of what lib/x11 defines",
           "      # (cairo_xlib_surface_create: the application's, preloaded, hid cairo's).",
