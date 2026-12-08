@@ -27,15 +27,15 @@
 
 #include "hidtouch.h"
 
-/* The settings these checks were written against: speed 5 (12 counts a
- * mm), the jitter filter and smoothing off, the touch-down settle on.  The
- * shipped defaults (Andy's Pinebook Pro settings, 29/11/2026) are checked on
- * their own in main. */
+/* The settings these checks were written against: speed 5 (24 OS units a
+ * mm), click zones on, the jitter filter and smoothing off, the touch-down
+ * settle on.  The shipped defaults are checked on their own in main. */
 static hidtouch_settings_t base(void)
 {
   hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
 
   s.speed = 5;
+  s.zones = true;
   s.jitter = false;
   s.smooth = false;
   s.settle = true;
@@ -50,6 +50,8 @@ static void check(int ok, const char *what)
   if (!ok) {
     failed++;
     printf("FAILED: %s\n", what);
+  } else if (getenv("HIDTOUCH_VERBOSE") != NULL) {
+    printf("ok: %s\n", what);              /* the measured values, for a person to read */
   }
 }
 
@@ -119,28 +121,45 @@ static hidtouch_out_t last;
 static int            sum_dx, sum_dy, sum_wheel;
 static unsigned       presses[8], releases;
 
+/* What the engine said, added up: movement, the wheel, and each change
+ * of the buttons (a press counted under the buttons then down, a release
+ * when none is). */
+static unsigned       prev_buttons;
+
+static void account(void)
+{
+  for (unsigned i = 0; i < last.n; i++) {
+    sum_dx += last.e[i].dx;
+    sum_dy += last.e[i].dy;
+    sum_wheel += last.e[i].wheel;
+    if (last.e[i].buttons != prev_buttons) {
+      if (last.e[i].buttons != 0)
+        presses[last.e[i].buttons & 7]++;
+      else
+        releases++;
+      prev_buttons = last.e[i].buttons;
+    }
+  }
+}
+
+/* Time passing with no report, as the USB module's ticker tells the
+ * engine every centisecond: to ms. */
+static void tick(unsigned ms)
+{
+  hidtouch_tick(&E, ms, &last);
+  account();
+}
+
 static void feed(const f_t *f, unsigned nf, unsigned count, bool button, unsigned ms)
 {
   uint8_t          r[17];
   hidtouch_frame_t fr;
   size_t           n = make(r, f, nf, count, button, ms);
-  static unsigned  prev;
 
   if (!hidtouch_gather(&G, &L, r, n, ms, &fr))
     return;
   hidtouch_engine(&E, &L, &fr, &last);
-  for (unsigned i = 0; i < last.n; i++) {
-    sum_dx += last.e[i].dx;
-    sum_dy += last.e[i].dy;
-    sum_wheel += last.e[i].wheel;
-    if (last.e[i].buttons != prev) {
-      if (last.e[i].buttons != 0)
-        presses[last.e[i].buttons & 7]++;
-      else
-        releases++;
-      prev = last.e[i].buttons;
-    }
-  }
+  account();
 }
 
 /* The gesture tests' settings: the defaults without the sensitivity
@@ -161,6 +180,7 @@ static void reset(void)
   memset(presses, 0, sizeof presses);
   memset(&last, 0, sizeof last);
   releases = 0;
+  prev_buttons = 0;
 }
 
 
@@ -191,16 +211,16 @@ static hidtouch_layout_t P;
 /* The real pad sends 0 as the scan time in every report (24/11/2026):
  * pfeed_scan_zero makes pfeed do the same. */
 static bool pfeed_scan_zero;
+static bool pfeed_palm;                     /* the contact sent without Confidence */
 
 static void pfeed(int x, int y, bool tip, int id, unsigned count, bool button, unsigned ms)
 {
   uint8_t          r[8];
   hidtouch_frame_t fr;
-  static unsigned  prev;
   unsigned         sc = pfeed_scan_zero ? 0u : ms * 10u;
 
   r[0] = 0x1E;
-  r[1] = (uint8_t)(1u | (tip ? 2u : 0u) | ((unsigned)id & 3u) << 2 | (count & 7u) << 4 |
+  r[1] = (uint8_t)((pfeed_palm ? 0u : 1u) | (tip ? 2u : 0u) | ((unsigned)id & 3u) << 2 | (count & 7u) << 4 |
                    (button ? 0x80u : 0u));
   r[2] = (uint8_t)x;
   r[3] = (uint8_t)(x >> 8);
@@ -211,18 +231,7 @@ static void pfeed(int x, int y, bool tip, int id, unsigned count, bool button, u
   if (!hidtouch_gather(&G, &P, r, 8, ms, &fr))
     return;
   hidtouch_engine(&E, &P, &fr, &last);
-  for (unsigned i = 0; i < last.n; i++) {
-    sum_dx += last.e[i].dx;
-    sum_dy += last.e[i].dy;
-    sum_wheel += last.e[i].wheel;
-    if (last.e[i].buttons != prev) {
-      if (last.e[i].buttons != 0)
-        presses[last.e[i].buttons & 7]++;
-      else
-        releases++;
-      prev = last.e[i].buttons;
-    }
-  }
+  account();
 }
 
 static void reset_filtered(void);
@@ -292,21 +301,41 @@ static void pinebook(void)
   pfeed(500, 400, false, 0, 1, false, 5080);
   pfeed(500, 400, true, 0, 1, false, 5110);      /* 30 ms after: a bounce */
   pfeed(500, 400, false, 0, 1, false, 5140);
+  tick(5300);
   check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a tap's bounce is not another click");
 
-  /* A tap, then down again 150 ms later and moved: tap-and-drag. */
+  /* A tap, then down again 150 ms later and moved: tap-and-drag, Select
+   * held from the tap, so the drag starts where the tap was, not 2 mm on
+   * with a second press (it was a click, then a press once the finger
+   * had moved 2 mm: the drag began beside what was tapped). */
   reset();
   pfeed(500, 400, true, 0, 1, false, 6000);
   pfeed(500, 400, false, 0, 1, false, 6080);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 0 && sum_dx == 0,
+        "the tap presses Select before anything moves");
   pfeed(500, 400, true, 0, 1, false, 6230);
-  check(presses[HIDTOUCH_SELECT] == 1, "the re-touch alone presses nothing yet");
-  pfeed(520, 400, true, 0, 1, false, 6240);       /* under 1.5 mm */
-  check(presses[HIDTOUCH_SELECT] == 1, "nor a small movement");
-  for (unsigned i = 1; i <= 5; i++)
-    pfeed(520 + (int)i * 20, 400, true, 0, 1, false, 6240 + i * 10);
-  check(presses[HIDTOUCH_SELECT] == 2, "moving it on presses Select for the drag");
-  pfeed(620, 400, false, 0, 1, false, 6400);
-  check(releases == 2, "and lifting ends the drag");
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 0, "the re-touch keeps it held");
+  {
+    bool held = true;
+    for (unsigned i = 1; i <= 36; i++) {
+      pfeed(500 + (int)(i < 8 ? i : 8) * 20, 400, true, 0, 1, false, 6230 + i * 10);
+      for (unsigned k = 0; k < last.n; k++)
+        if (last.e[k].buttons != HIDTOUCH_SELECT)
+          held = false;
+      tick(6235 + i * 10);
+    }
+    check(held && sum_dx > 0 && presses[HIDTOUCH_SELECT] == 1 && releases == 0,
+          "moving it on drags, Select held all the way, long after the tap");
+  }
+  pfeed(660, 400, false, 0, 1, false, 6600);
+  check(releases == 1, "and lifting ends the drag at once: no drag lock");
+  sum_dx = 0;
+  pfeed(660, 400, true, 0, 1, false, 6700);
+  for (unsigned i = 1; i <= 8; i++)
+    pfeed(660 + (int)i * 20, 400, true, 0, 1, false, 6700 + i * 10);
+  check(sum_dx > 0 && presses[HIDTOUCH_SELECT] == 1 && releases == 1,
+        "the finger down again after the drag only moves the pointer");
+  pfeed(820, 400, false, 0, 1, false, 6800);
 
   /* A tap, then a second still tap 150 ms later: a double-click. */
   reset();
@@ -314,7 +343,9 @@ static void pinebook(void)
   pfeed(500, 400, false, 0, 1, false, 7080);
   pfeed(500, 400, true, 0, 1, false, 7230);
   pfeed(500, 400, false, 0, 1, false, 7300);
-  check(presses[HIDTOUCH_SELECT] == 2 && releases == 2, "two still taps are a double-click");
+  check(presses[HIDTOUCH_SELECT] == 2 && releases == 1, "two still taps: Select let go and pressed again");
+  tick(7500);
+  check(presses[HIDTOUCH_SELECT] == 2 && releases == 2, "and let go: a double-click");
 
   /* A brush: down for 15 ms. */
   reset();
@@ -379,7 +410,6 @@ static void feedc(const hidtouch_layout_t *lay, const hidtouch_contact_t *c, uns
                   unsigned ms)
 {
   hidtouch_frame_t fr;
-  static unsigned  prev;
 
   memset(&fr, 0, sizeof fr);
   for (unsigned i = 0; i < n; i++)
@@ -388,18 +418,7 @@ static void feedc(const hidtouch_layout_t *lay, const hidtouch_contact_t *c, uns
   fr.button = button;
   fr.time_ms = ms;
   hidtouch_engine(&E, lay, &fr, &last);
-  for (unsigned i = 0; i < last.n; i++) {
-    sum_dx += last.e[i].dx;
-    sum_dy += last.e[i].dy;
-    sum_wheel += last.e[i].wheel;
-    if (last.e[i].buttons != prev) {
-      if (last.e[i].buttons != 0)
-        presses[last.e[i].buttons & 7]++;
-      else
-        releases++;
-      prev = last.e[i].buttons;
-    }
-  }
+  account();
 }
 
 static hidtouch_contact_t con(int32_t x, int32_t y, uint8_t id)
@@ -416,6 +435,7 @@ static void reset_filtered(void)
   sum_dx = sum_dy = sum_wheel = 0;
   memset(presses, 0, sizeof presses);
   releases = 0;
+  prev_buttons = 0;
 }
 
 /* --- tracking (29/11/2026): the Pinebook Pro's pad as the board logged it,
@@ -496,16 +516,17 @@ static void tracking(void)
   }
   pfeed(x, y, false, 0, 1, false, ms + 8);
 
-  /* Slow, one unit a frame (about 9 mm/s): 150 units is 10 mm, which at
-   * speed 5 (12 counts a mm, no acceleration) is 120 counts; nothing lost
-   * to rounding a frame at a time. */
+  /* Slow, one unit a frame (0.067 mm in 7.5 ms, 8 mm/s as the speed is
+   * reckoned): 150 units is 10 mm, which at speed 5 (24 OS units a mm)
+   * and 0.65 for that speed is 156 OS units, each frame's 1.04 of a unit
+   * added up with nothing lost to rounding a frame at a time. */
   reset();
   hidtouch_engine_init(&E, &s);
   x = 200, y = 400, ms = 70000;
   pfeed(x, y, true, 0, 1, false, ms);
   stroke(&x, &y, &ms, 150, 1, 0, 7, 8, NULL);
-  snprintf(what, sizeof what, "a slow finger, 1 unit a frame for 10 mm: %d counts (120)", sum_dx);
-  check(sum_dx >= 118 && sum_dx <= 121, what);
+  snprintf(what, sizeof what, "a slow finger, 1 unit a frame for 10 mm: %d OS units (156)", sum_dx);
+  check(sum_dx >= 150 && sum_dx <= 160, what);
   pfeed(x, y, false, 0, 1, false, ms + 8);
 
   /* Faster goes further: 10 mm at 20 units a frame against the same 10 mm
@@ -549,10 +570,11 @@ static void tracking(void)
       ms += 8;
       pfeed(x, y, true, 0, 1, false, ms);
     }
-    /* 42 units = 2.8 mm = 33.6 counts, less the 0.2 mm dead band (2.4). */
-    snprintf(what, sizeof what, "slow steps through the dead band and smoothing: %d counts in %u moves",
+    /* 42 units = 2.8 mm, about 9 mm/s: some 45 OS units, less the dead
+     * band's 0.2 mm. */
+    snprintf(what, sizeof what, "slow steps through the dead band and smoothing: %d OS units in %u moves",
              sum_dx, moves);
-    check(sum_dx >= 28 && sum_dx <= 34 && moves > 14, what);
+    check(sum_dx >= 36 && sum_dx <= 48 && moves > 14, what);
   }
   pfeed(x, y, false, 0, 1, false, ms + 8);
 
@@ -601,6 +623,446 @@ static void tracking(void)
   pfeed_scan_zero = false;
 }
 
+/* --- 08/12/2026: Andy on the Pinebook Pro, "utterly useless: it keeps
+ * thinking I am tapping, so it drags things; there is no fine control".
+ * A case for each thing found wrong (c.hidtouch, "gestures", lists them),
+ * on the Pinebook's own shape and size (15 units a mm, a report every
+ * 8 ms, no scan time) with the settings as shipped. --- */
+
+static void shipped(void)
+{
+  hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
+
+  hidtouch_gather_init(&G);
+  hidtouch_engine_init(&E, &s);
+  sum_dx = sum_dy = sum_wheel = 0;
+  memset(presses, 0, sizeof presses);
+  memset(&last, 0, sizeof last);
+  releases = 0;
+  prev_buttons = 0;
+  pfeed_palm = false;
+}
+
+/* One finger held at (x, y) from *ms for dur ms, a report every 8 ms, the
+ * ticker running between the reports. */
+static void hold(int x, int y, unsigned *ms, unsigned dur)
+{
+  for (unsigned end = *ms + dur; *ms < end; *ms += 8) {
+    pfeed(x, y, true, 0, 1, false, *ms);
+    tick(*ms + 4);
+  }
+}
+
+/* One finger moved from (*x, *y) by (dx, dy) units a report, n reports. */
+static void slide(int *x, int *y, unsigned *ms, unsigned n, int dx, int dy)
+{
+  for (unsigned i = 0; i < n; i++) {
+    *x += dx;
+    *y += dy;
+    pfeed(*x, *y, true, 0, 1, false, *ms);
+    tick(*ms + 4);
+    *ms += 8;
+  }
+}
+
+/* The finger's lift: the pad's one report of the tip up, then silence
+ * (the ticker alone) for after ms. */
+static void lift(int x, int y, unsigned *ms, unsigned after)
+{
+  pfeed(x, y, false, 0, 1, false, *ms);
+  for (unsigned end = *ms + after; *ms < end; *ms += 10)
+    tick(*ms + 10);
+}
+
+/* Two fingers in one frame (hybrid: the count in the first report). */
+static void pair(int x0, int y0, bool tip0, int x1, int y1, bool tip1, unsigned ms)
+{
+  pfeed(x0, y0, tip0, 0, 2, false, ms);
+  pfeed(x1, y1, tip1, 1, 0, false, ms);
+  tick(ms + 4);
+}
+
+static void modern(void)
+{
+  char     what[200];
+  int      x, y;
+  unsigned ms;
+
+  pfeed_scan_zero = true;
+  check(hidtouch_parse(pbp, sizeof pbp, &P) && hidtouch_quirk(&P, 0x258A, 0x001E),
+        "the Pinebook Pro's pad, 93 by 61 mm");
+
+  /* --- taps: short, still, and lifted --- */
+
+  /* A nudge of the pointer: 2 mm in 80 ms, then off.  It was a tap (under
+   * 250 ms, under 3 mm): the fine movement itself clicked. */
+  shipped();
+  x = 700, y = 450, ms = 1000;
+  hold(x, y, &ms, 8);
+  slide(&x, &y, &ms, 10, 3, 0);
+  lift(x, y, &ms, 400);
+  snprintf(what, sizeof what, "a 2 mm nudge in 80 ms moves the pointer (%d) and is not a tap", sum_dx);
+  check(sum_dx > 0 && presses[HIDTOUCH_SELECT] == 0 && releases == 0, what);
+
+  /* A press and hold, 300 ms without moving: not a tap. */
+  shipped();
+  x = 700, y = 450, ms = 2000;
+  hold(x, y, &ms, 300);
+  lift(x, y, &ms, 400);
+  check(presses[HIDTOUCH_SELECT] == 0 && sum_dx == 0, "a finger pressed and held 300 ms is not a tap");
+
+  /* A finger resting for two seconds, wandering a unit: nothing. */
+  shipped();
+  ms = 3000;
+  for (unsigned i = 0; i < 250; i++) {
+    pfeed(700 + (int)(i & 1u), 450, true, 0, 1, false, ms);
+    tick(ms + 4);
+    ms += 8;
+  }
+  lift(700, 450, &ms, 400);
+  snprintf(what, sizeof what, "a finger resting two seconds neither taps nor moves the pointer (%d)", sum_dx);
+  check(presses[HIDTOUCH_SELECT] == 0 && sum_dx >= -1 && sum_dx <= 1, what);
+
+  /* A real tap, 80 ms, wobbling half a millimetre: Select as it lifts,
+   * let go 180 ms later. */
+  shipped();
+  x = 700, y = 450, ms = 4000;
+  hold(x, y, &ms, 40);
+  slide(&x, &y, &ms, 4, 2, 0);
+  pfeed(x, y, false, 0, 1, false, ms);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 0, "an 80 ms tap that wobbles 0.5 mm presses Select");
+  tick(ms + 170);
+  check(releases == 0, "held 170 ms after");
+  tick(ms + 180);
+  check(releases == 1, "and let go at 180 ms");
+
+  /* Without the ticker: the next report lets it go first. */
+  shipped();
+  x = 700, y = 450, ms = 5000;
+  pfeed(x, y, true, 0, 1, false, ms);
+  pfeed(x, y, true, 0, 1, false, ms + 40);
+  pfeed(x, y, false, 0, 1, false, ms + 80);
+  pfeed(x, y, true, 0, 1, false, ms + 600);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 1,
+        "a tap's Select is let go by the next report if no tick came");
+  pfeed(x, y, false, 0, 1, false, ms + 900);
+
+  /* --- tap and drag: only a touch straight after a tap --- */
+
+  /* A tap, and the finger down again 250 ms later to move the pointer:
+   * not a drag.  It was one up to 300 ms after. */
+  shipped();
+  x = 700, y = 450, ms = 6000;
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 250);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a tap, 250 ms ago: clicked and let go");
+  hold(x, y, &ms, 16);
+  slide(&x, &y, &ms, 20, 5, 0);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 1 && sum_dx > 0,
+        "the finger down again 250 ms after a tap moves the pointer and drags nothing");
+  lift(x, y, &ms, 300);
+
+  /* A double tap and then a drag: two clicks, the second held. */
+  shipped();
+  x = 700, y = 450, ms = 7000;
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 100);
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 100);
+  hold(x, y, &ms, 16);
+  slide(&x, &y, &ms, 30, 5, 0);
+  check(presses[HIDTOUCH_SELECT] == 2 && releases == 1 && sum_dx > 0,
+        "tap, tap, down and move: a click, then Select held for a double-click drag");
+  lift(x, y, &ms, 100);
+  check(releases == 2, "which ends as the finger lifts");
+
+  /* The lift never told (the pad falls silent in a drag): Select is let
+   * go by the ticker, not held until the pad is next touched. */
+  shipped();
+  x = 700, y = 450, ms = 8000;
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 100);
+  hold(x, y, &ms, 16);
+  slide(&x, &y, &ms, 10, 5, 0);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 0, "a drag in hand");
+  tick(ms + 60);
+  check(releases == 0, "still held 60 ms into a silence");
+  tick(ms + 100);
+  check(releases == 1, "and let go once the pad has said nothing for 80 ms");
+  /* What "lands" next may have been there all along: it cannot tap. */
+  ms += 300;
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 300);
+  check(presses[HIDTOUCH_SELECT] == 1, "the touch after a silence is not a tap");
+  hold(x, y, &ms, 64);
+  lift(x, y, &ms, 300);
+  check(presses[HIDTOUCH_SELECT] == 2 && releases == 2, "but the next one, after a lift the pad told of, is");
+
+  /* A lift and a landing elsewhere with neither told (the next report
+   * simply has the finger 50 mm away): the pointer does not jump there. */
+  shipped();
+  x = 300, y = 300, ms = 8600;
+  hold(x, y, &ms, 100);
+  x = 1050, y = 300;
+  pfeed(x, y, true, 0, 1, false, ms);
+  ms += 8;
+  check(sum_dx == 0, "a finger 50 mm away in the next report is not a movement");
+  slide(&x, &y, &ms, 10, 5, 0);
+  check(sum_dx > 0 && sum_dx < 200, "and is followed from there");
+  lift(x, y, &ms, 300);
+
+  /* The pad's button pressed while a tap's Select is held: one press. */
+  shipped();
+  x = 700, y = 450, ms = 9000;
+  hold(x, y, &ms, 64);
+  pfeed(x, y, false, 0, 1, false, ms);
+  ms += 80;
+  pfeed(x, y, true, 0, 1, true, ms);
+  pfeed(x, y, true, 0, 1, true, ms + 8);
+  tick(ms + 300);
+  check(presses[HIDTOUCH_SELECT] == 1 && releases == 0, "the pad's button after a tap: Select stays down");
+  pfeed(x, y, true, 0, 1, false, ms + 320);
+  check(releases == 1, "until the button is let go");
+  pfeed(x, y, false, 0, 1, false, ms + 400);
+  tick(ms + 800);
+  check(presses[HIDTOUCH_SELECT] == 1, "and the finger's lift after a click is not a tap");
+
+  /* --- the pad's button --- */
+
+  /* A finger on the pad and the thumb that presses it, 50 mm apart: one
+   * finger's click, Select.  Two fingers side by side: Menu. */
+  shipped();
+  ms = 9500;
+  for (unsigned i = 0; i < 30; i++, ms += 8)
+    pair(700, 300, true, 300, 850, true, ms);
+  pfeed(700, 300, true, 0, 2, true, ms);
+  pfeed(300, 850, true, 1, 0, true, ms);
+  check(presses[HIDTOUCH_SELECT] == 1 && presses[HIDTOUCH_MENU] == 0,
+        "a click by the thumb with a finger resting far from it is Select");
+  pair(700, 300, false, 300, 850, false, ms + 8);
+  shipped();
+  ms = 9800;
+  for (unsigned i = 0; i < 30; i++, ms += 8)
+    pair(600, 400, true, 850, 420, true, ms);
+  pfeed(600, 400, true, 0, 2, true, ms);
+  pfeed(850, 420, true, 1, 0, true, ms);
+  check(presses[HIDTOUCH_MENU] == 1 && presses[HIDTOUCH_SELECT] == 0,
+        "a click with two fingers side by side is Menu");
+  pair(600, 400, false, 850, 420, false, ms + 8);
+
+  /* The press rolls the finger 0.5 mm: the pointer stays on what it is
+   * over.  Moved on 5 mm with the button down: a drag. */
+  shipped();
+  x = 700, y = 450, ms = 9900;
+  hold(x, y, &ms, 300);
+  sum_dx = sum_dy = 0;
+  for (unsigned i = 0; i < 4; i++, ms += 8)
+    pfeed(x, y + 2 * (int)(i + 1), true, 0, 1, true, ms);
+  check(presses[HIDTOUCH_SELECT] == 1 && sum_dx == 0 && sum_dy == 0,
+        "pressing the pad, the finger rolling 0.5 mm, does not move the pointer");
+  y += 8;
+  for (unsigned i = 0; i < 15; i++, ms += 8) {
+    x += 5;
+    pfeed(x, y, true, 0, 1, true, ms);
+  }
+  check(sum_dx > 0 && releases == 0, "moved on with the button down, it drags");
+  pfeed(x, y, true, 0, 1, false, ms);
+  check(releases == 1, "and letting the button go ends it");
+  lift(x, y, &ms, 300);
+
+  /* --- typing --- */
+
+  /* A palm lands while keys are typed and is still there when the quiet
+   * time runs out; it then moves and lifts.  It was a new touch from that
+   * moment: it moved the pointer, and lifted soon enough it clicked. */
+  shipped();
+  x = 400, y = 600, ms = 10000;
+  E.quiet = true;
+  hold(x, y, &ms, 200);
+  E.quiet = false;
+  hold(x, y, &ms, 40);
+  slide(&x, &y, &ms, 6, 2, 0);
+  lift(x, y, &ms, 300);
+  snprintf(what, sizeof what, "a palm landing while typing does nothing after the typing stops (%d)", sum_dx);
+  check(sum_dx == 0 && sum_dy == 0 && presses[HIDTOUCH_SELECT] == 0, what);
+  hold(x, y, &ms, 16);
+  slide(&x, &y, &ms, 10, 5, 0);
+  check(sum_dx > 0, "the next touch works");
+  lift(x, y, &ms, 300);
+
+  /* A finger moving the pointer when a key is struck stops, and stays
+   * stopped until it lifts; the pad's button still works meanwhile. */
+  shipped();
+  x = 400, y = 400, ms = 11000;
+  hold(x, y, &ms, 16);
+  slide(&x, &y, &ms, 10, 5, 0);
+  sum_dx = 0;
+  E.quiet = true;
+  slide(&x, &y, &ms, 3, 5, 0);
+  pfeed(x, y, true, 0, 1, true, ms);
+  check(presses[HIDTOUCH_SELECT] == 1, "the pad's button clicks while typing");
+  pfeed(x, y, true, 0, 1, false, ms + 8);
+  ms += 16;
+  E.quiet = false;
+  slide(&x, &y, &ms, 10, 5, 0);
+  check(sum_dx == 0, "a finger on the pad when a key is struck moves nothing more until it lifts");
+  lift(x, y, &ms, 300);
+
+  /* --- palms --- */
+
+  /* A contact that loses its Confidence part way: no more movement, and
+   * its lift is no tap. */
+  shipped();
+  x = 700, y = 450, ms = 12000;
+  hold(x, y, &ms, 24);
+  pfeed_palm = true;
+  slide(&x, &y, &ms, 5, 6, 0);
+  lift(x, y, &ms, 300);
+  pfeed_palm = false;
+  check(presses[HIDTOUCH_SELECT] == 0 && sum_dx == 0, "a contact the pad comes to call a palm neither moves nor taps");
+
+  /* A thumb resting at the bottom while a finger taps: Select, one
+   * finger's tap.  It was Menu, two fingers'. */
+  shipped();
+  ms = 13000;
+  x = 300, y = 850;
+  hold(x, y, &ms, 500);
+  for (unsigned i = 0; i < 8; i++, ms += 8)
+    pair(300, 850, true, 900, 300, true, ms);
+  pair(300, 850, true, 900, 300, false, ms);
+  ms += 8;
+  check(presses[HIDTOUCH_SELECT] == 1 && presses[HIDTOUCH_MENU] == 0,
+        "a tap beside a resting thumb is one finger's: Select, not Menu");
+  hold(x, y, &ms, 300);
+  check(releases == 1, "let go as any tap's is");
+  lift(x, y, &ms, 300);
+
+  /* A thumb resting while a finger moves: the pointer, not the wheel. */
+  shipped();
+  ms = 14000;
+  x = 300, y = 850;
+  hold(x, y, &ms, 500);
+  for (unsigned i = 0; i < 40; i++, ms += 8)
+    pair(300, 850, true, 700, 200 + (int)i * 6, true, ms);
+  snprintf(what, sizeof what, "a finger moving beside a resting thumb moves the pointer (%d), not the wheel (%d)",
+           sum_dy, sum_wheel);
+  check(sum_wheel == 0 && sum_dy < -40, what);
+  pair(300, 850, false, 700, 440, false, ms);
+
+  /* --- two fingers together: the wheel --- */
+  shipped();
+  ms = 15000;
+  for (unsigned i = 0; i < 50; i++, ms += 8)
+    pair(600, 200 + (int)i * 6, true, 850, 220 + (int)i * 6, true, ms);
+  snprintf(what, sizeof what, "two fingers 20 mm down the pad: the wheel 4 notches (%d), the pointer still (%d, %d)",
+           sum_wheel, sum_dx, sum_dy);
+  check(sum_wheel >= 3 && sum_wheel <= 5 && sum_dx == 0 && sum_dy == 0, what);
+  /* One lifts first, and the other trails 1 mm as it follows: nothing. */
+  pair(600, 500, true, 850, 520, false, ms);
+  ms += 8;
+  x = 600, y = 500;
+  slide(&x, &y, &ms, 8, 0, 2);
+  lift(x, y, &ms, 300);
+  snprintf(what, sizeof what, "the finger left after a scroll does not move the pointer (%d) or tap", sum_dy);
+  check(sum_dy == 0 && presses[HIDTOUCH_SELECT] == 0 && presses[HIDTOUCH_MENU] == 0, what);
+
+  /* A two-finger tap is Menu, pressed and let go at once. */
+  shipped();
+  ms = 16000;
+  for (unsigned i = 0; i < 8; i++, ms += 8)
+    pair(600, 400, true, 850, 420, true, ms);
+  pair(600, 400, false, 850, 420, false, ms);
+  check(presses[HIDTOUCH_MENU] == 1 && releases == 1 && presses[HIDTOUCH_SELECT] == 0,
+        "a two-finger tap clicks Menu");
+
+  /* --- fine control --- */
+
+  /* A slow finger, a unit of the pad every 32 ms (2 mm/s), 2 mm in all:
+   * 24 OS units a mm times 0.4, 19 OS units, and never more than one at
+   * a time.  Through MouseStep 4 at speed 4 it was 83, in steps of 4. */
+  shipped();
+  x = 700, y = 450, ms = 20000;
+  hold(x, y, &ms, 16);
+  {
+    int most = 0;
+    for (unsigned i = 0; i < 120; i++) {
+      int before = sum_dx;
+      if (i % 4 == 3)
+        x++;
+      pfeed(x, y, true, 0, 1, false, ms);
+      ms += 8;
+      if (sum_dx - before > most)
+        most = sum_dx - before;
+    }
+    snprintf(what, sizeof what, "a finger at 2 mm/s for 2 mm: %d OS units (19), %d at a time at most",
+             sum_dx, most);
+    check(sum_dx >= 17 && sum_dx <= 21 && most <= 1, what);
+  }
+  lift(x, y, &ms, 300);
+
+  /* One small correction from rest, 3 units of the pad (0.2 mm) in 24 ms:
+   * the pointer moves, a pixel or so.  With the dead band on, as it was,
+   * up to 4 units (0.27 mm) did nothing and the fifth moved it 4 pixels. */
+  shipped();
+  x = 700, y = 450, ms = 20500;
+  hold(x, y, &ms, 160);
+  slide(&x, &y, &ms, 3, 1, 0);
+  hold(x, y, &ms, 320);
+  snprintf(what, sizeof what, "a 0.2 mm correction from rest moves the pointer %d OS units (1 to 3)", sum_dx);
+  check(sum_dx >= 1 && sum_dx <= 3, what);
+  lift(x, y, &ms, 300);
+
+  /* At a middling speed, 30 mm/s (3 units a report... 3.6 by turns), the
+   * plain 24 OS units a mm: 10 mm is 240. */
+  shipped();
+  x = 300, y = 450, ms = 21000;
+  hold(x, y, &ms, 16);
+  sum_dx = 0;
+  for (unsigned i = 0; i < 40; i++) {
+    x += (i % 5 == 4) ? 3 : 4;                /* 150 units in 40 reports, 320 ms: 31 mm/s */
+    pfeed(x, y, true, 0, 1, false, ms);
+    ms += 8;
+  }
+  snprintf(what, sizeof what, "10 mm at 31 mm/s: %d OS units (240, 24 a mm at speed 5)", sum_dx);
+  check(sum_dx >= 225 && sum_dx <= 245, what);
+  lift(x, y, &ms, 300);
+
+  /* A quick stroke, 250 mm/s: three times that, so 40 mm crosses most of
+   * a 1920-pixel screen (2880 OS units less the first frames'). */
+  shipped();
+  x = 300, y = 450, ms = 22000;
+  hold(x, y, &ms, 16);
+  sum_dx = 0;
+  slide(&x, &y, &ms, 20, 30, 0);
+  snprintf(what, sizeof what, "40 mm at 250 mm/s: %d OS units (about 2800)", sum_dx);
+  check(sum_dx >= 2500 && sum_dx <= 2900, what);
+  lift(x, y, &ms, 300);
+
+  /* The speed setting: 1 is 11.2 OS units a mm, 10 is 40. */
+  {
+    int at[2];
+    for (unsigned k = 0; k < 2; k++) {
+      hidtouch_settings_t s = HIDTOUCH_SETTINGS_DEFAULT;
+      shipped();
+      s.speed = k == 0 ? 1 : 10;
+      hidtouch_engine_init(&E, &s);
+      x = 300, y = 450, ms = 23000 + k * 1000;
+      hold(x, y, &ms, 16);
+      sum_dx = 0;
+      for (unsigned i = 0; i < 40; i++) {
+        x += (i % 5 == 4) ? 3 : 4;
+        pfeed(x, y, true, 0, 1, false, ms);
+        ms += 8;
+      }
+      at[k] = sum_dx;
+      lift(x, y, &ms, 300);
+    }
+    snprintf(what, sizeof what, "10 mm at speed 1: %d OS units (112); at speed 10: %d (400)", at[0], at[1]);
+    check(at[0] >= 104 && at[0] <= 114 && at[1] >= 380 && at[1] <= 404, what);
+  }
+  pfeed_scan_zero = false;
+}
+
 int main(void)
 {
   uint8_t mode[8];
@@ -624,9 +1086,10 @@ int main(void)
         "the Input Mode report sets 3, touchpad");
   {
     hidtouch_settings_t d = HIDTOUCH_SETTINGS_DEFAULT;
-    check(d.speed == 6 && d.jitter && d.smooth && !d.settle && d.tap && d.tapdrag &&
-          d.tap2_menu && d.tap3_adjust && d.zones && d.scroll && !d.natural && d.palm && d.edge,
-          "the shipped defaults are Andy's Pinebook Pro settings (speed 6; jitter, smoothing on; settle off)");
+    check(d.speed == 5 && !d.jitter && d.smooth && !d.settle && d.tap && d.tapdrag &&
+          d.tap2_menu && d.tap3_adjust && !d.zones && d.scroll && !d.natural && d.palm && d.edge,
+          "the shipped defaults: speed 5, tap and tap-and-drag, no click zones, smoothing on, "
+          "the dead band and settle off");
   }
 
 
@@ -643,8 +1106,14 @@ int main(void)
     feed(&a, 1, 1, false, 1000);
     feed(&a, 1, 1, false, 1040);
     feed(&a0, 1, 1, false, 1100);
-    check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a one-finger tap clicks Select");
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 0,
+          "a one-finger tap presses Select as the finger lifts");
     check(last.gesture == HIDTOUCH_G_TAP1, "and is said to be a one-finger tap");
+    tick(1200);
+    check(releases == 0, "Select is still held 100 ms on, for a drag");
+    tick(1280);
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 1,
+          "and let go 180 ms after the tap with no finger down again: a click");
 
     reset();
     two[0] = a; two[1] = b;
@@ -833,7 +1302,7 @@ int main(void)
     {
       f_t p = { 1000, 2000, true, false, 1 };
       feed(&p, 1, 1, false, 23000);
-      p.x = 3000;
+      p.x = 1300;                             /* 7 mm (20 mm in a frame would be another finger) */
       feed(&p, 1, 1, false, 23010);
       check(sum_dx > 0, "palm rejection off: a low-confidence contact moves the pointer");
     }
@@ -865,17 +1334,22 @@ int main(void)
             "with click zones off, a one-finger click anywhere is Select");
     }
 
-    /* Tap and drag: a tap, then the finger down again holds Select. */
+    /* Tap and drag: a tap, then the finger down again: Select is held
+     * from the tap, with no second press, until the finger lifts. */
     reset();
     feed(&a, 1, 1, false, 27000);
     feed(&a0, 1, 1, false, 27060);
     feed(&a, 1, 1, false, 27150);
     a.x += 400;
     feed(&a, 1, 1, false, 27200);
-    check(presses[HIDTOUCH_SELECT] == 2 && releases == 1,
-          "tap and drag: down again and moving holds Select");
-    feed(&a0, 1, 1, false, 27300);
-    check(releases == 2, "and lifting lets it go");
+    for (unsigned ms = 27210; ms < 27500; ms += 10) {
+      tick(ms + 5);
+      feed(&a, 1, 1, false, ms);
+    }
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 0,
+          "tap and drag: down again and moving, Select stays held from the tap");
+    feed(&a0, 1, 1, false, 27500);
+    check(releases == 1, "and lifting lets it go");
     a.x -= 400;
     s = base();
     nofilt(&s);
@@ -884,10 +1358,12 @@ int main(void)
     hidtouch_engine_init(&E, &s);
     feed(&a, 1, 1, false, 28000);
     feed(&a0, 1, 1, false, 28060);
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 1,
+          "with tap and drag off, a tap is a press and a release at once");
     feed(&a, 1, 1, false, 28150);
     a.x += 400;
     feed(&a, 1, 1, false, 28200);
-    check(presses[HIDTOUCH_SELECT] == 1, "with tap and drag off, down again does not hold Select");
+    check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "and down again does not hold Select");
     a.x -= 400;
   }
 
@@ -966,19 +1442,49 @@ int main(void)
     feedc(&L, &c, 1, false, 34080);
     c.tip = false;
     feedc(&L, &c, 0, false, 34100);
+    tick(34300);
     check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a tap taps with the filters on");
 
-    /* Palm at the edge: a touch landing 1 mm from the left edge, then
-     * sweeping in, is ignored; and its lift is no tap. */
+    /* Palm at the edge: a touch landing 1 mm from the left edge and
+     * staying in the zone (8 mm of this pad's 100) is ignored, and so is
+     * what it does once it has been there 200 ms; its lift is no tap. */
     reset_filtered();
     c = con(L.finger[0].x.lmin + xs / 100, ym, 1);
-    for (ms = 35000; ms < 35200; ms += 10) {
-      c.x += xs / 100;
+    for (ms = 35000; ms < 35250; ms += 10) {
+      c.y += 10;
       feedc(&L, &c, 1, false, ms);
     }
-    check(sum_dx == 0, "a touch landing at the left edge is ignored");
+    for (; ms < 35500; ms += 10) {
+      c.x += xs / 100;                        /* in from the edge, too late */
+      feedc(&L, &c, 1, false, ms);
+    }
+    check(sum_dx == 0 && sum_dy == 0, "a touch landing at the left edge and staying is ignored for good");
     c.tip = false;
-    feedc(&L, &c, 0, false, 35200);
+    feedc(&L, &c, 0, false, ms);
+    tick(ms + 300);
+    check(presses[HIDTOUCH_SELECT] == 0, "and is no tap");
+    /* One that comes straight in from the edge is a finger starting a
+     * stroke there: it moves the pointer, from where it left the zone. */
+    reset_filtered();
+    c = con(L.finger[0].x.lmin + xs / 100, ym, 1);
+    for (ms = 35600; ms < 35800; ms += 10) {
+      c.x += xs / 100;                        /* 1 mm a frame: out of the zone in 70 ms */
+      feedc(&L, &c, 1, false, ms);
+    }
+    snprintf(what, sizeof what, "a touch landing at the edge and coming straight in moves the pointer (%d)",
+             sum_dx);
+    check(sum_dx > 0, what);
+    c.tip = false;
+    feedc(&L, &c, 0, false, ms);
+    /* A tap in the zone is not a tap. */
+    reset_filtered();
+    c = con(L.finger[0].x.lmin + xs / 100, ym, 1);
+    feedc(&L, &c, 1, false, 35900);
+    feedc(&L, &c, 1, false, 35940);
+    c.tip = false;
+    feedc(&L, &c, 0, false, 35980);
+    tick(36200);
+    check(presses[HIDTOUCH_SELECT] == 0, "a tap landing at the side edge is ignored");
     reset_filtered();
     c = con(xm, L.finger[0].y.lmin + (L.finger[0].y.lmax - L.finger[0].y.lmin) / 100, 1);
     feedc(&L, &c, 1, false, 36000);
@@ -1026,7 +1532,8 @@ int main(void)
       feedc(&L2, &c, 1, false, 40040);
       c.tip = false;
       feedc(&L2, &c, 0, false, 40080);
-      check(presses[HIDTOUCH_SELECT] == 1, "a firm one is");
+      tick(40300);
+      check(presses[HIDTOUCH_SELECT] == 1 && releases == 1, "a firm one is");
     }
 
     /* Typing: the touchpad quiet for the time after a key (c.mouse). */
@@ -1054,6 +1561,7 @@ int main(void)
 
   pinebook();
   tracking();
+  modern();
 
   printf("hidtouchtest: %d checks, %d failed\n", checks, failed);
   return failed != 0;
