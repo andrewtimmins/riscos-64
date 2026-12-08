@@ -80,8 +80,9 @@ $(APP)/!RunImage,e1f: $(WORK)/Studio.elf
 
 # --- the Choices window: a page as Configure's are (c.plugin) --------------------
 $(WORK)/inc/.done:
-	$(call link_headers,$(WORK)/inc)
+	@mkdir -p $(WORK)/inc
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
+	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 	@touch $@
 
 $(OBJ)/choices.o: c/choices $(CFG)/h/plugin $(SDK_LIBS) $(WORK)/inc/.done

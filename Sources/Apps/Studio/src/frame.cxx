@@ -2473,7 +2473,9 @@ void Do(const char *what) {
 			dirtyStatus = true;
 		}
 	} else if (w == "app.choices") {
-		(void)_swix(Wimp_StartTask, _IN(0), ("Run " + studioDir + ".Choices").c_str());
+		/* the same file as ours, if -choices named one */
+		(void)_swix(Wimp_StartTask, _IN(0),
+			    ("Run " + studioDir + ".Choices" + (choicesFile.empty() ? "" : " -choices " + choicesFile)).c_str());
 	} else if (w == "app.speed") {
 		speed::Run("<Wimp$ScrapDir>.StudioSpeed");
 	} else if (w == "app.quit") {
