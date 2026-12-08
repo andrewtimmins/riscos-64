@@ -31,6 +31,7 @@ enum {
 	D_STAT = 6, D_TRUNCATE = 7, D_ISTERMINAL = 8, D_PIPE = 9, D_TIMERCREATE = 13,
 	D_TIMERSET = 14, D_SIGNALCREATE = 15, D_TERMINAL = 16, D_EVENTCREATE = 17,
 	D_PTYNUMBER = 30, D_TIMERREAD = 32, D_SIGNALCHANGE = 33,
+	D_WATCHCREATE = 36, D_WATCH = 37, D_UNWATCH = 38, D_WATCHPENDING = 39,
 };
 
 /* OS_Path's reasons used here. */
@@ -48,7 +49,7 @@ enum { P_OPENAT = 6, P_STATAT = 7, P_CHANGEMODE = 14, P_CHANGEOWNER = 15, P_SETT
  * reads are converted (below), and a timerfd's clock is for
  * TFD_TIMER_ABSTIME.  The kernel keeps them, so dup, fork and exec carry
  * them as they carry the descriptor. */
-enum { KIND_SIGNALFD = 6, KIND_SOURCE = 12 };
+enum { KIND_SIGNALFD = 6, KIND_SOURCE = 12, KIND_INOTIFY = 16 };
 
 /* OS_Descriptor's IsSource: a module's handle, R1 the handle, R2 its
  * source (Kernel SWIs, &4ED). */
@@ -492,7 +493,13 @@ static long io_control(long fd, unsigned long request, void *arg)
 			return __riscos_socket_ioctl(fd, h, request, arg);
 		}
 		if (h != -ENOTSOCK) return h;
-		/* An AF_UNIX socket's, the kernel's (sys_unix.c); else none. */
+		/* An inotify queue's bytes waiting (OS_Descriptor 39); an
+		 * AF_UNIX socket's, the kernel's (sys_unix.c); else none. */
+		if (request == FIONREAD && kind_of(fd, NULL) == KIND_INOTIFY) {
+			if ((e = descriptor(D_WATCHPENDING, fd, 0, 0, &h)) < 0) return e;
+			*(int *)arg = h > 0x7fffffff ? 0x7fffffff : (int)h;
+			return 0;
+		}
 		if (request == FIONREAD) return __riscos_unix_fionread(fd, arg);
 		if ((e = descriptor(D_CONTROL, fd, 2, 0, &h)) < 0) return e;
 		return descriptor(D_CONTROL, fd, 6,
@@ -886,6 +893,21 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 	case SYS_eventfd2:
 		if ((err = descriptor(D_EVENTCREATE, a, b, 0, &made)) < 0) return err;
 		return made;
+	case SYS_inotify_init1:
+		/* inotify, in the kernel's VFS core (OS_Descriptor 36 to 39):
+		 * IN_NONBLOCK and IN_CLOEXEC are O_NONBLOCK and O_CLOEXEC. */
+		if (a & ~(long)(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+		if ((err = descriptor(D_WATCHCREATE, a, 0, 0, &made)) < 0) return err;
+		return made;
+	case SYS_inotify_add_watch: {
+		long r[10];
+		__riscos_regs(r);
+		r[0] = D_WATCH; r[1] = a; r[2] = b; r[3] = (unsigned)c; r[4] = -1;
+		if ((err = call(OS_Descriptor, r)) < 0) return err;
+		return r[0];
+	}
+	case SYS_inotify_rm_watch:
+		return descriptor(D_UNWATCH, a, (int)b, 0, NULL);
 	case SYS_timerfd_create:
 		if (a != CLOCK_REALTIME && a != CLOCK_MONOTONIC && a != CLOCK_BOOTTIME) return -EINVAL;
 		if ((err = descriptor(D_TIMERCREATE, a, b, 0, &made)) < 0) return err;
