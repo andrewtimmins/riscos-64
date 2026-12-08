@@ -40,6 +40,15 @@
  *                             top left of its work area, y downwards
  *   bar [menu]                click the icon on the icon bar
  *   menu <a> [<b>...]         choose from the menu that is open
+ *   warn <x> <y> <a> [<b>...] the pointer over that item's arrow: its box
+ *                             opens as its submenu at x, y on the screen
+ *   sub <x> <y> <path>        open a submenu (path 4 or 3.10) at x, y
+ *   menuplace                 where the menu was opened, into the report
+ *   boxclick <box> <icon> [<buttons>]   an icon of save, close, quitbox
+ *   boxkey <box> <code>       a key to one of them
+ *   savename <text>           the save box's name, as if typed
+ *   boxat <x> <y>             where a box that opens "by the pointer" goes
+ *   ask                       what a box is asking, into the report
  *   menuclose
  *   key <code> | type <text>  to the window with the caret
  *   do <command>              a command by its id, as the palette runs it
@@ -187,6 +196,49 @@ void Run(const std::string &line) {
 			b[k] = static_cast<int32_t>(Number(w[k + 1]));
 		b[k] = -1;
 		(void)_swix(Wimp_SendMessage, _INR(0, 2), 9L, b, static_cast<long>(taskHandle));
+	} else if (v == "warn") {
+		/* the pointer over a menu item's arrow: Message_MenuWarning as
+		 * the Wimp sends it, the submenu to open at x, y on the screen */
+		int32_t b[64] = {};
+		size_t k = 0;
+		b[0] = 64;
+		b[4] = 0x400C0;
+		b[5] = 1;
+		b[6] = static_cast<int32_t>(Number(arg(1)));
+		b[7] = static_cast<int32_t>(Number(arg(2)));
+		for (; k + 3 < w.size() && k < 8; k++)
+			b[8 + k] = static_cast<int32_t>(Number(w[k + 3]));
+		b[8 + k] = -1;
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, static_cast<long>(taskHandle));
+	} else if (v == "sub") {
+		wimp::MenuSub(arg(3), static_cast<int>(Number(arg(1))), static_cast<int>(Number(arg(2))));
+	} else if (v == "menuplace") {
+		wimp::MenuPlace(&x, &y);
+		Say("menu at " + std::to_string(x) + "," + std::to_string(y) + " item height " + std::to_string(wimp::MenuItemHeight()));
+	} else if (v == "boxclick") {
+		/* an icon of one of the boxes (save, close, quitbox): Select, or
+		 * the buttons given */
+		const int32_t win = Window(arg(1));
+		if (win != 0)
+			Click(win, 0, 0, w.size() > 3 ? static_cast<int>(Number(arg(3))) : 4, static_cast<int>(Number(arg(2))));
+		else
+			Say("boxclick " + arg(1) + ": not made");
+	} else if (v == "savename") {
+		/* what would be typed into the save box's name */
+		if (shell::saveWin != 0) {
+			snprintf(shell::saveName, 256, "%s", arg(1).c_str());
+			int32_t st[4] = { shell::saveWin, 1, 0, 0 };
+			(void)_swix(Wimp_SetIconState, _IN(1), st);
+		}
+	} else if (v == "boxkey") {
+		int32_t b[8] = { Window(arg(1)), -1, 0, 0, 0, 0, static_cast<int32_t>(Number(arg(2))), 0 };
+		if (b[0] != 0)
+			(void)_swix(Wimp_SendMessage, _INR(0, 2), 8L, b, static_cast<long>(b[0]));
+	} else if (v == "boxat") {
+		shell::boxAtX = static_cast<int>(Number(arg(1)));
+		shell::boxAtY = static_cast<int>(Number(arg(2)));
+	} else if (v == "ask") {
+		Say("asking: " + shell::AskText());
 	} else if (v == "menuclose") {
 		wimp::MenuClose();
 	} else if (v == "key") {

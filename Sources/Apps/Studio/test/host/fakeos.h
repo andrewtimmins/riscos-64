@@ -35,6 +35,8 @@ extern int pointerButtons;
 extern std::vector<FakeMessage> messages;
 extern std::vector<std::string> startedTasks;
 extern std::string lastReport;
+extern std::map<int32_t, std::vector<uint32_t>> iconFlags;   /* by window: each icon's flags */
+extern long menuOpened, menusOpened;           /* Wimp_CreateMenu's and CreateSubMenu's R1, and how many */
 FakeWindow *Window(int32_t handle);
 std::vector<FakeWindow *> OpenWindows();
 std::string HostPath(const std::string &riscosName);

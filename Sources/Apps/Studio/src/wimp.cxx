@@ -220,6 +220,157 @@ void Menu(const char *title, const char *const *items, int count, int x, int y, 
 	(void)_swix(Wimp_CreateMenu, _INR(1, 3), menu, static_cast<long>(x - 64), static_cast<long>(y));
 }
 
+/* --- menu trees ------------------------------------------------------------------ */
+
+namespace {
+
+/* The blocks of the tree that is open: made again in the same places
+ * each time, so the Wimp's pointers into them stay good while the tree
+ * is opened again for an Adjust click. */
+constexpr size_t ARENA = 96 * 1024;
+char *arena = nullptr;
+size_t arenaUsed = 0;
+int openX = 0, openY = 0;
+
+void *Take(size_t n) {
+	n = (n + 7) & ~static_cast<size_t>(7);
+	if (arena == nullptr || arenaUsed + n > ARENA)
+		return nullptr;
+	void *at = arena + arenaUsed;
+	arenaUsed += n;
+	memset(at, 0, n);
+	return at;
+}
+
+std::map<std::string, int32_t *> blocks;        /* each submenu's block, by its path ("4.8") */
+
+int32_t *BuildLevel(const std::string &title, const std::vector<MenuItem> &items, const std::string &path = std::string()) {
+	const size_t count = std::max<size_t>(items.size(), 1);
+	int32_t *menu = static_cast<int32_t *>(Take(28 + 24 * count));
+	if (menu == nullptr)
+		return nullptr;
+	snprintf(reinterpret_cast<char *>(menu), 12, "%s", title.c_str());
+	unsigned char *c = reinterpret_cast<unsigned char *>(menu) + 12;
+	c[0] = 7; c[1] = 2; c[2] = 7; c[3] = 0;
+	int width = TextWidth(title.c_str());
+	menu[5] = 44;
+	menu[6] = 0;
+	for (size_t i = 0; i < count; i++) {
+		int32_t *item = menu + 7 + 6 * i;
+		static const MenuItem none;
+		const MenuItem &m = i < items.size() ? items[i] : none;
+		uint32_t flags = 0, icon = 0x07000021u;        /* text, filled, black on white */
+		if (m.tick) flags |= 1;
+		if (m.line) flags |= 2;
+		if (m.box) flags |= 8;                         /* Message_MenuWarning first */
+		if (i == count - 1) flags |= 0x80;
+		/* an item that leads to a submenu is never shaded (SG p36) */
+		if (m.shade && m.sub.empty() && !m.box) icon |= 1u << 22;
+		item[0] = static_cast<int32_t>(flags);
+		item[1] = -1;
+		if (m.box)
+			item[1] = 1;                           /* anything but -1: the arrow is shown */
+		if (m.text.size() > 11) {
+			char *at = static_cast<char *>(Take(m.text.size() + 1));
+			if (at == nullptr)
+				return menu;
+			strcpy(at, m.text.c_str());
+			item[2] = static_cast<int32_t>(icon | 0x100u);
+			item[3] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(at));
+			item[4] = -1;
+			item[5] = static_cast<int32_t>(m.text.size() + 1);
+		} else {
+			char buf[13] = {};
+			snprintf(buf, sizeof buf, "%s", m.text.c_str());
+			item[2] = static_cast<int32_t>(icon);
+			memcpy(item + 3, buf, 12);
+		}
+		width = std::max(width, TextWidth(m.text.c_str()));
+	}
+	menu[4] = width + 32;
+	for (size_t i = 0; i < items.size(); i++)
+		if (!items[i].sub.empty()) {
+			const std::string here = path.empty() ? std::to_string(i) : path + "." + std::to_string(i);
+			int32_t *sub = BuildLevel(items[i].subTitle.empty() ? items[i].text : items[i].subTitle, items[i].sub, here);
+			blocks[here] = sub;
+			if (sub != nullptr)
+				menu[7 + 6 * i + 1] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(sub));
+		}
+	return menu;
+}
+
+int32_t *BuildTree(const MenuTree &tree) {
+	if (arena == nullptr)
+		arena = static_cast<char *>(appspace_malloc(ARENA));
+	arenaUsed = 0;
+	blocks.clear();
+	return BuildLevel(tree.title, tree.items);
+}
+
+}
+
+int MenuItemHeight() noexcept {
+	/* an item is 44 high, 52 in the Modern look (Wimp_ReadSysInfo 64
+	 * bit 0) */
+	long look = 0;
+	if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 64L, &look) != nullptr)
+		look = 0;
+	return (look & 1) ? 52 : 44;
+}
+
+void MenuOpen(const MenuTree &tree, int x, int y) {
+	const int32_t *menu = BuildTree(tree);
+	if (menu == nullptr)
+		return;
+	if (y < 0) {
+		/* an icon bar menu: its base 96 above the bottom of the screen
+		 * (SG p96; RISC_OSLib c.event), a dotted line being 24 */
+		int lines = 0;
+		for (const MenuItem &m : tree.items)
+			lines += m.line ? 1 : 0;
+		y = 96 + static_cast<int>(tree.items.size()) * MenuItemHeight() + lines * 24;
+	}
+	openX = x - 64;
+	openY = y;
+	(void)_swix(Wimp_CreateMenu, _INR(1, 3), menu, static_cast<long>(openX), static_cast<long>(openY));
+}
+
+void MenuAgain(const MenuTree &tree) {
+	const int32_t *menu = BuildTree(tree);
+	if (menu != nullptr)
+		(void)_swix(Wimp_CreateMenu, _INR(1, 3), menu, static_cast<long>(openX), static_cast<long>(openY));
+}
+
+void MenuSub(const std::string &path, int x, int y) {
+	const auto it = blocks.find(path);
+	if (it != blocks.end() && it->second != nullptr)
+		(void)_swix(Wimp_CreateSubMenu, _INR(1, 3), it->second, static_cast<long>(x), static_cast<long>(y));
+}
+
+void MenuPlace(int *x, int *y) noexcept {
+	*x = openX;
+	*y = openY;
+}
+
+const MenuItem *MenuFind(const MenuTree &tree, const int32_t *path) {
+	const std::vector<MenuItem> *level = &tree.items;
+	const MenuItem *found = nullptr;
+	for (int i = 0; i < 8 && path[i] >= 0; i++) {
+		if (level == nullptr || static_cast<size_t>(path[i]) >= level->size())
+			return nullptr;
+		found = &(*level)[static_cast<size_t>(path[i])];
+		level = found->sub.empty() ? nullptr : &found->sub;
+	}
+	return found;
+}
+
+bool AdjustHeld() noexcept {
+	int32_t ptr[5] = {};
+	if (_swix(Wimp_GetPointerInfo, _IN(1), ptr) != nullptr)
+		return false;
+	return (ptr[2] & 1) != 0;
+}
+
 void MenuClose() noexcept {
 	(void)_swix(Wimp_CreateMenu, _IN(1), -1L);
 }

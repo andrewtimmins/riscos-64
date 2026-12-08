@@ -100,7 +100,7 @@ struct Mark {
 	int line, kind;
 };
 
-enum PalMode { PAL_NONE, PAL_COMMANDS, PAL_FILES, PAL_LINE, PAL_SAVEAS, PAL_OPEN };
+enum PalMode { PAL_NONE, PAL_COMMANDS, PAL_FILES, PAL_LINE, PAL_OPEN };
 
 struct PalItem {
 	std::string text, detail;
@@ -142,8 +142,8 @@ std::vector<int> toolStates;
  * command, so the palette and the keys do the same thing. */
 const toolbar::Button mainTools[] = {
 	{ "new", "file.new", "New file. A new, empty tab", false },
-	{ "open", "file.open", "Open. Type the name of a file or a folder; or drag one from a directory display onto Studio", false },
-	{ "save", "file.save", "Save. The file in this tab is written to the disc", false },
+	/* no Open: RISC OS has none (Doc.Plans.DevTools 12.2, 12.8) */
+	{ "save", "file.savenow", "Save. A file that has a name is saved; one that has none gets the save box, to drag to a directory display", false },
 	{ "undo", "edit.undo", "Undo", true },
 	{ "redo", "edit.redo", "Redo", false },
 	{ "find", "find.open", "Find and replace", true },
@@ -590,15 +590,6 @@ std::string DocText(Pane &p) {
 	return std::string(t, static_cast<size_t>(n));
 }
 
-bool Confirm(const std::string &text) {
-	_kernel_oserror e;
-	long click = 0;
-	e.errnum = 0;
-	snprintf(e.errmess, sizeof e.errmess, "%s", text.c_str());
-	(void)_swix(Wimp_ReportError, _INR(0, 2) | _OUT(1), &e, 0x13L, "Studio", &click);
-	return click == 1;
-}
-
 bool SaveDoc(Pane &p) {
 	Doc *d = p.doc;
 	if (d == nullptr)
@@ -673,11 +664,30 @@ void SetDocPath(Doc &d, const std::string &path) {
 	}
 }
 
-/* Take a tab away; false if the person keeps it. */
-bool CloseDoc(Doc *d, bool ask) {
-	const bool changed = d->kind != nullptr ? (d->kind->modified != nullptr && d->kind->modified(d->instance)) : d->dirty;
-	if (ask && changed && !Confirm("'" + d->title + "' has changes that are not saved. Discard them?"))
-		return false;
+}
+namespace frame { void Settle(); }
+namespace {
+using frame::Settle;
+
+bool Changed(const Doc *d) {
+	return d->kind != nullptr ? (d->kind->modified != nullptr && d->kind->modified(d->instance)) : d->dirty;
+}
+
+bool Alive(const Doc *d) {
+	for (const auto &x : docs)
+		if (x.get() == d)
+			return true;
+	return false;
+}
+
+/* What RISC OS says of a modified file (5.30 Edit's Messages, txt8 and
+ * txt9). */
+std::string ModifiedText(const Doc *d) {
+	return d->path.empty() ? std::string("This file has been modified") : "File '" + d->path + "' has been modified";
+}
+
+/* Take a tab away, whatever is in it. */
+void DropDoc(Doc *d) {
 	size_t at = 0;
 	for (size_t i = 0; i < docs.size(); i++)
 		if (docs[i].get() == d)
@@ -701,6 +711,50 @@ bool CloseDoc(Doc *d, bool ask) {
 	docs.erase(docs.begin() + static_cast<std::ptrdiff_t>(at));
 	dirtyTabs = true;
 	Layout();
+}
+
+bool CanSaveAs(const Doc *d) {
+	return d != nullptr && (d->kind == nullptr || d->kind->save_as != nullptr);
+}
+
+/* Take a tab away; false if it is still there, because the person is
+ * being asked about work that is not saved (Discard, Cancel, Save: Doc.
+ * Plans.DevTools 12.5).  then is run once it has gone. */
+bool CloseDoc(Doc *d, bool ask, std::function<void()> then = nullptr) {
+	if (ask && Changed(d)) {
+		/* the tab asked about is the one in front, so that the save
+		 * box is its */
+		if (Act().doc != d)
+			ShowDoc(Act(), d);
+		Settle();
+		shell::AskClose(ModifiedText(d),
+			[d, then] {
+				if (!Alive(d) || Act().doc != d)
+					return;
+				auto gone = [d, then] {
+					if (Alive(d) && !Changed(d)) {
+						DropDoc(d);
+						if (then)
+							then();
+					}
+				};
+				if (d->path.empty() && CanSaveAs(d))
+					shell::SaveBox(gone);
+				else if (SaveDoc(Act()))
+					gone();
+			},
+			[d, then] {
+				if (!Alive(d))
+					return;
+				DropDoc(d);
+				if (then)
+					then();
+			});
+		return false;
+	}
+	DropDoc(d);
+	if (then)
+		then();
 	return true;
 }
 
@@ -837,10 +891,11 @@ void Layout() {
 	const int sw = side ? std::min(settings.sidebarWidth, W / 2) : 0;
 	const int ex0 = side ? sw + SIDE_EDGE : 0;
 	int bottom = H - STATUS_H;
-	rTool = { 0, 0, W, TOOL_H };
+	const int th = settings.toolbar ? TOOL_H : 0;
+	rTool = { 0, 0, W, th };
 	rStatus = { 0, H - STATUS_H, W, H };
-	rSide = { 0, TOOL_H, sw, H - STATUS_H };
-	rTabs = { ex0, TOOL_H, W, TOOL_H + TAB_H };
+	rSide = { 0, th, sw, H - STATUS_H };
+	rTabs = { ex0, th, W, th + TAB_H };
 	rPanel = rStrip = rFind = Rect();
 	if (panelOpen && panelFront >= 0) {
 		const int ph = std::clamp(panelH, STRIP_H + 88, std::max(STRIP_H + 88, (bottom - rTabs.y1) * 2 / 3));
@@ -1068,7 +1123,8 @@ void DrawFrame(int32_t *b) {
 		};
 		F({ 0, 0, fs.x1 - fs.x0, fs.y1 - fs.y0 }, theme.col[C_BORDER]);
 		/* the toolbar */
-		toolbar::Draw(mainTools, MAIN_TOOLS, ox, oy, rTool.W(), ToolState);
+		if (settings.toolbar)
+			toolbar::Draw(mainTools, MAIN_TOOLS, ox, oy, rTool.W(), ToolState);
 		/* the tab bar */
 		F(rTabs, theme.col[C_TABBAR]);
 		F({ rTabs.x0, rTabs.y1 - 2, rTabs.x1, rTabs.y1 }, theme.col[C_BORDER]);
@@ -1179,7 +1235,7 @@ void BuildSidebar() {
 }
 
 const char *const sideEmpty[] = { "No folder is open.", "", "Drag a folder from a directory", "display onto this window or",
-				  "the Studio icon, or click here", "to type its name." };
+				  "onto the Studio icon on the", "icon bar." };
 
 /* The sidebar: the folder's name over its tree.  A directory has a
  * triangle that turns when it is open; every object has the Filer's own
@@ -1238,26 +1294,18 @@ void DrawSidebar(int32_t *b) {
 
 void OpenPalette(PalMode mode, const std::string &text = std::string());
 
+void ShowMenu(int x, int y);
 void SideClick(const int32_t *b) {
 	wimp::State s {};
 	if (!wimp::GetState(sideWin, s))
 		return;
 	if (b[2] & 2) {
-		static const char *const items[] = { "Open folder...", "Refresh", "-Close folder", "Hide folder list" };
-		static const char *const open[] = { "Open folder...", "Refresh", "Close folder", "Hide folder list" };
-		menuChosen = [](void *, int item) {
-			if (item == 0) frame::Do("file.openfolder");
-			else if (item == 1) BuildSidebar();
-			else if (item == 2) frame::Do("file.closefolder");
-			else if (item == 3) frame::Do("view.sidebar");
-		};
-		wimp::Menu("Folder", folder.empty() ? items : open, 4, b[0], b[1]);
+		/* the window's one menu: Folder > has Refresh and Close folder */
+		ShowMenu(b[0], b[1]);
 		return;
 	}
-	if (folder.empty()) {
-		frame::Do("file.openfolder");
-		return;
-	}
+	if (folder.empty())
+		return;                                 /* a folder is dragged here: there is nothing to click */
 	const int y = (s.y1 - s.sy) - b[1] - SIDE_HEAD - 4;
 	const int row = y < 0 ? -1 : y / ROW_H;
 	if (row < 0 || row >= static_cast<int>(sideRows.size()))
@@ -1502,10 +1550,9 @@ void PaletteFilter() {
 		}
 	} else if (palMode == PAL_LINE)
 		palItems.push_back({ q.empty() ? "Type a line number" : "Go to line " + q, "", 0, 1 });
-	else if (palMode == PAL_SAVEAS)
-		palItems.push_back({ "Save as (type the file's full name, then Return)", "", 0, 1 });
 	else if (palMode == PAL_OPEN)
-		palItems.push_back({ "Open (type a file's or a folder's full name, then Return)", "", 0, 1 });
+		/* F2, "Load named document" (SG p70); the words are Edit's txt69 */
+		palItems.push_back({ "Name of new file: type its full name, then Return", "", 0, 1 });
 	std::stable_sort(palItems.begin(), palItems.end(), [](const PalItem &a, const PalItem &b) { return a.score > b.score; });
 	if (palItems.size() > 200)
 		palItems.resize(200);
@@ -1551,11 +1598,6 @@ void PaletteAccept() {
 			p.view->Send(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<uptr_t>(line - 1));
 			p.view->Send(SCI_GOTOLINE, static_cast<uptr_t>(line - 1));
 		}
-	} else if (mode == PAL_SAVEAS && !q.empty() && p.doc != nullptr && p.doc->kind == nullptr) {
-		int type = 0;
-		if (FileInfo(q, &type, nullptr, nullptr) && type != 0 && !Confirm("'" + q + "' exists. Write over it?"))
-			return;
-		frame::SaveAs(q);
 	} else if (mode == PAL_OPEN && !q.empty()) {
 		int type = 0;
 		if (!FileInfo(q, &type, nullptr, nullptr) || type == 0)
@@ -1822,25 +1864,233 @@ void Notify(int index, const NotificationData &n) {
 
 /* --- clicks ---------------------------------------------------------------------- */
 
-void ShowMenu(int x, int y) {
-	/* in step with menuIds, below */
-	static const char *const items[] = { "Save", "Save as...|", "Find...", "Go to line...", "Commands...",
-					     "Quick open...|", "Split right", "Split down", "Close split|",
-					     "Sidebar", "Minimap", "Choices...|", "Close tab" };
-	menuChosen = nullptr;
-	wimp::Menu("Studio", items, static_cast<int>(sizeof items / sizeof items[0]), x, y);
+/* The window's menu: one tree, the same wherever Menu is pressed in the
+ * window, with everything the program does in it (SG p35).  Its top is
+ * 5.30 Edit's (Messages txt11 to txt17: Misc, Save, Select, Edit,
+ * Display) and Edit's items keep Edit's names and order; what Edit has
+ * not got comes after them, in submenus (Doc.Plans.DevTools 12.3). */
+wimp::MenuTree winMenu;
+bool winMenuUp = false;
+
+/* A command's key as a RISC OS menu writes it after the item: "F3",
+ * "^F2", "Shift F7", "^Shift F4", "^A" (SG p69). */
+std::string MenuKey(const char *id) {
+	int code = 0;
+	for (const Command &c : Commands())
+		if (strcmp(c.id, id) == 0)
+			code = settings.keymap == "Modern" ? c.modernKey : c.editKey;
+	char out[32];
+	if (code >= 1 && code <= 26) {
+		snprintf(out, sizeof out, "^%c", 'A' + code - 1);
+		return out;
+	}
+	if (code < 0x180)
+		return std::string();
+	const int base = code & ~0x30;
+	const char *mods = (code & 0x30) == 0x30 ? "^Shift " : (code & 0x20) ? "^" : (code & 0x10) ? "Shift " : "";
+	if (base >= 0x181 && base <= 0x189)
+		snprintf(out, sizeof out, "%sF%d", mods, base - 0x180);
+	else if (base >= 0x1CA && base <= 0x1CC)
+		snprintf(out, sizeof out, "%sF%d", mods, base - 0x1CA + 10);
+	else if (base == 0x18A)
+		snprintf(out, sizeof out, "%sTab", mods);
+	else
+		return std::string();
+	return out;
 }
 
-const char *const menuIds[] = { "file.save", "file.savebox", "find.open", "go.line", "palette.commands",
-				"palette.files", "view.splitright", "view.splitdown", "view.unsplit",
-				"view.sidebar", "view.minimap", "app.choices", "file.close" };
+wimp::MenuItem Item(const char *text, const char *id, bool shade = false, bool tick = false) {
+	wimp::MenuItem m;
+	const std::string key = MenuKey(id);
+	m.text = key.empty() ? std::string(text) : std::string(text) + "  " + key;
+	m.command = id;
+	m.shade = shade;
+	m.tick = tick;
+	return m;
+}
+
+wimp::MenuItem Sub(const char *text, std::vector<wimp::MenuItem> items) {
+	wimp::MenuItem m;
+	m.text = text;
+	m.sub = std::move(items);
+	return m;
+}
+
+wimp::MenuItem Line(wimp::MenuItem m) {
+	m.line = true;
+	return m;
+}
+
+void BuildMenu() {
+	Pane &p = Act();
+	const Doc *d = p.doc;
+	const bool editor = d != nullptr && d->kind == nullptr;
+	const bool off = !editor;                               /* what only text has */
+	View *v = editor ? p.view.get() : nullptr;
+	const bool sel = v != nullptr && v->Send(SCI_GETSELECTIONEND) > v->Send(SCI_GETSELECTIONSTART);
+	auto kindCan = [&](const char *what) {
+		return d != nullptr && d->kind != nullptr && d->kind->command != nullptr && d->kind->command(d->instance, what);
+	};
+	const bool canUndo = editor ? v->Send(SCI_CANUNDO) != 0 : kindCan("can.undo");
+	const bool canRedo = editor ? v->Send(SCI_CANREDO) != 0 : kindCan("can.redo");
+	const int eol = editor ? static_cast<int>(v->Send(SCI_GETEOLMODE)) : -1;
+	const bool tabs = editor && v->Send(SCI_GETUSETABS) != 0;
+	bool anyChanged = false;
+	for (const auto &x : docs)
+		if (x->dirty && !x->path.empty() && x->kind == nullptr)
+			anyChanged = true;
+
+	winMenu.title = "Studio";
+	winMenu.items.clear();
+	std::vector<wimp::MenuItem> &top = winMenu.items;
+
+	/* Misc: Edit's Info, File; then what is the tab's */
+	{
+		wimp::MenuItem info, file;
+		info.text = "Info";
+		info.box = true;
+		info.command = "box.info";
+		file.text = "File";
+		file.box = true;
+		file.command = "box.fileinfo";
+		file.line = true;
+		top.push_back(Sub("Misc", { info, file,
+					    Item("Revert", "file.revert", off || d->path.empty() || !d->dirty),
+					    Item("Save all", "file.saveall", !anyChanged),
+					    Item("Close tab", "file.close") }));
+	}
+	/* Save: the save box is its submenu; a click saves a file that has
+	 * a name (SG p36, p41) */
+	{
+		wimp::MenuItem save = Item("Save", "file.save");
+		save.box = true;
+		top.push_back(save);
+	}
+	/* Select: Edit's Swap case, Indent, Cut, Copy, Paste, Delete, Select
+	 * all, Clear, in its order */
+	top.push_back(Sub("Select", {
+		Item("Swap case", "edit.swapcase", !sel),
+		Item("Indent", "edit.indent", off),
+		Item("Outdent", "edit.outdent", off),
+		Item("Cut", "edit.cut", !sel),
+		Item("Copy", "edit.copy", !sel),
+		Item("Paste", "edit.paste", off),
+		Item("Delete", "edit.delete", !sel),
+		Item("Select all", "edit.selectall", d == nullptr),
+		Line(Item("Clear", "edit.clearselection", d == nullptr)),
+		Item("Upper case", "edit.upper", !sel),
+		Item("Lower case", "edit.lower", !sel),
+		Item("Comment", "edit.comment", off),
+		Line(Item("Duplicate", "edit.duplicate", d == nullptr)),
+		Item("Next occurrence", "select.next", off),
+		Item("All occurrences", "select.all", off),
+		Item("Cursor above", "cursor.above", off),
+		Item("Cursor below", "cursor.below", off),
+	}));
+	/* Edit: Edit's Find, Goto, Undo, Redo first */
+	top.push_back(Sub("Edit", {
+		Item("Find...", "find.open", off),
+		Item("Goto line...", "go.line", off),
+		Item("Undo", "edit.undo", !canUndo),
+		Line(Item("Redo", "edit.redo", !canRedo)),
+		Item("Find next", "find.next", off),
+		Line(Item("Find previous", "find.previous", off)),
+		Item("Delete line", "edit.deleteline", d == nullptr),
+		Item("Move lines up", "edit.lineup", off),
+		Item("Move lines down", "edit.linedown", off),
+		Line(Item("Complete word", "edit.complete", off)),
+		Sub("Bookmark", { Item("Set or clear", "bookmark.toggle", off), Item("Next", "bookmark.next", off),
+				  Item("Previous", "bookmark.previous", off), Item("Clear all", "bookmark.clear", off) }),
+		Sub("Fold", { Item("Fold here", "fold.toggle", off), Item("Fold all", "fold.all", off),
+			      Item("Unfold all", "fold.none", off) }),
+		Sub("Line endings", { Item("LF", "eol.lf", off, eol == SC_EOL_LF), Item("CRLF", "eol.crlf", off, eol == SC_EOL_CRLF),
+				      Item("CR", "eol.cr", off, eol == SC_EOL_CR) }),
+		Sub("Indent with", { Item("Tabs", "indent.tabs", off, editor && tabs), Item("Spaces", "indent.spaces", off, editor && !tabs) }),
+	}));
+	/* Display: what is shown; each is one ticked item (SG p39) */
+	top.push_back(Sub("Display", {
+		Item("Toolbar", "view.toolbar", false, settings.toolbar),
+		Item("Folder list", "view.sidebar", false, settings.sidebar),
+		Item("Minimap", "view.minimap", false, settings.minimap),
+		Item("Line numbers", "view.linenumbers", false, settings.lineNumbers),
+		Item("Window wrap", "view.wrap", false, settings.wrap),
+		Line(Item("White space", "view.whitespace", false, settings.whitespace)),
+		Item("Zoom in", "view.zoomin", off),
+		Line(Item("Zoom out", "view.zoomout", off)),
+		Sub("Split", { Item("Side by side", "view.splitright", off, false), Item("One above the other", "view.splitdown", off, false),
+			       Item("One view", "view.unsplit", nPanes != 2), Item("Other view", "view.otherpane", nPanes != 2) }),
+		Sub("Theme", { Item("As the desktop", "theme.", false, settings.theme.empty()),
+			       Item("Light", "theme.Light", false, settings.theme == "Light"),
+			       Item("Dark", "theme.Dark", false, settings.theme == "Dark"),
+			       Item("High contrast", "theme.Contrast", false, settings.theme == "Contrast") }),
+	}));
+	/* ours: the folder, the tabs, the tools */
+	top.push_back(Sub("Folder", {
+		Item("Refresh", "folder.refresh", folder.empty()),
+		Item("Close folder", "file.closefolder", folder.empty()),
+		Item("Quick open...", "palette.files", folder.empty()),
+	}));
+	top.push_back(Sub("Tabs", {
+		Item("New tab", "file.new"),
+		Item("Next tab", "view.nexttab", docs.size() < 2),
+		Item("Previous tab", "view.prevtab", docs.size() < 2),
+	}));
+	top.push_back(Sub("Tools", {
+		Line(Item("Commands...", "palette.commands")),
+		Item("Terminal", "view.terminal", false, panelOpen),
+		Item("Build", "build.build", folder.empty()),
+		Item("Run", "build.run", folder.empty()),
+		Item("Next problem", "problem.next"),
+	}));
+}
+
+void ShowMenu(int x, int y) {
+	menuChosen = nullptr;
+	BuildMenu();
+	winMenuUp = true;
+	wimp::MenuOpen(winMenu, x, y);
+}
+
+/* Something was chosen from the window's menu. */
+void MenuChose(const int32_t *path) {
+	const wimp::MenuItem *m = wimp::MenuFind(winMenu, path);
+	if (m == nullptr || m->shade)
+		return;
+	const bool adjust = wimp::AdjustHeld();
+	const std::string id = m->command;
+	if (id.empty() || id == "box.info" || id == "box.fileinfo")
+		return;
+	if (id == "file.save")
+		/* a click on Save itself: "save a document using its existing
+		 * pathname (if it has one)", else the save box (SG p36) */
+		frame::Do("file.savenow");
+	else if (!RunCommand(id.c_str()))
+		frame::Do(id.c_str());
+	/* Adjust leaves the menu up (SG p36), with its ticks as they now are */
+	if (adjust && id != "file.save") {
+		BuildMenu();
+		wimp::MenuAgain(winMenu);
+	}
+}
+
+/* Message_MenuWarning: the pointer is over the arrow of an item whose
+ * submenu is a dialogue box. */
+bool MenuWarning(const int32_t *b) {
+	if (!winMenuUp)
+		return false;
+	const wimp::MenuItem *m = wimp::MenuFind(winMenu, b + 8);
+	if (m == nullptr || !m->box)
+		return false;
+	shell::SubBox(m->command == "file.save" ? "box.save" : m->command, b[6], b[7]);
+	return true;
+}
 
 void FrameClick(int x, int y, int buttons) {
 	if (buttons & 2) {
 		ShowMenu(fs.x0 + x, fs.y1 - y);
 		return;
 	}
-	if (rTool.Has(x, y)) {
+	if (settings.toolbar && rTool.Has(x, y)) {
 		const int i = toolbar::Hit(mainTools, MAIN_TOOLS, x, y);
 		toolbar::TipClose();
 		if (i >= 0 && ToolState(i) != toolbar::OFF)
@@ -2104,18 +2354,12 @@ void AddCursor(int direction) {
 	v.Send(SCI_ADDSELECTION, static_cast<uptr_t>(pos), pos);
 }
 
-void CloseFrame() {
-	for (size_t i = docs.size(); i-- > 0;) {
-		Doc *d = docs[i].get();
-		const bool changed = d->kind ? (d->kind->modified && d->kind->modified(d->instance)) : d->dirty;
-		if (changed && !Confirm("'" + d->title + "' has changes that are not saved. Discard them?"))
-			return;
-	}
+void CloseFrameNow() {
 	inLayout = true;
 	while (docs.size() > 1 || docs[0]->dirty || !docs[0]->path.empty() || docs[0]->kind != nullptr) {
 		const size_t before = docs.size();
 		const Doc *first = docs[0].get();
-		CloseDoc(docs[0].get(), false);
+		DropDoc(docs[0].get());
 		if (docs.size() == before && docs[0].get() == first)
 			break;
 		if (docs.size() == 1 && docs[0]->path.empty() && !docs[0]->dirty && docs[0]->kind == nullptr)
@@ -2124,6 +2368,37 @@ void CloseFrame() {
 	inLayout = false;
 	palMode = PAL_NONE;
 	wimp::Close(frameWin);
+}
+
+/* How many tabs have work that is not saved, and (the last of) which. */
+int Unsaved(Doc **which = nullptr) {
+	int n = 0;
+	for (const auto &d : docs)
+		if (Changed(d.get())) {
+			n++;
+			if (which != nullptr)
+				*which = d.get();
+		}
+	return n;
+}
+
+/* Edit's txt6 and txt7. */
+std::string UnsavedText(int n) {
+	return n == 1 ? std::string("1 file modified") : std::to_string(n) + " files modified";
+}
+
+/* The window's close icon closes every tab: one that is modified is
+ * asked about as a closed document is (Discard, Cancel, Save); several
+ * as a quit is (Discard, Cancel). */
+void CloseFrame() {
+	Doc *one = nullptr;
+	const int n = Unsaved(&one);
+	if (n == 0)
+		CloseFrameNow();
+	else if (n == 1)
+		(void)CloseDoc(one, true, [] { CloseFrameNow(); });
+	else
+		shell::AskDiscard(UnsavedText(n), [] { CloseFrameNow(); });
 }
 
 }
@@ -2291,18 +2566,62 @@ void OpenFolder(const std::string &path) {
 	Watch(STUDIO_FOLDER, path);
 }
 
-bool MayQuit() {
+bool MayQuit(std::function<void()> discard) {
 	for (const PanelSlot &s : panels)
 		if (s.panel->may_quit != nullptr && !s.panel->may_quit(s.panel->data))
 			return false;
-	int changed = 0;
-	for (const auto &d : docs)
-		if (d->kind ? (d->kind->modified && d->kind->modified(d->instance)) : d->dirty)
-			changed++;
+	const int changed = Unsaved();
 	if (changed == 0)
 		return true;
-	return Confirm(changed == 1 ? "One file has changes that are not saved. Quit and lose them?"
-				    : std::to_string(changed) + " files have changes that are not saved. Quit and lose them?");
+	/* "1 file modified": Discard, Cancel (SG p20; Edit's quit box) */
+	Show();
+	shell::AskDiscard(UnsavedText(changed), std::move(discard));
+	return false;
+}
+
+std::string ActiveTitle() {
+	const Doc *d = Act().doc;
+	return d != nullptr ? d->title : std::string();
+}
+
+long ActiveSize(bool *modified) {
+	Pane &p = Act();
+	if (modified != nullptr)
+		*modified = p.doc != nullptr && Changed(p.doc);
+	if (p.doc == nullptr || p.doc->kind != nullptr) {
+		long size = 0;
+		if (p.doc != nullptr && !p.doc->path.empty())
+			(void)FileInfo(p.doc->path, nullptr, &size, nullptr);
+		return size;
+	}
+	return static_cast<long>(p.view->Send(SCI_GETLENGTH));
+}
+
+bool SelectionText(std::string &text) {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr || !p.view)
+		return false;
+	const sptr_t a = p.view->Send(SCI_GETSELECTIONSTART), e = p.view->Send(SCI_GETSELECTIONEND);
+	if (e <= a)
+		return false;
+	text = Range(*p.view, a, e);
+	return true;
+}
+
+/* Select on the icon bar icon: a new document (SG p21).  The window is
+ * shown; if what it then shows is not already a new, empty document, one
+ * is made. */
+void BarSelect() {
+	const bool was = Visible();
+	const Doc *d = Act().doc;
+	const bool empty = d != nullptr && d->kind == nullptr && d->path.empty() && !d->dirty &&
+			   Act().view && Act().view->Send(SCI_GETLENGTH) == 0;
+	if (was && !empty)
+		NewFile();
+	else if (!was && !empty)
+		NewFile();
+	else
+		Show();
 }
 
 void ApplySettings() {
@@ -2334,7 +2653,7 @@ void ApplySettings() {
  * toolbar, or whatever a part's tab says. */
 std::string HelpAt(int32_t window, int x, int y) {
 	if (window == frameWin) {
-		const int i = toolbar::Hit(mainTools, MAIN_TOOLS, x - fs.x0, fs.y1 - y);
+		const int i = settings.toolbar ? toolbar::Hit(mainTools, MAIN_TOOLS, x - fs.x0, fs.y1 - y) : -1;
 		return i >= 0 ? ToolHelp(i) : std::string();
 	}
 	const Doc *d = Act().doc;
@@ -2635,8 +2954,8 @@ bool Event(int reason, int32_t *b) {
 		if (menuChosen != nullptr) {
 			if (b[0] >= 0)
 				menuChosen(menuData, b[0]);
-		} else if (b[0] >= 0 && b[0] < static_cast<int>(sizeof menuIds / sizeof menuIds[0]))
-			Do(menuIds[b[0]]);
+		} else if (winMenuUp)
+			MenuChose(b);
 		break;
 	case 10: {
 		const Target t = TargetOf(b[0]);
@@ -2684,6 +3003,10 @@ bool Message(int reason, int32_t *b) {
 		const std::string help = HelpAt(b[8], b[5], b[6]);
 		if (!help.empty())
 			toolbar::Help(b, help);
+		return true;
+	}
+	if (reason != 19 && b[4] == 0x400C0 && MenuWarning(b)) {                 /* Message_MenuWarning */
+		After();
 		return true;
 	}
 	if (shell::Message(reason, b)) {
@@ -2741,7 +3064,9 @@ void Do(const char *what) {
 		}
 	if (w == "file.new") NewFile();
 	else if (w == "file.open") { Show(); OpenPalette(PAL_OPEN, folder.empty() ? std::string() : folder + "."); }
-	else if (w == "file.openfolder") { Show(); OpenPalette(PAL_OPEN, folder.empty() ? std::string() : Parent(folder) + "."); }
+	else if (w == "folder.refresh") { folderScanned = false; BuildSidebar(); }
+	else if (w == "view.toolbar") { settings.toolbar = !settings.toolbar; lastW = -1; Layout(); wimp::ForceRedraw(frameWin, 0, -8192, 8192, 0); }
+	else if (w == "edit.delete") { if (editor) p.view->Send(SCI_CLEAR); }
 	else if (w == "file.closefolder") {
 		folder.clear();
 		settings.folder.clear();
@@ -2757,16 +3082,18 @@ void Do(const char *what) {
 			studio_panel_show(panels[0].panel);
 	} else if (w == "view.split") Do(nPanes == 2 ? "view.unsplit" : "view.splitright");
 	else if (w == "file.save") {
-		if (p.doc != nullptr && p.doc->path.empty() && (editor || p.doc->kind->save_as != nullptr))
+		/* F3: the save box, always (Doc.Plans.DevTools 12.4) */
+		if (CanSaveAs(p.doc))
 			shell::SaveBox();
 		else
 			SaveDoc(p);
-	} else if (w == "file.savebox") {
-		if (editor || (p.doc != nullptr && p.doc->kind->save_as != nullptr))
+	} else if (w == "file.savenow") {
+		/* the toolbar's Save and a click on the menu's: a file that has
+		 * a name is saved, one that has none gets the box */
+		if (p.doc != nullptr && p.doc->path.empty() && CanSaveAs(p.doc))
 			shell::SaveBox();
-	} else if (w == "file.saveas") {
-		if (editor)
-			OpenPalette(PAL_SAVEAS, p.doc->path.empty() ? (folder.empty() ? std::string() : folder + ".") : p.doc->path);
+		else
+			SaveDoc(p);
 	} else if (w == "file.saveall") {
 		Doc *was = p.doc;
 		inLayout = true;
@@ -2783,9 +3110,18 @@ void Do(const char *what) {
 			CloseDoc(p.doc, true);
 	} else if (w == "file.revert") {
 		std::string data;
-		if (editor && !p.doc->path.empty() && FileRead(p.doc->path, data, nullptr) &&
-		    (!p.doc->dirty || Confirm("Lose the changes to '" + p.doc->title + "'?")))
-			FillDoc(p, *p.doc, data);
+		if (editor && !p.doc->path.empty() && FileRead(p.doc->path, data, nullptr)) {
+			Doc *d = p.doc;
+			auto revert = [d] {
+				std::string text;
+				if (Alive(d) && Act().doc == d && FileRead(d->path, text, nullptr))
+					FillDoc(Act(), *d, text);
+			};
+			if (d->dirty)
+				shell::AskDiscard(ModifiedText(d), revert);
+			else
+				revert();
+		}
 	} else if (w == "find.open") OpenFind();
 	else if (w == "find.next") { if (InputText(findIn).empty()) OpenFind(); else FindNext(true); }
 	else if (w == "find.previous") { if (InputText(findIn).empty()) OpenFind(); else FindNext(false); }
@@ -2877,7 +3213,7 @@ void Do(const char *what) {
 	} else if (w == "app.speed") {
 		speed::Run("<Wimp$ScrapDir>.StudioSpeed");
 	} else if (w == "app.quit") {
-		if (MayQuit())
+		if (MayQuit([] { quitNow = true; }))
 			quitNow = true;
 	} else if (w.compare(0, 6, "theme.") == 0) {
 		settings.theme = w.substr(6);
@@ -2892,6 +3228,11 @@ void Do(const char *what) {
 namespace frame {
 
 int32_t WindowNamed(const std::string &name) {
+	if (name == "save") return shell::saveWin;
+	if (name == "close") return shell::closeWin;
+	if (name == "quitbox") return shell::quitWin;
+	if (name == "fileinfo") return shell::fileInfoWin;
+	if (name == "info") return infoWindow;
 	if (name == "frame") return frameWin;
 	if (name == "side") return sideWin;
 	if (name == "editor") return Act().win;
@@ -2971,6 +3312,12 @@ std::string Describe() {
 	out += "status: " + statusText + " | " + statusRight + "\n";
 	out += "tip: " + toolbar::TipText() + "\n";
 	return out;
+}
+
+/* The caret back in the editor, after one of the boxes has gone. */
+void Focus() {
+	if (Visible())
+		FocusEditor();
 }
 
 void NewTemplates() {
@@ -3110,6 +3457,7 @@ void studio_menu(const char *title, const char *const *items, int count, int x, 
 		 void (*chosen)(void *data, int item), void *data) {
 	menuChosen = chosen;
 	menuData = data;
+	winMenuUp = false;
 	wimp::Menu(title, items, count, x, y);
 }
 

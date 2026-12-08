@@ -1536,7 +1536,7 @@ bool SaveAs(void *instance, const char *path) {
 bool Save(void *instance) {
 	Tab &t = *static_cast<Tab *>(instance);
 	if (t.path.empty()) {
-		studio_status("This Templates file has no name yet: Save as, from the menu");
+		studio_status("This Templates file has no name yet: Save, from the menu, and drag its icon to a directory");
 		return false;
 	}
 	return SaveAs(instance, t.path.c_str());

@@ -51,7 +51,6 @@ namespace {
 constexpr int M_QUIT = 0, M_DATASAVE = 1, M_DATALOAD = 3, M_DATALOADACK = 4, M_PREQUIT = 8,
 	      M_MODECHANGE = 0x400C1;
 
-int32_t infoWindow = 0;
 bool barMenu = false;
 
 std::string Var(const char *name) {
@@ -92,33 +91,62 @@ void BarIcon() {
 		barIconHandle = static_cast<int32_t>(handle);
 }
 
-/* The icon's menu (Doc.Plans.DevTools 11.2).  Select on the icon opens
- * the window, Menu this, Adjust nothing. */
-const char *const barItems[] = { "Info", "Choices...|", "Open folder...", "New file", "New templates|", "Quit" };
-constexpr int BAR_ITEMS = 6;
+/* The icon's menu (Doc.Plans.DevTools 12.1): Info first, Quit last (SG
+ * p44), Choices... between as Draw's has it, and Create > as Edit's has
+ * it for a program with more than one kind of document (SG p21).  Select
+ * on the icon makes a new document, Menu opens this, Adjust does
+ * nothing. */
+wimp::MenuTree barTree;
 
 void BarMenu(int x) {
+	wimp::MenuItem info, choices, text, templates, create, quit;
+	info.text = "Info";
+	info.box = true;
+	info.command = "box.info";
+	choices.text = "Choices...";
+	choices.command = "app.choices";
+	text.text = "Text file";
+	text.command = "file.new";
+	templates.text = "Templates file";
+	templates.command = "file.newtemplates";
+	create.text = "Create";
+	create.sub = { text, templates };
+	quit.text = "Quit";
+	quit.command = "app.quit";
+	barTree.title = "Studio";
+	barTree.items = { info, choices, create, quit };
 	barMenu = true;
-	/* its bottom just above the icon bar: an item is 44 high, 52 in the
-	 * Modern look (Wimp_ReadSysInfo 64 bit 0), and a dotted line 24 */
-	long look = 0;
-	if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 64L, &look) != nullptr)
-		look = 0;
-	wimp::Menu("Studio", barItems, BAR_ITEMS, x, 96 + BAR_ITEMS * ((look & 1) ? 52 : 44) + 2 * 24,
-		   infoWindow != 0 ? infoWindow : -1);
+	wimp::MenuOpen(barTree, x, -1);
 }
 
-void BarChoice(int item) {
-	switch (item) {
-	case 1: frame::Do("app.choices"); break;
-	case 2: frame::Do("file.openfolder"); break;
-	case 3: frame::NewFile(); break;
-	case 4: frame::Show(); frame::Do("file.newtemplates"); break;
-	case 5:
-		if (frame::MayQuit())
-			quitNow = true;
-		break;
-	default: break;
+void BarChoice(const int32_t *path) {
+	const wimp::MenuItem *m = wimp::MenuFind(barTree, path);
+	if (m == nullptr || m->command.empty() || m->box)
+		return;
+	if (m->command == "file.newtemplates")
+		frame::Show();
+	frame::Do(m->command.c_str());
+}
+
+/* Message_PreQuit (PRM 3-246): with work unsaved the message is
+ * acknowledged, which stops the quit, and the person is asked; if they
+ * discard it we quit, and a desktop shutdown is started again by giving
+ * the task that sent the message Ctrl-Shift-F12. */
+void PreQuit(int32_t *b) {
+	const int32_t sender = b[1];
+	const bool onlyUs = b[0] >= 24 && (b[5] & 1) != 0;
+	const bool may = frame::MayQuit([sender, onlyUs] {
+		quitNow = true;
+		if (!onlyUs) {
+			int32_t key[8] = {};
+			(void)_swix(Wimp_GetCaretPosition, _IN(1), key);
+			key[6] = 0x1FC;
+			(void)_swix(Wimp_SendMessage, _INR(0, 2), 8L, key, static_cast<long>(sender));
+		}
+	});
+	if (!may) {
+		b[3] = b[2];
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 19L, b, static_cast<long>(b[1]));
 	}
 }
 
@@ -134,11 +162,7 @@ void UserMessage(int reason, int32_t *b) {
 		quitNow = true;
 		return;
 	case M_PREQUIT:
-		/* object (acknowledge it) if the person will not lose their work */
-		if (!frame::MayQuit()) {
-			b[3] = b[2];
-			(void)_swix(Wimp_SendMessage, _INR(0, 2), 19L, b, static_cast<long>(b[1]));
-		}
+		PreQuit(b);
 		return;
 	case M_DATALOAD:
 		if (clip::Message(reason, b))
@@ -150,6 +174,14 @@ void UserMessage(int reason, int32_t *b) {
 		frame::OpenFile(reinterpret_cast<const char *>(b + 11));
 		Ack(b, M_DATALOADACK);
 		return;
+	case 0x400C0:                                  /* Message_MenuWarning */
+		if (barMenu) {
+			const wimp::MenuItem *m = wimp::MenuFind(barTree, b + 8);
+			if (m != nullptr && m->box)
+				shell::SubBox(m->command, b[6], b[7]);
+			return;
+		}
+		break;
 	case 0x503:                                    /* the answer to the script's own help request */
 		if (script::Running())
 			script::Say(std::string("help: ") + reinterpret_cast<const char *>(b + 5));
@@ -169,7 +201,7 @@ int main(int argc, char *argv[]) {
 	/* the desktop's; DataOpen; the parts': a task has gone and the
 	 * TaskWindow protocol (parts/term), throwback and our position
 	 * extension; Choices changed (Doc.Plans.Allocations) */
-	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0x400C3, 0x502, 0x503,
+	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, 0x400C0, M_MODECHANGE, 0x400C3, 0x502, 0x503,
 					    0x808C0, 0x808C1, 0x808C2, 0x808C3, 0x808C4, 0x808C5, 0x808C6, 0x808C7,
 					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x831C0,
 					    M_STUDIO_CHOICES, 0 };
@@ -255,11 +287,12 @@ int main(int argc, char *argv[]) {
 				break;
 			case 6:
 				if (block[3] == -2) {
-					/* Select the window, Menu the menu, Adjust nothing */
+					/* Select a new document, Menu the menu, Adjust
+					 * nothing (Doc.Plans.DevTools 12.1) */
 					if (block[2] & 2)
 						BarMenu(block[0]);
 					else if (block[2] & 4)
-						frame::Show();
+						frame::BarSelect();
 					break;
 				}
 				barMenu = false;
@@ -267,7 +300,7 @@ int main(int argc, char *argv[]) {
 				break;
 			case 9:
 				if (barMenu) {
-					BarChoice(block[0]);
+					BarChoice(block);
 					break;
 				}
 				(void)frame::Event(9, block);

@@ -153,7 +153,7 @@ std::vector<Item> Items(Settings &s) {
 		{ "theme", Item::STR, &s.theme }, { "font", Item::STR, &s.font },
 		{ "fontsize", Item::INT, &s.fontSize }, { "keymap", Item::STR, &s.keymap },
 		{ "linenumbers", Item::BOOL, &s.lineNumbers }, { "minimap", Item::BOOL, &s.minimap },
-		{ "sidebar", Item::BOOL, &s.sidebar }, { "wrap", Item::BOOL, &s.wrap },
+		{ "sidebar", Item::BOOL, &s.sidebar }, { "toolbar", Item::BOOL, &s.toolbar }, { "wrap", Item::BOOL, &s.wrap },
 		{ "usetabs", Item::BOOL, &s.useTabs }, { "autocomplete", Item::BOOL, &s.autoComplete },
 		{ "trimonsave", Item::BOOL, &s.trimOnSave }, { "finalnewline", Item::BOOL, &s.finalNewline },
 		{ "whitespace", Item::BOOL, &s.whitespace }, { "autoclose", Item::BOOL, &s.autoClose },

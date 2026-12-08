@@ -25,6 +25,8 @@ int pointerButtons = 0;
 std::vector<FakeMessage> messages;
 std::vector<std::string> startedTasks;
 std::string lastReport;
+std::map<int32_t, std::vector<uint32_t>> iconFlags;
+long menuOpened = 0, menusOpened = 0;
 
 static std::map<int32_t, FakeWindow> windows;
 static int32_t nextHandle = 0x100;
@@ -246,17 +248,43 @@ static _kernel_oserror *Swi(int swi, long *r) {
 		return nullptr;
 	case Wimp_CloseDown:
 	case Wimp_CloseTemplate:
+		return nullptr;
 	case Wimp_CreateIcon: {
-		/* icons are only counted: a window's are numbered from 0 */
-		static std::map<int32_t, long> icons;
-		r[0] = icons[reinterpret_cast<const int32_t *>(r[1])[0]]++;
+		/* a window's icons are numbered from 0; their flags are kept */
+		const int32_t *def = reinterpret_cast<const int32_t *>(r[1]);
+		std::vector<uint32_t> &of = fake::iconFlags[def[0]];
+		of.push_back(static_cast<uint32_t>(def[5]));
+		r[0] = static_cast<long>(of.size()) - 1;
 		return nullptr;
 	}
+	case Wimp_SetIconState: {
+		const int32_t *b = reinterpret_cast<const int32_t *>(r[1]);
+		std::vector<uint32_t> &of = fake::iconFlags[b[0]];
+		if (b[1] >= 0 && static_cast<size_t>(b[1]) < of.size())
+			of[static_cast<size_t>(b[1])] = (of[static_cast<size_t>(b[1])] & ~static_cast<uint32_t>(b[3])) ^ static_cast<uint32_t>(b[2]);
+		return nullptr;
+	}
+	case Wimp_GetIconState: {
+		int32_t *b = reinterpret_cast<int32_t *>(r[1]);
+		const std::vector<uint32_t> &of = fake::iconFlags[b[0]];
+		b[6] = b[1] >= 0 && static_cast<size_t>(b[1]) < of.size() ? static_cast<int32_t>(of[static_cast<size_t>(b[1])]) : 0;
+		return nullptr;
+	}
+	case Wimp_CreateMenu:
+	case Wimp_CreateSubMenu:
+		/* what was opened: a menu block, a window, or -1 to close */
+		fake::menuOpened = r[1];
+		fake::menusOpened += r[1] != -1 ? 1 : 0;
+		return nullptr;
+	case Wimp_GetCaretPosition:
+		reinterpret_cast<int32_t *>(r[1])[0] = fake::caretWindow;
+		return nullptr;
+	case OS_ConvertStandardDateAndTime:
+	case OS_FSControl:
+		return Fail(&notFound);
 	case Wimp_DeleteIcon:
 	case Wimp_ResizeIcon:
-	case Wimp_SetIconState:
 	case Wimp_SetColour:
-	case Wimp_CreateMenu:
 	case Wimp_PlotIcon:
 	case Wimp_ProcessKey:
 	case Wimp_DragBox:

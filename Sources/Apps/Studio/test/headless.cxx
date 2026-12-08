@@ -112,6 +112,208 @@ void Spit(const std::string &path, const std::string &text) {
 
 /* --- the parts that need no Wimp ------------------------------------------------- */
 
+/* A click with Select on an icon of one of the boxes. */
+void BoxClick(int32_t window, int icon, int buttons = 4) {
+	int32_t b[64] = { 0, 0, buttons, window, icon };
+	frame::Event(6, b);
+}
+
+/* A choice from the menu that is open. */
+void Choose(std::initializer_list<int> path) {
+	int32_t b[64];
+	int n = 0;
+	for (int i : path)
+		b[n++] = i;
+	b[n] = -1;
+	frame::Event(9, b);
+}
+
+void MenuClick() {
+	int32_t b[64] = { 400, 400, 2, frame::Handle(), -1 };
+	frame::Event(6, b);
+}
+
+/* The pointer over the arrow of a menu item (Message_MenuWarning). */
+bool Warn(std::initializer_list<int> path) {
+	int32_t m[64] = {};
+	int n = 8;
+	m[0] = 64; m[4] = 0x400C0; m[5] = 1; m[6] = 500; m[7] = 500;
+	for (int i : path)
+		m[n++] = i;
+	m[n] = -1;
+	return frame::Message(17, m);
+}
+
+void Key(int code);
+void Type(const char *text);
+void Focus();
+
+/* RISC OS's conventions (Doc.Plans.DevTools 12): the window's menu, the
+ * save box, the boxes that ask about unsaved work. */
+void Conventions() {
+	const std::string root = fake::root;
+	frame::Show();
+	frame::OpenFile("proj.h.defs");
+	const std::string defs = Slurp(root + "/proj/h/defs");
+	/* no Save as, no Open */
+	{
+		bool saveAs = false, open = false;
+		for (const Command &c : Commands()) {
+			const std::string name = c.name;
+			if (name.find("Save as") != std::string::npos || strcmp(c.id, "file.saveas") == 0 || strcmp(c.id, "file.savebox") == 0)
+				saveAs = true;
+			if (name.compare(0, 4, "Open") == 0)
+				open = true;
+		}
+		CHECK(!saveAs, "there is no Save as command");
+		CHECK(!open, "there is no Open command (F2 is Edit's Name of new file)");
+		int x = 0, y = 0;
+		CHECK(!frame::PlaceOf("file.open", 0, &x, &y) && frame::PlaceOf("file.savenow", 0, &x, &y), "the toolbar has Save and no Open");
+	}
+	/* the menu: Misc, Save, Select, Edit, Display as Edit's */
+	{
+		const long before = fake::menusOpened;
+		MenuClick();
+		CHECK(fake::menusOpened == before + 1 && fake::menuOpened != -1, "Menu in the window opens its menu");
+		const int32_t *menu = reinterpret_cast<const int32_t *>(fake::menuOpened);
+		CHECK(strcmp(reinterpret_cast<const char *>(menu), "Studio") == 0, "titled with the program's name");
+		static const char *const top[] = { "Misc", "Save  F3", "Select", "Edit", "Display" };
+		bool same = true, arrows = true;
+		for (int i = 0; i < 5; i++) {
+			const int32_t *item = menu + 7 + 6 * i;
+			same = same && strncmp(reinterpret_cast<const char *>(item + 3), top[i], 12) == 0;
+			arrows = arrows && item[1] != -1;
+		}
+		CHECK(same, "its first items are Edit's: Misc, Save F3, Select, Edit, Display");
+		CHECK(arrows, "each with a submenu");
+		CHECK((menu[7 + 6 * 1] & 8) != 0, "Save's submenu is a box: the Wimp warns first");
+		/* Save >: the save box as the submenu */
+		const long opened = fake::menusOpened;
+		CHECK(Warn({ 1 }) && fake::menusOpened == opened + 1 && fake::menuOpened == shell::saveWin && shell::saveWin != 0,
+		      "the pointer over Save's arrow opens the save box as its submenu");
+		CHECK(strcmp(shell::saveName, "proj.h.defs") == 0, "with the file's whole name, to save where it is");
+		CHECK((fake::iconFlags[shell::saveWin][2] & (1u << 22)) != 0, "Selection is shaded with nothing selected");
+		CHECK(fake::Window(shell::saveWin)->x1 - fake::Window(shell::saveWin)->x0 == 0 ||
+			      fake::Window(shell::saveWin)->extent[2] - fake::Window(shell::saveWin)->extent[0] == 308,
+		      "the box is the Toolbox SaveAs's size");
+		/* a click on Save itself saves a file that has a name */
+		Focus();
+		frame::Active()->Send(SCI_GOTOPOS, 0);
+		Type("/");
+		MenuClick();
+		Choose({ 1 });
+		CHECK(Slurp(root + "/proj/h/defs") == "/" + defs, "a click on Save saves a file that has a name");
+		/* a ticked item */
+		const bool side = settings.sidebar;
+		MenuClick();
+		Choose({ 4, 1 });
+		CHECK(settings.sidebar != side, "Display > Folder list turns the folder list off");
+		MenuClick();
+		Choose({ 4, 1 });
+		/* Adjust leaves the menu up */
+		MenuClick();
+		fake::pointerButtons = 1;
+		const long again = fake::menusOpened;
+		Choose({ 4, 2 });
+		CHECK(fake::menusOpened == again + 1, "a choice made with Adjust leaves the menu open");
+		fake::pointerButtons = 0;
+		MenuClick();
+		Choose({ 4, 2 });
+		/* the toolbar goes and comes back */
+		MenuClick();
+		Choose({ 4, 0 });
+		int x = 0, y = 0;
+		CHECK(!settings.toolbar, "Display > Toolbar hides the toolbar");
+		MenuClick();
+		Choose({ 4, 0 });
+		CHECK(settings.toolbar && frame::PlaceOf("file.savenow", 0, &x, &y), "and shows it again");
+	}
+	/* F3 is the save box, and Selection */
+	{
+		Focus();
+		const long opened = fake::menusOpened;
+		Key(0x183);
+		CHECK(fake::menusOpened == opened + 1 && fake::menuOpened == shell::saveWin, "F3 opens the same save box");
+		BoxClick(shell::saveWin, 3);
+		CHECK(fake::menuOpened == -1, "Cancel takes it away");
+		Focus();                                        /* the Wimp gives the caret back when a menu closes */
+		frame::Active()->Send(SCI_SETSEL, 0, 8);
+		Key(0x183);
+		CHECK((fake::iconFlags[shell::saveWin][2] & ((1u << 22) | (1u << 21))) == 0, "with a selection, Selection can be chosen and is off");
+		fake::iconFlags[shell::saveWin][2] |= 1u << 21;          /* as the Wimp does for a click on an option button */
+		BoxClick(shell::saveWin, 2);
+		CHECK(strcmp(shell::saveName, "Selection") == 0, "Selection on: the name becomes Selection");
+		BoxClick(shell::saveWin, 4);
+		CHECK(fake::reportErrors == 1, "which, not being a whole name, must be dragged");
+		fake::reportErrors = 0;
+		strcpy(shell::saveName, "proj.Part");
+		BoxClick(shell::saveWin, 4);
+		CHECK(Slurp(root + "/proj/Part") == ("/" + defs).substr(0, 8), "the selection is saved");
+		CHECK(frame::ActivePath(nullptr) == "proj.h.defs", "and the tab keeps its name");
+		/* a new file: its name is the tab's, with no directory */
+		frame::NewFile();
+		Type("new");
+		Key(0x183);
+		CHECK(strchr(shell::saveName, '.') == nullptr && shell::saveName[0] != 0, "a file never saved has a leaf name only, to be dragged");
+	}
+	{
+		int32_t b[64] = { shell::saveWin };
+		b[6] = 13;
+		const long was = fake::reportErrors;
+		frame::Event(8, b);
+		CHECK(fake::reportErrors == was + 1 && fake::lastReport == "To save, drag the icon to a directory display",
+		      "Return with no directory says to drag the icon");
+		fake::reportErrors = 0;
+		b[6] = 27;
+		frame::Event(8, b);
+	}
+	/* closing a modified tab: Discard, Cancel, Save */
+	{
+		const std::vector<std::pair<std::string, long>> before = frame::OpenPaths(nullptr);
+		RunCommand("file.close");
+		CHECK(shell::asking == shell::closeWin && shell::asking != 0 && fake::menuOpened == shell::closeWin &&
+			      shell::AskText() == "This file has been modified" && fake::reportErrors == 0,
+		      "closing a modified tab asks in Edit's box, not an error box");
+		CHECK(frame::ActiveTitle().compare(0, 8, "Untitled") == 0 || !frame::ActiveTitle().empty(), "the tab is still there");
+		BoxClick(shell::closeWin, 2);
+		CHECK(shell::asking == 0 && frame::ActivePath(nullptr).empty() && frame::ActiveSize(nullptr) == 3, "Cancel leaves it as it was");
+		/* Save, for a file with no name: the save box, and then it closes */
+		RunCommand("file.close");
+		BoxClick(shell::closeWin, 3);
+		CHECK(fake::menuOpened == shell::saveWin, "Save for a file with no name opens the save box");
+		strcpy(shell::saveName, "proj.Fresh");
+		BoxClick(shell::saveWin, 4);
+		CHECK(Slurp(root + "/proj/Fresh").compare(0, 3, "new") == 0, "saving there saves it");
+		CHECK(frame::ActivePath(nullptr) != "proj.Fresh", "and then the tab closes");
+		/* Return is Save, for a file with a name */
+		frame::OpenFile("proj.h.defs");
+		Focus();
+		Type("!");
+		RunCommand("file.close");
+		CHECK(shell::AskText() == "File 'proj.h.defs' has been modified", "a named file is named in the question");
+		int32_t b[64] = { shell::closeWin };
+		b[6] = 13;
+		frame::Event(8, b);
+		CHECK(Slurp(root + "/proj/h/defs").find('!') != std::string::npos && frame::ActivePath(nullptr) != "proj.h.defs",
+		      "Return saves it and closes the tab");
+		/* Discard */
+		Spit(root + "/proj/h/defs", defs);
+		frame::OpenFile("proj.h.defs");
+		Focus();
+		Type("!");
+		RunCommand("file.close");
+		BoxClick(shell::closeWin, 0);
+		CHECK(Slurp(root + "/proj/h/defs") == defs && frame::ActivePath(nullptr) != "proj.h.defs", "Discard closes it unsaved");
+	}
+	/* About this file */
+	{
+		frame::OpenFile("proj.h.defs");
+		MenuClick();
+		CHECK(Warn({ 0, 1 }) && fake::menuOpened == shell::fileInfoWin && shell::fileInfoWin != 0, "Misc > File opens About this file");
+		wimp::MenuClose();
+	}
+}
+
 void Themes(const std::string &dir) {
 	static const char *const names[] = { "Light", "Dark", "Classic", "Contrast" };
 	for (const char *name : names) {
@@ -182,7 +384,7 @@ void Logic() {
 			}
 	CHECK(KeyName(0x183) == "F3" && KeyName(0x1A2) == "Ctrl-F2" && KeyName(19) == "Ctrl-S" && KeyName(0x1CA) == "F10", "key names");
 	settings.keymap = "Edit";
-	CHECK(CommandForKey(0x183) != nullptr && strcmp(CommandForKey(0x183)->id, "file.save") == 0, "F3 saves (Edit)");
+	CHECK(CommandForKey(0x183) != nullptr && strcmp(CommandForKey(0x183)->id, "file.save") == 0, "F3 is Save (Edit)");
 	CHECK(strcmp(CommandForKey(0x188)->id, "edit.undo") == 0 && strcmp(CommandForKey(0x184)->id, "find.open") == 0, "F8, F4 (Edit)");
 	CHECK(CommandForKey(13) == nullptr && CommandForKey(8) == nullptr, "Return and Backspace are never commands");
 }
@@ -411,7 +613,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 	Focus();
 	Send(SCI_GOTOPOS, static_cast<uptr_t>(program.size()));
 	Type("PRINT 2\n");
-	CHECK(RunCommand("file.save"), "the BASIC file is saved");
+	CHECK(RunCommand("file.savenow"), "the BASIC file is saved");
 	const std::string saved = Slurp(root + "/proj/Prog");
 	CHECK(BBCBasic::IsTokenised(saved), "as a tokenised program");
 	CHECK(BBCBasic::Detokenise(saved).text == program + "PRINT 2\n", "which lists as the text that was edited");
@@ -426,7 +628,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 	CHECK(Send(SCI_AUTOCACTIVE) != 0, "PRI offers BASIC's keywords from the index");
 	Send(SCI_AUTOCCANCEL);
 	Type("NT 3\n");
-	CHECK(RunCommand("file.save"), "saved again");
+	CHECK(RunCommand("file.savenow"), "saved again");
 
 	/* a program that will not tokenise back to the same bytes: said */
 	{
@@ -461,7 +663,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 	Type("END");
 	Send(SCI_AUTOCCANCEL);
 	Type("\n");
-	CHECK(RunCommand("file.save") && Slurp(root + "/proj/bas/Text") == "PRINT 1\nEND\n", "and is saved as text");
+	CHECK(RunCommand("file.savenow") && Slurp(root + "/proj/bas/Text") == "PRINT 1\nEND\n", "and is saved as text");
 
 	/* --- Obey --- */
 	Spit(root + "/proj/Run", "| a comment\nSet Test$Dir <Obey$Dir>\n");
@@ -554,7 +756,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 			CHECK(ic.valid != nullptr && tf_valid_get(ic.valid, 'S', got, sizeof got) && strcmp(got, spriteName) == 0,
 			      "an S command naming the sprite it had");
 			CHECK(dm_icon_name(dm, sprite, name) && strcmp(name, "logo") == 0, "and the name, in its N command");
-			CHECK(RunCommand("file.save") && !dm_modified(dm), "the Design tab saves");
+			CHECK(RunCommand("file.savenow") && !dm_modified(dm), "the Design tab saves");
 			tf_file_t *back = nullptr;
 			const std::string written = Slurp(root + "/proj/Windows");
 			CHECK(tf_read(reinterpret_cast<const uint8_t *>(written.data()), written.size(), &back) == TF_OK && back != nullptr,
@@ -802,7 +1004,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 
 	/* --- the save box --- */
 	frame::OpenFile("proj.h.defs");
-	RunCommand("file.savebox");
+	RunCommand("file.save");
 	CHECK(shell::saveWin != 0 && strcmp(shell::saveName, "proj.h.defs") == 0, "the save box has the file's name");
 	{
 		static int32_t m[64];
@@ -827,7 +1029,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 		CHECK(fake::messages.size() == 1 && fake::messages[0].block[4] == 3 && fake::messages[0].block[3] == 70, "and DataLoad sent");
 		CHECK(frame::ActivePath(nullptr) == "proj.Copy", "the tab has its new name");
 		/* a whole name typed, and Return */
-		RunCommand("file.savebox");
+		RunCommand("file.save");
 		strcpy(shell::saveName, "proj.Typed");
 		memset(block, 0, sizeof block);
 		block[0] = shell::saveWin;
@@ -1074,9 +1276,15 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 	Send(SCI_GOTOPOS, 0);
 	Type("// saved\n");
 	Key(0x183);
+	CHECK(fake::menuOpened == shell::saveWin && strcmp(shell::saveName, "proj.c.main") == 0, "F3 opens the save box with the file's name");
+	{
+		int32_t ret[64] = { shell::saveWin };
+		ret[6] = 13;
+		frame::Event(8, ret);
+	}
 	if (Slurp(fake::root + "/proj/c/main").compare(0, 9, "// saved\n") != 0)
 		printf("  file starts [%s], text starts [%s], status?\n", Slurp(fake::root + "/proj/c/main").substr(0, 20).c_str(), Text().substr(0, 20).c_str());
-	CHECK(Slurp(fake::root + "/proj/c/main").compare(0, 9, "// saved\n") == 0, "F3 saves the file");
+	CHECK(Slurp(fake::root + "/proj/c/main").compare(0, 9, "// saved\n") == 0, "and Return saves the file");
 	Spit(fake::root + "/proj/c/main", source);
 
 	/* the folder list is there with no folder open, and the toolbar's
@@ -1085,7 +1293,7 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		int tx = 0, ty = 0;
 		CHECK(fake::Window(frame::WindowNamed("side")) != nullptr && fake::Window(frame::WindowNamed("side"))->open,
 		      "the folder list is shown whether or not a folder is open");
-		CHECK(frame::PlaceOf("file.save", 0, &tx, &ty) && frame::PlaceOf("view.split", 0, &tx, &ty),
+		CHECK(frame::PlaceOf("file.savenow", 0, &tx, &ty) && frame::PlaceOf("view.split", 0, &tx, &ty),
 		      "the toolbar has Save and Split");
 		int32_t click[8] = { tx, ty, 4, frame::Handle(), -1, 0, 0, 0 };
 		frame::Event(6, click);
@@ -1167,11 +1375,32 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		Parts(apiIndex, recorded);
 
 	/* closing */
-	fake::reportErrors = 0;
-	CHECK(frame::MayQuit() && fake::reportErrors == 0, "nothing unsaved: quit without asking");
-	Send(SCI_GOTOPOS, 0);
-	Type("q");
-	CHECK(frame::MayQuit() && fake::reportErrors == 1, "something unsaved: the person is asked");
+	Conventions();
+	{
+		bool discarded = false;
+		fake::reportErrors = 0;
+		CHECK(frame::MayQuit([&] { discarded = true; }) && shell::asking == 0, "nothing unsaved: quit without asking");
+		frame::NewFile();
+		Type("q");
+		CHECK(!frame::MayQuit([&] { discarded = true; }) && shell::asking == shell::quitWin && shell::asking != 0 &&
+			      shell::AskText() == "1 file modified" && fake::reportErrors == 0,
+		      "something unsaved: \"1 file modified\" in the box with Discard and Cancel, not an error box");
+		BoxClick(shell::quitWin, 2);
+		CHECK(!discarded && shell::asking == 0, "Cancel: nothing is discarded");
+		CHECK(!frame::MayQuit([&] { discarded = true; }), "asked again");
+		BoxClick(shell::quitWin, 0);
+		CHECK(discarded, "Discard: the program may quit");
+		/* the close icon with one tab modified: the document's own box */
+		memset(block, 0, sizeof block);
+		block[0] = frame::Handle();
+		frame::Event(3, block);
+		CHECK(fake::Window(frame::Handle())->open && shell::asking == shell::closeWin &&
+			      shell::AskText() == "This file has been modified",
+		      "the close icon with a tab modified asks (Discard, Cancel, Save) and the window stays");
+		BoxClick(shell::closeWin, 0);
+		CHECK(!fake::Window(frame::Handle())->open, "Discard closes the window");
+		frame::Show();
+	}
 	memset(block, 0, sizeof block);
 	block[0] = frame::Handle();
 	frame::Event(3, block);

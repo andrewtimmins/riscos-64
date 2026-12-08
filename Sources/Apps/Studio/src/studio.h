@@ -111,6 +111,7 @@ struct Settings {
 	int fontSize = 10;
 	std::string keymap = "Edit";     /* Edit (RISC OS Edit's keys) or Modern */
 	bool lineNumbers = true, minimap = true, sidebar = true, wrap = false, useTabs = false;
+	bool toolbar = true;             /* Display > Toolbar */
 	bool autoComplete = true, trimOnSave = false, finalNewline = true, whitespace = false;
 	bool autoClose = true, highlightLine = true, folding = true;
 	int tabWidth = 4, ruler = 0;
@@ -177,11 +178,17 @@ std::vector<std::pair<std::string, long>> OpenPaths(std::string *front);   /* an
 const std::vector<std::string> &FolderFiles(); /* names from the folder */
 std::string Folder();
 std::string ActivePath(int *filetype);
+std::string ActiveTitle();                     /* the tab's name */
+long ActiveSize(bool *modified);               /* the document's length */
+bool SelectionText(std::string &text);         /* false if nothing is selected in an editor tab */
 void Idle();
 bool WantsIdle();
 bool Visible();
 void Show();
-bool MayQuit();                                /* asks about unsaved work */
+/* True if nothing is unsaved.  If something is, the person is asked
+ * (Discard, Cancel) and discard is run if they discard it. */
+bool MayQuit(std::function<void()> discard);
+void BarSelect();                              /* Select on the icon bar icon */
 void ApplySettings();
 View *Active();
 int32_t Handle();
@@ -200,19 +207,34 @@ bool WantsTick();                              /* a null every tenth of a second
 void FakePointer(int32_t window, int x, int y);   /* the script's: 0 for the real one again */
 void OnTick(void (*fn)());                     /* called on each of those */
 void NewTemplates();
+void Focus();                                  /* the caret to the editor */
 }
 extern int32_t barIconHandle;
+extern int32_t infoWindow;                     /* the program information box */
 
 /* --- the shell's smaller pieces (shell.cxx) -------------------------------------- */
 namespace shell {
 void Start();                                  /* the snippets' commands */
 bool Event(int reason, int32_t *block);        /* the save box */
 bool Message(int reason, int32_t *block);      /* DataOpen, the save protocol, Choices changed */
-void SaveBox();                                /* the active tab's file, to drag to a directory */
+/* The save box for the tab in front, by the pointer (F3; the menu's Save
+ * and the toolbar's for a file with no name).  after is run once that
+ * save has been done (a tab that was being closed). */
+void SaveBox(std::function<void()> after = nullptr);
+/* One of the boxes as the submenu of the menu item the pointer is on:
+ * "box.save", "box.fileinfo", "box.info". */
+void SubBox(const std::string &which, int x, int y);
+/* "File 'x' has been modified": Discard, Cancel, Save (the default). */
+void AskClose(const std::string &text, std::function<void()> save, std::function<void()> discard);
+/* "2 files modified": Discard, Cancel. */
+void AskDiscard(const std::string &text, std::function<void()> discard);
+std::string AskText();                         /* what is being asked now, or "" */
 void SessionSave();                            /* the open tabs, for the next start */
 void SessionRestore();
-extern int32_t saveWin;
-extern char saveName[256];                     /* the save box's writable icon */
+extern int32_t saveWin, closeWin, quitWin, fileInfoWin;
+extern int32_t asking;                         /* the box that is asking, or 0 */
+extern int boxAtX, boxAtY;                     /* where the script has boxes open, if not 0, 0 */
+extern char *saveName;                         /* the save box's writable icon, 256 long */
 }
 constexpr int M_STUDIO_CHOICES = 0x831C1;      /* Doc.Plans.Allocations */
 

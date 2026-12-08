@@ -27,6 +27,7 @@
 #include <cstring>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include "kernel.h"
@@ -124,6 +125,43 @@ void Report(const char *text) noexcept;
 /* sub0, if not -1, is a window that is the first item's submenu. */
 void Menu(const char *title, const char *const *items, int count, int x, int y, int32_t sub0 = -1);
 void MenuClose() noexcept;
+
+/* A menu tree, as a RISC OS program's window or icon bar icon has one
+ * (Doc.Plans.DevTools 12.3).  An item's text ends with its key as RISC OS
+ * menus write it ("Save  F3", "Close tab  ^F2"). */
+struct MenuItem {
+	std::string text;
+	std::string command;           /* what choosing it does; "" nothing */
+	bool tick = false, shade = false, line = false;
+	std::vector<MenuItem> sub;     /* its submenu, */
+	std::string subTitle;          /* titled this (the item's text if "") */
+	/* or a dialogue box as its submenu: the Wimp sends Message_MenuWarning
+	 * when the pointer goes over the arrow, and the box is filled in and
+	 * opened then (Wimp_CreateSubMenu), as RISC_OSLib's c.dbox does */
+	bool box = false;
+};
+struct MenuTree {
+	std::string title;
+	std::vector<MenuItem> items;
+};
+/* Open it: x, y the pointer's (the menu goes 64 to the left, PRM 3-157)
+ * or, for an icon bar menu, the pointer's x and y -1 (its base is put 96
+ * above the bottom of the screen). */
+void MenuOpen(const MenuTree &tree, int x, int y);
+/* The same menu again where it was, after an Adjust click chose from it. */
+void MenuAgain(const MenuTree &tree);
+/* The item a Menu_Selection's or a MenuWarning's list of numbers names. */
+const MenuItem *MenuFind(const MenuTree &tree, const int32_t *path);
+/* The same from the tree's top: {2, 0, -1}. */
+int MenuItemHeight() noexcept;
+/* Open a submenu of the tree that is up as the Wimp does when the
+ * pointer goes to its item's arrow (the script's: path is "4" or
+ * "3.10"). */
+void MenuSub(const std::string &path, int x, int y);
+/* Where the tree was last opened: its top left. */
+void MenuPlace(int *x, int *y) noexcept;
+/* Whether Adjust is down (the click that chose from a menu). */
+bool AdjustHeld() noexcept;
 /* A filled triangle, OS units. */
 void Triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t rgb) noexcept;
 

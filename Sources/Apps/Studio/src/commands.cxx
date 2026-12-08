@@ -40,10 +40,13 @@ constexpr int Ctrl(char c) { return c - 'A' + 1; }
 
 std::vector<Command> table = {
 	{ "file.new", "New file", DO("file.new"), 0, Ctrl('N') },
-	{ "file.open", "Open a file or a folder...", DO("file.open"), F2, Ctrl('O') },
-	{ "file.save", "Save", DO("file.save"), F3, Ctrl('S') },
-	{ "file.saveas", "Save as: type the name...", DO("file.saveas"), 0, 0 },
-	{ "file.savebox", "Save as...", DO("file.savebox"), SH + F3, 0 },
+	/* F2 is "Load named document" (SG p70; Edit's "Name of new file:"):
+	 * a key only, on no menu and no toolbar, as in Edit */
+	{ "file.open", "Name of new file: type a file's or a folder's name", DO("file.open"), F2, Ctrl('O') },
+	/* F3 is the save box, RISC OS's one way to save; there is no "Save
+	 * as" (Doc.Plans.DevTools 12.4) */
+	{ "file.save", "Save: the save box", DO("file.save"), F3, 0 },
+	{ "file.savenow", "Save with the name it has", DO("file.savenow"), 0, Ctrl('S') },
 	{ "file.saveall", "Save all", DO("file.saveall"), CT + F3, CT + F3 },
 	{ "file.close", "Close tab", DO("file.close"), CT + F2, Ctrl('W') },
 	{ "file.revert", "Revert to the saved file", DO("file.revert"), 0, 0 },
@@ -83,7 +86,8 @@ std::vector<Command> table = {
 	{ "fold.toggle", "Fold or unfold here", DO("fold.toggle"), 0, 0 },
 	{ "fold.all", "Fold everything", DO("fold.all"), 0, 0 },
 	{ "fold.none", "Unfold everything", DO("fold.none"), 0, 0 },
-	{ "view.sidebar", "Show or hide the sidebar", DO("view.sidebar"), F11, Ctrl('B') },
+	{ "view.sidebar", "Show or hide the folder list", DO("view.sidebar"), F11, Ctrl('B') },
+	{ "view.toolbar", "Show or hide the toolbar", DO("view.toolbar"), 0, 0 },
 	{ "view.minimap", "Show or hide the minimap", DO("view.minimap"), 0, 0 },
 	{ "view.wrap", "Word wrap on or off", DO("view.wrap"), 0, 0 },
 	{ "view.whitespace", "Show or hide spaces and tabs", DO("view.whitespace"), 0, 0 },
