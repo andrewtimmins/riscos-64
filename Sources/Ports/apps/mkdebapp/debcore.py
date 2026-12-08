@@ -1343,7 +1343,7 @@ def build(a):
         # WebKitGTK sandboxes its web processes with bubblewrap (not here)
         # and composites through GL and DMA-BUF: neither, as Firefox runs.
         L += ["  export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1",
-              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_FORCE_SANDBOX=0"]
+              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1"]
     if flags["webengine"]:
         # Qt WebEngine is Chromium: no sandbox (Chromium's needs Linux
         # namespaces), no GPU process, as !Chromium runs.
