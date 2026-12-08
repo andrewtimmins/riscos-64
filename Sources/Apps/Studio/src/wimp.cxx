@@ -33,15 +33,20 @@ std::map<std::string, bool> sprites;
 
 }
 
-int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int workBg) {
+int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int workBg, bool box) {
 	int32_t def[22] = {};
-	def[2] = 800;
-	def[3] = 600;
+	def[2] = box ? extentW : 800;
+	def[3] = box ? extentH : 600;
 	def[6] = -1;
 	def[7] = static_cast<int32_t>(flags);
 	unsigned char *colours = reinterpret_cast<unsigned char *>(def) + 32;
 	colours[0] = 7; colours[1] = 2; colours[2] = 7; colours[3] = static_cast<unsigned char>(workBg);
 	colours[4] = 3; colours[5] = 1; colours[6] = 12;
+	if (box) {
+		/* a dialogue box's, as 5.30's templates have them (Edit's
+		 * xfer_send: 7, 2, 7, 1, 12, 14, 2, 0) */
+		colours[4] = 12; colours[5] = 14; colours[6] = 2;
+	}
 	def[11] = -extentH;
 	def[12] = extentW;
 	def[15] = buttonType << 12;
@@ -54,7 +59,8 @@ int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int wor
 			return 0;
 		strcpy(title, "Studio");
 		def[14] = 0x13D;
-		def[17] = (400 << 16) | 640;                   /* no smaller than this */
+		/* no smaller than this; a dialogue box is its work area's size */
+		def[17] = box ? (extentH << 16) | extentW : (400 << 16) | 640;
 		def[18] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(title));
 		def[19] = -1;
 		def[20] = 256;
@@ -265,7 +271,8 @@ int32_t *BuildLevel(const std::string &title, const std::vector<MenuItem> &items
 		if (m.box) flags |= 8;                         /* Message_MenuWarning first */
 		if (i == count - 1) flags |= 0x80;
 		/* an item that leads to a submenu is never shaded (SG p36) */
-		if (m.shade && m.sub.empty() && !m.box) icon |= 1u << 22;
+		/* but one that leads to a box that cannot be had is (SG p36) */
+		if (m.shade && m.sub.empty()) icon |= 1u << 22;
 		item[0] = static_cast<int32_t>(flags);
 		item[1] = -1;
 		if (m.box)
@@ -373,6 +380,12 @@ bool AdjustHeld() noexcept {
 
 void MenuClose() noexcept {
 	(void)_swix(Wimp_CreateMenu, _IN(1), -1L);
+}
+
+void Dot(int cx, int cy, int r, uint32_t rgb) noexcept {
+	Colour(rgb);
+	(void)_swix(OS_Plot, _INR(0, 2), 4L, static_cast<long>(cx), static_cast<long>(cy));
+	(void)_swix(OS_Plot, _INR(0, 2), 157L, static_cast<long>(cx + r), static_cast<long>(cy));
 }
 
 void Triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t rgb) noexcept {

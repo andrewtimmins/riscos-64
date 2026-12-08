@@ -192,10 +192,13 @@ void Conventions() {
 		CHECK(Warn({ 1 }) && fake::menusOpened == opened + 1 && fake::menuOpened == shell::saveWin && shell::saveWin != 0,
 		      "the pointer over Save's arrow opens the save box as its submenu");
 		CHECK(strcmp(shell::saveName, "proj.h.defs") == 0, "with the file's whole name, to save where it is");
-		CHECK((fake::iconFlags[shell::saveWin][2] & (1u << 22)) != 0, "Selection is shaded with nothing selected");
-		CHECK(fake::Window(shell::saveWin)->x1 - fake::Window(shell::saveWin)->x0 == 0 ||
-			      fake::Window(shell::saveWin)->extent[2] - fake::Window(shell::saveWin)->extent[0] == 308,
-		      "the box is the Toolbox SaveAs's size");
+		CHECK(fake::Window(shell::saveWin)->extent[2] - fake::Window(shell::saveWin)->extent[0] == 274 &&
+			      fake::Window(shell::saveWin)->extent[3] - fake::Window(shell::saveWin)->extent[1] == 188 &&
+			      (fake::Window(shell::saveWin)->flags == 0x84000052u),
+		      "the box is Edit's xfer_send: 274 by 188, flags &84000052");
+		CHECK(fake::iconFlags[shell::saveWin].size() == 3 && fake::iconFlags[shell::saveWin][0] == 0x1701313Du &&
+			      fake::iconFlags[shell::saveWin][1] == 0x0700F13Du && fake::iconFlags[shell::saveWin][2] == 0x1700611Au,
+		      "with its three icons' flags: OK, the name, the file");
 		/* a click on Save itself saves a file that has a name */
 		Focus();
 		frame::Active()->Send(SCI_GOTOPOS, 0);
@@ -234,20 +237,29 @@ void Conventions() {
 		const long opened = fake::menusOpened;
 		Key(0x183);
 		CHECK(fake::menusOpened == opened + 1 && fake::menuOpened == shell::saveWin, "F3 opens the same save box");
-		BoxClick(shell::saveWin, 3);
-		CHECK(fake::menuOpened == -1, "Cancel takes it away");
-		Focus();                                        /* the Wimp gives the caret back when a menu closes */
+		{
+			int32_t esc[64] = { shell::saveWin };
+			esc[6] = 27;
+			frame::Event(8, esc);
+		}
+		CHECK(fake::menuOpened == -1, "Escape takes it away");
+		Focus();
+		/* Select > Save: the selection, named Selection (Edit's) */
+		MenuClick();
+		{
+			const long n = fake::menusOpened;
+			(void)Warn({ 2, 0 });
+			CHECK(fake::menusOpened == n, "with nothing selected Select > Save opens no box");
+		}
 		frame::Active()->Send(SCI_SETSEL, 0, 8);
-		Key(0x183);
-		CHECK((fake::iconFlags[shell::saveWin][2] & ((1u << 22) | (1u << 21))) == 0, "with a selection, Selection can be chosen and is off");
-		fake::iconFlags[shell::saveWin][2] |= 1u << 21;          /* as the Wimp does for a click on an option button */
-		BoxClick(shell::saveWin, 2);
-		CHECK(strcmp(shell::saveName, "Selection") == 0, "Selection on: the name becomes Selection");
-		BoxClick(shell::saveWin, 4);
+		MenuClick();
+		CHECK(Warn({ 2, 0 }) && fake::menuOpened == shell::saveWin && strcmp(shell::saveName, "Selection") == 0,
+		      "Select > Save opens the save box named Selection");
+		BoxClick(shell::saveWin, 0);
 		CHECK(fake::reportErrors == 1, "which, not being a whole name, must be dragged");
 		fake::reportErrors = 0;
 		strcpy(shell::saveName, "proj.Part");
-		BoxClick(shell::saveWin, 4);
+		BoxClick(shell::saveWin, 0);
 		CHECK(Slurp(root + "/proj/Part") == ("/" + defs).substr(0, 8), "the selection is saved");
 		CHECK(frame::ActivePath(nullptr) == "proj.h.defs", "and the tab keeps its name");
 		/* a new file: its name is the tab's, with no directory */
@@ -282,7 +294,7 @@ void Conventions() {
 		BoxClick(shell::closeWin, 3);
 		CHECK(fake::menuOpened == shell::saveWin, "Save for a file with no name opens the save box");
 		strcpy(shell::saveName, "proj.Fresh");
-		BoxClick(shell::saveWin, 4);
+		BoxClick(shell::saveWin, 0);
 		CHECK(Slurp(root + "/proj/Fresh").compare(0, 3, "new") == 0, "saving there saves it");
 		CHECK(frame::ActivePath(nullptr) != "proj.Fresh", "and then the tab closes");
 		/* Return is Save, for a file with a name */
@@ -1011,7 +1023,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 		memset(block, 0, sizeof block);
 		block[2] = 0x40;
 		block[3] = shell::saveWin;
-		block[4] = 0;
+		block[4] = 2;                                   /* the file's icon */
 		frame::Event(6, block);
 		fake::messages.clear();
 		memset(block, 0, sizeof block);

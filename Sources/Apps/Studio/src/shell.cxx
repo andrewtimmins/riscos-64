@@ -47,13 +47,14 @@ namespace shell {
 
 int32_t saveWin = 0, closeWin = 0, quitWin = 0, fileInfoWin = 0, asking = 0;
 int boxAtX = 0, boxAtY = 0;
+bool testNoCaret = false;
 static char fallbackName[256];
 char *saveName = fallbackName;                 /* the save box's writable icon */
 
 namespace {
 
 constexpr int M_DATASAVE = 1, M_DATASAVEACK = 2, M_DATALOAD = 3, M_DATALOADACK = 4, M_DATAOPEN = 5;
-constexpr int SAVE_W = 308, SAVE_H = 296;
+constexpr int SAVE_W = 274, SAVE_H = 188;
 int saveType = 0xFFF;
 int32_t saveRef = 0;
 bool saveDragging = false;
@@ -127,17 +128,13 @@ void SetIcon(int32_t window, int icon, uint32_t eor, uint32_t clear) {
 	(void)_swix(Wimp_SetIconState, _IN(1), b);
 }
 
-bool IconSelected(int32_t window, int icon) {
-	int32_t b[10] = { window, icon };
-	if (_swix(Wimp_GetIconState, _IN(1), b) != nullptr)
-		return false;
-	return (static_cast<uint32_t>(b[6]) & I_SELECTED) != 0;
-}
-
 /* A dialogue box's window: a title bar to move it by and nothing else
  * (no close icon: SG p48). */
 int32_t Box(int w, int h, const char *title) {
-	const int32_t win = wimp::Create(wimp::WF_NEW | wimp::WF_MOVEABLE | wimp::WF_TITLE, 0, w, h, 1);
+	/* &84000052, the templates' flags: moveable, drawn by the Wimp (bit
+	 * 4: without it the Wimp asks for a redraw for ever), may go off the
+	 * screen, a title bar */
+	const int32_t win = wimp::Create(0x84000052u, 3, w, h, 1, true);
 	if (win != 0)
 		wimp::SetTitle(win, title);
 	return win;
@@ -156,19 +153,27 @@ void OpenByPointer(int32_t window) {
 	(void)_swix(Wimp_CreateMenu, _INR(1, 3), static_cast<long>(window), static_cast<long>(ptr[0] - 48), static_cast<long>(ptr[1] + 48));
 }
 
+bool noCaret = false;
 void Caret(int32_t window, int icon, int index) {
+	if (noCaret || testNoCaret)
+		return;
 	(void)_swix(Wimp_SetCaretPosition, _INR(0, 5), static_cast<long>(window), static_cast<long>(icon), 0L, 0L, -1L,
 		    static_cast<long>(index));
 }
 
 /* --- the save box ---------------------------------------------------------------- */
 
-/* 5.30's Toolbox SaveAs object (Toolbox.SaveAs Resources.UK.Res,
- * _SaveAs1), the box the Style Guide draws (p57), box for box. */
-enum { SV_FILE, SV_NAME, SV_SELECTION, SV_CANCEL, SV_SAVE };
-constexpr int FILE_X0 = 116, FILE_Y0 = -84, FILE_X1 = 188, FILE_Y1 = -12;
+/* 5.30 Edit's save box, the "xfer_send" template every RISC_OSLib
+ * program has (EditApp Resources.UK.Templates; Draw's and Paint's are
+ * the same), word for word: a window 274 by 188, flags &84000052, with
+ * the file's icon (78,-90 to 142,-20; &17006119 as RISC_OSLib's c.
+ * fileicon leaves it: a sprite, not text), the name under it (10,-172 to
+ * 186,-120; &0700F13D, "a~ ;Pptr_write") and OK at the right (192,-180
+ * to 266,-112; &1701313D, "R6,3").  Doc.Plans.DevTools 12.4. */
+enum { SV_OK, SV_NAME, SV_FILE };
+constexpr int FILE_X0 = 78, FILE_Y0 = -90, FILE_X1 = 142, FILE_Y1 = -20;
 char *saveSpriteAt = nullptr;
-std::string wholeName;                          /* the name before Selection was switched on */
+bool saveSelection = false;                     /* the box is saving the selection (Select > Save) */
 std::function<void()> afterSave;
 
 void MakeSaveBox() {
@@ -176,14 +181,10 @@ void MakeSaveBox() {
 	saveWin = Box(SAVE_W, SAVE_H, "Save as");
 	if (saveWin == 0)
 		return;
+	(void)Icon(saveWin, 192, -180, 266, -112, 0x1701303Du, "OK", "R6,3");
+	(void)Icon(saveWin, 10, -172, 186, -120, 0x0700F03Du, "", "a~ ;Pptr_write", 256, &name);
 	/* the file, to drag (button type 6: click and drag) */
-	(void)Icon(saveWin, FILE_X0, FILE_Y0, FILE_X1, FILE_Y1, I_SPRITE | I_HC | I_VC | Bt(6) | FG7 | BG1, "file_fff", nullptr, 16,
-		   &saveSpriteAt);
-	/* no spaces in a name: SG p23 */
-	(void)Icon(saveWin, 36, -144, 276, -92, I_TEXT | I_BORDER | I_VC | I_FILLED | Bt(15) | FG7, "", "a~ ;Pptr_write", 256, &name);
-	(void)Icon(saveWin, 12, -204, 224, -160, I_TEXT | I_SPRITE | I_VC | I_FILLED | Bt(11) | FG7 | BG1, "Selection", "Soptoff,opton");
-	(void)Action(saveWin, 12, -276, 140, -224, "Cancel", false);
-	(void)Action(saveWin, 168, -284, 296, -216, "Save", true);
+	(void)Icon(saveWin, FILE_X0, FILE_Y0, FILE_X1, FILE_Y1, 0x1700601Au, "file_fff", nullptr, 16, &saveSpriteAt);
 	saveName = name != nullptr ? name : fallbackName;
 }
 
@@ -192,7 +193,7 @@ bool WholeName(const char *name) {
 }
 
 bool SelectionOn() {
-	return saveWin != 0 && IconSelected(saveWin, SV_SELECTION);
+	return saveSelection;
 }
 
 /* Write what the box is saving to a file: the selection, or the tab
@@ -249,19 +250,6 @@ void SaveTyped(bool adjust) {
 		Saved(adjust);
 }
 
-void SelectionClicked() {
-	const bool on = SelectionOn();
-	if (on) {
-		wholeName = saveName;
-		/* SG p57: so that the whole file is not written over by a part
-		 * of it */
-		strcpy(saveName, "Selection");
-	} else
-		snprintf(saveName, 256, "%s", wholeName.c_str());
-	SetIcon(saveWin, SV_NAME, 0, 0);
-	Caret(saveWin, SV_NAME, static_cast<int>(strlen(saveName)));
-}
-
 void DragStart() {
 	wimp::State s {};
 	if (!wimp::GetState(saveWin, s))
@@ -296,9 +284,11 @@ void DragEnd() {
 }
 
 /* Fill the box in for the tab in front; false if it has nothing to save. */
-bool PrepareSaveBox() {
+bool PrepareSaveBox(bool selectionOnly = false) {
 	int type = 0xFFF;
 	std::string selection;
+	if (selectionOnly && !frame::SelectionText(selection))
+		return false;
 	const std::string path = frame::ActivePath(&type);
 	if (type < 0)
 		return false;
@@ -319,10 +309,9 @@ bool PrepareSaveBox() {
 	for (char *c = saveName; *c; c++)
 		if (*c == ' ')
 			*c = '_';
-	wholeName = saveName;
-	/* Selection: always off when the box opens, shaded if there is
-	 * none (SG p41) */
-	SetIcon(saveWin, SV_SELECTION, frame::SelectionText(selection) ? 0 : I_SHADED, I_SHADED | I_SELECTED);
+	saveSelection = selectionOnly;
+	if (selectionOnly)
+		strcpy(saveName, "Selection");          /* Edit's txt73 */
 	SetIcon(saveWin, SV_FILE, 0, 0);
 	SetIcon(saveWin, SV_NAME, 0, 0);
 	return true;
@@ -644,9 +633,9 @@ void SaveBox(std::function<void()> after) {
  * the boxes (Message_MenuWarning: PRM 3-262). */
 void SubBox(const std::string &which, int x, int y) {
 	int32_t window = 0;
-	if (which == "box.save") {
+	if (which == "box.save" || which == "box.saveselection") {
 		afterSave = nullptr;
-		if (!PrepareSaveBox())
+		if (!PrepareSaveBox(which == "box.saveselection"))
 			return;
 		window = saveWin;
 	} else if (which == "box.fileinfo") {
@@ -698,14 +687,8 @@ bool Event(int reason, int32_t *b) {
 		if (b[3] != 0 && b[3] == saveWin) {
 			if (b[4] == SV_FILE && (b[2] & 0x50))          /* a drag with Select or Adjust */
 				DragStart();
-			else if (b[4] == SV_SAVE && (b[2] & 5))
-				SaveTyped((b[2] & 1) != 0);
-			else if (b[4] == SV_CANCEL && (b[2] & 5)) {
-				afterSave = nullptr;
-				wimp::MenuClose();
-				frame::Focus();
-			} else if (b[4] == SV_SELECTION)
-				SelectionClicked();
+			else if (b[4] == SV_OK && (b[2] & 5))
+				SaveTyped((b[2] & 1) != 0);            /* Adjust leaves the box open */
 			return true;
 		}
 		if (b[3] != 0 && (b[3] == closeWin || b[3] == quitWin)) {

@@ -159,7 +159,7 @@ std::vector<Item> Items(Settings &s) {
 		{ "whitespace", Item::BOOL, &s.whitespace }, { "autoclose", Item::BOOL, &s.autoClose },
 		{ "highlightline", Item::BOOL, &s.highlightLine }, { "folding", Item::BOOL, &s.folding },
 		{ "tabwidth", Item::INT, &s.tabWidth }, { "ruler", Item::INT, &s.ruler },
-		{ "sidebarwidth", Item::INT, &s.sidebarWidth }, { "folder", Item::STR, &s.folder },
+		{ "sidebarwidth", Item::INT, &s.sidebarWidth }, { "folder", Item::STR, &s.folder }, { "recent", Item::STR, &s.recent },
 		{ "opentypes", Item::STR, &s.openTypes }, { "restoretabs", Item::BOOL, &s.restoreTabs },
 		{ "buildcommand", Item::STR, &s.buildCommand }, { "runtarget", Item::STR, &s.runTarget },
 	};

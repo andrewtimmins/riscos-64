@@ -100,7 +100,7 @@ struct Mark {
 	int line, kind;
 };
 
-enum PalMode { PAL_NONE, PAL_COMMANDS, PAL_FILES, PAL_LINE, PAL_OPEN };
+enum PalMode { PAL_NONE, PAL_COMMANDS, PAL_FILES, PAL_LINE, PAL_OPEN, PAL_NEWDIR };
 
 struct PalItem {
 	std::string text, detail;
@@ -133,7 +133,18 @@ std::vector<const studio_completion *> completions;
 std::vector<Mark> marks;
 std::string statusText, statusRight;
 bool dirtyStatus = true, dirtyTabs = true, dirtyMap = true, inLayout = false;
-Rect rTool, rTabs, rStatus, rFind, rStrip, rPanel, rSide, rEditors;
+Rect rTool, rTabs, rStatus, rFind, rStrip, rPanel, rSide, rEditors, rAct, rBread, rSideHead;
+/* The activity strip down the left edge chooses what the side shows: the
+ * folder list (-1) or one of the panels that live there (Search, Git),
+ * by its place in panels (Doc.Plans.DevTools 13). */
+constexpr int ACT_W = 72, BREAD_H = 40;
+int sideMode = -1;
+int hoverTab = -1;
+struct StatusSeg {
+	std::string text, command;
+	Rect r;
+};
+std::vector<StatusSeg> statusSegs;
 int tabScroll = 0;
 bool pointerIn = false;
 std::vector<int> toolStates;
@@ -669,6 +680,8 @@ namespace frame { void Settle(); }
 namespace {
 using frame::Settle;
 
+bool closingFrame = false;
+
 bool Changed(const Doc *d) {
 	return d->kind != nullptr ? (d->kind->modified != nullptr && d->kind->modified(d->instance)) : d->dirty;
 }
@@ -692,8 +705,16 @@ void DropDoc(Doc *d) {
 	for (size_t i = 0; i < docs.size(); i++)
 		if (docs[i].get() == d)
 			at = i;
-	if (docs.size() == 1)
-		NewDoc();
+	if (docs.size() == 1) {
+		/* the last tab: the Welcome tab takes its place, unless it is
+		 * the Welcome tab itself or the window that is being closed */
+		if (!closingFrame && !(d->kind != nullptr && welcome::Is(d->kind))) {
+			welcome::Show();
+			at = 0;
+		}
+		if (docs.size() == 1)
+			NewDoc();
+	}
 	Doc *other = docs[at + 1 < docs.size() ? at + 1 : at - 1].get();
 	if (other == d)
 		other = docs.back().get();
@@ -849,7 +870,7 @@ std::vector<Rect> TabRects() {
 	std::vector<Rect> out;
 	int x = rTabs.x0 - tabScroll;
 	for (const auto &d : docs) {
-		const int w = std::clamp(wimp::TextWidth(d->title.c_str()) + 96, 180, 520);
+		const int w = std::clamp(wimp::TextWidth(d->title.c_str()) + 140, 200, 560);
 		out.push_back({ x, rTabs.y0 + 6, x + w, rTabs.y1 });
 		x += w + 2;
 	}
@@ -882,6 +903,93 @@ void SyncMap(Pane &p) {
 
 int lastW = -1, lastH = -1;
 
+/* Search and Git are shown in the side, chosen from the activity strip;
+ * the other panels (Terminal, Build, Problems) under the editor. */
+bool SidePanel(size_t i) {
+	const char *n = panels[i].panel->name;
+	return strcmp(n, "Search") == 0 || strcmp(n, "Git") == 0;
+}
+
+int PanelNamed(const char *name) {
+	for (size_t i = 0; i < panels.size(); i++)
+		if (strcmp(panels[i].panel->name, name) == 0)
+			return static_cast<int>(i);
+	return -1;
+}
+
+/* The pictures of the toolbars' file (tb_ in dark ink, td_ in light),
+ * in a redraw loop: its box in the work area. */
+bool DarkTheme() {
+	const uint32_t bg = theme.col[C_BACK];
+	return ((bg >> 16) & 0xFF) + ((bg >> 8) & 0xFF) + (bg & 0xFF) < 384;
+}
+
+void Glyph(int x0, int y0, int x1, int y1, const char *name, bool half, bool faded = false) {
+	static char n[16];
+	struct { int32_t x0, y0, x1, y1; uint32_t flags; uint32_t data[3]; } ic;
+	snprintf(n, sizeof n, "%s_%s", DarkTheme() ? "td" : "tb", name);
+	ic.x0 = x0; ic.y0 = y0; ic.x1 = x1; ic.y1 = y1;
+	ic.flags = 0x2u | 0x100u | 0x8u | 0x10u | (half ? 0x800u : 0u) | (faded ? 1u << 22 : 0u) | (7u << 24);
+	ic.data[0] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(n));
+	ic.data[1] = 1u;
+	ic.data[2] = static_cast<uint32_t>(strlen(n)) + 1;
+	(void)_swix(Wimp_PlotIcon, _IN(1), &ic);
+}
+
+/* The Filer's small sprite for a tab's file. */
+std::string DocSprite(const Doc *d, bool *half) {
+	DirEntry e;
+	e.name = d->title;
+	e.type = d->kind == nullptr ? d->filetype : strcmp(d->kind->name, "Design") == 0 ? 0xFEC : 0xFFF;
+	return TypeSprite(e, false, half);
+}
+
+/* The path above the text, in pieces: within the folder from the
+ * folder's name, else the whole of it. */
+struct Crumb {
+	std::string text, dir;         /* dir: the directory a click opens ("" for the file itself) */
+	Rect r;
+};
+std::vector<Crumb> Crumbs() {
+	std::vector<Crumb> out;
+	const Doc *d = Act().doc;
+	if (d == nullptr)
+		return out;
+	if (d->path.empty()) {
+		out.push_back({ d->title, "", Rect() });
+	} else {
+		std::string rest = d->path, base;
+		if (!folder.empty() && d->path.size() > folder.size() + 1 && strncasecmp(d->path.c_str(), folder.c_str(), folder.size()) == 0 &&
+		    d->path[folder.size()] == '.') {
+			out.push_back({ Leaf(folder), folder, Rect() });
+			base = folder;
+			rest = d->path.substr(folder.size() + 1);
+		}
+		size_t at = 0;
+		while (at <= rest.size()) {
+			size_t dot = rest.find('.', at);
+			if (dot == std::string::npos)
+				dot = rest.size();
+			const std::string piece = rest.substr(at, dot - at);
+			base = base.empty() ? piece : base + "." + piece;
+			out.push_back({ piece, dot == rest.size() ? std::string() : base, Rect() });
+			at = dot + 1;
+		}
+		/* a disc's name and its root are not places a click can open
+		 * apart: "ADFS::HardDisc" alone is no directory */
+		for (Crumb &c : out)
+			if (!c.dir.empty() && c.dir.find('$') == std::string::npos && c.dir.find(':') != std::string::npos)
+				c.dir.clear();
+	}
+	int x = rBread.x0 + 20;
+	for (Crumb &c : out) {
+		const int w = wimp::TextWidth(c.text.c_str());
+		c.r = { x, rBread.y0, x + w, rBread.y1 };
+		x += w + 36;
+	}
+	return out;
+}
+
 void Layout() {
 	if (frameWin == 0 || !wimp::GetState(frameWin, fs) || (fs.flags & (1u << 16)) == 0)
 		return;
@@ -889,13 +997,27 @@ void Layout() {
 	const int W = fs.x1 - fs.x0, H = fs.y1 - fs.y0;
 	const bool side = settings.sidebar;
 	const int sw = side ? std::min(settings.sidebarWidth, W / 2) : 0;
-	const int ex0 = side ? sw + SIDE_EDGE : 0;
+	const int ex0 = ACT_W + (side ? sw + SIDE_EDGE : 0);
 	int bottom = H - STATUS_H;
 	const int th = settings.toolbar ? TOOL_H : 0;
+	if (sideMode >= static_cast<int>(panels.size()))
+		sideMode = -1;
+	if (panelFront >= 0 && panelFront < static_cast<int>(panels.size()) && SidePanel(static_cast<size_t>(panelFront))) {
+		panelFront = -1;
+		for (size_t i = 0; i < panels.size(); i++)
+			if (!SidePanel(i)) {
+				panelFront = static_cast<int>(i);
+				break;
+			}
+	}
 	rTool = { 0, 0, W, th };
 	rStatus = { 0, H - STATUS_H, W, H };
-	rSide = { 0, th, sw, H - STATUS_H };
+	rAct = { 0, th, ACT_W, H - STATUS_H };
+	rSide = { ACT_W, th, ACT_W + sw, H - STATUS_H };
+	/* a panel in the side has its name over it, drawn by the frame */
+	rSideHead = side && sideMode >= 0 ? Rect { rSide.x0, rSide.y0, rSide.x1, rSide.y0 + SIDE_HEAD } : Rect();
 	rTabs = { ex0, th, W, th + TAB_H };
+	rBread = { ex0, rTabs.y1, W, rTabs.y1 + BREAD_H };
 	rPanel = rStrip = rFind = Rect();
 	if (panelOpen && panelFront >= 0) {
 		const int ph = std::clamp(panelH, STRIP_H + 88, std::max(STRIP_H + 88, (bottom - rTabs.y1) * 2 / 3));
@@ -907,8 +1029,8 @@ void Layout() {
 		rFind = { ex0, bottom - FIND_H, W, bottom };
 		bottom -= FIND_H;
 	}
-	rEditors = { ex0, rTabs.y1, W, std::max(bottom, rTabs.y1 + 44) };
-	if (side) {
+	rEditors = { ex0, rBread.y1, W, std::max(bottom, rBread.y1 + 44) };
+	if (side && sideMode < 0) {
 		/* never less work area than the window is high, or the Wimp
 		 * would open it short */
 		wimp::SetExtent(sideWin, 4096, std::max(SideHeight(), rSide.H()));
@@ -973,16 +1095,18 @@ void Layout() {
 	/* the panels */
 	for (size_t i = 0; i < panels.size(); i++) {
 		PanelSlot &s = panels[i];
-		const bool want = panelOpen && static_cast<int>(i) == panelFront;
+		const bool inSide = SidePanel(i);
+		const bool want = inSide ? side && sideMode == static_cast<int>(i) : panelOpen && static_cast<int>(i) == panelFront;
+		const Rect place = inSide ? Rect { rSide.x0, rSideHead.y1, rSide.x1, rSide.y1 } : rPanel;
 		if (want && s.win == 0 && s.panel->create)
 			s.win = s.panel->create(s.panel->data);
 		if (s.win == 0)
 			continue;
 		if (want) {
-			OpenAt(s.win, rPanel);
+			OpenAt(s.win, place);
 			s.open = true;
 			if (s.panel->shown)
-				s.panel->shown(s.panel->data, true, rPanel.W(), rPanel.H());
+				s.panel->shown(s.panel->data, true, place.W(), place.H());
 		} else if (s.open) {
 			wimp::Close(s.win);
 			s.open = false;
@@ -1026,6 +1150,9 @@ void Layout() {
 	} else {
 		RedrawPlace(rTool);
 		RedrawPlace(rTabs);
+		RedrawPlace(rBread);
+		RedrawPlace(rAct);
+		RedrawPlace(rSideHead);
 		RedrawPlace(rFind);
 		RedrawPlace(rStrip);
 	}
@@ -1037,7 +1164,15 @@ void Layout() {
 
 void UpdateStatus() {
 	Pane &p = Act();
-	char text[200] = "";
+	std::vector<StatusSeg> segs;
+	std::string all;
+	/* at the left: the problems of the last build */
+	const int prob = PanelNamed("Problems");
+	if (prob >= 0) {
+		const int n = std::max(0, panels[static_cast<size_t>(prob)].badge);
+		segs.push_back({ "Problems: " + std::to_string(n), "status.problems", Rect() });
+	}
+	const size_t leftCount = segs.size();
 	if (p.doc != nullptr && p.doc->kind == nullptr) {
 		View &v = *p.view;
 		const sptr_t pos = v.Send(SCI_GETCURRENTPOS);
@@ -1045,22 +1180,44 @@ void UpdateStatus() {
 		const sptr_t col = v.Send(SCI_GETCOLUMN, static_cast<uptr_t>(pos));
 		const sptr_t sels = v.Send(SCI_GETSELECTIONS);
 		static const char *const eols[3] = { "CRLF", "CR", "LF" };
-		char indent[24];
+		char text[64];
+		if (sels > 1) {
+			snprintf(text, sizeof text, "%d cursors", static_cast<int>(sels));
+			segs.push_back({ text, "", Rect() });
+		}
+		snprintf(text, sizeof text, "Ln %ld, Col %ld", static_cast<long>(line + 1), static_cast<long>(col + 1));
+		segs.push_back({ text, "go.line", Rect() });
 		if (v.Send(SCI_GETUSETABS))
-			snprintf(indent, sizeof indent, "Tabs");
+			snprintf(text, sizeof text, "Tabs");
 		else
-			snprintf(indent, sizeof indent, "Spaces: %d", static_cast<int>(v.Send(SCI_GETTABWIDTH)));
-		char cursors[32] = "";
-		if (sels > 1)
-			snprintf(cursors, sizeof cursors, "%d cursors    ", static_cast<int>(sels));
-		snprintf(text, sizeof text, "%sLn %ld, Col %ld    %s    %s    %s    %s%s", cursors, static_cast<long>(line + 1),
-			 static_cast<long>(col + 1), indent, p.doc->latin1 ? "Latin 1" : "UTF-8",
-			 eols[v.Send(SCI_GETEOLMODE) % 3], p.doc->lang ? p.doc->lang->name : "Text",
-			 p.doc->large ? " (large file)" : "");
+			snprintf(text, sizeof text, "Spaces: %d", static_cast<int>(v.Send(SCI_GETTABWIDTH)));
+		segs.push_back({ text, "status.indent", Rect() });
+		segs.push_back({ p.doc->latin1 ? "Latin 1" : "UTF-8", "", Rect() });
+		segs.push_back({ eols[v.Send(SCI_GETEOLMODE) % 3], "status.eol", Rect() });
+		segs.push_back({ std::string(p.doc->lang ? p.doc->lang->name : "Text") + (p.doc->large ? " (large file)" : ""), "", Rect() });
 	} else if (p.doc != nullptr)
-		snprintf(text, sizeof text, "%s", p.doc->kind->name);
-	if (statusRight != text) {
-		statusRight = text;
+		segs.push_back({ p.doc->kind->name, "", Rect() });
+	/* the places: the left ones from the left, the rest from the right */
+	int x = rStatus.x0 + 2;
+	for (size_t i = 0; i < leftCount; i++) {
+		const int w = wimp::TextWidth(segs[i].text.c_str()) + 28;
+		segs[i].r = { x, rStatus.y0, x + w, rStatus.y1 };
+		x += w;
+	}
+	x = rStatus.x1 - 4;
+	for (size_t i = segs.size(); i-- > leftCount;) {
+		const int w = wimp::TextWidth(segs[i].text.c_str()) + 28;
+		segs[i].r = { x - w, rStatus.y0, x, rStatus.y1 };
+		x -= w;
+	}
+	for (const StatusSeg &g : segs)
+		all += g.text + "    ";
+	bool same = segs.size() == statusSegs.size();
+	for (size_t i = 0; same && i < segs.size(); i++)
+		same = segs[i].text == statusSegs[i].text && segs[i].r.x0 == statusSegs[i].r.x0;
+	statusRight = all;
+	if (!same) {
+		statusSegs = segs;
 		RedrawPlace(rStatus);
 	}
 }
@@ -1146,9 +1303,18 @@ void DrawFrame(int32_t *b) {
 			std::string title = d->title;
 			if (d->kind != nullptr && d->kind->title != nullptr && d->kind->title(d->instance) != nullptr)
 				title = d->kind->title(d->instance);
-			if (tabs[i].x0 >= rTabs.x0)
-				T(r.x0 + 20, r, wimp::Fit((changed ? "* " : "") + title, r.W() - 76), fg, bg);
-			Cross(ox + r.x1 - 30, oy - (r.y0 + r.y1) / 2, theme.col[C_TABTEXT]);
+			if (tabs[i].x0 >= rTabs.x0) {
+				bool half = false;
+				const std::string sprite = DocSprite(d, &half);
+				wimp::Sprite(r.x0 + 12, -r.y1 + 4, r.x0 + 52, -r.y0 - 4, sprite.c_str(), half);
+				T(r.x0 + 60, r, wimp::Fit(title, r.W() - 116), fg, bg);
+			}
+			/* a dot while it has changes that are not saved; the cross
+			 * on the tab in front and on the one under the pointer */
+			if (static_cast<int>(i) == hoverTab || (on && !changed))
+				Cross(ox + r.x1 - 30, oy - (r.y0 + r.y1) / 2, theme.col[C_TABTEXT]);
+			else if (changed)
+				wimp::Dot(ox + r.x1 - 30, oy - (r.y0 + r.y1) / 2, 8, fg);
 		}
 		/* a plus after the last tab: a new file */
 		if (!tabs.empty() && tabs.back().x1 + 56 < rTabs.x1) {
@@ -1156,13 +1322,73 @@ void DrawFrame(int32_t *b) {
 			wimp::Fill(cx - 10, cy - 1, cx + 10, cy + 1, theme.col[C_TABTEXT]);
 			wimp::Fill(cx - 1, cy - 10, cx + 1, cy + 10, theme.col[C_TABTEXT]);
 		}
-		/* the status bar */
+		/* the activity strip: what the side shows */
+		{
+			static const char *const pictures[4] = { "explorer", "find", "git", "problems" };
+			static const char *const panelOf[4] = { nullptr, "Search", "Git", "Problems" };
+			F(rAct, theme.col[C_TABBAR]);
+			F({ rAct.x1 - 2, rAct.y0, rAct.x1, rAct.y1 }, theme.col[C_BORDER]);
+			for (int i = 0; i < 4; i++) {
+				const Rect c = { rAct.x0, rAct.y0 + i * ACT_W, rAct.x1 - 2, rAct.y0 + (i + 1) * ACT_W };
+				const int pi = panelOf[i] != nullptr ? PanelNamed(panelOf[i]) : -1;
+				const bool there = i == 0 || pi >= 0;
+				const bool on = i == 0 ? settings.sidebar && sideMode < 0
+						: i == 3 ? panelOpen && panelFront == pi
+						: settings.sidebar && sideMode == pi && pi >= 0;
+				if (on)
+					F({ c.x0, c.y0 + 8, c.x0 + 4, c.y1 - 8 }, theme.col[C_ACCENT]);
+				Glyph(c.x0 + (c.W() - 44) / 2, -c.y1 + (c.H() - 44) / 2, c.x0 + (c.W() + 44) / 2, -c.y0 - (c.H() - 44) / 2,
+				      pictures[i], false, !there);
+				if (pi >= 0 && panels[static_cast<size_t>(pi)].badge > 0) {
+					const std::string n = std::to_string(std::min(panels[static_cast<size_t>(pi)].badge, 99));
+					const int w = std::max(28, wimp::TextWidth(n.c_str()) + 12);
+					const Rect bdg = { c.x1 - w - 4, c.y1 - 34, c.x1 - 4, c.y1 - 6 };
+					F(bdg, theme.col[C_ACCENT]);
+					T(bdg.x0 + (w - wimp::TextWidth(n.c_str())) / 2, bdg, n, theme.col[C_BACK], theme.col[C_ACCENT]);
+				}
+			}
+		}
+		/* the name over a panel that is in the side */
+		if (rSideHead.W() > 0 && sideMode >= 0 && sideMode < static_cast<int>(panels.size())) {
+			F(rSideHead, theme.col[C_SIDEBAR]);
+			T(rSideHead.x0 + 20, rSideHead, panels[static_cast<size_t>(sideMode)].panel->name, theme.col[C_SIDEBARTEXT],
+			  theme.col[C_SIDEBAR]);
+			F({ rSideHead.x0, rSideHead.y1 - 2, rSideHead.x1, rSideHead.y1 }, theme.col[C_BORDER]);
+		}
+		/* the path of the file in front */
+		if (rBread.H() > 0) {
+			const std::vector<Crumb> crumbs = Crumbs();
+			F(rBread, theme.col[C_BACK]);
+			for (size_t i = 0; i < crumbs.size(); i++) {
+				const Crumb &c = crumbs[i];
+				if (c.r.x1 > rBread.x1 - 20)
+					break;
+				T(c.r.x0, c.r, c.text, i + 1 == crumbs.size() ? theme.col[C_TEXT] : theme.col[C_LINENUMBERS], theme.col[C_BACK]);
+				if (i + 1 < crumbs.size()) {
+					/* a chevron between two */
+					const int cx = ox + c.r.x1 + 18, cy = oy - (c.r.y0 + c.r.y1) / 2;
+					wimp::Triangle(cx - 5, cy + 9, cx - 5, cy - 9, cx + 5, cy, theme.col[C_LINENUMBERS]);
+					wimp::Triangle(cx - 9, cy + 9, cx - 9, cy - 9, cx + 1, cy, theme.col[C_BACK]);
+				}
+			}
+		}
+		/* the status bar: a message at the left, and at the right what
+		 * can be clicked: the line, the indent, the line endings */
 		F(rStatus, theme.col[C_STATUS]);
 		F({ rStatus.x0, rStatus.y0, rStatus.x1, rStatus.y0 + 2 }, theme.col[C_BORDER]);
-		T(rStatus.x0 + 16, rStatus, wimp::Fit(statusText, rStatus.W() - wimp::TextWidth(statusRight.c_str()) - 64),
-		  theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
-		T(rStatus.x1 - 16 - wimp::TextWidth(statusRight.c_str()), rStatus, statusRight, theme.col[C_STATUSTEXT],
-		  theme.col[C_STATUS]);
+		{
+			int left = rStatus.x0 + 16;
+			for (const StatusSeg &g : statusSegs) {
+				T(g.r.x0 + 14, rStatus, g.text, theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
+				if (g.r.x1 < rStatus.W() / 2)
+					left = std::max(left, g.r.x1 + 16);
+			}
+			int right = rStatus.x1;
+			for (const StatusSeg &g : statusSegs)
+				if (g.r.x0 > rStatus.W() / 2)
+					right = std::min(right, g.r.x0);
+			T(left, rStatus, wimp::Fit(statusText, std::max(0, right - left - 32)), theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
+		}
 		/* the find bar: its fields are windows over it */
 		if (findOpen) {
 			const FindPlaces g = FindGeometry();
@@ -1188,6 +1414,8 @@ void DrawFrame(int32_t *b) {
 			int x = rStrip.x0 + 8;
 			F(rStrip, theme.col[C_TABBAR]);
 			for (size_t i = 0; i < panels.size(); i++) {
+				if (SidePanel(i))
+					continue;
 				std::string name = panels[i].panel->name;
 				if (panels[i].badge >= 0)
 					name += " " + std::to_string(panels[i].badge);
@@ -1234,6 +1462,15 @@ void BuildSidebar() {
 	}
 }
 
+/* The folder list's heading has small buttons at its right. */
+constexpr int SIDE_ACTIONS = 4, SIDE_ACT_W = 44;
+const struct { const char *picture, *command, *help; } sideActions[SIDE_ACTIONS] = {
+	{ "new", "file.new", "New file. A new, empty tab; save it into the folder with the save box" },
+	{ "newfolder", "folder.newdir", "New directory. Type its name; it is made in the folder" },
+	{ "refresh", "folder.refresh", "Refresh. Reads the folder again" },
+	{ "collapse", "folder.collapse", "Close every directory in the list" },
+};
+
 const char *const sideEmpty[] = { "No folder is open.", "", "Drag a folder from a directory", "display onto this window or",
 				  "onto the Studio icon on the", "icon bar." };
 
@@ -1251,9 +1488,15 @@ void DrawSidebar(int32_t *b) {
 		const int ox = b[1] - b[5], oy = b[4] - b[6];
 		wimp::Fill(b[7], b[8], b[9], b[10], back);
 		/* the heading */
-		wimp::Text(ox + 20, oy - SIDE_HEAD / 2, folder.empty() ? "Folder" : wimp::Fit(Leaf(folder), rSide.W() - 80).c_str(),
+		wimp::Text(ox + 20, oy - SIDE_HEAD / 2, folder.empty() ? "Folder" : wimp::Fit(Leaf(folder), rSide.W() - 80 - SIDE_ACTIONS * SIDE_ACT_W).c_str(),
 			   folder.empty() ? faint : ink, back);
 		wimp::Fill(ox, oy - SIDE_HEAD, ox + 4096, oy - SIDE_HEAD + 2, theme.col[C_BORDER]);
+		/* small actions at the heading's right: new file, new
+		 * directory, refresh, close every directory */
+		for (int i = 0; i < SIDE_ACTIONS; i++) {
+			const int x1 = rSide.W() - SIDE_SCROLL - 8 - (SIDE_ACTIONS - 1 - i) * SIDE_ACT_W;
+			Glyph(x1 - SIDE_ACT_W + 4, -SIDE_HEAD + 8, x1 - 4, -8, sideActions[i].picture, true, folder.empty() && i != 0);
+		}
 		if (folder.empty()) {
 			for (int i = 0; i < 6; i++)
 				wimp::Text(ox + 20, oy - SIDE_HEAD - 40 - i * 40, sideEmpty[i], faint, back);
@@ -1303,6 +1546,17 @@ void SideClick(const int32_t *b) {
 		/* the window's one menu: Folder > has Refresh and Close folder */
 		ShowMenu(b[0], b[1]);
 		return;
+	}
+	{
+		const int hx = b[0] - (s.x0 - s.sx), hy = (s.y1 - s.sy) - b[1];
+		if (hy >= 0 && hy < SIDE_HEAD)
+			for (int i = 0; i < SIDE_ACTIONS; i++) {
+				const int x1 = rSide.W() - SIDE_SCROLL - 8 - (SIDE_ACTIONS - 1 - i) * SIDE_ACT_W;
+				if (hx >= x1 - SIDE_ACT_W && hx < x1 && (i == 0 || !folder.empty())) {
+					frame::Do(sideActions[i].command);
+					return;
+				}
+			}
 	}
 	if (folder.empty())
 		return;                                 /* a folder is dragged here: there is nothing to click */
@@ -1550,6 +1804,8 @@ void PaletteFilter() {
 		}
 	} else if (palMode == PAL_LINE)
 		palItems.push_back({ q.empty() ? "Type a line number" : "Go to line " + q, "", 0, 1 });
+	else if (palMode == PAL_NEWDIR)
+		palItems.push_back({ "Name of the new directory in " + Leaf(folder) + ", then Return", "", 0, 1 });
 	else if (palMode == PAL_OPEN)
 		/* F2, "Load named document" (SG p70); the words are Edit's txt69 */
 		palItems.push_back({ "Name of new file: type its full name, then Return", "", 0, 1 });
@@ -1597,6 +1853,15 @@ void PaletteAccept() {
 		if (line > 0) {
 			p.view->Send(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<uptr_t>(line - 1));
 			p.view->Send(SCI_GOTOLINE, static_cast<uptr_t>(line - 1));
+		}
+	} else if (mode == PAL_NEWDIR && !q.empty() && !folder.empty()) {
+		const std::string dir = folder + "." + q;
+		if (_swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir.c_str(), 0L) != nullptr) {
+			const _kernel_oserror *e = _kernel_last_oserror();
+			frame::Status(std::string("Not made: ") + (e != nullptr ? e->errmess : "the directory could not be made"));
+		} else {
+			folderScanned = false;
+			BuildSidebar();
 		}
 	} else if (mode == PAL_OPEN && !q.empty()) {
 		int type = 0;
@@ -1871,6 +2136,7 @@ void Notify(int index, const NotificationData &n) {
  * not got comes after them, in submenus (Doc.Plans.DevTools 12.3). */
 wimp::MenuTree winMenu;
 bool winMenuUp = false;
+bool popupMenu = false;                         /* winMenu is a status bar item's pop-up, not the window's */
 
 /* A command's key as a RISC OS menu writes it after the item: "F3",
  * "^F2", "Shift F7", "^Shift F4", "^A" (SG p69). */
@@ -1968,7 +2234,13 @@ void BuildMenu() {
 	}
 	/* Select: Edit's Swap case, Indent, Cut, Copy, Paste, Delete, Select
 	 * all, Clear, in its order */
+	wimp::MenuItem selSave;
+	selSave.text = "Save";
+	selSave.box = true;
+	selSave.command = "box.saveselection";
+	selSave.shade = !sel;
 	top.push_back(Sub("Select", {
+		selSave,
 		Item("Swap case", "edit.swapcase", !sel),
 		Item("Indent", "edit.indent", off),
 		Item("Outdent", "edit.outdent", off),
@@ -2036,7 +2308,8 @@ void BuildMenu() {
 		Item("Previous tab", "view.prevtab", docs.size() < 2),
 	}));
 	top.push_back(Sub("Tools", {
-		Line(Item("Commands...", "palette.commands")),
+		Item("Commands...", "palette.commands"),
+		Line(Item("Welcome", "help.welcome")),
 		Item("Terminal", "view.terminal", false, panelOpen),
 		Item("Build", "build.build", folder.empty()),
 		Item("Run", "build.run", folder.empty()),
@@ -2047,6 +2320,7 @@ void BuildMenu() {
 void ShowMenu(int x, int y) {
 	menuChosen = nullptr;
 	BuildMenu();
+	popupMenu = false;
 	winMenuUp = true;
 	wimp::MenuOpen(winMenu, x, y);
 }
@@ -2058,7 +2332,7 @@ void MenuChose(const int32_t *path) {
 		return;
 	const bool adjust = wimp::AdjustHeld();
 	const std::string id = m->command;
-	if (id.empty() || id == "box.info" || id == "box.fileinfo")
+	if (id.empty() || id.compare(0, 4, "box.") == 0)
 		return;
 	if (id == "file.save")
 		/* a click on Save itself: "save a document using its existing
@@ -2067,7 +2341,7 @@ void MenuChose(const int32_t *path) {
 	else if (!RunCommand(id.c_str()))
 		frame::Do(id.c_str());
 	/* Adjust leaves the menu up (SG p36), with its ticks as they now are */
-	if (adjust && id != "file.save") {
+	if (adjust && id != "file.save" && !popupMenu) {
 		BuildMenu();
 		wimp::MenuAgain(winMenu);
 	}
@@ -2079,7 +2353,7 @@ bool MenuWarning(const int32_t *b) {
 	if (!winMenuUp)
 		return false;
 	const wimp::MenuItem *m = wimp::MenuFind(winMenu, b + 8);
-	if (m == nullptr || !m->box)
+	if (m == nullptr || !m->box || m->shade)
 		return false;
 	shell::SubBox(m->command == "file.save" ? "box.save" : m->command, b[6], b[7]);
 	return true;
@@ -2095,6 +2369,72 @@ void FrameClick(int x, int y, int buttons) {
 		toolbar::TipClose();
 		if (i >= 0 && ToolState(i) != toolbar::OFF)
 			frame::Do(mainTools[i].command);
+		return;
+	}
+	if (rAct.Has(x, y)) {
+		static const char *const panelOf[4] = { nullptr, "Search", "Git", "Problems" };
+		const int i = (y - rAct.y0) / ACT_W;
+		if (i == 0) {
+			if (settings.sidebar && sideMode < 0)
+				settings.sidebar = false;
+			else {
+				settings.sidebar = true;
+				sideMode = -1;
+			}
+			Layout();
+		} else if (i >= 1 && i <= 3) {
+			const int pi = PanelNamed(panelOf[i]);
+			if (pi < 0)
+				frame::Status(std::string(panelOf[i]) + " is not in this build, or what it needs is not installed");
+			else if (i == 3) {
+				if (panelOpen && panelFront == pi)
+					studio_panel_hide();
+				else
+					studio_panel_show(panels[static_cast<size_t>(pi)].panel);
+			} else if (settings.sidebar && sideMode == pi) {
+				settings.sidebar = false;
+				Layout();
+			} else
+				studio_panel_show(panels[static_cast<size_t>(pi)].panel);
+		}
+		return;
+	}
+	if (rBread.Has(x, y)) {
+		/* a piece of the path opens that directory's display */
+		for (const Crumb &c : Crumbs())
+			if (c.r.Has(x, y) && !c.dir.empty())
+				(void)_swix(OS_CLI, _IN(0), ("Filer_OpenDir " + c.dir).c_str());
+		return;
+	}
+	if (rStatus.Has(x, y)) {
+		for (const StatusSeg &g : statusSegs)
+			if (g.r.Has(x, y) && !g.command.empty()) {
+				if (g.command == "status.problems") {
+					const int pi = PanelNamed("Problems");
+					if (panelOpen && panelFront == pi)
+						studio_panel_hide();
+					else if (pi >= 0)
+						studio_panel_show(panels[static_cast<size_t>(pi)].panel);
+				} else if (g.command == "status.indent" || g.command == "status.eol") {
+					/* a pop-up menu over the item */
+					const bool eol = g.command == "status.eol";
+					View *v = Act().view.get();
+					const int mode = static_cast<int>(v->Send(SCI_GETEOLMODE));
+					const bool tabs = v->Send(SCI_GETUSETABS) != 0;
+					winMenu.title = eol ? "Line endings" : "Indent with";
+					if (eol)
+						winMenu.items = { Item("LF", "eol.lf", false, mode == SC_EOL_LF), Item("CRLF", "eol.crlf", false, mode == SC_EOL_CRLF),
+								  Item("CR", "eol.cr", false, mode == SC_EOL_CR) };
+					else
+						winMenu.items = { Item("Tabs", "indent.tabs", false, tabs), Item("Spaces", "indent.spaces", false, !tabs) };
+					menuChosen = nullptr;
+					winMenuUp = true;
+					popupMenu = true;
+					wimp::MenuOpen(winMenu, fs.x0 + g.r.x0 + 64, fs.y1 - rStatus.y0 + 8 + static_cast<int>(winMenu.items.size()) * wimp::MenuItemHeight());
+				} else
+					frame::Do(g.command.c_str());
+				return;
+			}
 		return;
 	}
 	if (rTabs.Has(x, y)) {
@@ -2136,6 +2476,8 @@ void FrameClick(int x, int y, int buttons) {
 		}
 		int px = rStrip.x0 + 8;
 		for (size_t i = 0; i < panels.size(); i++) {
+			if (SidePanel(i))
+				continue;
 			std::string name = panels[i].panel->name;
 			if (panels[i].badge >= 0)
 				name += " " + std::to_string(panels[i].badge);
@@ -2355,6 +2697,7 @@ void AddCursor(int direction) {
 }
 
 void CloseFrameNow() {
+	closingFrame = true;
 	inLayout = true;
 	while (docs.size() > 1 || docs[0]->dirty || !docs[0]->path.empty() || docs[0]->kind != nullptr) {
 		const size_t before = docs.size();
@@ -2366,6 +2709,7 @@ void CloseFrameNow() {
 			break;
 	}
 	inLayout = false;
+	closingFrame = false;
 	palMode = PAL_NONE;
 	wimp::Close(frameWin);
 }
@@ -2555,9 +2899,35 @@ void OpenFile(const std::string &path) {
 	Watch(STUDIO_OPENED, path);
 }
 
+std::vector<std::string> RecentFolders() {
+	std::vector<std::string> out;
+	size_t at = 0;
+	while (at < settings.recent.size()) {
+		size_t bar = settings.recent.find('|', at);
+		if (bar == std::string::npos)
+			bar = settings.recent.size();
+		if (bar > at)
+			out.push_back(settings.recent.substr(at, bar - at));
+		at = bar + 1;
+	}
+	return out;
+}
+
 void OpenFolder(const std::string &path) {
 	folder = path;
 	settings.folder = path;
+	{
+		/* remembered for the Welcome tab: the latest first, six kept */
+		std::string list = path;
+		int kept = 1;
+		for (const std::string &f : RecentFolders())
+			if (strcasecmp(f.c_str(), path.c_str()) != 0 && kept < 6) {
+				list += "|" + f;
+				kept++;
+			}
+		settings.recent = list;
+	}
+	sideMode = -1;
 	settings.sidebar = true;
 	openDirs.clear();
 	folderScanned = false;
@@ -2654,7 +3024,28 @@ void ApplySettings() {
 std::string HelpAt(int32_t window, int x, int y) {
 	if (window == frameWin) {
 		const int i = settings.toolbar ? toolbar::Hit(mainTools, MAIN_TOOLS, x - fs.x0, fs.y1 - y) : -1;
+		if (i < 0 && rAct.Has(x - fs.x0, fs.y1 - y)) {
+			static const char *const help[4] = { "Folder list. Shows the folder's files in the side, or hides the side",
+							     "Search. Find in the folder's files",
+							     "Git. What has changed, staging and commits",
+							     "Problems. The errors and warnings of the last build" };
+			const int k = (fs.y1 - y - rAct.y0) / ACT_W;
+			return k >= 0 && k < 4 ? help[k] : std::string();
+		}
 		return i >= 0 ? ToolHelp(i) : std::string();
+	}
+	if (window == sideWin && window != 0) {
+		wimp::State s {};
+		if (wimp::GetState(sideWin, s)) {
+			const int hx = x - (s.x0 - s.sx), hy = (s.y1 - s.sy) - y;
+			if (hy >= 0 && hy < SIDE_HEAD)
+				for (int i = 0; i < SIDE_ACTIONS; i++) {
+					const int x1 = rSide.W() - SIDE_SCROLL - 8 - (SIDE_ACTIONS - 1 - i) * SIDE_ACT_W;
+					if (hx >= x1 - SIDE_ACT_W && hx < x1)
+						return sideActions[i].help;
+				}
+		}
+		return std::string();
 	}
 	const Doc *d = Act().doc;
 	if (d != nullptr && d->kind != nullptr && d->kind->help != nullptr) {
@@ -2686,7 +3077,25 @@ void Hover() {
 	}
 	if (!pointerIn || _swix(Wimp_GetPointerInfo, _IN(1), ptr) != nullptr || (ptr[2] & 7) != 0) {
 		toolbar::Rest(std::string(), 0, 0);
+		if (hoverTab != -1) {
+			hoverTab = -1;
+			RedrawPlace(rTabs);
+		}
 		return;
+	}
+	{
+		int over = -1;
+		if (ptr[3] == frameWin) {
+			const int x = ptr[0] - fs.x0, y = fs.y1 - ptr[1];
+			const std::vector<Rect> tabs = TabRects();
+			for (size_t i = 0; i < tabs.size(); i++)
+				if (tabs[i].Has(x, y) && rTabs.Has(x, y))
+					over = static_cast<int>(i);
+		}
+		if (over != hoverTab) {
+			hoverTab = over;
+			RedrawPlace(rTabs);
+		}
 	}
 	toolbar::Rest(HelpAt(ptr[3], ptr[0], ptr[1]), ptr[0], ptr[1]);
 }
@@ -3005,7 +3414,8 @@ bool Message(int reason, int32_t *b) {
 			toolbar::Help(b, help);
 		return true;
 	}
-	if (reason != 19 && b[4] == 0x400C0 && MenuWarning(b)) {                 /* Message_MenuWarning */
+	if (reason != 19 && b[4] == 0x400C0) {                                   /* Message_MenuWarning */
+		(void)MenuWarning(b);
 		After();
 		return true;
 	}
@@ -3064,7 +3474,10 @@ void Do(const char *what) {
 		}
 	if (w == "file.new") NewFile();
 	else if (w == "file.open") { Show(); OpenPalette(PAL_OPEN, folder.empty() ? std::string() : folder + "."); }
+	else if (w == "help.welcome") { welcome::Show(); }
 	else if (w == "folder.refresh") { folderScanned = false; BuildSidebar(); }
+	else if (w == "folder.collapse") { openDirs.clear(); BuildSidebar(); }
+	else if (w == "folder.newdir") { if (!folder.empty()) { Show(); OpenPalette(PAL_NEWDIR, std::string()); } }
 	else if (w == "view.toolbar") { settings.toolbar = !settings.toolbar; lastW = -1; Layout(); wimp::ForceRedraw(frameWin, 0, -8192, 8192, 0); }
 	else if (w == "edit.delete") { if (editor) p.view->Send(SCI_CLEAR); }
 	else if (w == "file.closefolder") {
@@ -3271,6 +3684,8 @@ bool PlaceOf(const std::string &what, int index, int *x, int *y) {
 	if (what == "strip") {
 		int px = rStrip.x0 + 8;
 		for (size_t i = 0; i < panels.size(); i++) {
+			if (SidePanel(i))
+				continue;
 			std::string name = panels[i].panel->name;
 			if (panels[i].badge >= 0)
 				name += " " + std::to_string(panels[i].badge);
@@ -3474,8 +3889,13 @@ void studio_panel_register(const studio_panel *panel) {
 void studio_panel_show(const studio_panel *panel) {
 	for (size_t i = 0; i < panels.size(); i++)
 		if (panels[i].panel == panel) {
-			panelFront = static_cast<int>(i);
-			panelOpen = true;
+			if (SidePanel(i)) {
+				sideMode = static_cast<int>(i);
+				settings.sidebar = true;
+			} else {
+				panelFront = static_cast<int>(i);
+				panelOpen = true;
+			}
 			Layout();
 		}
 }
@@ -3490,6 +3910,8 @@ void studio_panel_badge(const studio_panel *panel, int count) {
 		if (s.panel == panel)
 			s.badge = count;
 	RedrawPlace(rStrip);
+	RedrawPlace(rAct);
+	dirtyStatus = true;
 }
 
 void studio_tabkind_register(const studio_tabkind *kind) {
@@ -3554,6 +3976,7 @@ extern "C" {
 void frame::Quit() { Watch(STUDIO_QUIT, std::string()); }
 
 void frame::StartParts() {
+	welcome::Start();
 	shell::Start();
 #define PART(name) studio_part_##name##_init();
 #include "../parts/parts.def"

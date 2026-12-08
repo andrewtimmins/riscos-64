@@ -47,6 +47,8 @@
  *   boxclick <box> <icon> [<buttons>]   an icon of save, close, quitbox
  *   boxkey <box> <code>       a key to one of them
  *   savename <text>           the save box's name, as if typed
+ *   template <file> <name> <x> <y> [fileicon <n> <hex type> <name icon> <text>]
+ *                             a window from a Templates file, opened there
  *   boxat <x> <y>             where a box that opens "by the pointer" goes
  *   ask                       what a box is asking, into the report
  *   menuclose
@@ -67,6 +69,10 @@
 
 #include "studio.h"
 #include "wimp.h"
+
+extern "C" {
+#include "appspace.h"
+}
 
 namespace script {
 
@@ -234,6 +240,62 @@ void Run(const std::string &line) {
 		int32_t b[8] = { Window(arg(1)), -1, 0, 0, 0, 0, static_cast<int32_t>(Number(arg(2))), 0 };
 		if (b[0] != 0)
 			(void)_swix(Wimp_SendMessage, _INR(0, 2), 8L, b, static_cast<long>(b[0]));
+	} else if (v == "template") {
+		/* a window out of any Templates file, opened at x, y: another
+		 * program's box as this machine's Wimp draws it, to set ours
+		 * beside.  "fileicon <n> <type> <name icon> <text>" does to it
+		 * what RISC_OSLib's c.fileicon does to a save box's icon. */
+		long windowBytes = 0, indirectBytes = 0, position = 0, handle = 0;
+		char wanted[12];
+		snprintf(wanted, sizeof wanted, "%s", arg(2).c_str());
+		if (_swix(Wimp_OpenTemplate, _IN(1), arg(1).c_str()) != nullptr) {
+			Say("template: no such file");
+			return;
+		}
+		if (_swix(Wimp_LoadTemplate, _INR(1, 6) | _OUT(1) | _OUT(2) | _OUT(6), 0L, 0L, 0L, -1L, wanted, 0L, &windowBytes,
+			  &indirectBytes, &position) == nullptr && windowBytes > 0 && position != 0) {
+			char *window = static_cast<char *>(appspace_malloc(static_cast<size_t>(windowBytes)));
+			char *work = static_cast<char *>(appspace_malloc(static_cast<size_t>(indirectBytes) + 4));
+			snprintf(wanted, sizeof wanted, "%s", arg(2).c_str());
+			if (window != nullptr && work != nullptr &&
+			    _swix(Wimp_LoadTemplate, _INR(1, 6), window, work, work + indirectBytes, -1L, wanted, 0L) == nullptr)
+				(void)_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), window, &handle);
+			if (handle != 0) {
+				const int32_t *def = reinterpret_cast<const int32_t *>(window);
+				const int wd = def[2] - def[0], ht = def[3] - def[1];
+				x = static_cast<int>(Number(arg(3)));
+				y = static_cast<int>(Number(arg(4)));
+				if (arg(5) == "fileicon") {
+					struct { int32_t window, icon; int32_t box[4]; uint32_t flags; uint32_t data[3]; } st = {};
+					st.window = static_cast<int32_t>(handle);
+					st.icon = static_cast<int32_t>(Number(arg(6)));
+					if (_swix(Wimp_GetIconState, _IN(1), &st) == nullptr) {
+						struct { int32_t window; int32_t box[4]; uint32_t flags; uint32_t data[3]; } ic = {};
+						int32_t del[2] = { st.window, st.icon };
+						ic.window = st.window;
+						memcpy(ic.box, st.box, sizeof ic.box);
+						ic.flags = (st.flags & ~1u) | 2u | 0x100u;
+						memcpy(ic.data, st.data, sizeof ic.data);
+						snprintf(reinterpret_cast<char *>(static_cast<uintptr_t>(st.data[0])), 12, "file_%s", arg(7).c_str());
+						ic.data[1] = 1;
+						(void)_swix(Wimp_DeleteIcon, _IN(1), del);
+						(void)_swix(Wimp_CreateIcon, _INR(0, 1), 0L, &ic);
+					}
+					struct { int32_t window, icon; int32_t box[4]; uint32_t flags; uint32_t data[3]; } nm = {};
+					nm.window = static_cast<int32_t>(handle);
+					nm.icon = static_cast<int32_t>(Number(arg(8)));
+					if (_swix(Wimp_GetIconState, _IN(1), &nm) == nullptr && (nm.flags & 0x100u))
+						snprintf(reinterpret_cast<char *>(static_cast<uintptr_t>(nm.data[0])), nm.data[2], "%s", arg(9).c_str());
+				}
+				int32_t open[8] = { static_cast<int32_t>(handle), x, y - ht, x + wd, y, 0, 0, -1 };
+				(void)_swix(Wimp_OpenWindow, _IN(1), open);
+				Say("template " + arg(2) + ": window " + std::to_string(handle) + ", " + std::to_string(wd) + " by " + std::to_string(ht));
+			}
+		} else
+			Say("template: no window " + arg(2));
+		(void)_swix(Wimp_CloseTemplate, 0);
+	} else if (v == "nocaret") {
+		shell::testNoCaret = arg(1) != "off";
 	} else if (v == "boxat") {
 		shell::boxAtX = static_cast<int>(Number(arg(1)));
 		shell::boxAtY = static_cast<int>(Number(arg(2)));

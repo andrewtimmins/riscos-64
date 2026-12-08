@@ -100,7 +100,8 @@ bool SpriteExists(const char *name) noexcept;
 
 /* A window made here: no icons; its title, if it has a title bar, set
  * with SetTitle.  0 if the Wimp refuses. */
-int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int workBg);
+/* box: a dialogue box, which is and stays the size of its work area. */
+int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int workBg, bool box = false);
 void SetTitle(int32_t window, const std::string &title);
 void SetExtent(int32_t window, int w, int h);
 
@@ -162,6 +163,8 @@ void MenuSub(const std::string &path, int x, int y);
 void MenuPlace(int *x, int *y) noexcept;
 /* Whether Adjust is down (the click that chose from a menu). */
 bool AdjustHeld() noexcept;
+/* A filled circle, OS units. */
+void Dot(int cx, int cy, int r, uint32_t rgb) noexcept;
 /* A filled triangle, OS units. */
 void Triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint32_t rgb) noexcept;
 

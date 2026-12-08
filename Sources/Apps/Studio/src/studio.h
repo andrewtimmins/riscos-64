@@ -117,6 +117,7 @@ struct Settings {
 	int tabWidth = 4, ruler = 0;
 	int sidebarWidth = 440;
 	std::string folder;              /* the folder last open */
+	std::string recent;              /* the folders open lately, the latest first, "|" between */
 	/* The file types a double click in the Filer opens here while
 	 * !Studio is loaded (Message_DataOpen): hexadecimal, between spaces. */
 	std::string openTypes = "FFF FEC";	/* BASIC and Obey run on a double-click, as RISC OS always has */
@@ -208,6 +209,7 @@ void FakePointer(int32_t window, int x, int y);   /* the script's: 0 for the rea
 void OnTick(void (*fn)());                     /* called on each of those */
 void NewTemplates();
 void Focus();                                  /* the caret to the editor */
+std::vector<std::string> RecentFolders();      /* the folders open lately, the latest first */
 }
 extern int32_t barIconHandle;
 extern int32_t infoWindow;                     /* the program information box */
@@ -233,6 +235,7 @@ void SessionSave();                            /* the open tabs, for the next st
 void SessionRestore();
 extern int32_t saveWin, closeWin, quitWin, fileInfoWin;
 extern int32_t asking;                         /* the box that is asking, or 0 */
+extern bool testNoCaret;
 extern int boxAtX, boxAtY;                     /* where the script has boxes open, if not 0, 0 */
 extern char *saveName;                         /* the save box's writable icon, 256 long */
 }
@@ -274,6 +277,14 @@ void Tick();                                   /* on a null event */
 /* A part's own verbs: true if the line was its. */
 void Register(bool (*verb)(const std::vector<std::string> &words, std::string &report));
 void Say(const std::string &line);             /* into the report */
+}
+
+/* --- the Welcome tab (welcome.cxx) ---------------------------------------------- */
+
+namespace welcome {
+void Start();
+void Show();
+bool Is(const void *kind);                     /* a studio_tabkind: is it the Welcome tab's? */
 }
 
 /* --- clipboard ------------------------------------------------------------------- */
