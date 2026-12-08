@@ -1146,6 +1146,13 @@ def build(a):
             if i and i[0] and not os.path.exists(os.path.join(A, "lib", i[0])):
                 stage(root, alt, os.path.join(A, "lib", i[0]))
                 kept.append(i[0])
+    # A program with Python inside it (NEEDED libpython3.N: KiCad's
+    # scripting, started with the program) needs Debian's standard library
+    # and its packages' modules, or Py_Initialize ends the program ("No
+    # module named 'encodings'").  They are carried as lib/python3.N and
+    # lib/python3 and found through PYTHONHOME (the Launch, below), never
+    # through a UnixFS$ map: /usr/lib/python3.N is our own Python's too.
+    pyver = next((m.group(1) for so in sorted(needed) for m in [re.match(r"libpython(3\.\d+)\.so", so)] if m), None)
     privdirs = {}       # "/usr/lib/x" -> path in the app, relative
     for base, kind in ((MULTI, "multi"), ("usr/lib", "lib"), ("usr/libexec", "libexec")):
         d = os.path.join(root, base)
@@ -1153,6 +1160,9 @@ def build(a):
             continue
         for fn in sorted(os.listdir(d)):
             p = os.path.join(d, fn)
+            if pyver and kind == "lib" and fn in ("python3", "python" + pyver):
+                stage(root, p, os.path.join(A, "lib", fn))
+                continue
             if fn in ("aarch64-linux-gnu", "debug", "locale", "python3", "python3.13", "mime", "sysusers.d",
                       "tmpfiles.d", "udev", "systemd", "binfmt.d", "modules-load.d", "sysctl.d", "pkgconfig",
                       "os-release", "valgrind", "cgi-bin", "bfd-plugins", "compat-ld", "gold-ld", "dpkg"):
@@ -1481,6 +1491,11 @@ def build(a):
               '  export LD_PRELOAD="%s"' % " ".join(preload)]
     for v in env_vars:
         L.append("  export %s" % v)
+    if pyver and os.path.isdir(os.path.join(A, "lib", "python" + pyver)):
+        L += ["  # Python inside the program (libpython%s): Debian's standard library and" % pyver,
+              "  # modules are the application's (lib/python%s, lib/python3/dist-packages)." % pyver,
+              "  export PYTHONHOME=$A"]
+        note("Python inside the program (libpython%s): its library carried, PYTHONHOME=$A" % pyver)
     if flags["sdl"]:
         L.append("  export SDL_VIDEODRIVER=wayland")
         if flags["gl"]:
