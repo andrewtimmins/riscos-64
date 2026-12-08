@@ -35,6 +35,8 @@
  *   key <window> <icon> <code>
  *   open <window> <x0> <y0> <x1> <y1>   Open_Window_Request, at the top
  *   close <window>           Close_Window_Request
+ *   menuclose                close whatever menu is open
+ *   quit <task>              Message_Quit to a task
  *   wait <centiseconds>
  *
  * Numbers are decimal, or hexadecimal after &.
@@ -248,6 +250,12 @@ static void run(char *line)
     int32_t b[8] = { (int32_t)number(w[1]) };
 
     (void)_swix(Wimp_SendMessage, _INR(0, 2), 3L, b, number(w[1]));
+  } else if (strcmp(w[0], "menuclose") == 0) {
+    (void)_swix(Wimp_CreateMenu, _IN(1), -1L);
+  } else if (strcmp(w[0], "quit") == 0 && n >= 2) {
+    int32_t b[8] = { 20, 0, 0, 0, 0 };              /* Message_Quit */
+
+    (void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, number(w[1]));
   } else if (strcmp(w[0], "wait") == 0) {
     /* handled by the caller */
   } else {

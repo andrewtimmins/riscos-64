@@ -3166,6 +3166,9 @@ void studio_tab_open(const studio_tabkind *kind, const char *path) {
 	d->kindWindow = window;
 	d->path = path;
 	d->title = Leaf(path);
+	/* a new one, with no file yet: what the kind calls it */
+	if (d->title.empty())
+		d->title = kind->title != nullptr && kind->title(instance) != nullptr ? kind->title(instance) : kind->name;
 	docs.push_back(std::move(d));
 	ShowDoc(Act(), docs.back().get());
 	frame::Show();

@@ -57,8 +57,8 @@ extern "C" {
 
 namespace {
 
-constexpr int TOOL_H = toolbar::H, LIST_W = 470, PAL_W = 430, HEAD = 52, WROW = 72, IROW = 40, TILE_W = 196, TILE_H = 112,
-	      MARGIN_X = 56, MARGIN_Y = 104, EDGE = 2;
+constexpr int TOOL_H = toolbar::H, LIST_W = 470, PAL_W = 430, HEAD = 52, WROW = 72, IROW = 40, TILE_W = 186, TILE_H = 112,
+	      MARGIN_X = 56, MARGIN_Y = 156, EDGE = 2;
 
 /* The dialogue boxes' icons: mkapp makes them in this order. */
 enum { IE_NAME = 4, IE_TEXT = 6, IE_VALID = 8, IE_SPACE = 10, IE_SPACE_UP, IE_SPACE_DOWN, IE_CLICK = 15, IE_CLICK_MENU,
@@ -646,10 +646,24 @@ void AddIcon(Tab &t, int kind, bool at, int x, int y) {
 		return;
 	}
 	if (!at) {
-		/* each one a step down and right of the last, so they do not hide each other */
-		x = 32 + (t.added % 8) * 16;
-		y = -32 - (t.added % 8) * 16;
-		t.added++;
+		/* under the lowest icon there is, if the work area has the room;
+		 * else each one a step down and right of the last, so that they
+		 * do not hide each other */
+		const tf_window_t *w = dm_window(t.m);
+		uint32_t flags = 0;
+		int32_t width = 0, height = 0, lowest = 0;
+		const char *text = nullptr, *valid = nullptr;
+		(void)dm_kind_proto(static_cast<dm_kind_t>(kind), &flags, &width, &height, &text, &valid);
+		for (uint32_t i = 0; i < w->nicons; i++)
+			if ((w->icons[i].flags & TF_IF_DELETED) == 0)
+				lowest = std::min(lowest, w->icons[i].box[1]);
+		x = 32;
+		y = lowest - 16;
+		if (y - height < w->extent[1] || y - height < w->extent[3] - (w->visible[3] - w->visible[1])) {
+			x = 32 + (t.added % 8) * 16;
+			y = -32 - (t.added % 8) * 16;
+			t.added++;
+		}
 	}
 	Said(dm_add_icon(t.m, static_cast<dm_kind_t>(kind), x, y, &icon));
 	Refreshed(t);
