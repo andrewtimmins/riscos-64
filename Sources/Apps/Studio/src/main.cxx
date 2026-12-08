@@ -1,0 +1,236 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* main.cxx: !Studio, the task: Wimp_Initialise, the icon on the icon
+ * bar, the poll loop and the messages (Doc.Plans.DevTools 10.7).
+ *
+ *   !Studio [-folder <directory>] [-choices <file>] [-speed <report file>]
+ *           [-keylog <file>] [<file> ...]
+ *
+ * -choices names a file to keep the choices in instead of Choices:Studio
+ * (tests); -speed runs the speed test (speed.cxx), its files beside the
+ * report, and quits; -keylog records keystroke-to-paint times.
+ *
+ * The task is pre-emptive (a native task: Doc.Plans.DevTools 10.4); the
+ * document belongs to this thread, the one that polls.  Scintilla's
+ * timers are one OS_Thread (Sources.Lib.Scintilla riscos64), which sets
+ * bit 0 of the poll word; bit 1 is a part's worker thread with something
+ * to hand over (studio_wake). */
+
+#include "studio.h"
+#include "wimp.h"
+
+extern "C" {
+#include "appspace.h"
+}
+
+int32_t taskHandle = 0;
+volatile uint32_t pollWord = 0;
+bool quitNow = false;
+std::string studioDir;
+
+namespace {
+
+constexpr int M_QUIT = 0, M_DATASAVE = 1, M_DATALOAD = 3, M_DATALOADACK = 4, M_PREQUIT = 8,
+	      M_MODECHANGE = 0x400C1;
+
+int32_t infoWindow = 0;
+bool barMenu = false;
+
+std::string Var(const char *name) {
+	char buffer[512];
+	long n = 0;
+	if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, buffer, static_cast<long>(sizeof buffer - 1), 0L, 3L, &n) != nullptr)
+		return std::string();
+	return std::string(buffer, static_cast<size_t>(std::max<long>(n, 0)));
+}
+
+/* The Program info window from our Templates (mkapp makes it as 5.30
+ * Edit's is). */
+int32_t LoadInfo() {
+	const std::string file = studioDir + ".Templates";
+	if (_swix(Wimp_OpenTemplate, _IN(1), file.c_str()) != nullptr)
+		return 0;
+	long windowBytes = 0, indirectBytes = 0, position = 0, handle = 0;
+	char wanted[12] = "ProgInfo";
+	if (_swix(Wimp_LoadTemplate, _INR(1, 6) | _OUT(1) | _OUT(2) | _OUT(6), 0L, 0L, 0L, -1L, wanted, 0L, &windowBytes,
+		  &indirectBytes, &position) == nullptr && windowBytes > 0) {
+		char *window = static_cast<char *>(appspace_malloc(static_cast<size_t>(windowBytes)));
+		char *work = static_cast<char *>(appspace_malloc(static_cast<size_t>(indirectBytes) + 4));
+		if (window != nullptr && work != nullptr) {
+			strcpy(wanted, "ProgInfo");
+			if (_swix(Wimp_LoadTemplate, _INR(1, 6), window, work, work + indirectBytes, -1L, wanted, 0L) == nullptr)
+				(void)_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), window, &handle);
+		}
+	}
+	(void)_swix(Wimp_CloseTemplate, 0);
+	return static_cast<int32_t>(handle);
+}
+
+void BarIcon() {
+	struct { int32_t window, x0, y0, x1, y1; uint32_t flags; char name[12]; } icon = {
+		-1, 0, 0, 68, 68, 0x301Au, "!studio" };        /* a sprite, centred, clicks */
+	(void)_swix(Wimp_CreateIcon, _INR(0, 1), 0L, &icon);
+}
+
+void BarMenu(int x) {
+	/* Info, Help..., Quit: the menu every native program's icon has */
+	static const char *const items[3] = { "Info", "Help...", "Quit" };
+	barMenu = true;
+	wimp::Menu("Studio", items, 3, x, 96 + 3 * 44, infoWindow != 0 ? infoWindow : -1);
+}
+
+void Ack(int32_t *b, int action) {
+	b[3] = b[2];
+	b[4] = action;
+	(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, b, static_cast<long>(b[1]));
+}
+
+void UserMessage(int reason, int32_t *b) {
+	switch (b[4]) {
+	case M_QUIT:
+		quitNow = true;
+		return;
+	case M_PREQUIT:
+		/* object (acknowledge it) if the person will not lose their work */
+		if (!frame::MayQuit()) {
+			b[3] = b[2];
+			(void)_swix(Wimp_SendMessage, _INR(0, 2), 19L, b, static_cast<long>(b[1]));
+		}
+		return;
+	case M_DATALOAD:
+		if (clip::Message(reason, b))
+			return;
+		frame::OpenFile(reinterpret_cast<const char *>(b + 11));
+		Ack(b, M_DATALOADACK);
+		return;
+	default:
+		break;
+	}
+	if (clip::Message(reason, b))
+		return;
+	(void)frame::Message(b);
+}
+
+}
+
+int main(int argc, char *argv[]) {
+	static int32_t block[64 + 256];
+	static const int32_t messages[] = { 1, 2, 3, 4, 6, 7, M_PREQUIT, 15, 16, M_MODECHANGE, 0 };
+	std::string speedFile;
+	std::vector<std::string> files;
+	studioDir = Var("Studio$Dir");
+	if (studioDir.empty())
+		studioDir = "<Studio$Dir>";
+	for (int i = 1; i + 1 < argc; i++)
+		if (strcmp(argv[i], "-choices") == 0)
+			choicesFile = argv[i + 1];
+	SettingsLoad();
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-speed") == 0 && i + 1 < argc)
+			speedFile = argv[++i];
+		else if (strcmp(argv[i], "-keylog") == 0 && i + 1 < argc)
+			speed::Log(argv[++i]);
+		else if (strcmp(argv[i], "-choices") == 0 && i + 1 < argc)
+			i++;
+		else if (strcmp(argv[i], "-folder") == 0 && i + 1 < argc)
+			settings.folder = argv[++i];
+		else
+			files.push_back(argv[i]);
+	}
+	long version = 0, handle = 0;
+	_kernel_oserror *e = _swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, static_cast<long>(wimp::TASK), "Studio",
+				   messages, &version, &handle);
+	if (e != nullptr) {
+		fprintf(stderr, "Studio: %s\n", e->errmess);
+		return 1;
+	}
+	taskHandle = static_cast<int32_t>(handle);
+	try {
+		Scintilla::Internal::RiscOS::ReadMode();
+		View::SetPollWord(&pollWord, 1);
+		clip::Start(taskHandle);
+		frame::Start();
+		frame::StartParts();
+		infoWindow = LoadInfo();
+		BarIcon();
+		for (const std::string &f : files)
+			frame::OpenFile(f);
+		if (!files.empty() || !speedFile.empty())
+			frame::Show();
+		if (!speedFile.empty()) {
+			speed::Run(speedFile);
+			quitNow = true;
+		}
+		while (!quitNow) {
+			long reason = 0;
+			/* no nulls unless something wants them; never pointer
+			 * entering or leaving; the poll word is looked at */
+			const long mask = (frame::WantsIdle() ? 0 : 1) | (1 << 4) | (1 << 5) | (1 << 22);
+			if (_swix(Wimp_Poll, _INR(0, 1) | _IN(3) | _OUT(0), mask, block, &pollWord, &reason) != nullptr)
+				break;
+			switch (reason) {
+			case 13: {
+				const uint32_t bits = __atomic_exchange_n(&pollWord, 0u, __ATOMIC_ACQ_REL);
+				if (bits & 1)
+					View::RunTimers();
+				if (bits & 2)
+					frame::Wakes();
+				break;
+			}
+			case 17:
+			case 18:
+				UserMessage(static_cast<int>(reason), block);
+				break;
+			case 19:
+				(void)clip::Message(19, block);
+				break;
+			case 6:
+				if (block[3] == -2) {
+					if (block[2] & 2)
+						BarMenu(block[0]);
+					else if (block[2] & 4)
+						frame::Show();
+					break;
+				}
+				barMenu = false;
+				(void)frame::Event(6, block);
+				break;
+			case 9:
+				if (barMenu) {
+					if (block[0] == 1)
+						(void)_swix(Wimp_StartTask, _IN(0), ("Filer_Run " + studioDir + ".!Help").c_str());
+					else if (block[0] == 2 && frame::MayQuit())
+						quitNow = true;
+					break;
+				}
+				(void)frame::Event(9, block);
+				break;
+			default:
+				(void)frame::Event(static_cast<int>(reason), block);
+				break;
+			}
+		}
+	} catch (const std::exception &x) {
+		wimp::Report((std::string("Studio has stopped: ") + x.what()).c_str());
+	} catch (...) {
+		wimp::Report("Studio has stopped: an error it did not expect");
+	}
+	if (speedFile.empty())
+		SettingsSave();
+	(void)_swix(Wimp_CloseDown, _INR(0, 1), static_cast<long>(taskHandle), static_cast<long>(wimp::TASK));
+	return 0;
+}

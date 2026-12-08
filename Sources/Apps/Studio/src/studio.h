@@ -1,0 +1,205 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* studio.h: !Studio's parts as they know each other (Doc.Plans.DevTools
+ * 9.1, 10).
+ *
+ *   theme     a theme file (10.5) read, and put on a Scintilla view
+ *   lang      the languages: which lexer, its keywords, how its styles
+ *             map onto the theme's token kinds; which one a file is
+ *   settings  Choices:Studio.Choices
+ *   files     loading, saving, listing a directory, file types
+ *   frame     the window: tabs, the sidebar's tree, the panes (split
+ *             views, each with its minimap), the find bar, the palette
+ *             (commands, quick open, go to line), the status bar
+ *   commands  every command by name, and the keys (RISC OS Edit's by
+ *             default)
+ *   clip      the Global Clipboard protocol
+ *   speed     the speed timers (the Pi gate: 10.4)
+ */
+
+#ifndef STUDIO_H
+#define STUDIO_H
+
+#include "ScintillaRISCOS.h"
+#include "ILexer.h"
+#include "Lexilla.h"
+#include "SciLexer.h"
+
+#include <array>
+
+using View = Scintilla::Internal::ScintillaRISCOS;
+
+/* --- theme ----------------------------------------------------------------------- */
+
+enum Tok { T_DEFAULT, T_COMMENT, T_KEYWORD, T_TYPE, T_STRING, T_NUMBER, T_PREPROC, T_OPERATOR,
+	   T_IDENT, T_SWI, T_LABEL, T_ERROR, T_COUNT };
+extern const char *const tokNames[T_COUNT];
+
+struct TokStyle {
+	uint32_t fg = 0;
+	bool bold = false, italic = false, set = false;
+};
+
+/* The editor's own colours, in the order of themeColourNames. */
+enum Col { C_BACK, C_TEXT, C_SELECTION, C_CURRENTLINE, C_LINENUMBERS, C_MARGIN, C_CARET, C_GUIDE,
+	   C_BRACE, C_FINDMARK, C_BOOKMARK, C_SIDEBAR, C_SIDEBARTEXT, C_SIDEBARSEL, C_TABBAR, C_TAB,
+	   C_TABACTIVE, C_TABTEXT, C_TABACTIVETEXT, C_STATUS, C_STATUSTEXT, C_PANEL, C_PANELTEXT,
+	   C_BORDER, C_ACCENT, C_COUNT };
+extern const char *const colNames[C_COUNT];
+
+struct Theme {
+	std::string name = "Light";
+	bool dark = false;
+	uint32_t col[C_COUNT];
+	TokStyle tok[T_COUNT];
+	std::map<std::string, std::array<TokStyle, T_COUNT>> lang;     /* per-language overrides */
+	Theme();                                                       /* the built-in light theme */
+};
+
+/* A theme file's text into t (which starts as the built-in light one);
+ * false, with the line number, if a line is not understood. */
+bool ThemeParse(Theme &t, const std::string &text, int *badLine);
+/* The WCAG 2 contrast ratio of two colours (1 to 21). */
+double ContrastRatio(uint32_t a, uint32_t b);
+
+/* --- languages ------------------------------------------------------------------- */
+
+struct Language {
+	const char *name;              /* as the status bar and theme files name it */
+	const char *lexer;             /* Lexilla's name */
+	const char *exts;              /* extensions and directory names, between spaces */
+	const char *leaves;            /* whole leaf names, between spaces */
+	int filetype;                  /* a RISC OS file type that means it, or -1 */
+	const char *keywords[3];       /* word lists 0, 1 and 3 or 0, 1, 2: see lang.cxx */
+	const char *styles;            /* "style=tok ..." where the lexer's own tags do not say */
+	const char *lineComment;
+	int keywordSet2;               /* which word list keywords[1] is (types) */
+	void *(*makeLexer)() = nullptr;        /* a part's own ILexer5 (parts/tabkind.h) */
+	char *(*toText)(const char *, size_t, size_t *) = nullptr;
+	char *(*fromText)(const char *, size_t, size_t *) = nullptr;
+};
+
+extern std::vector<Language> languages;      /* parts may add theirs (parts/tabkind.h) */
+const Language *LanguageFor(const std::string &path, int filetype);
+const Language *LanguageNamed(const std::string &name);
+/* A lexer style's token kind: from the language's table, else from the
+ * lexer's own description of the style (SCI_TAGSOFSTYLE; "" if it gives
+ * none). */
+Tok TokOfStyle(const Language *lang, int style, const char *tags);
+Tok TokOfTags(const char *tags);
+
+/* --- settings -------------------------------------------------------------------- */
+
+struct Settings {
+	std::string theme = "";          /* "" follows the desktop: Light or Dark */
+	std::string font = "JetBrainsMono";
+	int fontSize = 11;
+	std::string keymap = "Edit";     /* Edit (RISC OS Edit's keys) or Modern */
+	bool lineNumbers = true, minimap = true, sidebar = true, wrap = false, useTabs = false;
+	bool autoComplete = true, trimOnSave = false, finalNewline = true, whitespace = false;
+	bool autoClose = true, highlightLine = true, folding = true;
+	int tabWidth = 4, ruler = 0;
+	int sidebarWidth = 440;
+	std::string folder;              /* the folder last open */
+};
+extern Settings settings;
+extern std::string choicesFile;         /* "" for Choices:Studio.Choices */
+void SettingsParse(Settings &s, const std::string &text);
+std::string SettingsText(const Settings &s);
+void SettingsLoad();
+void SettingsSave();
+bool SettingsChanged();                 /* on the disc, since it was read */
+
+/* --- files ----------------------------------------------------------------------- */
+
+struct DirEntry {
+	std::string name;
+	bool dir = false;
+	int type = 0xFFF;
+	long size = 0;
+};
+bool FileRead(const std::string &path, std::string &data, int *filetype);
+bool FileWrite(const std::string &path, const std::string &data, int filetype);
+bool FileInfo(const std::string &path, int *objType, long *size, int *filetype);
+std::vector<DirEntry> DirRead(const std::string &path);
+std::string Leaf(const std::string &path);
+std::string Parent(const std::string &path);
+/* The sprite for a file type or directory in the Wimp's pool, and
+ * whether it must be plotted at half size (no small_ sprite). */
+std::string TypeSprite(const DirEntry &e, bool open, bool *half);
+
+/* --- commands -------------------------------------------------------------------- */
+
+struct Command {
+	const char *id;
+	const char *name;               /* as the palette shows it */
+	void (*run)();
+	int editKey, modernKey;         /* Wimp key codes, 0 for none */
+};
+std::vector<Command> &Commands();
+const Command *CommandForKey(int code);
+std::string KeyName(int code);
+bool RunCommand(const char *id);
+
+/* --- the frame ------------------------------------------------------------------- */
+
+namespace frame {
+void Start();                                  /* make the windows */
+void OpenFile(const std::string &path);
+void OpenFolder(const std::string &path);
+void NewFile();
+bool Event(int reason, int32_t *block);        /* true if it was one of ours */
+bool Message(int32_t *block);
+void Idle();
+bool WantsIdle();
+bool Visible();
+void Show();
+bool MayQuit();                                /* asks about unsaved work */
+void ApplySettings();
+View *Active();
+int32_t Handle();
+void Status(const std::string &text);          /* a message in the status bar */
+void Wakes();                                  /* run what studio_wake queued */
+void Do(const char *what);                     /* the commands' bodies (commands.cxx) */
+void StartParts();
+void EachView(const std::function<void(View &)> &fn);
+}
+
+/* --- clipboard ------------------------------------------------------------------- */
+
+namespace clip {
+void Start(int32_t task);
+bool Message(int reason, int32_t *block);      /* user messages: true if taken */
+}
+
+/* --- speed ----------------------------------------------------------------------- */
+
+namespace speed {
+/* The whole test (open 10,000 and 50,000 line C files and a 10 MB file,
+ * page scrolling, typing), its report written to the file. */
+void Run(const std::string &logFile);
+/* Each keystroke and redraw logged while a log file is set. */
+void Log(const std::string &logFile);
+void Keystroke(uint64_t startNs);
+}
+
+extern int32_t taskHandle;
+extern volatile uint32_t pollWord;
+extern bool quitNow;
+extern std::string studioDir;                  /* <Studio$Dir> */
+
+#endif

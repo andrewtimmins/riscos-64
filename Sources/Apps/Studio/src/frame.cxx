@@ -1,0 +1,2654 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* frame.cxx: !Studio's window.
+ *
+ * The frame is one Wimp window which paints its own tab bar, status bar,
+ * find bar and panel strip; everything else is a window nested in it
+ * (Wimp_OpenWindow with "TASK"), placed by Layout() whenever the frame is
+ * opened: the sidebar's tree; one or two panes, each an editor view (a
+ * Scintilla view, Sources.Lib.Scintilla riscos64) with its minimap (a
+ * second view of the same document in a 2 point font); the find and
+ * replace fields and the palette's field, which are one-line Scintilla
+ * views, so that they edit, select and paste as the editor does; the
+ * palette's list; a part's panel or tab (parts/).
+ *
+ * Tabs are documents (Scintilla's, shared between the panes: the same
+ * file can be in both), or a part's tab kind. */
+
+#include "studio.h"
+#include "wimp.h"
+#include "../parts/panel.h"
+#include "../parts/tabkind.h"
+
+extern "C" {
+#include "osthread.h"
+}
+
+using namespace Scintilla;
+
+namespace {
+
+constexpr int TAB_H = 56, STATUS_H = 44, FIND_H = 64, MINIMAP_W = 200, ROW_H = 44, GAP = 4, STRIP_H = 44,
+	      PAL_ROWS = 12, PAL_W = 1040, INPUT_H = 48, SIDE_SCROLL = 44;
+constexpr long LARGE_FILE = 4L << 20;
+constexpr int MARK_BOOKMARK = 1, MARK_PART = 10, INDIC_FIND = 8, INDIC_PART = 9;
+
+/* Places in the frame: OS units from its top left, y down. */
+struct Rect {
+	int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+	bool Has(int x, int y) const noexcept { return x >= x0 && x < x1 && y >= y0 && y < y1; }
+	int W() const noexcept { return x1 - x0; }
+	int H() const noexcept { return y1 - y0; }
+};
+
+struct Doc {
+	std::string path, title;
+	void *sdoc = nullptr;
+	const Language *lang = nullptr;
+	int filetype = 0xFFF;
+	bool dirty = false, large = false, lexed = false, latin1 = false;
+	sptr_t caret = 0, anchor = 0, first = 0;
+	const studio_tabkind *kind = nullptr;
+	void *instance = nullptr;
+	int32_t kindWindow = 0;
+};
+
+struct Pane {
+	int32_t win = 0, mapWin = 0;
+	std::unique_ptr<View> view, map;
+	Doc *doc = nullptr;
+	Rect rect, edit, mini;
+	bool mapOpen = false;
+};
+
+struct Input {
+	int32_t win = 0;
+	std::unique_ptr<View> view;
+	Rect rect;
+	bool open = false;
+};
+
+struct SideRow {
+	DirEntry e;
+	std::string path;
+	int depth = 0;
+};
+
+struct PanelSlot {
+	const studio_panel *panel;
+	int32_t win;
+	int badge;
+	bool open;
+};
+
+struct Mark {
+	std::string owner, path, text;
+	int line, kind;
+};
+
+enum PalMode { PAL_NONE, PAL_COMMANDS, PAL_FILES, PAL_LINE, PAL_SAVEAS, PAL_OPEN };
+
+struct PalItem {
+	std::string text, detail;
+	int index;
+	int score;
+};
+
+int32_t frameWin = 0, sideWin = 0, palListWin = 0;
+wimp::State fs {};
+std::vector<std::unique_ptr<Doc>> docs;
+Pane panes[2];
+int nPanes = 1, active = 0;
+bool splitDown = false;
+Theme theme;
+Input findIn, replIn, palIn;
+bool findOpen = false, fCase = false, fWord = false, fRegex = false, fSel = false;
+PalMode palMode = PAL_NONE;
+std::vector<PalItem> palItems;
+int palSel = 0, palTop = 0;
+std::vector<std::string> folderFiles;
+bool folderScanned = false;
+std::string folder;
+std::set<std::string> openDirs;
+std::vector<SideRow> sideRows;
+std::vector<PanelSlot> panels;
+int panelFront = -1, panelH = 420;
+bool panelOpen = false;
+std::vector<const studio_tabkind *> tabKinds;
+std::vector<const studio_completion *> completions;
+std::vector<Mark> marks;
+std::string statusText, statusRight;
+bool dirtyStatus = true, dirtyTabs = true, dirtyMap = true, inLayout = false;
+Rect rTabs, rStatus, rFind, rStrip, rPanel, rSide, rEditors;
+int tabScroll = 0;
+
+struct Wake {
+	void (*fn)(void *);
+	void *data;
+};
+osmutex_t wakeLock = OSMUTEX_INIT;
+std::vector<Wake> wakes;
+
+int Bgr(uint32_t rgb) noexcept {
+	return static_cast<int>(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF));
+}
+
+sptr_t Rgba(uint32_t rgb) noexcept {
+	return static_cast<sptr_t>(static_cast<uint32_t>(Bgr(rgb)) | 0xFF000000u);
+}
+
+Pane &Act() noexcept { return panes[active]; }
+
+/* --- the theme and the settings on a view ---------------------------------------- */
+
+void LoadTheme() {
+	std::string name = settings.theme;
+	theme = Theme();
+	if (name.empty()) {
+		/* follow the desktop (Wimp_ReadSysInfo 64, this Wimp's own:
+		 * Doc.Interface.Desktop, "The theme"): bit 0 the Modern look,
+		 * bit 1 dark, bit 3 high contrast */
+		long flags = 1;
+		if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 64L, &flags) != nullptr)
+			flags = 1;
+		name = (flags & 8) ? "Contrast" : (flags & 2) ? "Dark" : (flags & 1) ? "Light" : "Classic";
+	}
+	std::string text;
+	if (FileRead("Choices:Studio.Themes." + name, text, nullptr) ||
+	    FileRead(studioDir + ".Themes." + name, text, nullptr)) {
+		int bad = 0;
+		Theme t;
+		if (ThemeParse(t, text, &bad))
+			theme = t;
+		else
+			frame::Status("Theme " + name + ": line " + std::to_string(bad) + " is not understood");
+	}
+}
+
+void StyleSet(View &v, int style, const TokStyle &t) {
+	v.Send(SCI_STYLESETFORE, static_cast<uptr_t>(style), Bgr(t.fg));
+	v.Send(SCI_STYLESETBOLD, static_cast<uptr_t>(style), t.bold);
+	v.Send(SCI_STYLESETITALIC, static_cast<uptr_t>(style), t.italic);
+}
+
+/* The theme, the font and the language's colours on a view. */
+void ApplyStyle(View &v, const Doc *doc, bool minimap) {
+	const Language *lang = doc ? doc->lang : nullptr;
+	v.Send(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(settings.font.c_str()));
+	v.Send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, minimap ? 200 : settings.fontSize * 100);
+	v.Send(SCI_STYLESETFORE, STYLE_DEFAULT, Bgr(theme.tok[T_DEFAULT].fg));
+	v.Send(SCI_STYLESETBACK, STYLE_DEFAULT, Bgr(theme.col[C_BACK]));
+	v.Send(SCI_STYLESETBOLD, STYLE_DEFAULT, 0);
+	v.Send(SCI_STYLESETITALIC, STYLE_DEFAULT, 0);
+	v.Send(SCI_STYLECLEARALL);
+	std::array<TokStyle, T_COUNT> tok;
+	for (int i = 0; i < T_COUNT; i++)
+		tok[static_cast<size_t>(i)] = theme.tok[i];
+	if (lang != nullptr) {
+		std::string key = lang->name;
+		for (char &c : key)
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c + 32);
+		auto over = theme.lang.find(key);
+		if (over != theme.lang.end())
+			for (size_t i = 0; i < T_COUNT; i++)
+				if (over->second[i].set)
+					tok[i] = over->second[i];
+	}
+	if (lang != nullptr && doc != nullptr && !doc->large) {
+		const int named = static_cast<int>(v.Send(SCI_GETNAMEDSTYLES));
+		for (int style = 0; style < 128; style++) {
+			if (style >= STYLE_DEFAULT && style <= STYLE_LASTPREDEFINED)
+				continue;
+			char tags[256] = "";
+			if (style < named && v.Send(SCI_TAGSOFSTYLE, static_cast<uptr_t>(style), 0) < static_cast<sptr_t>(sizeof tags))
+				v.Send(SCI_TAGSOFSTYLE, static_cast<uptr_t>(style), reinterpret_cast<sptr_t>(tags));
+			const Tok t = TokOfStyle(lang, style, tags);
+			if (t != T_DEFAULT)
+				StyleSet(v, style, tok[t]);
+		}
+	}
+	v.Send(SCI_STYLESETFORE, STYLE_LINENUMBER, Bgr(theme.col[C_LINENUMBERS]));
+	v.Send(SCI_STYLESETBACK, STYLE_LINENUMBER, Bgr(theme.col[C_MARGIN]));
+	v.Send(SCI_STYLESETFORE, STYLE_BRACELIGHT, Bgr(theme.tok[T_DEFAULT].fg));
+	v.Send(SCI_STYLESETBACK, STYLE_BRACELIGHT, Bgr(theme.col[C_BRACE]));
+	v.Send(SCI_STYLESETFORE, STYLE_BRACEBAD, Bgr(theme.tok[T_ERROR].fg));
+	v.Send(SCI_STYLESETFORE, STYLE_INDENTGUIDE, Bgr(theme.col[C_GUIDE]));
+	v.Send(SCI_STYLESETFORE, STYLE_CALLTIP, Bgr(theme.col[C_PANELTEXT]));
+	v.Send(SCI_STYLESETBACK, STYLE_CALLTIP, Bgr(theme.col[C_PANEL]));
+	v.Send(SCI_SETSELECTIONLAYER, SC_LAYER_BASE);
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, Rgba(theme.col[C_SELECTION]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_ADDITIONAL_BACK, Rgba(theme.col[C_SELECTION]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, Rgba(theme.col[C_SELECTION]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET, Rgba(theme.col[C_CARET]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_ADDITIONAL, Rgba(theme.col[C_CARET]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST, Rgba(theme.col[C_PANELTEXT]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, Rgba(theme.col[C_PANEL]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, Rgba(theme.col[C_STATUSTEXT]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, Rgba(theme.col[C_STATUS]));
+	v.Send(SCI_SETCARETLINELAYER, SC_LAYER_BASE);
+	if (settings.highlightLine && !minimap)
+		v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_LINE_BACK, Rgba(theme.col[C_CURRENTLINE]));
+	else
+		v.Send(SCI_RESETELEMENTCOLOUR, SC_ELEMENT_CARET_LINE_BACK);
+	v.Send(SCI_SETFOLDMARGINCOLOUR, 1, Bgr(theme.col[C_MARGIN]));
+	v.Send(SCI_SETFOLDMARGINHICOLOUR, 1, Bgr(theme.col[C_MARGIN]));
+	for (int m = SC_MARKNUM_FOLDEREND; m <= SC_MARKNUM_FOLDEROPEN; m++) {
+		v.Send(SCI_MARKERSETFORE, static_cast<uptr_t>(m), Bgr(theme.col[C_MARGIN]));
+		v.Send(SCI_MARKERSETBACK, static_cast<uptr_t>(m), Bgr(theme.col[C_LINENUMBERS]));
+	}
+	v.Send(SCI_MARKERSETFORE, MARK_BOOKMARK, Bgr(theme.col[C_BOOKMARK]));
+	v.Send(SCI_MARKERSETBACK, MARK_BOOKMARK, Bgr(theme.col[C_BOOKMARK]));
+	static const Tok markTok[6] = { T_ERROR, T_PREPROC, T_NUMBER, T_STRING, T_NUMBER, T_ERROR };
+	for (int k = 0; k < 6; k++) {
+		v.Send(SCI_MARKERSETFORE, static_cast<uptr_t>(MARK_PART + k), Bgr(theme.tok[markTok[k]].fg));
+		v.Send(SCI_MARKERSETBACK, static_cast<uptr_t>(MARK_PART + k), Bgr(theme.tok[markTok[k]].fg));
+	}
+	v.Send(SCI_INDICSETSTYLE, INDIC_FIND, INDIC_BOX);
+	v.Send(SCI_INDICSETFORE, INDIC_FIND, Bgr(theme.col[C_ACCENT]));
+	v.Send(SCI_INDICSETSTYLE, INDIC_PART, INDIC_SQUIGGLE);
+	v.Send(SCI_INDICSETFORE, INDIC_PART, Bgr(theme.tok[T_ERROR].fg));
+	v.Send(SCI_SETWHITESPACEFORE, 1, Bgr(theme.col[C_GUIDE]));
+	v.Send(SCI_SETEDGECOLOUR, static_cast<uptr_t>(Bgr(theme.col[C_GUIDE])));
+	if (!minimap && settings.lineNumbers) {
+		const sptr_t w = v.Send(SCI_TEXTWIDTH, STYLE_LINENUMBER, reinterpret_cast<sptr_t>("_999999"));
+		v.Send(SCI_SETMARGINWIDTHN, 0, w);
+	} else
+		v.Send(SCI_SETMARGINWIDTHN, 0, 0);
+}
+
+/* What every editor view has, once. */
+void SetupEditor(View &v, bool minimap) {
+	v.Send(SCI_SETLAYOUTTHREADS, 1);
+	v.Send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	v.Send(SCI_SETSCROLLWIDTHTRACKING, 1);
+	v.Send(SCI_SETSCROLLWIDTH, 1);
+	v.Send(SCI_SETMARGINLEFT, 0, 4);
+	if (minimap) {
+		for (int m = 0; m < 5; m++)
+			v.Send(SCI_SETMARGINWIDTHN, static_cast<uptr_t>(m), 0);
+		v.Send(SCI_SETCARETSTYLE, CARETSTYLE_INVISIBLE);
+		v.Send(SCI_SETSELEOLFILLED, 1);
+		v.Send(SCI_SETHSCROLLBAR, 0);
+		v.Send(SCI_SETMODEVENTMASK, 0);
+		v.Send(SCI_MARKERDEFINE, MARK_BOOKMARK, SC_MARK_EMPTY);
+		for (int k = 0; k < 6; k++)
+			v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(MARK_PART + k), SC_MARK_EMPTY);
+		for (int m = SC_MARKNUM_FOLDEREND; m <= SC_MARKNUM_FOLDEROPEN; m++)
+			v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(m), SC_MARK_EMPTY);
+		return;
+	}
+	v.Send(SCI_SETMULTIPLESELECTION, 1);
+	v.Send(SCI_SETADDITIONALSELECTIONTYPING, 1);
+	v.Send(SCI_SETMULTIPASTE, SC_MULTIPASTE_EACH);
+	v.Send(SCI_SETVIRTUALSPACEOPTIONS, SCVS_RECTANGULARSELECTION);
+	v.Send(SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
+	v.Send(SCI_SETMARGINTYPEN, 1, SC_MARGIN_SYMBOL);
+	v.Send(SCI_SETMARGINMASKN, 1, ~SC_MASK_FOLDERS);
+	v.Send(SCI_SETMARGINWIDTHN, 1, 14);
+	v.Send(SCI_SETMARGINSENSITIVEN, 1, 1);
+	v.Send(SCI_SETMARGINTYPEN, 2, SC_MARGIN_SYMBOL);
+	v.Send(SCI_SETMARGINMASKN, 2, SC_MASK_FOLDERS);
+	v.Send(SCI_SETMARGINSENSITIVEN, 2, 1);
+	v.Send(SCI_SETAUTOMATICFOLD, SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPEN, SC_MARK_ARROWDOWN);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDER, SC_MARK_ARROW);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDERSUB, SC_MARK_EMPTY);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDERTAIL, SC_MARK_EMPTY);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDEREND, SC_MARK_ARROW);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDEROPENMID, SC_MARK_ARROWDOWN);
+	v.Send(SCI_MARKERDEFINE, SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_EMPTY);
+	v.Send(SCI_MARKERDEFINE, MARK_BOOKMARK, SC_MARK_BOOKMARK);
+	for (int k = 0; k < 6; k++)
+		v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(MARK_PART + k), k < 3 ? SC_MARK_SHORTARROW : SC_MARK_FULLRECT);
+	v.Send(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
+	v.Send(SCI_AUTOCSETMAXHEIGHT, 10);
+	v.Send(SCI_AUTOCSETSEPARATOR, '\n');
+	v.Send(SCI_SETINDENTATIONGUIDES, SC_IV_LOOKBOTH);
+	v.Send(SCI_SETENDATLASTLINE, 1);
+}
+
+/* A one-line field: the find and replace fields, the palette's. */
+void SetupInput(View &v) {
+	v.Send(SCI_SETLAYOUTTHREADS, 1);
+	v.Send(SCI_SETCODEPAGE, SC_CP_UTF8);
+	for (int m = 0; m < 5; m++)
+		v.Send(SCI_SETMARGINWIDTHN, static_cast<uptr_t>(m), 0);
+	v.Send(SCI_SETMARGINLEFT, 0, 8);
+	v.Send(SCI_SETHSCROLLBAR, 0);
+	v.Send(SCI_SETSCROLLWIDTH, 1);
+	v.Send(SCI_SETSCROLLWIDTHTRACKING, 0);
+	v.Send(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
+}
+
+void StyleInput(View &v) {
+	v.Send(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(settings.font.c_str()));
+	v.Send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, 1100);
+	v.Send(SCI_STYLESETFORE, STYLE_DEFAULT, Bgr(theme.col[C_TEXT]));
+	v.Send(SCI_STYLESETBACK, STYLE_DEFAULT, Bgr(theme.col[C_BACK]));
+	v.Send(SCI_STYLECLEARALL);
+	v.Send(SCI_SETSELECTIONLAYER, SC_LAYER_BASE);
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, Rgba(theme.col[C_SELECTION]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, Rgba(theme.col[C_SELECTION]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET, Rgba(theme.col[C_CARET]));
+}
+
+void ApplyKeymap(View &v) {
+	const bool edit = settings.keymap != "Modern";
+	struct Key { int key, mod, edit, modern; };
+	/* RISC OS Edit's (RISC_OSLib rlib c.txtedit, the arrow keys): Shift
+	 * moves by a word or a page, Ctrl to the end of the line or the text;
+	 * Copy (End) deletes forwards, with Shift a word, with Ctrl the line;
+	 * Home is the start of the text. */
+	static const Key keys[] = {
+		{ SCK_LEFT, SCMOD_SHIFT, SCI_WORDLEFT, SCI_CHARLEFTEXTEND },
+		{ SCK_RIGHT, SCMOD_SHIFT, SCI_WORDRIGHT, SCI_CHARRIGHTEXTEND },
+		{ SCK_UP, SCMOD_SHIFT, SCI_PAGEUP, SCI_LINEUPEXTEND },
+		{ SCK_DOWN, SCMOD_SHIFT, SCI_PAGEDOWN, SCI_LINEDOWNEXTEND },
+		{ SCK_LEFT, SCMOD_CTRL, SCI_VCHOME, SCI_WORDLEFT },
+		{ SCK_RIGHT, SCMOD_CTRL, SCI_LINEEND, SCI_WORDRIGHT },
+		{ SCK_UP, SCMOD_CTRL, SCI_DOCUMENTSTART, SCI_LINESCROLLUP },
+		{ SCK_DOWN, SCMOD_CTRL, SCI_DOCUMENTEND, SCI_LINESCROLLDOWN },
+		{ SCK_END, 0, SCI_CLEAR, SCI_LINEEND },
+		{ SCK_END, SCMOD_SHIFT, SCI_DELWORDRIGHT, SCI_LINEENDEXTEND },
+		{ SCK_END, SCMOD_CTRL, SCI_LINEDELETE, SCI_DOCUMENTEND },
+		{ SCK_HOME, 0, SCI_DOCUMENTSTART, SCI_VCHOME },
+	};
+	for (const Key &k : keys)
+		v.Send(SCI_ASSIGNCMDKEY, static_cast<uptr_t>(k.key | (k.mod << 16)), edit ? k.edit : k.modern);
+}
+
+void ApplyViewSettings(View &v) {
+	v.Send(SCI_SETTABWIDTH, static_cast<uptr_t>(settings.tabWidth));
+	v.Send(SCI_SETINDENT, 0);
+	v.Send(SCI_SETWRAPMODE, settings.wrap ? SC_WRAP_WORD : SC_WRAP_NONE);
+	v.Send(SCI_SETVIEWWS, settings.whitespace ? SCWS_VISIBLEALWAYS : SCWS_INVISIBLE);
+	v.Send(SCI_SETEDGEMODE, settings.ruler > 0 ? EDGE_LINE : EDGE_NONE);
+	v.Send(SCI_SETEDGECOLUMN, static_cast<uptr_t>(settings.ruler));
+	v.Send(SCI_SETMARGINWIDTHN, 2, settings.folding ? 16 : 0);
+	ApplyKeymap(v);
+}
+
+/* --- documents ------------------------------------------------------------------- */
+
+int32_t MakeViewWindow(bool scrollBar) {
+	return wimp::Create(wimp::WF_NEW | wimp::WF_SCROLL_REQ | (scrollBar ? wimp::WF_VSCROLL : 0), 10, 8192, 8192, 255);
+}
+
+void SaveState(Pane &p) {
+	if (p.doc == nullptr || p.doc->kind != nullptr || !p.view)
+		return;
+	p.doc->caret = p.view->Send(SCI_GETCURRENTPOS);
+	p.doc->anchor = p.view->Send(SCI_GETANCHOR);
+	p.doc->first = p.view->Send(SCI_GETFIRSTVISIBLELINE);
+}
+
+void ApplyMarks(Pane &p);
+
+void SetLexer(View &v, Doc &d) {
+	const Language *l = d.lang;
+	ILexer5 *lexer = nullptr;
+	if (l != nullptr && !d.large) {
+		if (l->makeLexer != nullptr)
+			lexer = static_cast<ILexer5 *>(l->makeLexer());
+		else
+			lexer = CreateLexer(l->lexer);
+	}
+	v.Send(SCI_SETILEXER, 0, reinterpret_cast<sptr_t>(lexer));
+	if (lexer != nullptr) {
+		v.Send(SCI_SETKEYWORDS, 0, reinterpret_cast<sptr_t>(l->keywords[0]));
+		v.Send(SCI_SETKEYWORDS, static_cast<uptr_t>(l->keywordSet2), reinterpret_cast<sptr_t>(l->keywords[1]));
+		if (l->keywords[2][0])
+			v.Send(SCI_SETKEYWORDS, 3, reinterpret_cast<sptr_t>(l->keywords[2]));
+		v.Send(SCI_SETPROPERTY, reinterpret_cast<uptr_t>("fold"), reinterpret_cast<sptr_t>("1"));
+		v.Send(SCI_SETPROPERTY, reinterpret_cast<uptr_t>("fold.compact"), reinterpret_cast<sptr_t>("0"));
+		v.Send(SCI_SETPROPERTY, reinterpret_cast<uptr_t>("fold.comment"), reinterpret_cast<sptr_t>("1"));
+		v.Send(SCI_SETPROPERTY, reinterpret_cast<uptr_t>("fold.preprocessor"), reinterpret_cast<sptr_t>("1"));
+	}
+	d.lexed = true;
+}
+
+void Layout();
+
+/* Put a tab in a pane. */
+void ShowDoc(Pane &p, Doc *d) {
+	if (p.doc == d || d == nullptr)
+		return;
+	SaveState(p);
+	p.doc = d;
+	dirtyTabs = dirtyStatus = dirtyMap = true;
+	if (d->kind == nullptr) {
+		p.view->Send(SCI_SETDOCPOINTER, 0, reinterpret_cast<sptr_t>(d->sdoc));
+		if (!d->lexed)
+			SetLexer(*p.view, *d);
+		ApplyStyle(*p.view, d, false);
+		p.view->Send(SCI_SETSEL, static_cast<uptr_t>(d->anchor), d->caret);
+		p.view->Send(SCI_SETFIRSTVISIBLELINE, static_cast<uptr_t>(d->first));
+		p.map->Send(SCI_SETDOCPOINTER, 0, reinterpret_cast<sptr_t>(d->sdoc));
+		ApplyStyle(*p.map, d, true);
+		ApplyMarks(p);
+	}
+	if (!inLayout)
+		Layout();
+}
+
+Doc *NewDoc() {
+	auto d = std::make_unique<Doc>();
+	d->sdoc = reinterpret_cast<void *>(panes[0].view->Send(SCI_CREATEDOCUMENT, 0, 0));
+	d->title = "Untitled";
+	d->lang = LanguageNamed("Text");
+	docs.push_back(std::move(d));
+	return docs.back().get();
+}
+
+bool ValidUtf8(const std::string &s) {
+	const unsigned char *p = reinterpret_cast<const unsigned char *>(s.data());
+	const size_t n = std::min<size_t>(s.size(), 1u << 20);
+	for (size_t i = 0; i < n;) {
+		const unsigned char c = p[i];
+		int more = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+		if (more < 0)
+			return false;
+		if (i + static_cast<size_t>(more) >= n && more > 0)
+			return true;                           /* cut by the limit */
+		for (int k = 1; k <= more; k++)
+			if ((p[i + static_cast<size_t>(k)] & 0xC0) != 0x80)
+				return false;
+		i += static_cast<size_t>(more) + 1;
+	}
+	return true;
+}
+
+/* A file's text into a document that a pane is showing. */
+void FillDoc(Pane &p, Doc &d, const std::string &data) {
+	View &v = *p.view;
+	d.latin1 = !ValidUtf8(data);
+	v.Send(SCI_SETCODEPAGE, d.latin1 ? 0 : SC_CP_UTF8);
+	v.Send(SCI_SETUNDOCOLLECTION, 0);
+	v.Send(SCI_CLEARALL);
+	v.Send(SCI_ALLOCATE, data.size() + 4096);
+	v.Send(SCI_ADDTEXT, data.size(), reinterpret_cast<sptr_t>(data.data()));
+	v.Send(SCI_SETUNDOCOLLECTION, 1);
+	v.Send(SCI_EMPTYUNDOBUFFER);
+	v.Send(SCI_SETSAVEPOINT);
+	v.Send(SCI_GOTOPOS, 0);
+	/* the line ends and the indentation the file has */
+	int eol = SC_EOL_LF, tabs = 0, spaces = 0;
+	const size_t look = std::min<size_t>(data.size(), 65536);
+	for (size_t i = 0; i < look; i++) {
+		if (data[i] == '\r') {
+			eol = i + 1 < data.size() && data[i + 1] == '\n' ? SC_EOL_CRLF : SC_EOL_CR;
+			break;
+		}
+		if (data[i] == '\n')
+			break;
+	}
+	for (size_t i = 0; i + 1 < look; i++)
+		if (data[i] == '\n') {
+			if (data[i + 1] == '\t') tabs++;
+			else if (data[i + 1] == ' ' && i + 2 < look && data[i + 2] == ' ') spaces++;
+		}
+	v.Send(SCI_SETEOLMODE, static_cast<uptr_t>(eol));
+	v.Send(SCI_SETUSETABS, tabs + spaces > 0 ? tabs > spaces : settings.useTabs);
+	v.Send(SCI_SETTABWIDTH, static_cast<uptr_t>(settings.tabWidth));
+	d.dirty = false;
+}
+
+Doc *FindDoc(const std::string &path) {
+	for (auto &d : docs)
+		if (!d->path.empty() && strcasecmp(d->path.c_str(), path.c_str()) == 0)
+			return d.get();
+	return nullptr;
+}
+
+std::string DocText(Pane &p) {
+	const sptr_t n = p.view->Send(SCI_GETLENGTH);
+	const char *t = reinterpret_cast<const char *>(p.view->Send(SCI_GETCHARACTERPOINTER));
+	return std::string(t, static_cast<size_t>(n));
+}
+
+bool Confirm(const std::string &text) {
+	_kernel_oserror e;
+	long click = 0;
+	e.errnum = 0;
+	snprintf(e.errmess, sizeof e.errmess, "%s", text.c_str());
+	(void)_swix(Wimp_ReportError, _INR(0, 2) | _OUT(1), &e, 0x13L, "Studio", &click);
+	return click == 1;
+}
+
+bool SaveDoc(Pane &p) {
+	Doc *d = p.doc;
+	if (d == nullptr)
+		return false;
+	if (d->kind != nullptr)
+		return d->kind->save != nullptr && d->kind->save(d->instance);
+	if (d->path.empty())
+		return false;
+	View &v = *p.view;
+	if (settings.trimOnSave && !d->large) {
+		v.Send(SCI_BEGINUNDOACTION);
+		const sptr_t lines = v.Send(SCI_GETLINECOUNT);
+		for (sptr_t line = 0; line < lines; line++) {
+			const sptr_t start = v.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(line));
+			const sptr_t end = v.Send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(line));
+			sptr_t at = end;
+			while (at > start) {
+				const char c = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(at - 1)));
+				if (c != ' ' && c != '\t')
+					break;
+				at--;
+			}
+			if (at < end)
+				v.Send(SCI_DELETERANGE, static_cast<uptr_t>(at), end - at);
+		}
+		v.Send(SCI_ENDUNDOACTION);
+	}
+	if (settings.finalNewline) {
+		const sptr_t n = v.Send(SCI_GETLENGTH);
+		if (n > 0) {
+			const char last = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(n - 1)));
+			if (last != '\n' && last != '\r') {
+				static const char *const ends[3] = { "\r\n", "\r", "\n" };
+				const char *e = ends[v.Send(SCI_GETEOLMODE) % 3];
+				v.Send(SCI_INSERTTEXT, static_cast<uptr_t>(n), reinterpret_cast<sptr_t>(e));
+			}
+		}
+	}
+	std::string out = DocText(p);
+	if (d->lang != nullptr && d->lang->fromText != nullptr) {
+		size_t n = 0;
+		char *file = d->lang->fromText(out.data(), out.size(), &n);
+		if (file == nullptr) {
+			frame::Status("Not saved: the text cannot be made into a " + std::string(d->lang->name) + " file");
+			return false;
+		}
+		out.assign(file, n);
+		free(file);
+	}
+	if (!FileWrite(d->path, out, d->filetype)) {
+		const _kernel_oserror *e = _kernel_last_oserror();
+		frame::Status("Not saved: " + std::string(e != nullptr ? e->errmess : "the file could not be written"));
+		return false;
+	}
+	v.Send(SCI_SETSAVEPOINT);
+	d->dirty = false;
+	dirtyTabs = true;
+	frame::Status("Saved " + d->path);
+	return true;
+}
+
+void SetDocPath(Doc &d, const std::string &path) {
+	d.path = path;
+	d.title = Leaf(path);
+	const Language *l = LanguageFor(path, d.filetype);
+	if (l != d.lang) {
+		d.lang = l;
+		d.lexed = false;
+	}
+}
+
+/* Take a tab away; false if the person keeps it. */
+bool CloseDoc(Doc *d, bool ask) {
+	const bool changed = d->kind != nullptr ? (d->kind->modified != nullptr && d->kind->modified(d->instance)) : d->dirty;
+	if (ask && changed && !Confirm("'" + d->title + "' has changes that are not saved. Discard them?"))
+		return false;
+	size_t at = 0;
+	for (size_t i = 0; i < docs.size(); i++)
+		if (docs[i].get() == d)
+			at = i;
+	if (docs.size() == 1)
+		NewDoc();
+	Doc *other = docs[at + 1 < docs.size() ? at + 1 : at - 1].get();
+	if (other == d)
+		other = docs.back().get();
+	inLayout = true;
+	for (Pane &p : panes)
+		if (p.doc == d && p.view)
+			ShowDoc(p, other);
+	inLayout = false;
+	if (d->kind != nullptr) {
+		if (d->kindWindow != 0)
+			wimp::Close(d->kindWindow);
+		d->kind->close(d->instance);
+	} else
+		panes[0].view->Send(SCI_RELEASEDOCUMENT, 0, reinterpret_cast<sptr_t>(d->sdoc));
+	docs.erase(docs.begin() + static_cast<std::ptrdiff_t>(at));
+	dirtyTabs = true;
+	Layout();
+	return true;
+}
+
+/* --- where everything is --------------------------------------------------------- */
+
+sptr_t S(const char *s) noexcept { return reinterpret_cast<sptr_t>(s); }
+
+std::map<int32_t, std::array<int, 4>> overhang;       /* a window's furniture outside its visible area */
+
+/* Open a window nested in the frame so that it and its furniture fill a
+ * place; the furniture's size is the Wimp's (its tool sprites), measured
+ * from the window's outline the first time. */
+void OpenAt(int32_t win, const Rect &r) {
+	if (win == 0)
+		return;
+	wimp::State s {};
+	int sx = 0, sy = 0;
+	if (wimp::GetState(win, s)) {
+		sx = s.sx;
+		sy = s.sy;
+	}
+	auto known = overhang.find(win);
+	std::array<int, 4> o = { 0, 0, 0, 0 };
+	if (known != overhang.end())
+		o = known->second;
+	const int x0 = fs.x0 + r.x0, y0 = fs.y1 - r.y1, x1 = fs.x0 + r.x1, y1 = fs.y1 - r.y0;
+	wimp::OpenChild(win, frameWin, x0 + o[0], y0 + o[1], x1 - o[2], y1 - o[3], sx, sy);
+	if (known == overhang.end()) {
+		int32_t b[5] = { win, 0, 0, 0, 0 };
+		if (_swix(Wimp_GetWindowOutline, _IN(1), b) == nullptr) {
+			o = { std::max(0, x0 - b[1]), std::max(0, y0 - b[2]), std::max(0, b[3] - x1), std::max(0, b[4] - y1) };
+			overhang[win] = o;
+			if (o[0] | o[1] | o[2] | o[3])
+				wimp::OpenChild(win, frameWin, x0 + o[0], y0 + o[1], x1 - o[2], y1 - o[3], sx, sy);
+		}
+	}
+}
+
+void OpenView(View &v, int32_t win, const Rect &r) {
+	OpenAt(win, r);
+	wimp::State s {};
+	if (!wimp::GetState(win, s))
+		return;
+	int32_t b[8] = { win, s.x0, s.y0, s.x1, s.y1, s.sx, s.sy, -1 };
+	v.Open(b);
+}
+
+struct FindPlaces {
+	Rect find, repl, tog[4], btn[5];
+};
+const char *const togText[4] = { "Aa", "Word", ".*", "Sel" };
+const char *const btnText[5] = { "<", ">", "Replace", "All", "x" };
+
+FindPlaces FindGeometry() {
+	FindPlaces g;
+	static const int btnW[5] = { 56, 56, 150, 80, 48 };
+	const int y0 = rFind.y0 + 8, y1 = rFind.y1 - 8;
+	const int fixed = 12 + 4 * 84 + 56 + 56 + 150 + 80 + 48 + 12 * 8 + 12;
+	const int field = std::clamp((rFind.W() - fixed) / 2, 100, 480);
+	int x = rFind.x0 + 12;
+	g.find = { x, y0, x + field, y1 };
+	x += field + 8;
+	for (int i = 0; i < 4; i++) {
+		g.tog[i] = { x, y0, x + 80, y1 };
+		x += 84;
+	}
+	for (int i = 0; i < 2; i++) {
+		g.btn[i] = { x, y0, x + btnW[i], y1 };
+		x += btnW[i] + 8;
+	}
+	g.repl = { x, y0, x + field, y1 };
+	x += field + 8;
+	for (int i = 2; i < 5; i++) {
+		g.btn[i] = { x, y0, x + btnW[i], y1 };
+		x += btnW[i] + 8;
+	}
+	return g;
+}
+
+std::vector<Rect> TabRects() {
+	std::vector<Rect> out;
+	int x = rTabs.x0 - tabScroll;
+	for (const auto &d : docs) {
+		const int w = std::clamp(wimp::TextWidth(d->title.c_str()) + 96, 180, 520);
+		out.push_back({ x, rTabs.y0 + 6, x + w, rTabs.y1 });
+		x += w + 2;
+	}
+	return out;
+}
+
+void RedrawPlace(const Rect &r) {
+	if (frameWin != 0 && r.W() > 0)
+		wimp::ForceRedraw(frameWin, r.x0, -r.y1, r.x1, -r.y0);
+}
+
+void SyncMap(Pane &p) {
+	if (!p.mapOpen || p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view, &m = *p.map;
+	const sptr_t total = v.Send(SCI_GETLINECOUNT);
+	const sptr_t first = v.Send(SCI_DOCLINEFROMVISIBLE, static_cast<uptr_t>(v.Send(SCI_GETFIRSTVISIBLELINE)));
+	const sptr_t shown = std::max<sptr_t>(v.Send(SCI_LINESONSCREEN), 1);
+	const sptr_t mapShown = std::max<sptr_t>(m.Send(SCI_LINESONSCREEN), 1);
+	sptr_t mapFirst = 0;
+	if (total > mapShown)
+		mapFirst = first * (total - mapShown) / std::max<sptr_t>(total - shown, 1);
+	const sptr_t last = std::min(first + shown, total);
+	m.Send(SCI_SETSEL, static_cast<uptr_t>(m.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(first))),
+	       m.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(last)));
+	m.Send(SCI_SETFIRSTVISIBLELINE, static_cast<uptr_t>(std::clamp<sptr_t>(mapFirst, 0, std::max<sptr_t>(total - 1, 0))));
+}
+
+int lastW = -1, lastH = -1;
+
+void Layout() {
+	if (frameWin == 0 || !wimp::GetState(frameWin, fs) || (fs.flags & (1u << 16)) == 0)
+		return;
+	inLayout = true;
+	const int W = fs.x1 - fs.x0, H = fs.y1 - fs.y0;
+	const bool side = settings.sidebar && !folder.empty();
+	const int sw = side ? std::min(settings.sidebarWidth, W / 2) : 0;
+	const int ex0 = side ? sw + GAP : 0;
+	int bottom = H - STATUS_H;
+	rStatus = { 0, H - STATUS_H, W, H };
+	rSide = { 0, 0, sw, H - STATUS_H };
+	rTabs = { ex0, 0, W, TAB_H };
+	rPanel = rStrip = rFind = Rect();
+	if (panelOpen && panelFront >= 0) {
+		const int ph = std::clamp(panelH, STRIP_H + 88, std::max(STRIP_H + 88, (bottom - TAB_H) * 2 / 3));
+		rStrip = { ex0, bottom - ph, W, bottom - ph + STRIP_H };
+		rPanel = { ex0, bottom - ph + STRIP_H, W, bottom };
+		bottom -= ph + GAP;
+	}
+	if (findOpen) {
+		rFind = { ex0, bottom - FIND_H, W, bottom };
+		bottom -= FIND_H;
+	}
+	rEditors = { ex0, TAB_H, W, std::max(bottom, TAB_H + 44) };
+	if (side)
+		OpenAt(sideWin, rSide);
+	else
+		wimp::Close(sideWin);
+	/* the panes */
+	for (int i = 0; i < 2; i++) {
+		Pane &p = panes[i];
+		if (i >= nPanes) {
+			wimp::Close(p.win);
+			wimp::Close(p.mapWin);
+			p.mapOpen = false;
+			continue;
+		}
+		p.rect = rEditors;
+		if (nPanes == 2) {
+			if (splitDown) {
+				const int mid = (rEditors.y0 + rEditors.y1) / 2;
+				if (i == 0) p.rect.y1 = mid - GAP / 2; else p.rect.y0 = mid + GAP / 2;
+			} else {
+				const int mid = (rEditors.x0 + rEditors.x1) / 2;
+				if (i == 0) p.rect.x1 = mid - GAP / 2; else p.rect.x0 = mid + GAP / 2;
+			}
+		}
+		if (p.doc == nullptr || p.doc->kind != nullptr) {
+			wimp::Close(p.win);
+			wimp::Close(p.mapWin);
+			p.mapOpen = false;
+			continue;
+		}
+		p.edit = p.mini = p.rect;
+		p.mapOpen = settings.minimap && !p.doc->large && p.rect.W() > 4 * MINIMAP_W;
+		if (p.mapOpen) {
+			p.edit.x1 = p.rect.x1 - MINIMAP_W - 2;
+			p.mini.x0 = p.rect.x1 - MINIMAP_W;
+		}
+		OpenView(*p.view, p.win, p.edit);
+		if (p.mapOpen)
+			OpenView(*p.map, p.mapWin, p.mini);
+		else
+			wimp::Close(p.mapWin);
+	}
+	/* the parts' tabs */
+	for (auto &d : docs) {
+		if (d->kind == nullptr || d->kindWindow == 0)
+			continue;
+		const Pane *in = nullptr;
+		for (int i = nPanes - 1; i >= 0; i--)
+			if (panes[i].doc == d.get())
+				in = &panes[i];
+		if (in != nullptr) {
+			OpenAt(d->kindWindow, in->rect);
+			if (d->kind->shown)
+				d->kind->shown(d->instance, true, in->rect.W(), in->rect.H());
+		} else if (wimp::IsOpen(d->kindWindow)) {
+			wimp::Close(d->kindWindow);
+			if (d->kind->shown)
+				d->kind->shown(d->instance, false, 0, 0);
+		}
+	}
+	/* the panels */
+	for (size_t i = 0; i < panels.size(); i++) {
+		PanelSlot &s = panels[i];
+		const bool want = panelOpen && static_cast<int>(i) == panelFront;
+		if (want && s.win == 0 && s.panel->create)
+			s.win = s.panel->create(s.panel->data);
+		if (s.win == 0)
+			continue;
+		if (want) {
+			OpenAt(s.win, rPanel);
+			s.open = true;
+			if (s.panel->shown)
+				s.panel->shown(s.panel->data, true, rPanel.W(), rPanel.H());
+		} else if (s.open) {
+			wimp::Close(s.win);
+			s.open = false;
+			if (s.panel->shown)
+				s.panel->shown(s.panel->data, false, 0, 0);
+		}
+	}
+	/* the find bar's fields */
+	if (findOpen) {
+		const FindPlaces g = FindGeometry();
+		OpenView(*findIn.view, findIn.win, g.find);
+		OpenView(*replIn.view, replIn.win, g.repl);
+		findIn.open = replIn.open = true;
+	} else if (findIn.open) {
+		wimp::Close(findIn.win);
+		wimp::Close(replIn.win);
+		findIn.open = replIn.open = false;
+	}
+	/* the palette, on top of everything */
+	if (palMode != PAL_NONE) {
+		const int cx = (rEditors.x0 + rEditors.x1) / 2, w = std::min(PAL_W, rEditors.W() - 16);
+		const int rows = std::min<int>(PAL_ROWS, static_cast<int>(palItems.size()));
+		palIn.rect = { cx - w / 2, TAB_H + 8, cx + w / 2, TAB_H + 8 + INPUT_H };
+		OpenView(*palIn.view, palIn.win, palIn.rect);
+		palIn.open = true;
+		if (rows > 0) {
+			const Rect list = { palIn.rect.x0, palIn.rect.y1, palIn.rect.x1, palIn.rect.y1 + rows * ROW_H + 4 };
+			OpenAt(palListWin, list);
+			wimp::ForceRedraw(palListWin, 0, -8192, 8192, 0);
+		} else
+			wimp::Close(palListWin);
+	} else if (palIn.open) {
+		wimp::Close(palIn.win);
+		wimp::Close(palListWin);
+		palIn.open = false;
+	}
+	if (W != lastW || H != lastH) {
+		lastW = W;
+		lastH = H;
+		wimp::ForceRedraw(frameWin, 0, -H, W, 0);
+	} else {
+		RedrawPlace(rTabs);
+		RedrawPlace(rFind);
+		RedrawPlace(rStrip);
+	}
+	dirtyMap = dirtyStatus = true;
+	inLayout = false;
+}
+
+/* --- painting the frame ---------------------------------------------------------- */
+
+void UpdateStatus() {
+	Pane &p = Act();
+	char text[200] = "";
+	if (p.doc != nullptr && p.doc->kind == nullptr) {
+		View &v = *p.view;
+		const sptr_t pos = v.Send(SCI_GETCURRENTPOS);
+		const sptr_t line = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(pos));
+		const sptr_t col = v.Send(SCI_GETCOLUMN, static_cast<uptr_t>(pos));
+		const sptr_t sels = v.Send(SCI_GETSELECTIONS);
+		static const char *const eols[3] = { "CRLF", "CR", "LF" };
+		char indent[24];
+		if (v.Send(SCI_GETUSETABS))
+			snprintf(indent, sizeof indent, "Tabs");
+		else
+			snprintf(indent, sizeof indent, "Spaces: %d", static_cast<int>(v.Send(SCI_GETTABWIDTH)));
+		char cursors[32] = "";
+		if (sels > 1)
+			snprintf(cursors, sizeof cursors, "%d cursors    ", static_cast<int>(sels));
+		snprintf(text, sizeof text, "%sLn %ld, Col %ld    %s    %s    %s    %s%s", cursors, static_cast<long>(line + 1),
+			 static_cast<long>(col + 1), indent, p.doc->latin1 ? "Latin 1" : "UTF-8",
+			 eols[v.Send(SCI_GETEOLMODE) % 3], p.doc->lang ? p.doc->lang->name : "Text",
+			 p.doc->large ? " (large file)" : "");
+	} else if (p.doc != nullptr)
+		snprintf(text, sizeof text, "%s", p.doc->kind->name);
+	if (statusRight != text) {
+		statusRight = text;
+		RedrawPlace(rStatus);
+	}
+}
+
+void UpdateTitle() {
+	const Doc *d = Act().doc;
+	std::string t = "Studio";
+	if (d != nullptr)
+		t = (d->path.empty() ? d->title : d->path) + (d->dirty ? " *" : "") + " - Studio";
+	wimp::SetTitle(frameWin, t);
+}
+
+void DrawFrame(int32_t *b) {
+	long more = 0;
+	b[0] = frameWin;
+	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
+		return;
+	const std::vector<Rect> tabs = TabRects();
+	while (more != 0) {
+		const int ox = b[1] - b[5], oy = b[4] - b[6];
+		auto F = [&](const Rect &r, uint32_t c) { wimp::Fill(ox + r.x0, oy - r.y1, ox + r.x1, oy - r.y0, c); };
+		auto T = [&](int x, const Rect &r, const std::string &s, uint32_t fg, uint32_t bg) {
+			wimp::Text(ox + x, oy - (r.y0 + r.y1) / 2, s.c_str(), fg, bg);
+		};
+		F({ 0, 0, fs.x1 - fs.x0, fs.y1 - fs.y0 }, theme.col[C_BORDER]);
+		/* the tab bar */
+		F(rTabs, theme.col[C_TABBAR]);
+		for (size_t i = 0; i < tabs.size(); i++) {
+			const Doc *d = docs[i].get();
+			Rect r = tabs[i];
+			if (r.x1 <= rTabs.x0 || r.x0 >= rTabs.x1)
+				continue;
+			r.x0 = std::max(r.x0, rTabs.x0);
+			const bool on = d == Act().doc, other = !on && nPanes == 2 && d == panes[1 - active].doc;
+			const uint32_t bg = on || other ? theme.col[C_TABACTIVE] : theme.col[C_TAB];
+			const uint32_t fg = on ? theme.col[C_TABACTIVETEXT] : theme.col[C_TABTEXT];
+			F(r, bg);
+			if (on)
+				F({ r.x0, r.y0, r.x1, r.y0 + 4 }, theme.col[C_ACCENT]);
+			const bool changed = d->kind ? (d->kind->modified && d->kind->modified(d->instance)) : d->dirty;
+			std::string title = d->title;
+			if (d->kind != nullptr && d->kind->title != nullptr && d->kind->title(d->instance) != nullptr)
+				title = d->kind->title(d->instance);
+			if (tabs[i].x0 >= rTabs.x0)
+				T(r.x0 + 20, r, wimp::Fit((changed ? "* " : "") + title, r.W() - 76), fg, bg);
+			T(r.x1 - 40, r, "x", theme.col[C_TABTEXT], bg);
+		}
+		/* the status bar */
+		F(rStatus, theme.col[C_STATUS]);
+		T(rStatus.x0 + 16, rStatus, wimp::Fit(statusText, rStatus.W() - wimp::TextWidth(statusRight.c_str()) - 64),
+		  theme.col[C_STATUSTEXT], theme.col[C_STATUS]);
+		T(rStatus.x1 - 16 - wimp::TextWidth(statusRight.c_str()), rStatus, statusRight, theme.col[C_STATUSTEXT],
+		  theme.col[C_STATUS]);
+		/* the find bar: its fields are windows over it */
+		if (findOpen) {
+			const FindPlaces g = FindGeometry();
+			const bool on[4] = { fCase, fWord, fRegex, fSel };
+			F(rFind, theme.col[C_PANEL]);
+			for (int i = 0; i < 4; i++) {
+				const uint32_t bg = on[i] ? theme.col[C_STATUS] : theme.col[C_TAB];
+				const uint32_t fg = on[i] ? theme.col[C_STATUSTEXT] : theme.col[C_TABTEXT];
+				F(g.tog[i], bg);
+				T(g.tog[i].x0 + (g.tog[i].W() - wimp::TextWidth(togText[i])) / 2, g.tog[i], togText[i], fg, bg);
+			}
+			for (int i = 0; i < 5; i++) {
+				F(g.btn[i], theme.col[C_TAB]);
+				T(g.btn[i].x0 + (g.btn[i].W() - wimp::TextWidth(btnText[i])) / 2, g.btn[i], btnText[i],
+				  theme.col[C_TABACTIVETEXT], theme.col[C_TAB]);
+			}
+		}
+		/* the panel strip */
+		if (rStrip.W() > 0) {
+			int x = rStrip.x0 + 8;
+			F(rStrip, theme.col[C_TABBAR]);
+			for (size_t i = 0; i < panels.size(); i++) {
+				std::string name = panels[i].panel->name;
+				if (panels[i].badge >= 0)
+					name += " " + std::to_string(panels[i].badge);
+				const int w = wimp::TextWidth(name.c_str()) + 40;
+				const bool on = static_cast<int>(i) == panelFront;
+				const Rect r = { x, rStrip.y0, x + w, rStrip.y1 };
+				F(r, on ? theme.col[C_PANEL] : theme.col[C_TABBAR]);
+				T(x + 20, r, name, on ? theme.col[C_PANELTEXT] : theme.col[C_TABTEXT],
+				  on ? theme.col[C_PANEL] : theme.col[C_TABBAR]);
+				x += w + 2;
+			}
+			T(rStrip.x1 - 40, rStrip, "x", theme.col[C_TABTEXT], theme.col[C_TABBAR]);
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
+			break;
+	}
+}
+
+/* --- the sidebar ----------------------------------------------------------------- */
+
+void AddRows(const std::string &dir, int depth) {
+	if (depth > 12 || sideRows.size() > 5000)
+		return;
+	for (const DirEntry &e : DirRead(dir)) {
+		SideRow r;
+		r.e = e;
+		r.path = dir + "." + e.name;
+		r.depth = depth;
+		sideRows.push_back(r);
+		if (e.dir && openDirs.count(r.path))
+			AddRows(r.path, depth + 1);
+	}
+}
+
+void BuildSidebar() {
+	sideRows.clear();
+	if (!folder.empty())
+		AddRows(folder, 0);
+	if (sideWin != 0) {
+		wimp::SetExtent(sideWin, 4096, (static_cast<int>(sideRows.size()) + 1) * ROW_H + 8);
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+	}
+}
+
+void DrawSidebar(int32_t *b) {
+	long more = 0;
+	b[0] = sideWin;
+	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
+		return;
+	const Doc *shown = Act().doc;
+	while (more != 0) {
+		const int ox = b[1] - b[5], oy = b[4] - b[6];
+		wimp::Fill(b[7], b[8], b[9], b[10], theme.col[C_SIDEBAR]);
+		const int firstRow = std::max(0, (oy - b[10]) / ROW_H), lastRow = (oy - b[8]) / ROW_H;
+		for (int row = firstRow; row <= lastRow && row <= static_cast<int>(sideRows.size()); row++) {
+			const int y1 = oy - row * ROW_H, y0 = y1 - ROW_H;
+			if (row == 0) {
+				wimp::Text(ox + 16, (y0 + y1) / 2, wimp::Fit(Leaf(folder), rSide.W() - 80).c_str(),
+					   theme.col[C_ACCENT], theme.col[C_SIDEBAR]);
+				continue;
+			}
+			const SideRow &r = sideRows[static_cast<size_t>(row - 1)];
+			const bool sel = shown != nullptr && !shown->path.empty() && shown->path == r.path;
+			const uint32_t bg = sel ? theme.col[C_SIDEBARSEL] : theme.col[C_SIDEBAR];
+			const int x = 12 + r.depth * 28;
+			if (sel)
+				wimp::Fill(ox, y0, ox + 4096, y1, bg);
+			bool half = false;
+			const std::string sprite = TypeSprite(r.e, r.e.dir && openDirs.count(r.path), &half);
+			wimp::Sprite(x, -(row + 1) * ROW_H, x + 40, -row * ROW_H, sprite.c_str(), half);
+			wimp::Text(ox + x + 48, (y0 + y1) / 2, r.e.name.c_str(), theme.col[C_SIDEBARTEXT], bg);
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
+			break;
+	}
+}
+
+void SideClick(const int32_t *b) {
+	wimp::State s {};
+	if (!wimp::GetState(sideWin, s) || (b[2] & 2))
+		return;
+	const int row = ((s.y1 - s.sy) - b[1]) / ROW_H - 1;
+	if (row < 0 || row >= static_cast<int>(sideRows.size()))
+		return;
+	const SideRow r = sideRows[static_cast<size_t>(row)];
+	if (r.e.dir) {
+		if (openDirs.count(r.path))
+			openDirs.erase(r.path);
+		else
+			openDirs.insert(r.path);
+		BuildSidebar();
+	} else
+		frame::OpenFile(r.path);
+}
+
+void ScanFolder(const std::string &dir, const std::string &rel, int depth) {
+	if (depth > 10 || folderFiles.size() >= 6000)
+		return;
+	for (const DirEntry &e : DirRead(dir)) {
+		const std::string r = rel.empty() ? e.name : rel + "." + e.name;
+		if (e.dir) {
+			if (e.name == "o" || e.name == "work" || e.name == "/git" || e.name == ".git")
+				continue;
+			ScanFolder(dir + "." + e.name, r, depth + 1);
+		} else if (folderFiles.size() < 6000)
+			folderFiles.push_back(r);
+	}
+}
+
+/* --- marks from the parts -------------------------------------------------------- */
+
+void ApplyMarks(Pane &p) {
+	if (p.doc == nullptr || p.doc->kind != nullptr || p.doc->path.empty())
+		return;
+	View &v = *p.view;
+	for (int k = 0; k < 6; k++)
+		v.Send(SCI_MARKERDELETEALL, static_cast<uptr_t>(MARK_PART + k));
+	v.Send(SCI_SETINDICATORCURRENT, INDIC_PART);
+	v.Send(SCI_INDICATORCLEARRANGE, 0, v.Send(SCI_GETLENGTH));
+	for (const Mark &m : marks) {
+		if (strcasecmp(m.path.c_str(), p.doc->path.c_str()) != 0 || m.line < 1 || m.kind < 1 || m.kind > 6)
+			continue;
+		const uptr_t line = static_cast<uptr_t>(m.line - 1);
+		v.Send(SCI_MARKERADD, line, MARK_PART + m.kind - 1);
+		if (m.kind <= STUDIO_MARK_WARNING) {
+			const sptr_t a = v.Send(SCI_GETLINEINDENTPOSITION, line), e = v.Send(SCI_GETLINEENDPOSITION, line);
+			if (e > a)
+				v.Send(SCI_INDICATORFILLRANGE, static_cast<uptr_t>(a), e - a);
+		}
+	}
+}
+
+/* --- find and replace ------------------------------------------------------------ */
+
+std::string InputText(Input &in) {
+	const sptr_t n = in.view->Send(SCI_GETLENGTH);
+	const char *t = reinterpret_cast<const char *>(in.view->Send(SCI_GETCHARACTERPOINTER));
+	std::string s(t, static_cast<size_t>(n));
+	const size_t nl = s.find_first_of("\r\n");
+	if (nl != std::string::npos)
+		s.resize(nl);
+	return s;
+}
+
+void SetInput(Input &in, const std::string &text) {
+	in.view->Send(SCI_SETTEXT, 0, S(text.c_str()));
+	in.view->Send(SCI_SELECTALL);
+}
+
+int FindFlags() {
+	return (fCase ? SCFIND_MATCHCASE : 0) | (fWord ? SCFIND_WHOLEWORD : 0) |
+	       (fRegex ? SCFIND_REGEXP | SCFIND_CXX11REGEX : 0);
+}
+
+/* Search a range for the find field's text; the match is the target. */
+sptr_t Search(View &v, sptr_t from, sptr_t to) {
+	const std::string what = InputText(findIn);
+	if (what.empty())
+		return -1;
+	v.Send(SCI_SETSEARCHFLAGS, static_cast<uptr_t>(FindFlags()));
+	v.Send(SCI_SETTARGETRANGE, static_cast<uptr_t>(from), to);
+	return v.Send(SCI_SEARCHINTARGET, what.size(), S(what.c_str()));
+}
+
+void MarkAll() {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view;
+	const sptr_t length = v.Send(SCI_GETLENGTH);
+	v.Send(SCI_SETINDICATORCURRENT, INDIC_FIND);
+	v.Send(SCI_INDICATORCLEARRANGE, 0, length);
+	if (!findOpen || p.doc->large)
+		return;
+	int found = 0;
+	sptr_t at = 0;
+	while (found < 2000 && at <= length && Search(v, at, length) >= 0) {
+		const sptr_t a = v.Send(SCI_GETTARGETSTART), e = v.Send(SCI_GETTARGETEND);
+		if (e > a)
+			v.Send(SCI_INDICATORFILLRANGE, static_cast<uptr_t>(a), e - a);
+		at = e > a ? e : e + 1;
+		found++;
+	}
+	if (!InputText(findIn).empty())
+		frame::Status(found == 0 ? "Not found" : found >= 2000 ? "2000 or more matches"
+								       : std::to_string(found) + (found == 1 ? " match" : " matches"));
+}
+
+bool FindNext(bool forward) {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return false;
+	View &v = *p.view;
+	const sptr_t length = v.Send(SCI_GETLENGTH);
+	const sptr_t a = v.Send(SCI_GETSELECTIONSTART), e = v.Send(SCI_GETSELECTIONEND);
+	sptr_t at = forward ? Search(v, e, length) : Search(v, a, 0);
+	if (at < 0)
+		at = forward ? Search(v, 0, length) : Search(v, length, 0);         /* round the end */
+	if (at < 0) {
+		frame::Status("Not found");
+		return false;
+	}
+	const sptr_t ts = v.Send(SCI_GETTARGETSTART), te = v.Send(SCI_GETTARGETEND);
+	v.Send(SCI_SETSEL, static_cast<uptr_t>(ts), te);
+	v.Send(SCI_SCROLLCARET);
+	return true;
+}
+
+void ReplaceOne() {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view;
+	const sptr_t a = v.Send(SCI_GETSELECTIONSTART), e = v.Send(SCI_GETSELECTIONEND);
+	const std::string with = InputText(replIn);
+	if (e > a && Search(v, a, e) == a && v.Send(SCI_GETTARGETEND) == e) {
+		const sptr_t n = v.Send(fRegex ? SCI_REPLACETARGETRE : SCI_REPLACETARGET, with.size(), S(with.c_str()));
+		v.Send(SCI_SETSEL, static_cast<uptr_t>(a + n), a + n);
+	}
+	FindNext(true);
+}
+
+void ReplaceAll() {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view;
+	const std::string with = InputText(replIn);
+	sptr_t at = 0, end = v.Send(SCI_GETLENGTH);
+	if (fSel && v.Send(SCI_GETSELECTIONEND) > v.Send(SCI_GETSELECTIONSTART)) {
+		at = v.Send(SCI_GETSELECTIONSTART);
+		end = v.Send(SCI_GETSELECTIONEND);
+	}
+	int count = 0;
+	v.Send(SCI_BEGINUNDOACTION);
+	while (at <= end && Search(v, at, end) >= 0) {
+		const sptr_t ts = v.Send(SCI_GETTARGETSTART), te = v.Send(SCI_GETTARGETEND);
+		const sptr_t n = v.Send(fRegex ? SCI_REPLACETARGETRE : SCI_REPLACETARGET, with.size(), S(with.c_str()));
+		end += n - (te - ts);
+		at = ts + n + (te == ts ? 1 : 0);
+		count++;
+	}
+	v.Send(SCI_ENDUNDOACTION);
+	frame::Status(std::to_string(count) + (count == 1 ? " replacement" : " replacements"));
+}
+
+void OpenFind() {
+	Pane &p = Act();
+	if (p.doc != nullptr && p.doc->kind == nullptr) {
+		/* the selection, if it is within a line, is what to find */
+		View &v = *p.view;
+		const sptr_t a = v.Send(SCI_GETSELECTIONSTART), e = v.Send(SCI_GETSELECTIONEND);
+		if (e > a && e - a < 200 &&
+		    v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(a)) == v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(e))) {
+			std::string sel(static_cast<size_t>(e - a), 0);
+			for (sptr_t i = a; i < e; i++)
+				sel[static_cast<size_t>(i - a)] = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(i)));
+			SetInput(findIn, sel);
+		}
+	}
+	findOpen = true;
+	Layout();
+	findIn.view->Send(SCI_SELECTALL);
+	wimp::SetCaret(findIn.win);
+	MarkAll();
+}
+
+void FocusEditor() {
+	Pane &p = Act();
+	if (p.doc != nullptr && p.doc->kind == nullptr)
+		wimp::SetCaret(p.win);
+}
+
+void CloseFind() {
+	findOpen = false;
+	MarkAll();
+	Layout();
+	FocusEditor();
+}
+
+/* --- the palette ----------------------------------------------------------------- */
+
+int Score(const std::string &text, const std::string &query) {
+	if (query.empty())
+		return 1;
+	auto low = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; };
+	/* the query as it stands scores by how early it is; else its
+	 * characters in order, anywhere */
+	for (size_t i = 0; i + query.size() <= text.size(); i++) {
+		size_t k = 0;
+		while (k < query.size() && low(text[i + k]) == low(query[k]))
+			k++;
+		if (k == query.size())
+			return 10000 - static_cast<int>(i) * 4 - static_cast<int>(text.size());
+	}
+	size_t k = 0;
+	for (size_t i = 0; i < text.size() && k < query.size(); i++)
+		if (low(text[i]) == low(query[k]))
+			k++;
+	return k == query.size() ? 1000 - static_cast<int>(text.size()) : 0;
+}
+
+void PaletteFilter() {
+	const std::string q = InputText(palIn);
+	palItems.clear();
+	palSel = palTop = 0;
+	if (palMode == PAL_COMMANDS) {
+		const std::vector<Command> &all = Commands();
+		for (size_t i = 0; i < all.size(); i++) {
+			const int s = Score(all[i].name, q);
+			if (s > 0) {
+				const int key = settings.keymap == "Modern" ? all[i].modernKey : all[i].editKey;
+				palItems.push_back({ all[i].name, key ? KeyName(key) : std::string(), static_cast<int>(i), s });
+			}
+		}
+	} else if (palMode == PAL_FILES) {
+		for (size_t i = 0; i < folderFiles.size(); i++) {
+			const int leaf = Score(Leaf(folderFiles[i]), q), whole = Score(folderFiles[i], q);
+			const int s = std::max(leaf > 0 ? leaf + 5000 : 0, whole);
+			if (s > 0)
+				palItems.push_back({ Leaf(folderFiles[i]), Parent(folderFiles[i]), static_cast<int>(i), s });
+		}
+	} else if (palMode == PAL_LINE)
+		palItems.push_back({ q.empty() ? "Type a line number" : "Go to line " + q, "", 0, 1 });
+	else if (palMode == PAL_SAVEAS)
+		palItems.push_back({ "Save as (type the file's full name, then Return)", "", 0, 1 });
+	else if (palMode == PAL_OPEN)
+		palItems.push_back({ "Open (type a file's or a folder's full name, then Return)", "", 0, 1 });
+	std::stable_sort(palItems.begin(), palItems.end(), [](const PalItem &a, const PalItem &b) { return a.score > b.score; });
+	if (palItems.size() > 200)
+		palItems.resize(200);
+	Layout();
+}
+
+void OpenPalette(PalMode mode, const std::string &text = std::string()) {
+	if (mode == PAL_FILES && !folderScanned) {
+		folderFiles.clear();
+		if (!folder.empty())
+			ScanFolder(folder, "", 0);
+		folderScanned = true;
+	}
+	palMode = mode;
+	SetInput(palIn, text);
+	palIn.view->Send(SCI_GOTOPOS, static_cast<uptr_t>(text.size()));
+	PaletteFilter();
+	wimp::SetCaret(palIn.win);
+}
+
+void ClosePalette() {
+	if (palMode == PAL_NONE)
+		return;
+	palMode = PAL_NONE;
+	Layout();
+	FocusEditor();
+}
+
+void PaletteAccept() {
+	const PalMode mode = palMode;
+	const std::string q = InputText(palIn);
+	const PalItem item = palSel < static_cast<int>(palItems.size()) ? palItems[static_cast<size_t>(palSel)] : PalItem();
+	const bool any = !palItems.empty();
+	ClosePalette();
+	Pane &p = Act();
+	if (mode == PAL_COMMANDS && any) {
+		Commands()[static_cast<size_t>(item.index)].run();
+	} else if (mode == PAL_FILES && any) {
+		frame::OpenFile(folder + "." + folderFiles[static_cast<size_t>(item.index)]);
+	} else if (mode == PAL_LINE && p.doc != nullptr && p.doc->kind == nullptr) {
+		const long line = atol(q.c_str());
+		if (line > 0) {
+			p.view->Send(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<uptr_t>(line - 1));
+			p.view->Send(SCI_GOTOLINE, static_cast<uptr_t>(line - 1));
+		}
+	} else if (mode == PAL_SAVEAS && !q.empty() && p.doc != nullptr && p.doc->kind == nullptr) {
+		int type = 0;
+		if (FileInfo(q, &type, nullptr, nullptr) && type != 0 && !Confirm("'" + q + "' exists. Write over it?"))
+			return;
+		SetDocPath(*p.doc, q);
+		if (!p.doc->lexed) {
+			SetLexer(*p.view, *p.doc);
+			ApplyStyle(*p.view, p.doc, false);
+			ApplyStyle(*p.map, p.doc, true);
+		}
+		SaveDoc(p);
+		BuildSidebar();
+	} else if (mode == PAL_OPEN && !q.empty()) {
+		int type = 0;
+		if (!FileInfo(q, &type, nullptr, nullptr) || type == 0)
+			frame::Status("'" + q + "' is not there");
+		else if (type == 2)
+			frame::OpenFolder(q);
+		else
+			frame::OpenFile(q);
+	}
+}
+
+void DrawPalette(int32_t *b) {
+	long more = 0;
+	b[0] = palListWin;
+	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
+		return;
+	while (more != 0) {
+		const int ox = b[1] - b[5], oy = b[4] - b[6], w = b[3] - b[1];
+		wimp::Fill(b[7], b[8], b[9], b[10], theme.col[C_PANEL]);
+		for (int row = 0; row < PAL_ROWS && palTop + row < static_cast<int>(palItems.size()); row++) {
+			const PalItem &it = palItems[static_cast<size_t>(palTop + row)];
+			const bool sel = palTop + row == palSel;
+			const uint32_t bg = sel ? theme.col[C_STATUS] : theme.col[C_PANEL];
+			const uint32_t fg = sel ? theme.col[C_STATUSTEXT] : theme.col[C_PANELTEXT];
+			const int y1 = oy - row * ROW_H, y0 = y1 - ROW_H;
+			if (sel)
+				wimp::Fill(ox, y0, ox + w, y1, bg);
+			const int dw = it.detail.empty() ? 0 : wimp::TextWidth(it.detail.c_str()) + 32;
+			wimp::Text(ox + 16, (y0 + y1) / 2, wimp::Fit(it.text, w - 32 - std::min(dw, w / 2)).c_str(), fg, bg);
+			if (dw > 0 && dw < w / 2)
+				wimp::Text(ox + w - dw + 16, (y0 + y1) / 2, it.detail.c_str(), sel ? fg : theme.col[C_LINENUMBERS], bg);
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
+			break;
+	}
+}
+
+void PaletteMove(int by) {
+	if (palItems.empty())
+		return;
+	palSel = std::clamp(palSel + by, 0, static_cast<int>(palItems.size()) - 1);
+	if (palSel < palTop)
+		palTop = palSel;
+	if (palSel >= palTop + PAL_ROWS)
+		palTop = palSel - PAL_ROWS + 1;
+	wimp::ForceRedraw(palListWin, 0, -8192, 8192, 0);
+}
+
+/* --- what the editor does as you type -------------------------------------------- */
+
+sptr_t autoClosed = -1;                 /* where the closer put in for the person is */
+
+std::string Range(View &v, sptr_t a, sptr_t e) {
+	std::string s(static_cast<size_t>(std::max<sptr_t>(e - a, 0)), 0);
+	for (sptr_t i = a; i < e; i++)
+		s[static_cast<size_t>(i - a)] = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(i)));
+	return s;
+}
+
+/* Level 1: the language's keywords and the words in the file; and what
+ * the parts' sources give (levels 2 and 3: parts/tabkind.h). */
+void Complete(Pane &p, bool asked) {
+	View &v = *p.view;
+	const sptr_t pos = v.Send(SCI_GETCURRENTPOS);
+	const sptr_t start = v.Send(SCI_WORDSTARTPOSITION, static_cast<uptr_t>(pos), 1);
+	const sptr_t len = pos - start;
+	if (len < (asked ? 1 : 2) || len > 60) {
+		if (v.Send(SCI_AUTOCACTIVE))
+			v.Send(SCI_AUTOCCANCEL);
+		return;
+	}
+	const std::string prefix = Range(v, start, pos);
+	std::set<std::string> words;
+	if (p.doc->lang != nullptr)
+		for (const char *list : p.doc->lang->keywords) {
+			const char *q = list;
+			while (*q) {
+				const char *e = q;
+				while (*e && *e != ' ')
+					e++;
+				if (static_cast<size_t>(e - q) > prefix.size() && strncmp(q, prefix.c_str(), prefix.size()) == 0)
+					words.insert(std::string(q, static_cast<size_t>(e - q)));
+				q = *e ? e + 1 : e;
+			}
+		}
+	const sptr_t length = v.Send(SCI_GETLENGTH);
+	const sptr_t from = std::max<sptr_t>(0, pos - 200000), to = std::min(length, pos + 200000);
+	v.Send(SCI_SETSEARCHFLAGS, SCFIND_WORDSTART | SCFIND_MATCHCASE);
+	sptr_t at = from;
+	for (int hits = 0; hits < 400 && at < to; hits++) {
+		v.Send(SCI_SETTARGETRANGE, static_cast<uptr_t>(at), to);
+		if (v.Send(SCI_SEARCHINTARGET, prefix.size(), S(prefix.c_str())) < 0)
+			break;
+		const sptr_t ws = v.Send(SCI_GETTARGETSTART);
+		const sptr_t we = v.Send(SCI_WORDENDPOSITION, static_cast<uptr_t>(ws), 1);
+		if (ws != start && we - ws > len && we - ws < 80)
+			words.insert(Range(v, ws, we));
+		at = std::max(we, ws + 1);
+	}
+	static char more[8192];
+	for (const studio_completion *c : completions) {
+		if (c->complete == nullptr)
+			continue;
+		more[0] = 0;
+		c->complete(c->data, p.doc->lang ? p.doc->lang->name : "", p.doc->path.c_str(), prefix.c_str(), more, sizeof more);
+		more[sizeof more - 1] = 0;
+		for (char *w = strtok(more, "\n"); w != nullptr; w = strtok(nullptr, "\n"))
+			if (*w)
+				words.insert(w);
+	}
+	if (words.empty()) {
+		if (v.Send(SCI_AUTOCACTIVE))
+			v.Send(SCI_AUTOCCANCEL);
+		return;
+	}
+	std::string list;
+	for (const std::string &w : words) {
+		if (!list.empty())
+			list += '\n';
+		list += w;
+	}
+	v.Send(SCI_AUTOCSHOW, static_cast<uptr_t>(len), S(list.c_str()));
+}
+
+void CharAdded(Pane &p, int ch) {
+	View &v = *p.view;
+	if (p.doc == nullptr || p.doc->large)
+		return;
+	const sptr_t pos = v.Send(SCI_GETCURRENTPOS);
+	if (ch == '\n' || ch == '\r') {
+		const sptr_t line = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(pos));
+		if (line > 0 && !(ch == '\n' && v.Send(SCI_GETEOLMODE) == SC_EOL_CR)) {
+			sptr_t indent = v.Send(SCI_GETLINEINDENTATION, static_cast<uptr_t>(line - 1));
+			sptr_t e = v.Send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(line - 1));
+			const sptr_t s = v.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(line - 1));
+			char last = 0;
+			while (e > s) {
+				last = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(e - 1)));
+				if (last != ' ' && last != '\t')
+					break;
+				e--;
+			}
+			const bool python = p.doc->lang != nullptr && strcmp(p.doc->lang->name, "Python") == 0;
+			if (e > s && (last == '{' || (python && last == ':')))
+				indent += v.Send(SCI_GETTABWIDTH);
+			if (indent > 0) {
+				v.Send(SCI_SETLINEINDENTATION, static_cast<uptr_t>(line), indent);
+				v.Send(SCI_GOTOPOS, static_cast<uptr_t>(v.Send(SCI_GETLINEINDENTPOSITION, static_cast<uptr_t>(line))));
+			}
+		}
+		autoClosed = -1;
+		return;
+	}
+	if (settings.autoClose && v.Send(SCI_GETSELECTIONS) == 1) {
+		static const char open[] = "([{\"'", shut[] = ")]}\"'";
+		const char next = static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(pos)));
+		const char *closer = ch < 128 && ch > 0 ? strchr(shut, ch) : nullptr;
+		if (closer != nullptr && autoClosed == pos - 1 && next == ch) {
+			/* typed the closer that is already there: keep one */
+			v.Send(SCI_DELETERANGE, static_cast<uptr_t>(pos), 1);
+			autoClosed = -1;
+			return;
+		}
+		const char *opener = ch < 128 && ch > 0 ? strchr(open, ch) : nullptr;
+		const bool quote = ch == '"' || ch == '\'';
+		const char before = pos >= 2 ? static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(pos - 2))) : ' ';
+		const bool room = next == 0 || next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == ')' ||
+				  next == ']' || next == '}' || next == ';' || next == ',';
+		if (opener != nullptr && room && !(quote && (isalnum(static_cast<unsigned char>(before)) || before == '\\'))) {
+			const char text[2] = { shut[opener - open], 0 };
+			v.Send(SCI_INSERTTEXT, static_cast<uptr_t>(pos), S(text));
+			autoClosed = pos;
+		} else if (autoClosed >= 0)
+			autoClosed = autoClosed >= pos - 1 ? autoClosed + 1 : -1;
+	}
+	if (ch == '(') {
+		const sptr_t we = pos - 1, ws = v.Send(SCI_WORDSTARTPOSITION, static_cast<uptr_t>(we), 1);
+		if (we > ws) {
+			const std::string word = Range(v, ws, we);
+			for (const studio_completion *c : completions) {
+				const char *tip = c->calltip ? c->calltip(c->data, p.doc->lang ? p.doc->lang->name : "", word.c_str()) : nullptr;
+				if (tip != nullptr && *tip) {
+					v.Send(SCI_CALLTIPSHOW, static_cast<uptr_t>(pos), S(tip));
+					break;
+				}
+			}
+		}
+	} else if (ch == ')' && v.Send(SCI_CALLTIPACTIVE))
+		v.Send(SCI_CALLTIPCANCEL);
+	if (settings.autoComplete && ch < 128 && (isalnum(ch) || ch == '_'))
+		Complete(p, false);
+}
+
+void BraceMatch(Pane &p) {
+	View &v = *p.view;
+	if (p.doc == nullptr || p.doc->large)
+		return;
+	const sptr_t pos = v.Send(SCI_GETCURRENTPOS);
+	sptr_t at = -1;
+	for (sptr_t q = pos - 1; q <= pos && at < 0; q++) {
+		const char c = q >= 0 ? static_cast<char>(v.Send(SCI_GETCHARAT, static_cast<uptr_t>(q))) : 0;
+		if (c != 0 && strchr("()[]{}", c) != nullptr)
+			at = q;
+	}
+	if (at < 0) {
+		v.Send(SCI_BRACEHIGHLIGHT, static_cast<uptr_t>(-1), -1);
+		return;
+	}
+	const sptr_t other = v.Send(SCI_BRACEMATCH, static_cast<uptr_t>(at), 0);
+	if (other >= 0)
+		v.Send(SCI_BRACEHIGHLIGHT, static_cast<uptr_t>(at), other);
+	else
+		v.Send(SCI_BRACEBADLIGHT, static_cast<uptr_t>(at));
+}
+
+void Notify(int index, const NotificationData &n) {
+	Pane &p = panes[index];
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	switch (static_cast<int>(n.nmhdr.code)) {
+	case SCN_SAVEPOINTREACHED:
+	case SCN_SAVEPOINTLEFT:
+		p.doc->dirty = static_cast<int>(n.nmhdr.code) == SCN_SAVEPOINTLEFT;
+		dirtyTabs = true;
+		break;
+	case SCN_UPDATEUI:
+		dirtyStatus = true;
+		if (static_cast<int>(n.updated) & (SC_UPDATE_V_SCROLL | SC_UPDATE_CONTENT))
+			dirtyMap = true;
+		BraceMatch(p);
+		break;
+	case SCN_MODIFIED:
+		dirtyMap = true;
+		break;
+	case SCN_CHARADDED:
+		CharAdded(p, n.ch);
+		break;
+	case SCN_MARGINCLICK:
+		if (n.margin == 1) {
+			const uptr_t line = static_cast<uptr_t>(p.view->Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(n.position)));
+			if (p.view->Send(SCI_MARKERGET, line) & (1 << MARK_BOOKMARK))
+				p.view->Send(SCI_MARKERDELETE, line, MARK_BOOKMARK);
+			else
+				p.view->Send(SCI_MARKERADD, line, MARK_BOOKMARK);
+		}
+		break;
+	default:
+		break;
+	}
+}
+
+/* --- clicks ---------------------------------------------------------------------- */
+
+void ShowMenu(int x, int y) {
+	/* in step with menuIds, below */
+	static const char *const items[] = { "Save", "Save as...|", "Find...", "Go to line...", "Commands...",
+					     "Quick open...|", "Split right", "Split down", "Close split|",
+					     "Sidebar", "Minimap", "Choices...|", "Close tab" };
+	wimp::Menu("Studio", items, static_cast<int>(sizeof items / sizeof items[0]), x, y);
+}
+
+const char *const menuIds[] = { "file.save", "file.saveas", "find.open", "go.line", "palette.commands",
+				"palette.files", "view.splitright", "view.splitdown", "view.unsplit",
+				"view.sidebar", "view.minimap", "app.choices", "file.close" };
+
+void FrameClick(int x, int y, int buttons) {
+	if (buttons & 2) {
+		ShowMenu(fs.x0 + x, fs.y1 - y);
+		return;
+	}
+	if (rTabs.Has(x, y)) {
+		const std::vector<Rect> tabs = TabRects();
+		for (size_t i = 0; i < tabs.size(); i++) {
+			if (!tabs[i].Has(x, y))
+				continue;
+			if (x >= tabs[i].x1 - 56)
+				CloseDoc(docs[i].get(), true);
+			else {
+				ShowDoc(Act(), docs[i].get());
+				FocusEditor();
+			}
+			return;
+		}
+		return;
+	}
+	if (findOpen && rFind.Has(x, y)) {
+		const FindPlaces g = FindGeometry();
+		bool *const tog[4] = { &fCase, &fWord, &fRegex, &fSel };
+		for (int i = 0; i < 4; i++)
+			if (g.tog[i].Has(x, y)) {
+				*tog[i] = !*tog[i];
+				RedrawPlace(rFind);
+				MarkAll();
+			}
+		static const char *const what[5] = { "find.previous", "find.next", "find.replace", "find.replaceall", "find.close" };
+		for (int i = 0; i < 5; i++)
+			if (g.btn[i].Has(x, y))
+				frame::Do(what[i]);
+		return;
+	}
+	if (rStrip.Has(x, y)) {
+		if (x >= rStrip.x1 - 56) {
+			studio_panel_hide();
+			return;
+		}
+		int px = rStrip.x0 + 8;
+		for (size_t i = 0; i < panels.size(); i++) {
+			std::string name = panels[i].panel->name;
+			if (panels[i].badge >= 0)
+				name += " " + std::to_string(panels[i].badge);
+			const int w = wimp::TextWidth(name.c_str()) + 40;
+			if (x >= px && x < px + w) {
+				panelFront = static_cast<int>(i);
+				Layout();
+				return;
+			}
+			px += w + 2;
+		}
+	}
+}
+
+struct Target {
+	View *view = nullptr;
+	Pane *pane = nullptr;
+	Input *input = nullptr;
+	bool map = false;
+};
+
+Target TargetOf(int32_t win) {
+	Target t;
+	if (win == 0)
+		return t;
+	for (Pane &p : panes) {
+		if (p.win == win) { t.view = p.view.get(); t.pane = &p; }
+		if (p.mapWin == win) { t.view = p.map.get(); t.pane = &p; t.map = true; }
+	}
+	for (Input *in : { &findIn, &replIn, &palIn })
+		if (in->win == win) { t.view = in->view.get(); t.input = in; }
+	return t;
+}
+
+void MapClick(Pane &p, const int32_t *b) {
+	wimp::State s {};
+	if (!wimp::GetState(p.mapWin, s) || (b[2] & 2))
+		return;
+	using namespace Scintilla::Internal;
+	const int px = (b[0] - s.x0) >> RiscOS::XEig(), py = (s.y1 - 1 - b[1]) >> RiscOS::YEig();
+	const sptr_t pos = p.map->Send(SCI_POSITIONFROMPOINT, static_cast<uptr_t>(px), py);
+	const sptr_t line = p.map->Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(pos));
+	const sptr_t shown = p.view->Send(SCI_LINESONSCREEN);
+	const sptr_t visible = p.view->Send(SCI_VISIBLEFROMDOCLINE, static_cast<uptr_t>(line));
+	p.view->Send(SCI_SETFIRSTVISIBLELINE, static_cast<uptr_t>(std::max<sptr_t>(visible - shown / 2, 0)));
+	dirtyMap = true;
+}
+
+bool PartEvent(int reason, int32_t *b) {
+	const int32_t win = reason == 6 ? b[3] : b[0];
+	if (reason < 1 || reason > 12 || reason == 7 || reason == 9)
+		return false;
+	for (PanelSlot &s : panels)
+		if (s.win != 0 && s.panel->owns && s.panel->owns(s.panel->data, win))
+			return s.panel->event != nullptr && s.panel->event(s.panel->data, reason, b);
+	for (auto &d : docs)
+		if (d->kind != nullptr && d->kind->owns && d->kind->owns(d->instance, win))
+			return d->kind->event != nullptr && d->kind->event(d->instance, reason, b);
+	return false;
+}
+
+void KeyPressed(int32_t *b) {
+	const int code = b[6];
+	const Target t = TargetOf(b[0]);
+	const bool shift = wimp::Held(0);
+	if (t.view == nullptr || t.map) {
+		(void)_swix(Wimp_ProcessKey, _IN(0), static_cast<long>(code));
+		return;
+	}
+	if (t.input == &palIn) {
+		switch (code) {
+		case 0x18F: PaletteMove(-1); return;
+		case 0x18E: PaletteMove(1); return;
+		case 0x19F: PaletteMove(-PAL_ROWS); return;
+		case 0x19E: PaletteMove(PAL_ROWS); return;
+		case 13: PaletteAccept(); return;
+		case 27: ClosePalette(); return;
+		default: break;
+		}
+		if (!t.view->Key(code))
+			(void)_swix(Wimp_ProcessKey, _IN(0), static_cast<long>(code));
+		return;
+	}
+	if (t.input != nullptr) {
+		switch (code) {
+		case 13:
+			if (t.input == &replIn) ReplaceOne(); else FindNext(!shift);
+			return;
+		case 27: CloseFind(); return;
+		case 9:
+		case 0x18A:
+		case 0x19A:
+			wimp::SetCaret(t.input == &findIn ? replIn.win : findIn.win);
+			return;
+		default: break;
+		}
+		const Command *c = code >= 0x180 ? CommandForKey(code) : nullptr;
+		if (c != nullptr)
+			c->run();
+		else if (!t.view->Key(code))
+			(void)_swix(Wimp_ProcessKey, _IN(0), static_cast<long>(code));
+		return;
+	}
+	/* an editor */
+	for (int i = 0; i < 2; i++)
+		if (t.pane == &panes[i] && active != i) {
+			active = i;
+			dirtyTabs = dirtyStatus = true;
+		}
+	const bool listUp = t.view->Send(SCI_AUTOCACTIVE) != 0;
+	const bool listKey = code == 27 || code == 13 || code == 9 || code == 0x18E || code == 0x18F || code == 0x19E || code == 0x19F;
+	const Command *c = listUp && listKey ? nullptr : CommandForKey(code);
+	const uint64_t t0 = Scintilla::Internal::RiscOS::NowNs();
+	if (c != nullptr)
+		c->run();
+	else if (!t.view->Key(code)) {
+		(void)_swix(Wimp_ProcessKey, _IN(0), static_cast<long>(code));
+		return;
+	}
+	t.view->Flush();
+	speed::Keystroke(t0);
+}
+
+void Split(bool down) {
+	if (nPanes == 2 && splitDown == down)
+		return;
+	splitDown = down;
+	if (nPanes == 1) {
+		nPanes = 2;
+		ShowDoc(panes[1], panes[0].doc);
+	}
+	Layout();
+}
+
+void ToggleBookmark() {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	const uptr_t line = static_cast<uptr_t>(p.view->Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(p.view->Send(SCI_GETCURRENTPOS))));
+	if (p.view->Send(SCI_MARKERGET, line) & (1 << MARK_BOOKMARK))
+		p.view->Send(SCI_MARKERDELETE, line, MARK_BOOKMARK);
+	else
+		p.view->Send(SCI_MARKERADD, line, MARK_BOOKMARK);
+}
+
+void NextBookmark(bool forward) {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view;
+	const sptr_t line = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(v.Send(SCI_GETCURRENTPOS)));
+	sptr_t to = forward ? v.Send(SCI_MARKERNEXT, static_cast<uptr_t>(line + 1), 1 << MARK_BOOKMARK)
+			    : v.Send(SCI_MARKERPREVIOUS, static_cast<uptr_t>(line - 1), 1 << MARK_BOOKMARK);
+	if (to < 0)
+		to = forward ? v.Send(SCI_MARKERNEXT, 0, 1 << MARK_BOOKMARK)
+			     : v.Send(SCI_MARKERPREVIOUS, static_cast<uptr_t>(v.Send(SCI_GETLINECOUNT)), 1 << MARK_BOOKMARK);
+	if (to < 0) {
+		frame::Status("No bookmarks");
+		return;
+	}
+	v.Send(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<uptr_t>(to));
+	v.Send(SCI_GOTOLINE, static_cast<uptr_t>(to));
+}
+
+void ToggleComment() {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr || p.doc->lang == nullptr || !p.doc->lang->lineComment[0])
+		return;
+	View &v = *p.view;
+	const std::string mark = p.doc->lang->lineComment;
+	const sptr_t first = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(v.Send(SCI_GETSELECTIONSTART)));
+	sptr_t last = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(v.Send(SCI_GETSELECTIONEND)));
+	if (last > first && v.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(last)) == v.Send(SCI_GETSELECTIONEND))
+		last--;
+	bool all = true;
+	for (sptr_t l = first; l <= last && all; l++) {
+		const sptr_t a = v.Send(SCI_GETLINEINDENTPOSITION, static_cast<uptr_t>(l));
+		if (a < v.Send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(l)) &&
+		    Range(v, a, a + static_cast<sptr_t>(mark.size())) != mark)
+			all = false;
+	}
+	v.Send(SCI_BEGINUNDOACTION);
+	for (sptr_t l = first; l <= last; l++) {
+		const sptr_t a = v.Send(SCI_GETLINEINDENTPOSITION, static_cast<uptr_t>(l));
+		if (a >= v.Send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(l)))
+			continue;
+		if (all) {
+			sptr_t n = static_cast<sptr_t>(mark.size());
+			if (v.Send(SCI_GETCHARAT, static_cast<uptr_t>(a + n)) == ' ' && mark.back() != ' ')
+				n++;
+			v.Send(SCI_DELETERANGE, static_cast<uptr_t>(a), n);
+		} else
+			v.Send(SCI_INSERTTEXT, static_cast<uptr_t>(a), S((mark + (mark.back() == ' ' ? "" : " ")).c_str()));
+	}
+	v.Send(SCI_ENDUNDOACTION);
+}
+
+void AddCursor(int direction) {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return;
+	View &v = *p.view;
+	/* a caret on the line above the first or below the last, at the main
+	 * caret's column */
+	const sptr_t n = v.Send(SCI_GETSELECTIONS);
+	sptr_t edge = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(v.Send(SCI_GETSELECTIONNCARET, 0)));
+	for (sptr_t i = 1; i < n; i++) {
+		const sptr_t l = v.Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(v.Send(SCI_GETSELECTIONNCARET, static_cast<uptr_t>(i))));
+		edge = direction < 0 ? std::min(edge, l) : std::max(edge, l);
+	}
+	const sptr_t line = edge + direction;
+	if (line < 0 || line >= v.Send(SCI_GETLINECOUNT))
+		return;
+	const sptr_t col = v.Send(SCI_GETCOLUMN, static_cast<uptr_t>(v.Send(SCI_GETCURRENTPOS)));
+	const sptr_t pos = v.Send(SCI_FINDCOLUMN, static_cast<uptr_t>(line), col);
+	v.Send(SCI_ADDSELECTION, static_cast<uptr_t>(pos), pos);
+}
+
+void CloseFrame() {
+	for (size_t i = docs.size(); i-- > 0;) {
+		Doc *d = docs[i].get();
+		const bool changed = d->kind ? (d->kind->modified && d->kind->modified(d->instance)) : d->dirty;
+		if (changed && !Confirm("'" + d->title + "' has changes that are not saved. Discard them?"))
+			return;
+	}
+	inLayout = true;
+	while (docs.size() > 1 || docs[0]->dirty || !docs[0]->path.empty() || docs[0]->kind != nullptr) {
+		const size_t before = docs.size();
+		const Doc *first = docs[0].get();
+		CloseDoc(docs[0].get(), false);
+		if (docs.size() == before && docs[0].get() == first)
+			break;
+		if (docs.size() == 1 && docs[0]->path.empty() && !docs[0]->dirty && docs[0]->kind == nullptr)
+			break;
+	}
+	inLayout = false;
+	palMode = PAL_NONE;
+	wimp::Close(frameWin);
+}
+
+}
+
+/* --- the frame, to the rest of the program --------------------------------------- */
+
+namespace frame {
+
+void EachView(const std::function<void(View &)> &fn) {
+	for (Pane &p : panes) {
+		if (p.view) fn(*p.view);
+		if (p.map) fn(*p.map);
+	}
+	for (Input *in : { &findIn, &replIn, &palIn })
+		if (in->view) fn(*in->view);
+}
+
+void Start() {
+	LoadTheme();
+	frameWin = wimp::Create(wimp::WF_NEW | wimp::WF_MOVEABLE | wimp::WF_BACK | wimp::WF_CLOSE | wimp::WF_TITLE |
+					wimp::WF_TOGGLE | wimp::WF_SIZE,
+				3, 8192, 8192, 255);
+	sideWin = wimp::Create(wimp::WF_NEW | wimp::WF_VSCROLL, 3, 4096, ROW_H, 255);
+	palListWin = wimp::Create(wimp::WF_NEW, 3, 8192, 8192, 255);
+	for (int i = 0; i < 2; i++) {
+		Pane &p = panes[i];
+		p.win = MakeViewWindow(true);
+		p.mapWin = MakeViewWindow(false);
+		p.view = std::make_unique<View>(p.win);
+		p.map = std::make_unique<View>(p.mapWin);
+		SetupEditor(*p.view, false);
+		SetupEditor(*p.map, true);
+		ApplyViewSettings(*p.view);
+		p.view->onNotify = [i](const NotificationData &n) { Notify(i, n); };
+	}
+	for (Input *in : { &findIn, &replIn, &palIn }) {
+		in->win = MakeViewWindow(false);
+		in->view = std::make_unique<View>(in->win);
+		SetupInput(*in->view);
+		StyleInput(*in->view);
+	}
+	findIn.view->onNotify = [](const NotificationData &n) {
+		if (static_cast<int>(n.nmhdr.code) == SCN_MODIFIED && findOpen)
+			MarkAll();
+	};
+	palIn.view->onNotify = [](const NotificationData &n) {
+		if (static_cast<int>(n.nmhdr.code) == SCN_MODIFIED && palMode != PAL_NONE && !inLayout)
+			PaletteFilter();
+	};
+	inLayout = true;
+	ShowDoc(panes[0], NewDoc());
+	inLayout = false;
+	if (!settings.folder.empty()) {
+		int type = 0;
+		if (FileInfo(settings.folder, &type, nullptr, nullptr) && type == 2)
+			folder = settings.folder;
+	}
+	BuildSidebar();
+}
+
+int32_t Handle() { return frameWin; }
+View *Active() { return Act().doc != nullptr && Act().doc->kind == nullptr ? Act().view.get() : nullptr; }
+bool Visible() { return wimp::IsOpen(frameWin); }
+
+void Show() {
+	if (!Visible()) {
+		using namespace Scintilla::Internal;
+		const int sw = RiscOS::ScreenWidthPx() << RiscOS::XEig(), sh = RiscOS::ScreenHeightPx() << RiscOS::YEig();
+		const int w = std::min(sw - 200, 2400), h = std::min(sh - 320, 1600);
+		int32_t b[8] = { frameWin, (sw - w) / 2, (sh - h) / 2 + 40, (sw + w) / 2, (sh + h) / 2 + 40, 0, 0, -1 };
+		(void)_swix(Wimp_OpenWindow, _IN(1), b);
+	} else {
+		wimp::State s {};
+		if (wimp::GetState(frameWin, s)) {
+			int32_t b[8] = { frameWin, s.x0, s.y0, s.x1, s.y1, 0, 0, -1 };
+			(void)_swix(Wimp_OpenWindow, _IN(1), b);
+		}
+	}
+	Layout();
+	UpdateTitle();
+	FocusEditor();
+}
+
+void Status(const std::string &text) {
+	statusText = text;
+	RedrawPlace(rStatus);
+}
+
+void NewFile() {
+	ShowDoc(Act(), NewDoc());
+	Show();
+}
+
+void OpenFile(const std::string &path) {
+	Doc *d = FindDoc(path);
+	if (d != nullptr) {
+		ShowDoc(Act(), d);
+		Show();
+		return;
+	}
+	int type = 0, filetype = 0xFFF;
+	long size = 0;
+	if (!FileInfo(path, &type, &size, &filetype) || type == 0) {
+		Status("'" + path + "' is not there");
+		return;
+	}
+	if (type == 2) {
+		OpenFolder(path);
+		return;
+	}
+	for (const studio_tabkind *k : tabKinds)
+		if (k->claims != nullptr && k->claims(path.c_str(), filetype)) {
+			studio_tab_open(k, path.c_str());
+			return;
+		}
+	std::string data;
+	if (!FileRead(path, data, &filetype)) {
+		const _kernel_oserror *e = _kernel_last_oserror();
+		Status("Not opened: " + std::string(e != nullptr ? e->errmess : "the file could not be read"));
+		return;
+	}
+	/* an untitled, untouched tab is used rather than left behind */
+	Pane &p = Act();
+	Doc *spare = p.doc != nullptr && p.doc->kind == nullptr && p.doc->path.empty() && !p.doc->dirty &&
+			     p.view->Send(SCI_GETLENGTH) == 0 ? p.doc : nullptr;
+	d = spare != nullptr ? spare : NewDoc();
+	d->filetype = filetype;
+	d->large = size > LARGE_FILE;
+	SetDocPath(*d, path);
+	if (d->lang != nullptr && d->lang->toText != nullptr) {
+		size_t n = 0;
+		char *text = d->lang->toText(data.data(), data.size(), &n);
+		if (text != nullptr) {
+			data.assign(text, n);
+			free(text);
+		}
+	}
+	inLayout = true;
+	ShowDoc(p, d);
+	FillDoc(p, *d, data);
+	if (spare != nullptr || !d->lexed) {
+		SetLexer(*p.view, *d);
+		ApplyStyle(*p.view, d, false);
+		ApplyStyle(*p.map, d, true);
+	}
+	ApplyMarks(p);
+	inLayout = false;
+	dirtyTabs = dirtyStatus = dirtyMap = true;
+	Show();
+	if (sideWin != 0)
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+}
+
+void OpenFolder(const std::string &path) {
+	folder = path;
+	settings.folder = path;
+	settings.sidebar = true;
+	openDirs.clear();
+	folderScanned = false;
+	BuildSidebar();
+	Show();
+}
+
+bool MayQuit() {
+	for (const PanelSlot &s : panels)
+		if (s.panel->may_quit != nullptr && !s.panel->may_quit(s.panel->data))
+			return false;
+	int changed = 0;
+	for (const auto &d : docs)
+		if (d->kind ? (d->kind->modified && d->kind->modified(d->instance)) : d->dirty)
+			changed++;
+	if (changed == 0)
+		return true;
+	return Confirm(changed == 1 ? "One file has changes that are not saved. Quit and lose them?"
+				    : std::to_string(changed) + " files have changes that are not saved. Quit and lose them?");
+}
+
+void ApplySettings() {
+	LoadTheme();
+	for (int i = 0; i < 2; i++) {
+		Pane &p = panes[i];
+		ApplyViewSettings(*p.view);
+		if (p.doc != nullptr && p.doc->kind == nullptr) {
+			ApplyStyle(*p.view, p.doc, false);
+			ApplyStyle(*p.map, p.doc, true);
+		}
+	}
+	for (Input *in : { &findIn, &replIn, &palIn })
+		StyleInput(*in->view);
+	for (PanelSlot &s : panels)
+		if (s.panel->theme_changed)
+			s.panel->theme_changed(s.panel->data);
+	for (auto &d : docs)
+		if (d->kind != nullptr && d->kind->theme_changed)
+			d->kind->theme_changed(d->instance);
+	lastW = -1;
+	if (Visible())
+		Layout();
+	if (sideWin != 0)
+		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+}
+
+bool WantsIdle() {
+	bool want = false;
+	EachView([&want](View &v) { want = want || v.WantsIdle() || v.Dragging() || v.ClickPending(); });
+	for (const PanelSlot &s : panels)
+		want = want || (s.open && s.panel->idle != nullptr);
+	return want;
+}
+
+void Idle() {
+	int32_t ptr[5] = {};
+	const bool have = _swix(Wimp_GetPointerInfo, _IN(1), ptr) == nullptr;
+	EachView([&](View &v) {
+		if (v.Dragging())
+			v.PointerMoved();
+		else if (v.ClickPending() && have && (ptr[2] & 7) == 0)
+			v.EndClick();
+		if (v.WantsIdle())
+			v.RunIdle();
+	});
+	for (PanelSlot &s : panels)
+		if (s.open && s.panel->idle != nullptr)
+			(void)s.panel->idle(s.panel->data);
+}
+
+void Wakes() {
+	std::vector<Wake> run;
+	osmutex_lock(&wakeLock);
+	run.swap(wakes);
+	osmutex_unlock(&wakeLock);
+	for (const Wake &w : run)
+		w.fn(w.data);
+}
+
+/* After each event: what the notifications asked for, then every view
+ * paints what it has invalidated. */
+void Settle();
+static void After() { Settle(); }
+void Settle() {
+	if (dirtyMap) {
+		dirtyMap = false;
+		for (int i = 0; i < nPanes; i++)
+			SyncMap(panes[i]);
+	}
+	if (dirtyStatus) {
+		dirtyStatus = false;
+		UpdateStatus();
+	}
+	if (dirtyTabs) {
+		dirtyTabs = false;
+		UpdateTitle();
+		RedrawPlace(rTabs);
+	}
+	EachView([](View &v) { v.Flush(); });
+}
+
+bool Event(int reason, int32_t *b) {
+	using Scintilla::Internal::RiscOS::PopupEvent;
+	bool taken = true;
+	if (reason != 0 && reason != 6 && reason != 7)
+		EachView([](View &v) { if (!v.Dragging()) v.EndClick(); });
+	if (PopupEvent(reason, b)) {
+		After();
+		return true;
+	}
+	if (PartEvent(reason, b))
+		return true;
+	switch (reason) {
+	case 0:
+		Idle();
+		break;
+	case 1:
+		if (b[0] == frameWin) DrawFrame(b);
+		else if (b[0] == sideWin) DrawSidebar(b);
+		else if (b[0] == palListWin) DrawPalette(b);
+		else {
+			const Target t = TargetOf(b[0]);
+			if (t.view != nullptr)
+				t.view->RedrawEvent(b);
+			else
+				taken = false;
+		}
+		return taken;                                  /* nothing to flush: it was a paint */
+	case 2:
+		if (b[0] == frameWin) {
+			(void)_swix(Wimp_OpenWindow, _IN(1), b);
+			Layout();
+		} else {
+			const Target t = TargetOf(b[0]);
+			if (t.view != nullptr) {
+				t.view->Open(b);
+				dirtyMap = true;
+			} else if (b[0] == sideWin || b[0] == palListWin)
+				(void)_swix(Wimp_OpenWindow, _IN(1), b);
+			else
+				taken = false;
+		}
+		break;
+	case 3:
+		if (b[0] == frameWin)
+			CloseFrame();
+		else
+			taken = false;
+		break;
+	case 6: {
+		const int32_t win = b[3];
+		if (win == frameWin)
+			FrameClick(b[0] - fs.x0, fs.y1 - b[1], b[2]);
+		else if (win == sideWin)
+			SideClick(b);
+		else if (win == palListWin) {
+			wimp::State s {};
+			if (wimp::GetState(palListWin, s)) {
+				const int row = palTop + (s.y1 - b[1]) / ROW_H;
+				if (row >= 0 && row < static_cast<int>(palItems.size())) {
+					palSel = row;
+					PaletteAccept();
+				}
+			}
+		} else {
+			const Target t = TargetOf(win);
+			if (t.view == nullptr) {
+				taken = false;
+				break;
+			}
+			if (t.map) {
+				MapClick(*t.pane, b);
+				break;
+			}
+			if (t.pane != nullptr) {
+				if (palMode != PAL_NONE)
+					ClosePalette();
+				for (int i = 0; i < 2; i++)
+					if (t.pane == &panes[i] && active != i) {
+						active = i;
+						dirtyTabs = dirtyStatus = true;
+					}
+				if (b[2] & 2) {
+					ShowMenu(b[0], b[1]);
+					break;
+				}
+			}
+			t.view->Click(b);
+		}
+		break;
+	}
+	case 7:
+		EachView([](View &v) { if (v.Dragging()) v.DragEnd(); });
+		break;
+	case 8:
+		KeyPressed(b);
+		break;
+	case 9:
+		if (b[0] >= 0 && b[0] < static_cast<int>(sizeof menuIds / sizeof menuIds[0]))
+			Do(menuIds[b[0]]);
+		break;
+	case 10: {
+		const Target t = TargetOf(b[0]);
+		if (t.view != nullptr && !t.map && t.input == nullptr)
+			t.view->ScrollRequest(b);
+		else
+			taken = t.view != nullptr;
+		break;
+	}
+	case 11:
+	case 12: {
+		const Target t = TargetOf(b[0]);
+		if (t.view != nullptr && !t.map)
+			t.view->Focus(reason == 12);
+		else
+			taken = false;
+		/* back from the Choices window, perhaps: its Set has saved */
+		if (reason == 12 && SettingsChanged()) {
+			const std::string was = settings.folder;
+			SettingsLoad();
+			settings.folder = was;
+			ApplySettings();
+		}
+		break;
+	}
+	default:
+		taken = false;
+		break;
+	}
+	After();
+	return taken;
+}
+
+bool Message(int32_t *b) {
+	if (b[4] == 0x400C1) {                             /* Message_ModeChange */
+		EachView([](View &v) { v.ModeChanged(); });
+		overhang.clear();
+		lastW = -1;
+		if (Visible())
+			Layout();
+		After();
+		return true;
+	}
+	for (PanelSlot &s : panels)
+		if (s.panel->message != nullptr && s.panel->message(s.panel->data, 17, b))
+			return true;
+	for (auto &d : docs)
+		if (d->kind != nullptr && d->kind->message != nullptr && d->kind->message(d->instance, 17, b))
+			return true;
+	return false;
+}
+
+void Do(const char *what) {
+	const std::string w = what;
+	Pane &p = Act();
+	const bool editor = p.doc != nullptr && p.doc->kind == nullptr;
+	static const struct { const char *id; unsigned message; } direct[] = {
+		{ "edit.undo", SCI_UNDO }, { "edit.redo", SCI_REDO }, { "edit.cut", SCI_CUT }, { "edit.copy", SCI_COPY },
+		{ "edit.paste", SCI_PASTE }, { "edit.selectall", SCI_SELECTALL }, { "edit.duplicate", SCI_SELECTIONDUPLICATE },
+		{ "edit.deleteline", SCI_LINEDELETE }, { "edit.lineup", SCI_MOVESELECTEDLINESUP },
+		{ "edit.linedown", SCI_MOVESELECTEDLINESDOWN }, { "edit.upper", SCI_UPPERCASE }, { "edit.lower", SCI_LOWERCASE },
+		{ "edit.indent", SCI_TAB }, { "edit.outdent", SCI_BACKTAB }, { "fold.all", SCI_FOLDALL },
+		{ "fold.toggle", SCI_TOGGLEFOLD }, { "select.next", SCI_MULTIPLESELECTADDNEXT },
+		{ "select.all", SCI_MULTIPLESELECTADDEACH }, { "view.zoomin", SCI_ZOOMIN }, { "view.zoomout", SCI_ZOOMOUT },
+	};
+	for (const auto &d : direct)
+		if (w == d.id) {
+			if (!editor)
+				return;
+			if (d.message == SCI_FOLDALL)
+				p.view->Send(SCI_FOLDALL, SC_FOLDACTION_CONTRACT);
+			else if (d.message == SCI_TOGGLEFOLD)
+				p.view->Send(SCI_TOGGLEFOLD, static_cast<uptr_t>(p.view->Send(SCI_LINEFROMPOSITION,
+						static_cast<uptr_t>(p.view->Send(SCI_GETCURRENTPOS)))));
+			else if (d.message == SCI_MULTIPLESELECTADDNEXT || d.message == SCI_MULTIPLESELECTADDEACH) {
+				p.view->Send(SCI_SETSEARCHFLAGS, SCFIND_MATCHCASE | SCFIND_WHOLEWORD);
+				p.view->Send(SCI_TARGETWHOLEDOCUMENT);
+				p.view->Send(d.message);
+			} else
+				p.view->Send(d.message);
+			return;
+		}
+	if (w == "file.new") NewFile();
+	else if (w == "file.open") OpenPalette(PAL_OPEN, folder.empty() ? std::string() : folder + ".");
+	else if (w == "file.save") {
+		if (editor && p.doc->path.empty())
+			OpenPalette(PAL_SAVEAS, folder.empty() ? std::string() : folder + ".");
+		else
+			SaveDoc(p);
+	} else if (w == "file.saveas") {
+		if (editor)
+			OpenPalette(PAL_SAVEAS, p.doc->path.empty() ? (folder.empty() ? std::string() : folder + ".") : p.doc->path);
+	} else if (w == "file.saveall") {
+		Doc *was = p.doc;
+		inLayout = true;
+		for (auto &d : docs)
+			if (d->dirty && !d->path.empty() && d->kind == nullptr) {
+				ShowDoc(p, d.get());
+				SaveDoc(p);
+			}
+		ShowDoc(p, was);
+		inLayout = false;
+		Layout();
+	} else if (w == "file.close") {
+		if (p.doc != nullptr)
+			CloseDoc(p.doc, true);
+	} else if (w == "file.revert") {
+		std::string data;
+		if (editor && !p.doc->path.empty() && FileRead(p.doc->path, data, nullptr) &&
+		    (!p.doc->dirty || Confirm("Lose the changes to '" + p.doc->title + "'?")))
+			FillDoc(p, *p.doc, data);
+	} else if (w == "find.open") OpenFind();
+	else if (w == "find.next") { if (InputText(findIn).empty()) OpenFind(); else FindNext(true); }
+	else if (w == "find.previous") { if (InputText(findIn).empty()) OpenFind(); else FindNext(false); }
+	else if (w == "find.replace") ReplaceOne();
+	else if (w == "find.replaceall") ReplaceAll();
+	else if (w == "find.close") CloseFind();
+	else if (w == "go.line") OpenPalette(PAL_LINE);
+	else if (w == "palette.commands") OpenPalette(PAL_COMMANDS);
+	else if (w == "palette.files") {
+		if (folder.empty())
+			OpenPalette(PAL_OPEN);
+		else
+			OpenPalette(PAL_FILES);
+	} else if (w == "view.splitright") Split(false);
+	else if (w == "view.splitdown") Split(true);
+	else if (w == "view.unsplit") {
+		if (nPanes == 2) {
+			if (active == 1) {
+				inLayout = true;
+				ShowDoc(panes[0], panes[1].doc);
+				inLayout = false;
+			}
+			nPanes = 1;
+			active = 0;
+			Layout();
+			FocusEditor();
+		}
+	} else if (w == "view.otherpane") {
+		if (nPanes == 2) {
+			active = 1 - active;
+			dirtyTabs = dirtyStatus = true;
+			FocusEditor();
+		}
+	} else if (w == "view.sidebar") { settings.sidebar = !settings.sidebar; Layout(); }
+	else if (w == "view.minimap") { settings.minimap = !settings.minimap; Layout(); }
+	else if (w == "view.wrap") { settings.wrap = !settings.wrap; ApplySettings(); }
+	else if (w == "view.whitespace") { settings.whitespace = !settings.whitespace; ApplySettings(); }
+	else if (w == "view.linenumbers") { settings.lineNumbers = !settings.lineNumbers; ApplySettings(); }
+	else if (w == "view.nexttab" || w == "view.prevtab") {
+		for (size_t i = 0; i < docs.size(); i++)
+			if (docs[i].get() == p.doc) {
+				const size_t n = docs.size();
+				ShowDoc(p, docs[(i + (w == "view.nexttab" ? 1 : n - 1)) % n].get());
+				break;
+			}
+	} else if (w == "bookmark.toggle") ToggleBookmark();
+	else if (w == "bookmark.next") NextBookmark(true);
+	else if (w == "bookmark.previous") NextBookmark(false);
+	else if (w == "bookmark.clear") { if (editor) p.view->Send(SCI_MARKERDELETEALL, MARK_BOOKMARK); }
+	else if (w == "fold.none") { if (editor) p.view->Send(SCI_FOLDALL, SC_FOLDACTION_EXPAND); }
+	else if (w == "edit.comment") ToggleComment();
+	else if (w == "edit.complete") { if (editor) Complete(p, true); }
+	else if (w == "edit.clearselection") { if (editor) p.view->Send(SCI_SETEMPTYSELECTION, static_cast<uptr_t>(p.view->Send(SCI_GETCURRENTPOS))); }
+	else if (w == "edit.swapcase") {
+		/* Edit's Ctrl-S (c.txtedit, txtedit_swapcase): the selection's
+		 * letters, each to its other case */
+		if (editor) {
+			View &v = *p.view;
+			const sptr_t a = v.Send(SCI_GETSELECTIONSTART), e = v.Send(SCI_GETSELECTIONEND);
+			std::string s = Range(v, a, e);
+			for (char &c : s) {
+				if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 32);
+				else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+			}
+			if (e > a) {
+				v.Send(SCI_SETTARGETRANGE, static_cast<uptr_t>(a), e);
+				v.Send(SCI_REPLACETARGET, s.size(), S(s.c_str()));
+				v.Send(SCI_SETSEL, static_cast<uptr_t>(a), e);
+			}
+		}
+	} else if (w == "cursor.above") AddCursor(-1);
+	else if (w == "cursor.below") AddCursor(1);
+	else if (w == "eol.lf" || w == "eol.crlf" || w == "eol.cr") {
+		if (editor) {
+			const int mode = w == "eol.lf" ? SC_EOL_LF : w == "eol.crlf" ? SC_EOL_CRLF : SC_EOL_CR;
+			p.view->Send(SCI_SETEOLMODE, static_cast<uptr_t>(mode));
+			p.view->Send(SCI_CONVERTEOLS, static_cast<uptr_t>(mode));
+			dirtyStatus = true;
+		}
+	} else if (w == "indent.tabs" || w == "indent.spaces") {
+		if (editor) {
+			p.view->Send(SCI_SETUSETABS, w == "indent.tabs");
+			dirtyStatus = true;
+		}
+	} else if (w == "app.choices") {
+		(void)_swix(Wimp_StartTask, _IN(0), ("Run " + studioDir + ".Choices").c_str());
+	} else if (w == "app.speed") {
+		speed::Run("<Wimp$ScrapDir>.StudioSpeed");
+	} else if (w == "app.quit") {
+		if (MayQuit())
+			quitNow = true;
+	} else if (w.compare(0, 6, "theme.") == 0) {
+		settings.theme = w.substr(6);
+		ApplySettings();
+	}
+}
+
+}
+
+/* --- what the parts are given (parts/studio_parts.h, panel.h, tabkind.h) --------- */
+
+extern "C" {
+
+int32_t studio_frame_window(void) { return frameWin; }
+int32_t studio_task(void) { return taskHandle; }
+const char *studio_folder(void) { return folder.c_str(); }
+const char *studio_dir(void) { return studioDir.c_str(); }
+
+void studio_open_at(const char *path, int line, int column) {
+	frame::OpenFile(path);
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr || strcasecmp(p.doc->path.c_str(), path) != 0 || line < 1)
+		return;
+	p.view->Send(SCI_ENSUREVISIBLEENFORCEPOLICY, static_cast<uptr_t>(line - 1));
+	const sptr_t pos = p.view->Send(SCI_FINDCOLUMN, static_cast<uptr_t>(line - 1), column > 0 ? column - 1 : 0);
+	p.view->Send(SCI_GOTOPOS, static_cast<uptr_t>(pos));
+	p.view->Send(SCI_VERTICALCENTRECARET);
+	p.view->Flush();
+}
+
+const char *studio_active_path(void) {
+	return Act().doc != nullptr ? Act().doc->path.c_str() : "";
+}
+
+const char *studio_active_text(size_t *length) {
+	Pane &p = Act();
+	if (p.doc == nullptr || p.doc->kind != nullptr)
+		return nullptr;
+	if (length != nullptr)
+		*length = static_cast<size_t>(p.view->Send(SCI_GETLENGTH));
+	return reinterpret_cast<const char *>(p.view->Send(SCI_GETCHARACTERPOINTER));
+}
+
+void studio_status(const char *text) { frame::Status(text); }
+
+void studio_mark(const char *owner, const char *path, int line, int kind, const char *text) {
+	marks.push_back({ owner, path, text != nullptr ? text : "", line, kind });
+	for (int i = 0; i < nPanes; i++)
+		if (panes[i].doc != nullptr && strcasecmp(panes[i].doc->path.c_str(), path) == 0)
+			ApplyMarks(panes[i]);
+}
+
+void studio_marks_clear(const char *owner, const char *path) {
+	marks.erase(std::remove_if(marks.begin(), marks.end(), [&](const Mark &m) {
+		return m.owner == owner && (path == nullptr || strcasecmp(m.path.c_str(), path) == 0);
+	}), marks.end());
+	for (int i = 0; i < nPanes; i++)
+		ApplyMarks(panes[i]);
+}
+
+long studio_theme_colour(const char *name) {
+	for (int i = 0; i < C_COUNT; i++)
+		if (strcmp(name, colNames[i]) == 0)
+			return static_cast<long>(theme.col[i]);
+	if (strncmp(name, "token ", 6) == 0)
+		for (int i = 0; i < T_COUNT; i++)
+			if (strcmp(name + 6, tokNames[i]) == 0)
+				return static_cast<long>(theme.tok[i].fg);
+	return -1;
+}
+
+const char *studio_font(int *size) {
+	if (size != nullptr)
+		*size = settings.fontSize;
+	return settings.font.c_str();
+}
+
+void studio_command_register(const char *id, const char *name, void (*run)(void), int key) {
+	Commands().push_back({ id, name, run, key, key });
+}
+
+void studio_wake(void (*fn)(void *data), void *data) {
+	osmutex_lock(&wakeLock);
+	wakes.push_back({ fn, data });
+	osmutex_unlock(&wakeLock);
+	__atomic_or_fetch(&pollWord, 2u, __ATOMIC_RELEASE);
+}
+
+void studio_panel_register(const studio_panel *panel) {
+	panels.push_back({ panel, 0, -1, false });
+}
+
+void studio_panel_show(const studio_panel *panel) {
+	for (size_t i = 0; i < panels.size(); i++)
+		if (panels[i].panel == panel) {
+			panelFront = static_cast<int>(i);
+			panelOpen = true;
+			Layout();
+		}
+}
+
+void studio_panel_hide(void) {
+	panelOpen = false;
+	Layout();
+}
+
+void studio_panel_badge(const studio_panel *panel, int count) {
+	for (PanelSlot &s : panels)
+		if (s.panel == panel)
+			s.badge = count;
+	RedrawPlace(rStrip);
+}
+
+void studio_tabkind_register(const studio_tabkind *kind) {
+	tabKinds.push_back(kind);
+}
+
+void studio_tab_open(const studio_tabkind *kind, const char *path) {
+	for (auto &d : docs)
+		if (d->kind == kind && d->path == path) {
+			ShowDoc(Act(), d.get());
+			return;
+		}
+	int32_t window = 0;
+	void *instance = kind->open != nullptr ? kind->open(path, &window) : nullptr;
+	if (instance == nullptr) {
+		frame::Status(std::string(kind->name) + ": '" + path + "' could not be opened");
+		return;
+	}
+	auto d = std::make_unique<Doc>();
+	d->kind = kind;
+	d->instance = instance;
+	d->kindWindow = window;
+	d->path = path;
+	d->title = Leaf(path);
+	docs.push_back(std::move(d));
+	ShowDoc(Act(), docs.back().get());
+	frame::Show();
+}
+
+void studio_tab_changed(void *) {
+	dirtyTabs = true;
+	RedrawPlace(rTabs);
+}
+
+void studio_language_register(const studio_language *l) {
+	Language n = { l->name, l->lexilla != nullptr ? l->lexilla : "null", l->exts != nullptr ? l->exts : "",
+		       l->leaves != nullptr ? l->leaves : "", l->filetype,
+		       { l->keywords[0] ? l->keywords[0] : "", l->keywords[1] ? l->keywords[1] : "",
+			 l->keywords[2] ? l->keywords[2] : "" },
+		       l->styles != nullptr ? l->styles : "", l->line_comment != nullptr ? l->line_comment : "", 1,
+		       l->lexer, l->to_text, l->from_text };
+	/* before Text, which takes what nothing else does */
+	languages.insert(languages.begin(), n);
+}
+
+void studio_completion_register(const studio_completion *source) {
+	completions.push_back(source);
+}
+
+}
+
+/* The parts built in (parts/parts.def). */
+extern "C" {
+#define PART(name) void studio_part_##name##_init(void);
+#include "../parts/parts.def"
+#undef PART
+}
+
+void frame::StartParts() {
+#define PART(name) studio_part_##name##_init();
+#include "../parts/parts.def"
+#undef PART
+}

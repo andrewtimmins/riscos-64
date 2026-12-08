@@ -141,6 +141,9 @@ public:
 	bool WantsIdle() const noexcept { return idleOn; }
 	void RunIdle();
 	bool Dragging() const noexcept { return dragging; }
+	/* A click is down and has not become a drag: the program calls
+	 * EndClick() when it sees the buttons are up (null events). */
+	bool ClickPending() const noexcept { return clickDown && !dragging; }
 
 	/* The program's poll word and the bit the timer thread sets in it. */
 	static void SetPollWord(volatile uint32_t *word, uint32_t bit);
