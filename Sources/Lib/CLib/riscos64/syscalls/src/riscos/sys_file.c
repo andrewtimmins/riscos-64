@@ -820,7 +820,14 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if ((int)a < 0) return -EBADF;
 		return space(a, NULL, (struct statfs *)b);
 	case SYS_ioctl:
-		return io_control(a, (unsigned long)b, (void *)c);
+		/* The request is 32 bits, as Linux takes it (unsigned int cmd):
+		 * ioctl's own is an int, so one with its top bit set (every _IOR:
+		 * TIOCGPTN is 0x80045430) comes here sign-extended, and matched no
+		 * case below.  openpty and forkpty, which ask TIOCGPTN through
+		 * ioctl, failed with ENOTTY (ptsname asks by the system call and
+		 * was right): no terminal in Visual Studio Code, whose node-pty
+		 * uses forkpty (09/12/2026). */
+		return io_control(a, (unsigned long)(unsigned int)b, (void *)c);
 	case SYS_pipe2:
 		if (b & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
 		return descriptor(D_PIPE, (long)a, b, 0, NULL);
