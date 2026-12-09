@@ -58,11 +58,16 @@ it opens the Bin's window, and its `!Help` says not to edit it by hand.
   the program asks "Delete permanently" or "Cancel" (`bin_plan`,
   `bin_ask_toobig`, error `BIN_E_TOOBIG`). Restore puts an item back at its
   `Path`, on whichever disc that was.
-- **Migration** (`bin_migrate`): before 09/12/2026 each disc had its own `$.Bin`.
-  When the Filer starts it moves each local disc's `$.Bin.<id>` into the Bin,
-  keeping the Info files, and removes the `$.Bin` when it is empty. A name that
-  clashes becomes `name_2`. Nothing is deleted that has not been moved: an item
-  that cannot be moved stays where it is and is logged in `!Bin.MigrateLog`.
+- **Ownership:** `!Bin` and its `!Run`, `!Help`, `!Sprites` belong to the system; the
+  Users module makes each account's `!Bin.<uid>` (with `Files` and `Info`) at that
+  account's log-in, owned by the account and mode 0700, so accounts cannot see each
+  other's items.
+- **Migration:** before 09/12/2026 each disc had its own `$.Bin`. At log-in Users moves
+  the account's `$.Bin.<uid>` on the boot disc in by renames (owner kept, Info kept,
+  a clash becomes `name_2`) and removes the empty `$.Bin`; the Filer moves the
+  account's old Bin on other discs when it starts (`bin_migrate`). Nothing is deleted
+  that has not been moved: an item that cannot be moved stays and is logged in
+  `!Bin.MigrateLog`.
 - **No Bin** on network discs (NetFS, ShareFS, NFS, SMB, SFTP, WebDAV, the
   cloud drives), on a disc that cannot be written, or on one listed in
   Bin$Off: a delete there deletes, after a warning (`bin_kind`: `BIN_OK`,
