@@ -8,7 +8,87 @@
 #include "syscall.h"
 #include "riscos.h"
 
+static long dispatch(long n, long a, long b, long c, long d, long e, long f);
+
+/* RISCOS_STRACE=<fd> in the environment (2 if not a digit): every call,
+ * its six arguments and its answer, one line each to that descriptor, as
+ * "tid call(a, b, c, d, e, f) = r".  Numbers only (Linux's AArch64 call
+ * numbers, hexadecimal arguments, the answer in decimal, -errno on a
+ * failure): it is for finding the first call a Linux program does not
+ * get what it wants from.  Read from the environment once it is there
+ * (the loader's own first calls come before it), with no library call
+ * that could make a system call itself. */
+extern char **__environ;
+static int strace_fd;	/* 0 not looked yet, -1 off, else the descriptor */
+
+static int strace_look(void)
+{
+	char **e = __environ;
+	if (!e) return -1;	/* too early: look again next time */
+	strace_fd = -1;
+	for (; *e; e++) {
+		const char *v = *e, *k = "RISCOS_STRACE=";
+		while (*k && *v == *k) v++, k++;
+		if (*k) continue;
+		strace_fd = (*v >= '0' && *v <= '9') ? *v - '0' : 2;
+		if (*v >= '0' && *v <= '9' && v[1] >= '0' && v[1] <= '9')
+			strace_fd = strace_fd * 10 + (v[1] - '0');
+		if (strace_fd == 0) strace_fd = -1;
+	}
+	return strace_fd;
+}
+
+static char *strace_dec(char *p, long v)
+{
+	char t[24]; int i = 0;
+	unsigned long u = v < 0 ? -(unsigned long)v : (unsigned long)v;
+	if (v < 0) *p++ = '-';
+	do t[i++] = '0' + u % 10; while (u /= 10);
+	while (i) *p++ = t[--i];
+	return p;
+}
+
+static char *strace_hex(char *p, unsigned long u)
+{
+	int i = 60;
+	while (i && !(u >> i)) i -= 4;
+	for (; i >= 0; i -= 4) *p++ = "0123456789abcdef"[(u >> i) & 15];
+	return p;
+}
+
 hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, long f)
+{
+	int fd = strace_fd;
+	if (fd == 0) fd = strace_look();
+	if (fd < 0) return dispatch(n, a, b, c, d, e, f);
+
+	long v[6] = { a, b, c, d, e, f }, r;
+	char line[200], *p = line;
+	int exits = n == SYS_exit || n == SYS_exit_group || n == SYS_execve || n == SYS_rt_sigreturn;
+	p = strace_dec(p, dispatch(SYS_gettid, 0, 0, 0, 0, 0, 0));
+	*p++ = ' ';
+	p = strace_dec(p, n);
+	*p++ = '(';
+	for (int i = 0; i < 6; i++) {
+		if (i) *p++ = ',', *p++ = ' ';
+		p = strace_hex(p, v[i]);
+	}
+	*p++ = ')';
+	if (exits) {	/* may not come back: say so first */
+		*p++ = '\n';
+		dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+		return dispatch(n, a, b, c, d, e, f);
+	}
+	r = dispatch(n, a, b, c, d, e, f);
+	*p++ = ' ', *p++ = '=', *p++ = ' ';
+	if (r < 0 && r > -4096) p = strace_dec(p, r);
+	else *p++ = '0', *p++ = 'x', p = strace_hex(p, r);
+	*p++ = '\n';
+	dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+	return r;
+}
+
+static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
 	case SYS_read: case SYS_write: case SYS_readv: case SYS_writev: case SYS_pread64:
