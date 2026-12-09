@@ -808,6 +808,7 @@ def build(a):
             aliases[deb_so] = f
             stop |= ar.sonames.get(deb_so, set())
     skips = words(os.path.join(HERE, "skip")) + [re.escape(w) for w in a.without]
+    skips += [re.escape(w) for w in words(os.path.join(HERE, "quirks", a.package, "skip"))]   # quirks/<package>/skip: packages this one never carries
     stop -= {a.package}
     emit("STAGE", "Resolving what %s needs" % a.package)
     order, why = closure(ar, [a.package], stop, skips, a.with_)
@@ -1029,6 +1030,20 @@ def build(a):
             for dp, dn, fn in os.walk(os.path.join(root, "usr/share/terminfo"), topdown=False):
                 if not os.listdir(dp):
                     os.rmdir(dp)
+    # A package that installs under /opt/<X> (Legcord's /opt/Legcord, an
+    # Electron program with its .pak files beside it) is laid out as one
+    # that installs under /usr/share/<x>: moved there, lower case, and the
+    # entry's Exec named after it, so the program runs where it is in share.
+    optd = os.path.join(root, "opt")
+    if os.path.isdir(optd):
+        for od in sorted(os.listdir(optd)):
+            src_d = os.path.join(optd, od)
+            dst_d = os.path.join(root, "usr/share", od.lower())
+            if os.path.isdir(src_d) and not os.path.islink(src_d) and not os.path.exists(dst_d):
+                os.makedirs(os.path.join(root, "usr/share"), exist_ok=True)
+                shutil.move(src_d, dst_d)
+                keys["Exec"] = keys["Exec"].replace("/opt/%s/" % od, "/usr/share/%s/" % od.lower())
+                note("/opt/%s carried as share/%s" % (od, od.lower()))
     exec_words = keys["Exec"].replace('"', "").split()
     env_vars = []
     if exec_words and exec_words[0] == "env":
@@ -1186,6 +1201,14 @@ def build(a):
                     stage(root, os.path.join(root, "usr/share/icons", t), os.path.join(A, "share/icons", t))
             continue
         stage(root, os.path.join(root, "usr/share", d), os.path.join(A, "share", d))
+    # quirks/<package>/drop: files the package carries for other systems,
+    # patterns (glob, relative to the application) of what is not carried.
+    dropf = os.path.join(HERE, "quirks", a.package, "drop")
+    if os.path.exists(dropf):
+        for pat in words(dropf):
+            for hit in glob.glob(os.path.join(A, pat)):
+                shutil.rmtree(hit) if os.path.isdir(hit) and not os.path.islink(hit) else os.remove(hit)
+                note("%s: not carried (quirks/%s/drop)" % (os.path.relpath(hit, A), a.package))
     etcdirs = {}
     for n in own:
         for f in files[n]:
@@ -1362,6 +1385,9 @@ def build(a):
     # lib give (libXcursor, libcloudproviders), by soname.
     own_base = {os.path.basename(f) for n in own for f in files[n]}
     forced = flags["gtk3"] and forces_gdk_x11(sorted(p for p in app_elves if os.path.basename(p) in own_base))
+    if forced and os.path.exists(os.path.join(HERE, "quirks", a.package, "no-x11")):
+        note("%s names GDK_BACKEND and x11, but quirks/%s/no-x11 says it is Chromium's (Ozone on Wayland): no lib/x11" % (forced, a.package))
+        forced = None
     gtk_x11 = bool(forced) or os.path.exists(os.path.join(HERE, "quirks", a.package, "x11"))
     if gtk_x11:
         X = os.path.join(A, "lib", "x11")
