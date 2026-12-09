@@ -26,7 +26,7 @@ KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash splashlook
-OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o \
+OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o $(OBJ)/splashback.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -35,7 +35,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean preview FORCE
+.PHONY: all headers libraries tools clean preview backdrop FORCE
 .SECONDARY:
 
 all: $(WORK)/VDU
@@ -117,6 +117,18 @@ $(OBJ)/splashlogo.o: $(WORK)/splashlogo.c | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# The Paper look's wallpaper is kept made, not made at build time (it
+# needs Pillow to read the Themes' JPEGs): mksplash/mkbackdrop makes it
+# again if the Themes' Backdrop changes.
+SPLASH_BACK := mksplash/Resources/splashback.c
+
+$(OBJ)/splashback.o: $(SPLASH_BACK) | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+backdrop:
+	python3 mksplash/mkbackdrop ../../../SystemRes/DesktopBoot/Themes $(SPLASH_BACK)
+
 $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -126,10 +138,10 @@ $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 PREVIEW_SIZE   ?= 1920 1080
 PREVIEW_STATUS ?= Starting modules: 12 of 33, FileSwitch
 
-$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(WORK)/splashlogo.c \
+$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(WORK)/splashlogo.c $(SPLASH_BACK) \
                        $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc -x c mksplash/c/preview -x c c/splashlook \
-	          -x c $(WORK)/splashart.c -x c $(WORK)/splashlogo.c -o $@
+	          -x c $(WORK)/splashart.c -x c $(WORK)/splashlogo.c -x c $(SPLASH_BACK) -o $@
 
 preview: $(HOST)/splashpreview
 	$(HOST)/splashpreview $(WORK)/preview.ppm $(PREVIEW_SIZE) 1 3 "$(PREVIEW_STATUS)"
