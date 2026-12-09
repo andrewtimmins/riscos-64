@@ -18,7 +18,7 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iwork/inc
 
-all: work/raidtest
+all: work/raidtest work/raidfile
 	./work/raidtest
 
 work/inc:
@@ -28,6 +28,10 @@ work/inc:
 
 work/raidtest: raidtest.c ../c/md ../c/mdsuper ../h/md ../h/mdsuper | work/inc
 	$(CC) $(CFLAGS) -o $@ raidtest.c -x c ../c/md -x c ../c/mdsuper -x none
+
+# The tool for the interchange with Linux's md (test/interop, which needs mdadm and loop devices).
+work/raidfile: raidfile.c ../c/md ../c/mdsuper ../h/md ../h/mdsuper | work/inc
+	$(CC) $(CFLAGS) -o $@ raidfile.c -x c ../c/md -x c ../c/mdsuper -x none
 
 clean:
 	rm -rf work

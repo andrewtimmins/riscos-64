@@ -26,6 +26,16 @@ modules) that is both a client and a driver of the kernel's block layer
 No format driver knows about RAID.  The array is a block device like any
 other; its partitions (MD0/1) work.
 
+The array's device is registered BLOCK_UNCACHED (Lib.KernelLib h.vfs, a flag
+added for this: Kernel c.block).  The kernel's sector cache sends one command
+at a time to any driver, under one lock (c.blockcache, io), and the array's
+driver reads and writes its members through the same cache: with the array
+cached, its write-back held that lock and waited on the lock again for the
+member (found in QEMU on 09/12/2026: a format of an array hung the machine).
+An uncached device goes straight to the driver; the members are cached as
+any device is, so reads and writes of an array are still buffered and read
+ahead, one layer down.
+
 2. Levels
 ---------
 
