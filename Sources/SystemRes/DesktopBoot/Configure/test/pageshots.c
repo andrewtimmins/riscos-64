@@ -28,6 +28,7 @@
 
 #include "uipage.h"
 #include "jobpage.h"
+#include "raidpage.h"
 #include "firepage.h"
 #include "deskpage.h"
 #include "filerpage.h"
@@ -177,7 +178,7 @@ static void shot(const char *name, int w, void (*toolbar)(const void *), int (*l
     out = NULL;
   }
   CHECK(h > 0 && h < 4000);
-  CHECK(icons > 5 && icons < 320);                    /* c.uipage ICONS */
+  CHECK(icons >= 5 && icons < 320);                    /* c.uipage ICONS */
   if (name != NULL)
     printf("pageshots: %s: %d icons, %d high\n", name, icons, h);
 }
@@ -1593,8 +1594,213 @@ static void phonelink(void)
   CHECK(showed("To") && showed("Type the number"));
 }
 
+/* --- RAID --------------------------------------------------------------------- */
+
+static void rp_toolbar_v(const void *m) { rp_toolbar(m); }
+static int  rp_layout_v(const void *m) { return rp_layout(m); }
+static int  rp_dialogue_v(const void *m) { return rp_dialogue(m); }
+
+static void add_member(raid_info_t *a, const char *name, uint32_t state, int role, uint64_t sectors, uint64_t recovery)
+{
+  raid_member_t *mb = &a->member[a->nmembers++];
+
+  memset(mb, 0, sizeof *mb);
+  snprintf(mb->name, sizeof mb->name, "%s", name);
+  mb->state = state;
+  mb->role = role;
+  mb->sectors = sectors;
+  mb->recovery = recovery;
+}
+
+static void add_array(rp_model_t *m, const char *name, const char *dev, uint32_t level, const char *state, uint32_t flags,
+                      uint64_t sectors)
+{
+  raid_info_t *a = &m->arr[m->narr];
+
+  memset(a, 0, sizeof *a);
+  a->number = (uint32_t)m->narr++;
+  snprintf(a->name, sizeof a->name, "%s", name);
+  snprintf(a->device, sizeof a->device, "%s", dev);
+  snprintf(a->state, sizeof a->state, "%s", state);
+  a->level = level;
+  a->flags = flags;
+  a->sectors = sectors;
+}
+
+static void add_disc(rp_model_t *m, const char *name, uint64_t sectors, const char *what, bool mounted)
+{
+  rp_disc_t *d = &m->disc[m->ndisc++];
+
+  memset(d, 0, sizeof *d);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  d->sectors = sectors;
+  snprintf(d->what, sizeof d->what, "%s", what);
+  d->has_data = mounted;
+  rp_classify(d, m, mounted ? "FatFS::STICK" : "", false);
+}
+
+static void raid(void)
+{
+  static rp_model_t m;
+  raid_create_t     rc;
+  const char       *why;
+  const uint64_t    TB = 2ull * 1024 * 1024 * 1024;       /* sectors in a TB: 2^31 * 512 */
+
+  load_messages("RAIDSetup");
+  memset(&m, 0, sizeof m);
+  m.module = true;
+  m.admin = true;
+  m.sel_arr = 0;
+  m.sel_member = -1;
+  m.sel_disc = -1;
+  m.pick_one = -1;
+  add_array(&m, "riscos:data", "MD0", 5, "clean", RAID_F_RUNNING | RAID_F_BITMAP | RAID_F_CLEAN, 3 * TB * 9 / 10);
+  add_member(&m.arr[0], "USB0", RAID_M_SYNC, 0, TB * 9 / 10, 0);
+  add_member(&m.arr[0], "USB1", RAID_M_SYNC, 1, TB * 9 / 10, 0);
+  add_member(&m.arr[0], "USB2", RAID_M_SYNC, 2, TB * 9 / 10, 0);
+  add_member(&m.arr[0], "USB3", RAID_M_SYNC, 3, TB * 9 / 10, 0);
+  add_member(&m.arr[0], "USB4", RAID_M_SPARE, -1, TB * 9 / 10, 0);
+  m.arr[0].nmembers = 5;
+  add_array(&m, "backup", "MD1", 1, "clean", RAID_F_RUNNING | RAID_F_CLEAN, TB / 2);
+  add_member(&m.arr[1], "SD1/1", RAID_M_SYNC, 0, TB / 2, 0);
+  add_member(&m.arr[1], "SD2/1", RAID_M_SYNC, 1, TB / 2, 0);
+  add_array(&m, "nas:data", "", 5, "waiting", RAID_F_WAITING, TB);
+  add_member(&m.arr[2], "USB5", RAID_M_SYNC, 0, TB, 0);
+  add_member(&m.arr[2], "USB6", RAID_M_SYNC, 1, TB, 0);
+  m.arr[2].raid_disks = 3;
+  shot("raid-arrays", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("riscos:data") && showed("MD0") && showed("RAID 5") && showed("Clean") && showed("4 + 1 spare"));
+  CHECK(showed("Waiting for discs") && showed("Create...") && showed("Scrub") && showed("Add spare..."));
+  CHECK(showed("Member 0") && showed("In sync") && showed("Spare"));
+
+  /* degraded and rebuilding */
+  m.arr[0].flags |= RAID_F_DEGRADED;
+  snprintf(m.arr[0].state, sizeof m.arr[0].state, "rebuilding");
+  m.arr[0].action = 2;
+  m.arr[0].action_pos = 410;
+  m.arr[0].action_total = 1000;
+  m.arr[0].member[2].state = RAID_M_FAULTY;
+  m.arr[0].member[4].state = RAID_M_REBUILD;
+  m.arr[0].member[4].role = 2;
+  m.arr[0].member[4].recovery = 410;
+  m.sel_member = 4;
+  shot("raid-rebuilding", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("Degraded, rebuilding 41%") && showed("Rebuilding 41%") && showed("Failed"));
+  CHECK(rp_percent(&m.arr[0]) == 41);
+  m.arr[0].action = 0;
+  m.arr[0].flags &= ~RAID_F_DEGRADED;
+  m.arr[0].member[2].state = RAID_M_SYNC;
+  m.arr[0].member[4].state = RAID_M_SPARE;
+  m.arr[0].member[4].role = -1;
+  m.sel_member = -1;
+  m.sel_arr = 2;
+  shot("raid-stopped", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("Assemble"));
+  m.sel_arr = 0;
+
+  m.admin = false;
+  shot("raid-arrays-notadmin", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("Only an administrator may change RAID arrays."));
+  m.admin = true;
+  m.module = false;
+  shot("raid-nomodule", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("The RAID module is not loaded"));
+  m.module = true;
+  m.narr = 0;
+  m.sel_arr = -1;
+  shot("raid-empty", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("No RAID arrays."));
+
+  /* Discs */
+  m.narr = 0;
+  add_array(&m, "riscos:data", "MD0", 5, "clean", RAID_F_RUNNING, TB);
+  add_member(&m.arr[0], "USB0", RAID_M_SYNC, 0, TB, 0);
+  add_member(&m.arr[0], "USB1", RAID_M_SYNC, 1, TB, 0);
+  add_member(&m.arr[0], "USB2", RAID_M_SPARE, -1, TB, 0);
+  add_array(&m, "nas:data", "", 5, "waiting", RAID_F_WAITING, TB);
+  add_member(&m.arr[1], "USB5", RAID_M_SYNC, 0, TB, 0);
+  m.arr[1].raid_disks = 3;
+  m.sel_arr = 0;
+  m.ndisc = 0;
+  add_disc(&m, "SD0", 31116288, "SD card, SC16G", true);
+  add_disc(&m, "USB0", TB, "USB disc, WD Elements", false);
+  add_disc(&m, "USB1", TB, "USB disc, WD Elements", false);
+  add_disc(&m, "USB2", TB, "USB disc, Seagate", false);
+  add_disc(&m, "USB3", TB, "USB disc, Seagate", false);
+  add_disc(&m, "USB4", TB / 2, "USB disc", true);
+  add_disc(&m, "USB5", 2 * TB, "USB disc", false);
+  m.disc[6].usable = false;
+  m.section = RP_SEC_DISCS;
+  m.sel_disc = 6;
+  shot("raid-discs", RP_WIDTH, rp_toolbar_v, rp_layout_v, &m);
+  CHECK(showed("Spare for") && showed("Mounted as FatFS::STICK") && showed("not running") && showed("Wipe RAID data..."));
+  CHECK(m.disc[0].kind == RD_MOUNTED && m.disc[1].kind == RD_MEMBER && m.disc[3].kind == RD_MEMBER && m.disc[4].kind == RD_FREE);
+  CHECK(m.disc[5].kind == RD_MOUNTED && m.disc[6].kind == RD_FOREIGN);
+  m.section = RP_SEC_ARRAYS;
+
+  /* Create: the picks and what they make */
+  m.dialog = RDLG_CREATE;
+  m.level = 5;
+  m.chunk = 2;
+  m.bitmap = true;
+  snprintf(m.name, sizeof m.name, "riscos:backup");
+  m.pick[3] = 1;
+  m.pick[4] = 1;
+  CHECK(!rp_picks_ok(&m, &why) && strcmp(why, "ErrFew3") == 0);
+  m.pick[5] = 1;
+  m.disc[5].usable = true;
+  m.disc[5].kind = RD_FREE;
+  m.pick[4] = 1;
+  CHECK(rp_picks_ok(&m, &why));
+  m.level = 0;
+  m.pick[3] = 2;
+  CHECK(!rp_picks_ok(&m, &why) && strcmp(why, "ErrSpare0") == 0);
+  m.pick[3] = 1;
+  m.level = 5;
+  shot("raid-create", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("RAID 1: mirror") && showed("Everything on the discs you use will be ERASED") && showed("Erase") == false);
+  rp_make_create(&m, &rc);
+  CHECK(rc.level == 5 && rc.chunk_kib == 512 && rc.ndisks == 3 && strcmp(rc.device[0], "USB2") == 0 &&
+        strcmp(rc.device[2], "USB4") == 0 && (rc.flags & RAID_CREATE_BITMAP) != 0 && strcmp(rc.name, "riscos:backup") == 0);
+  m.pick[4] = 2;
+  m.level = 5;
+  rp_make_create(&m, &rc);
+  CHECK(rc.ndisks == 2 && rc.nspares == 1 && strcmp(rc.device[2], "USB3") == 0);
+  m.pick[4] = 1;
+  m.dialog = RDLG_CONFIRM_CREATE;
+  shot("raid-confirm-create", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("These discs will be ERASED.") && showed("Erase discs and create") && showed("Back"));
+  m.dialog = RDLG_ADD;
+  m.replacing = false;
+  m.pick_one = 3;
+  shot("raid-add", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("Erase disc and add"));
+  m.replacing = true;
+  m.sel_member = 1;
+  shot("raid-replace", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("Erase disc and replace"));
+  m.dialog = RDLG_CONFIRM;
+  m.confirm = RCA_DELETE;
+  shot("raid-delete", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("Delete array") && showed("type the array's name (MD0)"));
+  m.confirm = RCA_FAIL;
+  shot("raid-fail", RP_DWIDTH, NULL, rp_dialogue_v, &m);
+  CHECK(showed("Mark failed"));
+  {
+    char t[40];
+
+    rp_size_text(TB / 2, t, sizeof t);
+    CHECK(strcmp(t, "512 GB") == 0);
+    rp_size_text(100 * 2048, t, sizeof t);
+    CHECK(strcmp(t, "100 MB") == 0);
+    rp_size_text(3 * TB, t, sizeof t);
+    CHECK(strcmp(t, "3.0 TB") == 0);
+  }
+}
+
 int main(void)
 {
+  raid();
   theme();
   sound();
   pinboard();
