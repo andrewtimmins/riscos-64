@@ -959,14 +959,21 @@ bool Verb(const std::vector<std::string> &w, std::string &report) {
 
 /* The SDK's commands are on Run$Path once its !SDKSetup has been seen
  * (the Filer does that when its folder is opened).  If it has not, and
- * the SDK is beside us (both are in Developer), its set-up is run now. */
+ * we are in the SDK's Apps folder (RiscOS64SDK.Apps.!Studio), its set-up
+ * is run now; an older !Studio kept in Developer beside the SDK is also
+ * looked after. */
 bool SdkReady() {
 	if (!Var("RiscOS64SDK$Dir").empty())
 		return true;
-	const std::string beside = studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot";
-	int type = 0;
-	if (FileInfo(beside, &type, nullptr, nullptr) && type == 1)
-		(void)_swix(Wimp_StartTask, _IN(0), ("Run " + beside).c_str());
+	const std::string candidates[2] = {studioDir + ".^.^.!SDKSetup.!Boot",
+	                                   studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot"};
+	for (const std::string &beside : candidates) {
+		int type = 0;
+		if (FileInfo(beside, &type, nullptr, nullptr) && type == 1) {
+			(void)_swix(Wimp_StartTask, _IN(0), ("Run " + beside).c_str());
+			break;
+		}
+	}
 	return !Var("RiscOS64SDK$Dir").empty();
 }
 
