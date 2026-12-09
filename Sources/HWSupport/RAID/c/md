@@ -1,0 +1,1809 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* md.c: the RAID engine (h.md, Doc.Plans.RAID).  Plain C.
+ *
+ * Geometry.  Every member holds `size` sectors of data from its
+ * data_offset.  RAID 0 deals chunks round the members; RAID 1 keeps the
+ * same on each; RAID 5 keeps, in each row of chunks (a stripe), one chunk of
+ * parity (the XOR of the others) in a place that rotates by one member each
+ * stripe, as md's four layouts say; RAID 10 (near, n copies) writes each
+ * chunk n times in a row across the members, the copies side by side.
+ * The write-intent bitmap's bits are of the members' own sectors.
+ *
+ * Roles.  A member's slot is its column; the array is degraded while a slot
+ * has no member in sync. */
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "md.h"
+
+#define SECTOR 512u
+#define BM_AT  8                         /* bitmap_offset we make: sectors after the superblock */
+
+/* --- small things ----------------------------------------------------------- */
+
+static void say(md_array_t *a, int level, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+#include <stdarg.h>
+static void say(md_array_t *a, int level, const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  if (a->io.event != NULL)
+    a->io.event(a, level, line);
+}
+
+static void xor_into(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+  size_t i = 0;
+
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t x, y;
+
+    memcpy(&x, dst + i, 8);
+    memcpy(&y, src + i, 8);
+    x ^= y;
+    memcpy(dst + i, &x, 8);
+  }
+  for (; i < bytes; i++)
+    dst[i] = (uint8_t)(dst[i] ^ src[i]);
+}
+
+static uint64_t now(md_array_t *a)
+{
+  return a->io.now_ms != NULL ? a->io.now_ms(a) : 0;
+}
+
+static bool is_sync(const md_array_t *a, int mi)
+{
+  return mi >= 0 && a->m[mi].state == MM_SYNC;
+}
+
+static bool readable(const md_array_t *a, int mi, uint64_t s, uint32_t n)
+{
+  if (mi < 0)
+    return false;
+  return a->m[mi].state == MM_SYNC || (a->m[mi].state == MM_REBUILD && s + n <= a->m[mi].recovery);
+}
+
+static bool writable(const md_array_t *a, int mi)
+{
+  return mi >= 0 && (a->m[mi].state == MM_SYNC || a->m[mi].state == MM_REBUILD);
+}
+
+static bool in_array(const md_array_t *a, int mi)
+{
+  md_mstate_t s = a->m[mi].state;
+
+  return s == MM_SYNC || s == MM_REBUILD || s == MM_SPARE;
+}
+
+static const char *level_name(int level)
+{
+  switch (level) {
+  case MD_L0:  return "raid0";
+  case MD_L1:  return "raid1";
+  case MD_L5:  return "raid5";
+  default:     return "raid10";
+  }
+}
+
+/* --- geometry --------------------------------------------------------------- */
+
+/* RAID 5: where stripe's parity and data are (md's four layouts). */
+static void r5_layout(const md_array_t *a, uint64_t stripe, int *disk, int *parity)
+{
+  uint32_t n = a->raid_disks;
+  uint32_t row = (uint32_t)(stripe % n);
+  uint32_t pd;
+  bool     sym = (a->layout & 2u) != 0, right = (a->layout & 1u) != 0;
+
+  pd = right ? row : n - 1 - row;
+  *parity = (int)pd;
+  for (uint32_t dd = 0; dd + 1 < n; dd++) {
+    if (sym)
+      disk[dd] = (int)((pd + 1 + dd) % n);
+    else
+      disk[dd] = (int)(dd < pd ? dd : dd + 1);
+  }
+}
+
+void md_r5_locate(const md_array_t *a, uint64_t stripe, int data_index, int *disk, int *parity)
+{
+  int d[MD_MAX_DISKS];
+
+  r5_layout(a, stripe, d, parity);
+  *disk = d[data_index];
+}
+
+/* RAID 10 near: which slot and member sector copy j of array chunk kk is. */
+static void r10_where(const md_array_t *a, uint64_t kk, uint32_t j, int *slot, uint64_t *row)
+{
+  uint64_t pos = kk * a->copies + j;
+
+  *slot = (int)(pos % a->raid_disks);
+  *row = pos / a->raid_disks;
+}
+
+void md_locate(const md_array_t *a, uint64_t sector, int *slot, uint64_t *msector)
+{
+  uint64_t C = a->chunk, kk = C != 0 ? sector / C : 0, off = C != 0 ? sector % C : sector;
+
+  switch (a->level) {
+  case MD_L0:
+    *slot = (int)(kk % a->raid_disks);
+    *msector = (kk / a->raid_disks) * C + off;
+    break;
+  case MD_L5: {
+    int      d[MD_MAX_DISKS], pd;
+    uint64_t stripe = kk / (a->raid_disks - 1);
+
+    r5_layout(a, stripe, d, &pd);
+    *slot = d[kk % (a->raid_disks - 1)];
+    *msector = stripe * C + off;
+    break;
+  }
+  case MD_L10: {
+    uint64_t row;
+
+    r10_where(a, kk, 0, slot, &row);
+    *msector = row * C + off;
+    break;
+  }
+  default:
+    *slot = 0;
+    *msector = sector;
+    break;
+  }
+}
+
+static uint64_t array_size_of(int level, uint64_t size, uint32_t n, uint32_t copies, uint32_t chunk)
+{
+  switch (level) {
+  case MD_L0:  return size * n;
+  case MD_L1:  return size;
+  case MD_L5:  return size * (n - 1);
+  default:     return (size / chunk * n / copies) * chunk;
+  }
+}
+
+/* Whether the slots in sync are enough to run. */
+static bool enough(const md_array_t *a)
+{
+  uint32_t n = a->raid_disks, up = 0;
+
+  for (uint32_t s = 0; s < n; s++)
+    if (is_sync(a, a->slot[s]))
+      up++;
+  switch (a->level) {
+  case MD_L0:  return up == n;
+  case MD_L1:  return up >= 1;
+  case MD_L5:  return up + 1 >= n;
+  default:
+    for (uint32_t k = 0; k < n; k++) {
+      bool any = false;
+
+      for (uint32_t j = 0; j < a->copies; j++)
+        if (is_sync(a, a->slot[(k * a->copies + j) % n]))
+          any = true;
+      if (!any)
+        return false;
+    }
+    return true;
+  }
+}
+
+bool md_degraded(const md_array_t *a)
+{
+  for (uint32_t s = 0; s < a->raid_disks; s++)
+    if (!is_sync(a, a->slot[s]))
+      return true;
+  return false;
+}
+
+/* --- members' I/O ------------------------------------------------------------- */
+
+static int mread(md_array_t *a, int mi, uint64_t s, uint32_t n, void *buf)
+{
+  int rc = a->io.read(a, mi, a->m[mi].data_offset + s, n, buf);
+
+  if (rc != 0) {
+    a->m[mi].errors++;
+    (void)md_member_failed(a, mi, "a read failed", false);
+  }
+  return rc;
+}
+
+static int mwrite(md_array_t *a, int mi, uint64_t s, uint32_t n, const void *buf)
+{
+  int rc = a->io.write(a, mi, a->m[mi].data_offset + s, n, buf);
+
+  if (rc != 0) {
+    a->m[mi].errors++;
+    (void)md_member_failed(a, mi, "a write failed", false);
+  }
+  return rc;
+}
+
+/* --- superblocks ------------------------------------------------------------------ */
+
+static uint64_t resync_offset_value(const md_array_t *a)
+{
+  if (a->level == MD_L0 || a->bitmap)
+    return MD_MAX_RESYNC;
+  if (!a->clean)
+    return 0;
+  return a->resync_pos >= a->size ? MD_MAX_RESYNC : a->resync_pos;
+}
+
+static void build_sb(const md_array_t *a, int j, md_sb_t *sb)
+{
+  const md_member_t *m = &a->m[j];
+
+  memset(sb, 0, sizeof *sb);
+  sb->feature_map = (a->bitmap ? MD_FEATURE_BITMAP_OFFSET : 0u) |
+                    (m->state == MM_REBUILD ? MD_FEATURE_RECOVERY : 0u) |
+                    (a->level == MD_L0 ? MD_FEATURE_RAID0_LAYOUT : 0u);
+  memcpy(sb->set_uuid, a->uuid, 16);
+  memcpy(sb->set_name, a->name, sizeof sb->set_name - 1);
+  sb->ctime = a->ctime;
+  sb->level = (uint32_t)a->level;
+  sb->layout = a->level == MD_L0 ? 1u : a->layout;   /* RAID 0: the original layout */
+  sb->size = a->size;
+  sb->chunksize = a->level == MD_L1 ? 0 : a->chunk;
+  sb->raid_disks = a->raid_disks;
+  sb->bitmap_offset = a->bitmap ? a->bitmap_offset : 0;
+  sb->data_offset = m->data_offset;
+  sb->data_size = m->data_size;
+  sb->super_offset = m->super_offset;
+  sb->recovery_offset = m->state == MM_REBUILD ? m->recovery : 0;
+  sb->dev_number = m->dev_number;
+  memcpy(sb->device_uuid, m->uuid, 16);
+  sb->utime = a->io.time_s != NULL ? a->io.time_s((md_array_t *)(uintptr_t)a) : 0;
+  sb->events = a->events;
+  sb->resync_offset = resync_offset_value(a);
+  sb->max_dev = MD_WRITE_DEV;
+  for (uint32_t i = 0; i < MD_MAX_DEV; i++)
+    sb->roles[i] = MD_ROLE_FAULTY;
+  for (int k = 0; k < a->nm; k++) {
+    const md_member_t *o = &a->m[k];
+    uint16_t           r;
+
+    if (o->dev_number >= MD_MAX_DEV)
+      continue;
+    switch (o->state) {
+    case MM_SYNC: case MM_REBUILD: r = (uint16_t)o->role; break;
+    case MM_SPARE:                 r = MD_ROLE_SPARE; break;
+    default:                       r = MD_ROLE_FAULTY; break;
+    }
+    sb->roles[o->dev_number] = r;
+  }
+}
+
+/* Every member in the array has its superblock written, then flushed. */
+static void update_sb_bump(md_array_t *a, bool bump)
+{
+  uint8_t buf[1024 + 512];
+
+  for (int pass = 0; pass < 4; pass++) {
+    bool again = false;
+
+    if (bump || pass > 0)
+      a->events++;
+    for (int j = 0; j < a->nm; j++) {
+      md_sb_t sb;
+      size_t  bytes;
+
+      if (!in_array(a, j))
+        continue;
+      build_sb(a, j, &sb);
+      bytes = md_sb_encode(&sb, buf);
+      if (a->io.write(a, j, a->m[j].super_offset, (uint32_t)(bytes / SECTOR), buf) != 0) {
+        a->m[j].errors++;
+        a->m[j].state = MM_FAULTY;
+        say(a, 1, "%s: %s failed (its superblock could not be written)", a->name, a->m[j].name);
+        again = true;
+      }
+    }
+    for (int j = 0; j < a->nm; j++)
+      if (in_array(a, j) && a->io.barrier != NULL)
+        a->io.barrier(a, j);
+    if (!again)
+      break;
+  }
+  a->failed = !enough(a);
+}
+
+/* An update with a new event count: the members' state changed. */
+static void update_sb(md_array_t *a)
+{
+  update_sb_bump(a, true);
+}
+
+/* --- the bitmap ----------------------------------------------------------------------- */
+
+static void bm_sync_super(md_array_t *a)
+{
+  md_bm_t bm;
+
+  memset(&bm, 0, sizeof bm);
+  memcpy(bm.uuid, a->uuid, 16);
+  bm.events = a->events;
+  bm.events_cleared = a->bm_events_cleared;
+  bm.sync_size = a->size;
+  bm.chunksize = a->bm_chunk * SECTOR;
+  bm.daemon_sleep = 5;
+  bm.sectors_reserved = 0;
+  md_bm_encode(&bm, a->bm_image);
+}
+
+/* Bytes [b0, b1] of the bits written to every member in the array (and
+ * flushed: the data they protect must not get there first). */
+static void bm_write(md_array_t *a, size_t b0, size_t b1)
+{
+  size_t s0 = (MD_BM_FIXED + b0) / SECTOR, s1 = (MD_BM_FIXED + b1) / SECTOR;
+
+  for (int j = 0; j < a->nm; j++) {
+    if (!in_array(a, j))
+      continue;
+    if (a->io.write(a, j, a->m[j].super_offset + (uint64_t)a->bitmap_offset + s0,
+                    (uint32_t)(s1 - s0 + 1), a->bm_image + s0 * SECTOR) != 0) {
+      a->m[j].errors++;
+      (void)md_member_failed(a, j, "its bitmap could not be written", false);
+    }
+  }
+  for (int j = 0; j < a->nm; j++)
+    if (in_array(a, j) && a->io.barrier != NULL)
+      a->io.barrier(a, j);
+}
+
+/* The bits for member sectors [lo, hi) set, if they are not; written first. */
+static void bm_mark(md_array_t *a, uint64_t lo, uint64_t hi)
+{
+  uint64_t b0 = lo / a->bm_chunk, b1 = (hi - 1) / a->bm_chunk;
+  size_t   first = (size_t)-1, last = 0;
+
+  if (b1 >= a->bm_nbits)
+    b1 = a->bm_nbits - 1;
+  for (uint64_t b = b0; b <= b1; b++)
+    if (!md_bit_get(a->bits, b)) {
+      md_bit_set(a->bits, b);
+      if ((size_t)(b >> 3) < first)
+        first = (size_t)(b >> 3);
+      if ((size_t)(b >> 3) > last)
+        last = (size_t)(b >> 3);
+    }
+  if (first != (size_t)-1)
+    bm_write(a, first, last);
+}
+
+/* Marks the bits for what a write of array sectors [sector, sector + count)
+ * touches, or the superblocks dirty if there is no bitmap. */
+static void mark_dirty(md_array_t *a, uint64_t sector, uint32_t count)
+{
+  uint64_t lo, hi, C = a->chunk;
+
+  if (a->level == MD_L0)
+    return;
+  if (!a->bitmap) {
+    if (a->clean) {
+      a->clean = false;
+      update_sb_bump(a, false);      /* clean or dirty alone leaves the event count, so a cut-off
+                                      * update leaves members that agree */
+    }
+    return;
+  }
+  switch (a->level) {
+  case MD_L1:
+    lo = sector;
+    hi = sector + count;
+    break;
+  case MD_L5: {
+    uint64_t sd = C * (a->raid_disks - 1);
+
+    lo = sector / sd * C;
+    hi = ((sector + count - 1) / sd + 1) * C;
+    break;
+  }
+  default: {
+    uint64_t k0 = sector / C, k1 = (sector + count - 1) / C;
+    uint64_t p0 = k0 * a->copies, p1 = (k1 + 1) * a->copies - 1;
+
+    lo = p0 / a->raid_disks * C;
+    hi = (p1 / a->raid_disks + 1) * C;
+    break;
+  }
+  }
+  if (hi > a->size)
+    hi = a->size;
+  if (lo < hi)
+    bm_mark(a, lo, hi);
+}
+
+static bool bitmap_any(const md_array_t *a)
+{
+  for (size_t i = 0; i < a->bm_bytes; i++)
+    if (a->bits[i] != 0)
+      return true;
+  return false;
+}
+
+static bool need_any(const md_array_t *a)
+{
+  if (a->bitmap) {
+    for (size_t i = 0; i < a->bm_bytes; i++)
+      if (a->need[i] != 0)
+        return true;
+    return false;
+  }
+  return a->level != MD_L0 && a->resync_pos < a->size;
+}
+
+static bool bm_alloc(md_array_t *a)
+{
+  size_t total = (MD_BM_FIXED + a->bm_bytes + SECTOR - 1) / SECTOR * SECTOR;
+
+  a->bm_image = calloc(1, total);
+  a->need = calloc(1, a->bm_bytes + 1);
+  if (a->bm_image == NULL || a->need == NULL)
+    return false;
+  a->bits = a->bm_image + MD_BM_FIXED;
+  return true;
+}
+
+/* Clears bits nothing needs any more (the array has been quiet). */
+static void bm_clear_quiet(md_array_t *a)
+{
+  size_t first = (size_t)-1, last = 0;
+
+  for (size_t i = 0; i < a->bm_bytes; i++) {
+    uint8_t keep = (uint8_t)(a->bits[i] & a->need[i]);
+
+    if (keep != a->bits[i]) {
+      a->bits[i] = keep;
+      if (first == (size_t)-1)
+        first = i;
+      last = i;
+    }
+  }
+  if (first != (size_t)-1) {
+    bm_sync_super(a);
+    bm_write(a, 0, 0);                     /* the bitmap's own superblock sector */
+    bm_write(a, first, last);
+  }
+}
+
+/* --- scratch ------------------------------------------------------------------------------ */
+
+static bool scratch_alloc(md_array_t *a)
+{
+  uint32_t sectors = a->chunk > MD_STEP_SECTORS ? a->chunk : MD_STEP_SECTORS;
+
+  a->buf_bytes = (size_t)sectors * SECTOR;
+  for (uint32_t i = 0; i < a->raid_disks + 2u; i++) {
+    a->buf[i] = malloc(a->buf_bytes);
+    if (a->buf[i] == NULL)
+      return false;
+  }
+  return true;
+}
+
+void md_init(md_array_t *a, const md_io_t *io, void *ctx)
+{
+  memset(a, 0, sizeof *a);
+  a->io = *io;
+  a->ctx = ctx;
+  for (uint32_t i = 0; i < MD_MAX_DISKS; i++)
+    a->slot[i] = -1;
+}
+
+void md_release(md_array_t *a)
+{
+  for (size_t i = 0; i < sizeof a->buf / sizeof a->buf[0]; i++) {
+    free(a->buf[i]);
+    a->buf[i] = NULL;
+  }
+  free(a->bm_image);
+  free(a->need);
+  a->bm_image = NULL;
+  a->need = NULL;
+  a->bits = NULL;
+}
+
+/* --- making -------------------------------------------------------------------------------- */
+
+static bool pow2(uint32_t v)
+{
+  return v != 0 && (v & (v - 1)) == 0;
+}
+
+const char *md_create(md_array_t *a, const md_create_t *c)
+{
+  uint32_t n = (uint32_t)c->ndisks;
+  uint64_t smallest = ~(uint64_t)0;
+  int      total = c->ndisks + c->nspares;
+
+  if (c->ndisks < 0 || c->nspares < 0 || total > (int)MD_MAX_MEMBERS || n > MD_MAX_DISKS)
+    return "Too many discs";
+  switch (c->level) {
+  case MD_L0:
+    if (n < 2)
+      return "RAID 0 needs at least 2 discs";
+    if (c->nspares != 0)
+      return "RAID 0 cannot have spares";
+    break;
+  case MD_L1:
+    if (n < 2)
+      return "RAID 1 needs at least 2 discs";
+    break;
+  case MD_L5:
+    if (n < 3)
+      return "RAID 5 needs at least 3 discs";
+    break;
+  case MD_L10:
+    if (n < 4)
+      return "RAID 10 needs at least 4 discs";
+    break;
+  default:
+    return "That RAID level is not supported (0, 1, 5 and 10 are)";
+  }
+  a->level = c->level;
+  a->chunk = c->level == MD_L1 ? 0 : (c->chunk_sectors != 0 ? c->chunk_sectors : 1024u);
+  if (a->level != MD_L1 && (!pow2(a->chunk) || a->chunk < 8 || a->chunk > 2048))
+    return "The chunk size must be a power of two from 4 KB to 1 MB";
+  a->raid_disks = n;
+  a->copies = 1;
+  a->layout = 0;
+  if (a->level == MD_L5) {
+    a->layout = c->layout != 0 ? c->layout : 2u;
+    if (a->layout > 3)
+      return "RAID 5 layout must be 0 to 3";
+  } else if (a->level == MD_L10) {
+    a->copies = 2;
+    a->layout = 0x102;
+    if (c->layout != 0 && c->layout != 0x102)
+      return "Only RAID 10 near layout with 2 copies is supported";
+  }
+  for (int i = 0; i < total; i++) {
+    if (c->dev[i].sectors < smallest)
+      smallest = c->dev[i].sectors;
+    for (int k = 0; k < i; k++)
+      if (strcmp(c->dev[i].name, c->dev[k].name) == 0)
+        return "A disc is listed twice";
+  }
+  if (smallest < MD_DATA_OFFSET + 4096u)
+    return "A disc is too small to use";
+  a->size = smallest - MD_DATA_OFFSET;
+  if (a->level == MD_L1)
+    a->size &= ~(uint64_t)7;
+  else
+    a->size -= a->size % a->chunk;
+  a->array_sectors = array_size_of(a->level, a->size, n, a->copies, a->chunk);
+  if (a->size == 0 || a->array_sectors == 0)
+    return "The discs are too small for that chunk size";
+  if (a->io.random != NULL) {
+    a->io.random(a, a->uuid, 16);
+    a->uuid[6] = (uint8_t)((a->uuid[6] & 0x0F) | 0x40);
+    a->uuid[8] = (uint8_t)((a->uuid[8] & 0x3F) | 0x80);
+  }
+  snprintf(a->name, sizeof a->name, "%s", c->name[0] != 0 ? c->name : "riscos:0");
+  a->ctime = a->io.time_s != NULL ? a->io.time_s(a) : 0;
+  a->nm = total;
+  for (int i = 0; i < total; i++) {
+    md_member_t *m = &a->m[i];
+
+    memset(m, 0, sizeof *m);
+    snprintf(m->name, sizeof m->name, "%s", c->dev[i].name);
+    m->dev = c->dev[i].dev;
+    m->dev_sectors = c->dev[i].sectors;
+    m->dev_number = (uint32_t)i;
+    m->data_offset = MD_DATA_OFFSET;
+    m->data_size = a->size;
+    m->super_offset = MD_SB_SECTOR;
+    if (a->io.random != NULL)
+      a->io.random(a, m->uuid, 16);
+    if (i < c->ndisks) {
+      m->state = MM_SYNC;
+      m->role = i;
+      a->slot[i] = i;
+    } else {
+      m->state = MM_SPARE;
+      m->role = -1;
+    }
+  }
+  if (!scratch_alloc(a)) {
+    md_release(a);
+    return "Out of memory";
+  }
+  a->bitmap = c->bitmap && a->level != MD_L0;
+  if (a->bitmap) {
+    a->bitmap_offset = BM_AT;
+    a->bm_chunk = 2048;
+    while ((a->size + a->bm_chunk - 1) / a->bm_chunk > (1u << 20))
+      a->bm_chunk *= 2;
+    a->bm_nbits = (a->size + a->bm_chunk - 1) / a->bm_chunk;
+    a->bm_bytes = (size_t)((a->bm_nbits + 7) / 8);
+    if ((MD_BM_FIXED + a->bm_bytes + SECTOR - 1) / SECTOR > MD_DATA_OFFSET - MD_SB_SECTOR - BM_AT - 8u) {
+      md_release(a);
+      return "The bitmap does not fit";
+    }
+    if (!bm_alloc(a)) {
+      md_release(a);
+      return "Out of memory";
+    }
+    for (uint64_t b = 0; b < a->bm_nbits; b++) {      /* the first resync is pending */
+      md_bit_set(a->bits, b);
+      md_bit_set(a->need, b);
+    }
+    bm_sync_super(a);
+  }
+  a->resync_pos = a->level == MD_L0 ? a->size : 0;
+  a->clean = a->level == MD_L0;
+  a->events = 0;
+  /* The old superblock's other versions and bitmaps must not survive: the
+   * first 16 sectors of every member are cleared (md's 0.90 and 1.0 places
+   * are at the end, which a later --zero-superblock or wipe handles). */
+  {
+    uint8_t zero[SECTOR];
+
+    memset(zero, 0, sizeof zero);
+    for (int j = 0; j < a->nm; j++) {
+      for (uint32_t s = 0; s < 8; s++)
+        if (a->io.write(a, j, s, 1, zero) != 0)
+          break;
+    }
+  }
+  update_sb(a);
+  if (a->bitmap) {
+    size_t total_bytes = (MD_BM_FIXED + a->bm_bytes + SECTOR - 1) / SECTOR * SECTOR;
+
+    for (int j = 0; j < a->nm; j++)
+      if (in_array(a, j))
+        (void)a->io.write(a, j, a->m[j].super_offset + (uint64_t)a->bitmap_offset,
+                          (uint32_t)(total_bytes / SECTOR), a->bm_image);
+    for (int j = 0; j < a->nm; j++)
+      if (in_array(a, j) && a->io.barrier != NULL)
+        a->io.barrier(a, j);
+  }
+  if (a->failed) {
+    md_release(a);
+    return "A disc could not be written";
+  }
+  /* No old filing system's first sectors may be mistaken for the array's. */
+  {
+    uint8_t *z = calloc(1, 64 * SECTOR);
+
+    if (z != NULL) {
+      uint64_t first = a->array_sectors < 64 ? a->array_sectors : 64;
+
+      (void)md_write(a, 0, (uint32_t)first, z);
+      free(z);
+    }
+  }
+  say(a, 0, "%s: made %s of %u disc%s, %llu sectors, chunk %u KB%s", a->name, level_name(a->level), n,
+      n == 1 ? "" : "s", (unsigned long long)a->array_sectors, a->chunk / 2,
+      a->bitmap ? ", write-intent bitmap" : "");
+  return NULL;
+}
+
+/* --- assembling --------------------------------------------------------------------------------- */
+
+bool md_set_complete(const md_found_t *f, int n)
+{
+  uint64_t max = 0;
+  int      present = 0;
+  uint32_t disks = 0;
+
+  for (int i = 0; i < n; i++)
+    if (f[i].sb.events > max) {
+      max = f[i].sb.events;
+      disks = f[i].sb.raid_disks;
+    }
+  for (int i = 0; i < n; i++) {
+    uint32_t dn = f[i].sb.dev_number;
+
+    if (f[i].sb.events == max && dn < MD_MAX_DEV && f[i].sb.roles[dn] < disks)
+      present++;
+  }
+  return disks != 0 && (uint32_t)present >= disks;
+}
+
+bool md_set_runnable(const md_found_t *f, int n)
+{
+  md_array_t a;
+  const char *why;
+  md_io_t     none;
+
+  memset(&none, 0, sizeof none);
+  md_init(&a, &none, NULL);
+  why = md_assemble(&a, f, n);
+  md_release(&a);
+  return why == NULL;
+}
+
+const char *md_assemble(md_array_t *a, const md_found_t *f, int n)
+{
+  uint64_t max = 0;
+  int      best = -1;
+  uint32_t used = 0;
+
+  if (n <= 0 || (unsigned)n > MD_MAX_MEMBERS)
+    return "No members";
+  for (int i = 0; i < n; i++)
+    if (best < 0 || f[i].sb.events > max) {
+      max = f[i].sb.events;
+      best = i;
+    }
+  /* Of those as fresh as any, the one that says the least is in sync. */
+  for (int i = 0; i < n; i++)
+    if (f[i].sb.events == max && f[i].sb.resync_offset < f[best].sb.resync_offset)
+      best = i;
+  {
+    const md_sb_t *sb = &f[best].sb;
+
+    if (sb->level != 0 && sb->level != 1 && sb->level != 5 && sb->level != 10)
+      return "That RAID level is not supported here";
+    if (sb->raid_disks == 0 || sb->raid_disks > MD_MAX_DISKS)
+      return "Too many discs in the array";
+    a->level = (int)sb->level;
+    a->layout = sb->layout;
+    a->chunk = sb->chunksize;
+    a->raid_disks = sb->raid_disks;
+    a->copies = 1;
+    a->size = sb->size;
+    if (a->size == 0 && a->level == MD_L0 && a->chunk != 0)       /* mdadm leaves RAID 0's size to data_size */
+      a->size = sb->data_size - sb->data_size % a->chunk;
+    memcpy(a->uuid, sb->set_uuid, 16);
+    snprintf(a->name, sizeof a->name, "%s", sb->set_name);
+    a->ctime = sb->ctime;
+    a->events = sb->events;
+    if (a->level != MD_L1 && (!pow2(a->chunk) || a->chunk < 8 || a->chunk > 2048))
+      return "The array's chunk size is not supported here";
+    if (a->level == MD_L5 && a->layout > 3)
+      return "That RAID 5 layout is not supported here";
+    if (a->level == MD_L10) {
+      if ((a->layout & 0xFFFFFFu) != 0x102)
+        return "Only RAID 10 near layout with 2 copies is supported here";
+      a->copies = 2;
+    }
+    if (a->level == MD_L1)
+      a->chunk = 0;
+    if (a->size == 0)
+      return "The array has no size";
+    if (a->level == MD_L10 && a->raid_disks < 2)
+      return "Too few discs";
+  }
+  if (a->level == MD_L0)
+    for (int i = 1; i < n; i++)
+      if (f[i].sb.data_size != f[0].sb.data_size && f[i].sb.events == max)
+        return "RAID 0 members of different sizes are not supported here";
+  a->array_sectors = array_size_of(a->level, a->size, a->raid_disks, a->copies, a->chunk ? a->chunk : 1);
+  if (a->level == MD_L10 && a->chunk == 0)
+    return "RAID 10 without a chunk size";
+  for (int i = 0; i < n; i++) {
+    md_member_t *m = &a->m[a->nm];
+    const md_sb_t *sb = &f[i].sb;
+    uint32_t     dn = sb->dev_number;
+    uint16_t     role;
+
+    if (memcmp(sb->set_uuid, a->uuid, 16) != 0 || dn >= MD_MAX_DEV)
+      continue;
+    memset(m, 0, sizeof *m);
+    snprintf(m->name, sizeof m->name, "%s", f[i].name);
+    m->dev = f[i].dev;
+    m->dev_sectors = f[i].dev_sectors;
+    memcpy(m->uuid, sb->device_uuid, 16);
+    m->dev_number = dn;
+    m->events = sb->events;
+    m->data_offset = sb->data_offset;
+    m->data_size = sb->data_size;
+    m->super_offset = sb->super_offset;
+    m->role = -1;
+    m->state = MM_SPARE;
+    role = f[best].sb.roles[dn];                  /* what the freshest says it is */
+    /* One event behind is a superblock update that was cut off (md allows
+     * the same): the freshest member's table says what the member is. */
+    if (sb->events + 1 < max) {
+      m->state = MM_FAULTY;
+      m->stale = true;
+    } else if (role == MD_ROLE_FAULTY) {
+      m->stale = sb->events != max;
+      m->state = MM_FAULTY;
+    } else if (role < a->raid_disks) {
+      if (a->slot[role] >= 0) {
+        m->state = MM_SPARE;                      /* a second claim on the slot */
+      } else {
+        m->role = role;
+        m->state = MM_SYNC;
+        m->events = max;
+        if ((sb->feature_map & MD_FEATURE_RECOVERY) != 0 && sb->recovery_offset < a->size) {
+          m->state = MM_REBUILD;
+          m->recovery = sb->recovery_offset;
+        }
+        a->slot[role] = a->nm;
+        used++;
+      }
+    }
+    if (m->data_offset + a->size > m->dev_sectors && m->state != MM_FAULTY && m->state != MM_SPARE) {
+      m->state = MM_FAULTY;
+      m->role = -1;
+      if (role < a->raid_disks && a->slot[role] == a->nm)
+        a->slot[role] = -1;
+    }
+    a->nm++;
+  }
+  (void)used;
+  if (!enough(a))
+    return "Too many members are missing to run it";
+  if (a->io.read != NULL && !scratch_alloc(a)) {
+    md_release(a);
+    return "Out of memory";
+  }
+  /* The bitmap, from the freshest member that has one. */
+  a->bitmap = (f[best].sb.feature_map & MD_FEATURE_BITMAP_OFFSET) != 0 && a->level != MD_L0;
+  a->resync_pos = a->size;
+  a->clean = true;
+  if (a->bitmap) {
+    md_bm_t bm;
+    uint8_t first[SECTOR];
+    int     src = -1;
+
+    a->bitmap_offset = f[best].sb.bitmap_offset;
+    for (int j = 0; j < a->nm && src < 0; j++)
+      if (a->m[j].state == MM_SYNC && strcmp(a->m[j].name, f[best].name) == 0)
+        src = j;
+    for (int j = 0; j < a->nm && src < 0; j++)
+      if (a->m[j].state == MM_SYNC)
+        src = j;
+    if (src < 0 || a->io.read == NULL) {
+      /* Only with no I/O (md_set_runnable): the bitmap is not looked at. */
+      if (a->io.read != NULL)
+        return "No member to read the bitmap from";
+    } else {
+      uint64_t at = a->m[src].super_offset + (uint64_t)(int64_t)a->bitmap_offset;
+
+      if (a->io.read(a, src, at, 1, first) != 0 || md_bm_decode(first, &bm) != MDS_OK ||
+          memcmp(bm.uuid, a->uuid, 16) != 0) {
+        /* No usable bitmap: everything is resynced and a new one is made. */
+        a->bitmap = false;
+        a->clean = false;
+        a->resync_pos = 0;
+        say(a, 0, "%s: its write-intent bitmap is unreadable, a full resync is needed", a->name);
+      } else {
+        size_t total;
+
+        a->bm_chunk = bm.chunksize / SECTOR;
+        a->bm_events_cleared = bm.events_cleared;
+        a->bm_nbits = (a->size + a->bm_chunk - 1) / a->bm_chunk;
+        a->bm_bytes = (size_t)((a->bm_nbits + 7) / 8);
+        total = (MD_BM_FIXED + a->bm_bytes + SECTOR - 1) / SECTOR * SECTOR;
+        if (total / SECTOR > MD_DATA_OFFSET || !bm_alloc(a))
+          return "The bitmap is too big";
+        if (a->io.read(a, src, at, (uint32_t)(total / SECTOR), a->bm_image) != 0) {
+          a->bitmap = false;
+          a->clean = false;
+          a->resync_pos = 0;
+          free(a->bm_image);
+          free(a->need);
+          a->bm_image = NULL;
+          a->need = NULL;
+          a->bits = NULL;
+        } else {
+          for (uint64_t b = 0; b < a->bm_nbits; b++)
+            if (md_bit_get(a->bits, b)) {
+              md_bit_set(a->need, b);
+              a->clean = false;
+            }
+        }
+      }
+    }
+  }
+  if (!a->bitmap && a->level != MD_L0) {
+    uint64_t ro = f[best].sb.resync_offset;
+
+    if (ro != MD_MAX_RESYNC) {
+      a->clean = false;
+      a->resync_pos = ro < a->size ? ro : a->size;
+    }
+  }
+  if (a->level == MD_L0)
+    a->clean = true;
+  /* Unclean and degraded: parity or mirrors cannot be told apart. */
+  if (!a->clean && md_degraded(a) && a->level == MD_L5)
+    a->resync_blocked = true;
+  a->failed = !enough(a);
+  return NULL;
+}
+
+/* --- reading --------------------------------------------------------------------------------------- */
+
+static int r5_read_range(md_array_t *a, int slot, uint64_t ms, uint32_t cnt, uint8_t *out, uint8_t *tmp)
+{
+  int mi = a->slot[slot];
+
+  if (readable(a, mi, ms, cnt) && mread(a, mi, ms, cnt, out) == 0)
+    return 0;
+  memset(out, 0, (size_t)cnt * SECTOR);
+  for (uint32_t s = 0; s < a->raid_disks; s++) {
+    int mi2 = a->slot[s];
+
+    if ((int)s == slot)
+      continue;
+    if (!readable(a, mi2, ms, cnt) || mread(a, mi2, ms, cnt, tmp) != 0)
+      return -1;
+    xor_into(out, tmp, (size_t)cnt * SECTOR);
+  }
+  return 0;
+}
+
+int md_read(md_array_t *a, uint64_t sector, uint32_t count, void *vbuf)
+{
+  uint8_t *buf = vbuf;
+  uint64_t C = a->chunk;
+
+  if (a->stopped || a->failed || sector + count > a->array_sectors)
+    return -1;
+  a->last_io_ms = now(a);
+  a->reads++;
+  if (count == 0)
+    return 0;
+  if (a->level == MD_L1) {
+    int      order[MD_MAX_MEMBERS], k = 0;
+    uint32_t start;
+
+    for (uint32_t s = 0; s < a->raid_disks; s++)
+      if (is_sync(a, a->slot[s]))
+        order[k++] = a->slot[s];
+    if (k == 0)
+      return -1;
+    /* While the mirrors may differ (a resync pending) every read is the
+     * first one's, so a block read twice is the same twice. */
+    start = need_any(a) ? 0u : a->rr++ % (uint32_t)k;
+    for (int t = 0; t < k; t++) {
+      int mi = order[(start + (uint32_t)t) % (uint32_t)k];
+
+      if (!is_sync(a, mi))
+        continue;
+      if (mread(a, mi, sector, count, buf) == 0)
+        return 0;
+    }
+    return -1;
+  }
+  while (count > 0) {
+    uint64_t kk = sector / C;
+    uint32_t off = (uint32_t)(sector % C), len = (uint32_t)(C - off);
+    int      slot;
+    uint64_t ms;
+
+    if (len > count)
+      len = count;
+    switch (a->level) {
+    case MD_L0:
+      slot = (int)(kk % a->raid_disks);
+      ms = (kk / a->raid_disks) * C + off;
+      if (!readable(a, a->slot[slot], ms, len) || mread(a, a->slot[slot], ms, len, buf) != 0)
+        return -1;
+      break;
+    case MD_L5: {
+      int      d[MD_MAX_DISKS], pd;
+      uint64_t stripe = kk / (a->raid_disks - 1);
+
+      r5_layout(a, stripe, d, &pd);
+      slot = d[kk % (a->raid_disks - 1)];
+      ms = stripe * C + off;
+      if (r5_read_range(a, slot, ms, len, buf, a->buf[0]) != 0)
+        return -1;
+      break;
+    }
+    default: {
+      bool ok = false;
+
+      for (uint32_t j = 0; j < a->copies && !ok; j++) {
+        uint64_t row;
+        int      mi;
+
+        r10_where(a, kk, j, &slot, &row);
+        ms = row * C + off;
+        mi = a->slot[slot];
+        if (readable(a, mi, ms, len) && mread(a, mi, ms, len, buf) == 0)
+          ok = true;
+      }
+      if (!ok)
+        return -1;
+      break;
+    }
+    }
+    sector += len;
+    count -= len;
+    buf += (size_t)len * SECTOR;
+  }
+  return 0;
+}
+
+/* --- writing ---------------------------------------------------------------------------------------------- */
+
+typedef struct {
+  int            dd;
+  uint32_t       off, len;
+  const uint8_t *src;
+} piece_t;
+
+static int r5_stripe_write(md_array_t *a, uint64_t stripe, const piece_t *p, int np)
+{
+  uint32_t n = a->raid_disks, C = a->chunk, lo = ~0u, hi = 0, L;
+  int      disk[MD_MAX_DISKS], pd;
+  uint64_t base = stripe * C;
+  bool     rmw;
+  uint8_t *par = a->buf[n - 1], *tmp = a->buf[n];
+
+  r5_layout(a, stripe, disk, &pd);
+  for (int i = 0; i < np; i++) {
+    if (p[i].off < lo)
+      lo = p[i].off;
+    if (p[i].off + p[i].len > hi)
+      hi = p[i].off + p[i].len;
+  }
+  L = hi - lo;
+  /* Read-modify-write when the array is whole and a few chunks change. */
+  rmw = (uint32_t)np * 2 <= n - 1 && readable(a, a->slot[pd], base + lo, L);
+  for (int i = 0; i < np && rmw; i++)
+    rmw = readable(a, a->slot[disk[p[i].dd]], base + p[i].off, p[i].len);
+  if (rmw) {
+    uint8_t *old = a->buf[0];
+
+    if (mread(a, a->slot[pd], base + lo, L, par) != 0)
+      rmw = false;
+    for (int i = 0; i < np && rmw; i++) {
+      uint32_t o = (p[i].off - lo) * SECTOR;
+
+      if (mread(a, a->slot[disk[p[i].dd]], base + p[i].off, p[i].len, old) != 0) {
+        rmw = false;
+        break;
+      }
+      xor_into(par + o, old, (size_t)p[i].len * SECTOR);
+      xor_into(par + o, p[i].src, (size_t)p[i].len * SECTOR);
+    }
+  }
+  if (!rmw) {
+    memset(par, 0, (size_t)L * SECTOR);
+    for (uint32_t dd = 0; dd + 1 < n; dd++) {
+      uint8_t       *d = a->buf[dd];
+      const piece_t *q = NULL;
+
+      for (int i = 0; i < np; i++)
+        if ((uint32_t)p[i].dd == dd)
+          q = &p[i];
+      if (q != NULL && q->off == lo && q->off + q->len == hi) {
+        memcpy(d, q->src, (size_t)L * SECTOR);
+      } else if (q == NULL || q->len < L) {
+        if (r5_read_range(a, disk[dd], base + lo, L, d, tmp) != 0)
+          return -1;
+        if (q != NULL)
+          memcpy(d + (size_t)(q->off - lo) * SECTOR, q->src, (size_t)q->len * SECTOR);
+      }
+      xor_into(par, d, (size_t)L * SECTOR);
+    }
+  }
+  {
+    int fails = 0;
+
+    for (int i = 0; i < np; i++) {
+      int mi = a->slot[disk[p[i].dd]];
+
+      if (writable(a, mi) && mwrite(a, mi, base + p[i].off, p[i].len, p[i].src) != 0)
+        fails++;
+    }
+    {
+      int mi = a->slot[pd];
+
+      if (writable(a, mi) && mwrite(a, mi, base + lo, L, par) != 0)
+        fails++;
+    }
+    (void)fails;
+  }
+  return a->failed ? -1 : 0;
+}
+
+int md_write(md_array_t *a, uint64_t sector, uint32_t count, const void *vbuf)
+{
+  const uint8_t *buf = vbuf;
+  uint64_t       C = a->chunk;
+
+  if (a->stopped || a->failed || sector + count > a->array_sectors)
+    return -1;
+  a->last_write_ms = a->last_io_ms = now(a);
+  a->writes++;
+  if (count == 0)
+    return 0;
+  mark_dirty(a, sector, count);
+  if (a->failed)
+    return -1;
+  if (a->level == MD_L1) {
+    int wrote = 0;
+
+    for (uint32_t s = 0; s < a->raid_disks; s++) {
+      int mi = a->slot[s];
+
+      if (writable(a, mi) && mwrite(a, mi, sector, count, buf) == 0)
+        wrote++;
+    }
+    return wrote > 0 && !a->failed ? 0 : -1;
+  }
+  if (a->level == MD_L5) {
+    uint32_t dd_count = a->raid_disks - 1;
+
+    while (count > 0) {
+      piece_t  pc[MD_MAX_DISKS];
+      int      np = 0;
+      uint64_t kk = sector / C, stripe = kk / dd_count;
+
+      while (count > 0 && sector / C / dd_count == stripe) {
+        uint32_t off = (uint32_t)(sector % C), len = (uint32_t)(C - off);
+
+        if (len > count)
+          len = count;
+        pc[np].dd = (int)((sector / C) % dd_count);
+        pc[np].off = off;
+        pc[np].len = len;
+        pc[np].src = buf;
+        np++;
+        sector += len;
+        count -= len;
+        buf += (size_t)len * SECTOR;
+      }
+      if (r5_stripe_write(a, stripe, pc, np) != 0)
+        return -1;
+    }
+    return 0;
+  }
+  while (count > 0) {
+    uint64_t kk = sector / C;
+    uint32_t off = (uint32_t)(sector % C), len = (uint32_t)(C - off);
+
+    if (len > count)
+      len = count;
+    if (a->level == MD_L0) {
+      int      slot = (int)(kk % a->raid_disks);
+      uint64_t ms = (kk / a->raid_disks) * C + off;
+
+      if (!writable(a, a->slot[slot]) || mwrite(a, a->slot[slot], ms, len, buf) != 0)
+        return -1;
+    } else {
+      int wrote = 0;
+
+      for (uint32_t j = 0; j < a->copies; j++) {
+        int      slot;
+        uint64_t row;
+
+        r10_where(a, kk, j, &slot, &row);
+        if (writable(a, a->slot[slot]) && mwrite(a, a->slot[slot], row * C + off, len, buf) == 0)
+          wrote++;
+      }
+      if (wrote == 0 || a->failed)
+        return -1;
+    }
+    sector += len;
+    count -= len;
+    buf += (size_t)len * SECTOR;
+  }
+  return 0;
+}
+
+/* --- members ----------------------------------------------------------------------------------------------- */
+
+int md_find_member(const md_array_t *a, const char *name)
+{
+  for (int i = 0; i < a->nm; i++)
+    if (a->m[i].state != MM_NONE && strcmp(a->m[i].name, name) == 0)
+      return i;
+  return -1;
+}
+
+bool md_member_failed(md_array_t *a, int mi, const char *why, bool gone)
+{
+  md_member_t *m = &a->m[mi];
+  md_mstate_t  was = m->state;
+  bool         degraded_before = md_degraded(a);
+
+  if (was == MM_FAULTY || was == MM_NONE)
+    return false;
+  if (!gone && was == MM_SYNC && a->level == MD_L1) {
+    int others = 0;
+
+    for (uint32_t s = 0; s < a->raid_disks; s++)
+      if (is_sync(a, a->slot[s]) && a->slot[s] != mi)
+        others++;
+    if (others == 0)
+      return false;                  /* the last copy is not given up on an error */
+  }
+  m->state = MM_FAULTY;
+  say(a, 1, "%s: %s failed (%s)%s", a->name, m->name, why,
+      md_degraded(a) && !degraded_before ? "; the array is degraded" : "");
+  a->failed = !enough(a);
+  if (a->failed)
+    say(a, 1, "%s has too few discs left and cannot be used", a->name);
+  if (a->action == MA_RECOVER && was == MM_REBUILD)
+    a->action = MA_IDLE;
+  /* A spare takes the place at once. */
+  if (!a->failed && a->level != MD_L0 && m->role >= 0) {
+    for (int k = 0; k < a->nm; k++)
+      if (a->m[k].state == MM_SPARE && a->m[k].dev_sectors >= a->m[k].data_offset + a->size) {
+        a->m[k].state = MM_REBUILD;
+        a->m[k].role = m->role;
+        a->m[k].recovery = 0;
+        a->slot[m->role] = k;
+        say(a, 1, "%s: the spare %s takes over from %s and is being rebuilt", a->name, a->m[k].name, m->name);
+        break;
+      }
+  }
+  if (a->io.write != NULL && !a->stopped)
+    update_sb(a);
+  return true;
+}
+
+const char *md_add(md_array_t *a, const char *name, void *dev, uint64_t dev_sectors)
+{
+  int          mi = md_find_member(a, name);
+  md_member_t *m;
+  int          empty = -1;
+  uint32_t     dn;
+  uint64_t     doff = MD_DATA_OFFSET;
+
+  if (a->stopped)
+    return "The array is stopped";
+  if (a->failed)
+    return "The array has failed and cannot take a disc";
+  for (int i = 0; i < a->nm; i++)
+    if (in_array(a, i)) {
+      doff = a->m[i].data_offset;
+      break;
+    }
+  if (dev_sectors < doff + a->size)
+    return "That disc is too small for this array";
+  if (mi >= 0 && a->m[mi].state != MM_FAULTY)
+    return "That disc is already in the array";
+  if (mi < 0) {
+    if (a->nm >= (int)MD_MAX_MEMBERS) {
+      /* a gone member's entry can be reused */
+      for (int i = 0; i < a->nm; i++)
+        if (a->m[i].state == MM_NONE)
+          mi = i;
+      if (mi < 0)
+        return "The array has the most members it can";
+    } else
+      mi = a->nm++;
+  }
+  m = &a->m[mi];
+  dn = m->dev_number;
+  if (m->state == MM_NONE || m->name[0] == 0 || strcmp(m->name, name) != 0 || m->dev_number >= MD_MAX_DEV) {
+    bool used[MD_MAX_DEV];
+
+    memset(used, 0, sizeof used);
+    for (int i = 0; i < a->nm; i++)
+      if (i != mi && a->m[i].dev_number < MD_MAX_DEV && a->m[i].state != MM_NONE)
+        used[a->m[i].dev_number] = true;
+    for (dn = 0; dn < MD_MAX_DEV && used[dn]; dn++)
+      ;
+    if (dn >= MD_MAX_DEV)
+      return "No room in the array's table";
+  }
+  memset(m, 0, sizeof *m);
+  snprintf(m->name, sizeof m->name, "%s", name);
+  m->dev = dev;
+  m->dev_sectors = dev_sectors;
+  m->dev_number = dn;
+  m->data_offset = doff;
+  m->data_size = a->size;
+  m->super_offset = MD_SB_SECTOR;
+  m->events = a->events;
+  if (a->io.random != NULL)
+    a->io.random(a, m->uuid, 16);
+  /* An empty slot to fill? */
+  for (uint32_t s = 0; s < a->raid_disks; s++)
+    if (a->slot[s] < 0 || a->m[a->slot[s]].state == MM_FAULTY || a->m[a->slot[s]].state == MM_NONE) {
+      empty = (int)s;
+      break;
+    }
+  if (empty >= 0 && a->level != MD_L0) {
+    m->state = MM_REBUILD;
+    m->role = empty;
+    m->recovery = 0;
+    a->slot[empty] = mi;
+  } else {
+    m->state = MM_SPARE;
+    m->role = -1;
+  }
+  say(a, 0, "%s: %s added as %s", a->name, name, m->state == MM_REBUILD ? "the replacement (rebuilding)" : "a spare");
+  /* Its old superblock is overwritten by update_sb; a stale bitmap, too, must go: the
+   * current one is copied to it. */
+  if (a->bitmap) {
+    size_t total = (MD_BM_FIXED + a->bm_bytes + SECTOR - 1) / SECTOR * SECTOR;
+
+    bm_sync_super(a);
+    (void)a->io.write(a, mi, m->super_offset + (uint64_t)a->bitmap_offset, (uint32_t)(total / SECTOR), a->bm_image);
+  }
+  update_sb(a);
+  return a->failed ? "The disc could not be written" : NULL;
+}
+
+const char *md_remove(md_array_t *a, int mi)
+{
+  md_member_t *m;
+  uint8_t      zero[SECTOR];
+
+  if (mi < 0 || mi >= a->nm)
+    return "There is no such member";
+  m = &a->m[mi];
+  if (m->state == MM_SYNC || m->state == MM_REBUILD)
+    return "That disc is in use: mark it failed first";
+  if (m->state == MM_NONE)
+    return "There is no such member";
+  memset(zero, 0, sizeof zero);
+  (void)a->io.write(a, mi, m->super_offset, 1, zero);       /* the magic gone */
+  if (a->io.barrier != NULL)
+    a->io.barrier(a, mi);
+  say(a, 0, "%s: %s removed", a->name, m->name);
+  m->state = MM_NONE;
+  for (uint32_t s = 0; s < a->raid_disks; s++)
+    if (a->slot[s] == mi)
+      a->slot[s] = -1;
+  update_sb(a);
+  return NULL;
+}
+
+bool md_rejoin(md_array_t *a, const md_found_t *f)
+{
+  int mi = md_find_member(a, f->name);
+  const md_sb_t *sb = &f->sb;
+  uint32_t role;
+
+  if (memcmp(sb->set_uuid, a->uuid, 16) != 0 || sb->events != a->events || sb->dev_number >= MD_MAX_DEV)
+    return false;
+  role = a->level == 0 ? 0 : sb->roles[sb->dev_number];
+  (void)role;
+  if (mi < 0) {
+    /* A member that was missing at assembly and whose events are current. */
+    for (int i = 0; i < a->nm; i++)
+      if (a->m[i].dev_number == sb->dev_number && a->m[i].state != MM_NONE)
+        return false;
+    if (a->nm >= (int)MD_MAX_MEMBERS)
+      return false;
+    mi = a->nm++;
+    memset(&a->m[mi], 0, sizeof a->m[mi]);
+    snprintf(a->m[mi].name, sizeof a->m[mi].name, "%s", f->name);
+    a->m[mi].dev = f->dev;
+    a->m[mi].dev_sectors = f->dev_sectors;
+    memcpy(a->m[mi].uuid, sb->device_uuid, 16);
+    a->m[mi].dev_number = sb->dev_number;
+    a->m[mi].data_offset = sb->data_offset;
+    a->m[mi].data_size = sb->data_size;
+    a->m[mi].super_offset = sb->super_offset;
+    a->m[mi].events = sb->events;
+    a->m[mi].role = -1;
+    a->m[mi].state = MM_SPARE;
+  } else
+    return false;
+  {
+    uint16_t r = sb->roles[sb->dev_number];
+
+    if (r < a->raid_disks && a->slot[r] < 0 && (sb->feature_map & MD_FEATURE_RECOVERY) == 0) {
+      a->m[mi].role = r;
+      a->m[mi].state = MM_SYNC;
+      a->slot[r] = mi;
+      say(a, 1, "%s: %s has come back and is in sync", a->name, f->name);
+    } else {
+      return true;                      /* kept as a spare */
+    }
+  }
+  a->failed = !enough(a);
+  return true;
+}
+
+/* --- background work ------------------------------------------------------------------------------------- */
+
+/* One piece of member sector range [p, p + l) (inside one chunk row) of the
+ * array brought into sync (or checked): mode is MA_RESYNC (mend), MA_CHECK
+ * (count), MA_REPAIR (count and mend).  Returns 0, or -1 for a read error
+ * that cannot be got round. */
+static int sync_piece(md_array_t *a, uint64_t p, uint32_t l, md_action_t mode)
+{
+  bool     fix = mode != MA_CHECK;
+  uint32_t n = a->raid_disks, C = a->chunk;
+  size_t   bytes = (size_t)l * SECTOR;
+
+  if (a->level == MD_L1) {
+    int      prim = -1;
+    uint8_t *ref = a->buf[0], *oth = a->buf[1];
+
+    for (uint32_t s = 0; s < n; s++)
+      if (is_sync(a, a->slot[s])) {
+        prim = a->slot[s];
+        break;
+      }
+    if (prim < 0 || mread(a, prim, p, l, ref) != 0)
+      return -1;
+    for (uint32_t s = 0; s < n; s++) {
+      int mi = a->slot[s];
+
+      if (mi == prim || !is_sync(a, mi))
+        continue;
+      if (mread(a, mi, p, l, oth) != 0)
+        continue;
+      if (memcmp(ref, oth, bytes) != 0) {
+        a->mismatches += (mode == MA_RESYNC) ? 0 : 1;
+        if (fix)
+          (void)mwrite(a, mi, p, l, ref);
+      }
+    }
+    return 0;
+  }
+  if (a->level == MD_L5) {
+    int      disk[MD_MAX_DISKS], pd;
+    uint64_t stripe = p / C;
+    uint8_t *par = a->buf[n];
+
+    for (uint32_t s = 0; s < n; s++)
+      if (!is_sync(a, a->slot[s]))
+        return 0;                    /* degraded: nothing to compare */
+    r5_layout(a, stripe, disk, &pd);
+    memset(par, 0, bytes);
+    for (uint32_t dd = 0; dd + 1 < n; dd++) {
+      if (mread(a, a->slot[disk[dd]], p, l, a->buf[dd]) != 0)
+        return -1;
+      xor_into(par, a->buf[dd], bytes);
+    }
+    if (mread(a, a->slot[pd], p, l, a->buf[n - 1]) != 0)
+      return -1;
+    if (memcmp(par, a->buf[n - 1], bytes) != 0) {
+      a->mismatches += (mode == MA_RESYNC) ? 0 : 1;
+      if (fix)
+        (void)mwrite(a, a->slot[pd], p, l, par);
+    }
+    return 0;
+  }
+  if (a->level == MD_L10) {
+    uint64_t row = p / C, off = p % C;
+    uint8_t *ref = a->buf[0], *oth = a->buf[1];
+
+    for (uint32_t d = 0; d < n; d++) {
+      uint64_t pos = row * n + d, kk = pos / a->copies, first = kk * a->copies;
+      int      mi = a->slot[d], pslot;
+      uint64_t prow;
+
+      if (pos % a->copies == 0)
+        continue;                    /* the first copy is the reference */
+      pslot = (int)(first % n);
+      prow = first / n;
+      if (!is_sync(a, mi) || !is_sync(a, a->slot[pslot]))
+        continue;
+      if (mread(a, a->slot[pslot], prow * C + off, l, ref) != 0)
+        return -1;
+      if (mread(a, mi, row * C + off, l, oth) != 0)
+        continue;
+      if (memcmp(ref, oth, bytes) != 0) {
+        a->mismatches += (mode == MA_RESYNC) ? 0 : 1;
+        if (fix)
+          (void)mwrite(a, mi, row * C + off, l, ref);
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/* One recovery piece: member mi's sectors [p, p + l) rebuilt. */
+static int recover_piece(md_array_t *a, int mi, uint64_t p, uint32_t l)
+{
+  uint32_t n = a->raid_disks, C = a->chunk;
+  size_t   bytes = (size_t)l * SECTOR;
+  int      slot = a->m[mi].role;
+  uint8_t *out = a->buf[0], *tmp = a->buf[1];
+
+  if (a->level == MD_L1) {
+    for (uint32_t s = 0; s < n; s++)
+      if (is_sync(a, a->slot[s]) && mread(a, a->slot[s], p, l, out) == 0)
+        return a->io.write(a, mi, a->m[mi].data_offset + p, l, out);
+    return -1;
+  }
+  if (a->level == MD_L5) {
+    memset(out, 0, bytes);
+    for (uint32_t s = 0; s < n; s++) {
+      if ((int)s == slot)
+        continue;
+      if (!is_sync(a, a->slot[s]) || mread(a, a->slot[s], p, l, tmp) != 0)
+        return -1;
+      xor_into(out, tmp, bytes);
+    }
+    return a->io.write(a, mi, a->m[mi].data_offset + p, l, out);
+  }
+  if (a->level == MD_L10) {
+    uint64_t row = p / C, off = p % C, pos = row * n + (uint64_t)slot, kk = pos / a->copies;
+
+    for (uint32_t j = 0; j < a->copies; j++) {
+      uint64_t q = kk * a->copies + j;
+      int      s2 = (int)(q % n);
+
+      if (q == pos || !is_sync(a, a->slot[s2]))
+        continue;
+      if (mread(a, a->slot[s2], (q / n) * C + off, l, out) == 0)
+        return a->io.write(a, mi, a->m[mi].data_offset + p, l, out);
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/* How far one step may go from p without leaving the chunk row. */
+static uint32_t step_len(const md_array_t *a, uint64_t p, uint64_t limit)
+{
+  uint64_t l = MD_STEP_SECTORS;
+
+  if (a->level != MD_L1 && a->chunk != 0) {
+    uint64_t to_edge = a->chunk - p % a->chunk;
+
+    if (l > to_edge)
+      l = to_edge;
+  }
+  if (p + l > limit)
+    l = limit - p;
+  return (uint32_t)l;
+}
+
+static void finish_action(md_array_t *a, const char *what)
+{
+  say(a, 0, "%s: %s", a->name, what);
+  a->action = MA_IDLE;
+}
+
+uint32_t md_step(md_array_t *a)
+{
+  uint64_t t;
+
+  if (a->stopped || a->failed)
+    return 0;
+  t = now(a);
+  /* A rebuild first. */
+  for (int mi = 0; mi < a->nm; mi++) {
+    md_member_t *m = &a->m[mi];
+    uint32_t     l;
+
+    if (m->state != MM_REBUILD)
+      continue;
+    if (a->action != MA_RECOVER) {
+      a->action = MA_RECOVER;
+      a->action_total = a->size;
+      say(a, 0, "%s: rebuilding %s", a->name, m->name);
+    }
+    a->action_pos = m->recovery;
+    if (m->recovery >= a->size) {
+      m->state = MM_SYNC;
+      m->recovery = 0;
+      finish_action(a, "rebuild finished");
+      say(a, 1, "%s: %s is rebuilt; the array is %s", a->name, m->name, md_degraded(a) ? "still degraded" : "whole again");
+      update_sb(a);
+      return 0;
+    }
+    l = step_len(a, m->recovery, a->size);
+    if (recover_piece(a, mi, m->recovery, l) != 0) {
+      if (a->m[mi].state == MM_REBUILD)
+        (void)md_member_failed(a, mi, "the rebuild could not write it", false);
+      a->action = MA_IDLE;
+      return 0;
+    }
+    m->recovery += l;
+    a->action_pos = m->recovery;
+    return l;
+  }
+  if (a->action == MA_RECOVER)
+    a->action = MA_IDLE;
+  /* Then a resync. */
+  if (need_any(a) && !a->resync_blocked && a->level != MD_L0 && !md_degraded(a)) {
+    uint64_t p;
+    uint32_t l;
+
+    if (a->action != MA_RESYNC) {
+      a->action = MA_RESYNC;
+      a->action_total = a->size;
+      say(a, 0, "%s: resyncing", a->name);
+    }
+    if (a->bitmap) {
+      uint64_t b;
+
+      for (b = 0; b < a->bm_nbits && !md_bit_get(a->need, b); b++)
+        ;
+      if (b >= a->bm_nbits) {
+        finish_action(a, "resync finished");
+        return 0;
+      }
+      p = b * a->bm_chunk;
+      /* Inside the bit, from where this left off (action_pos), else its start. */
+      if (a->action_pos > p && a->action_pos < p + a->bm_chunk)
+        p = a->action_pos;
+      l = step_len(a, p, (b + 1) * a->bm_chunk < a->size ? (b + 1) * a->bm_chunk : a->size);
+      if (sync_piece(a, p, l, MA_RESYNC) != 0) {
+        say(a, 1, "%s: the resync met an error it could not get round", a->name);
+        a->resync_blocked = true;
+        a->action = MA_IDLE;
+        return 0;
+      }
+      p += l;
+      a->action_pos = p;
+      if (p >= (b + 1) * a->bm_chunk || p >= a->size) {
+        md_bit_clear(a->need, b);
+        md_bit_clear(a->bits, b);
+        bm_sync_super(a);
+        bm_write(a, (size_t)(b >> 3), (size_t)(b >> 3));
+        if (!need_any(a)) {
+          finish_action(a, "resync finished");
+          update_sb(a);
+        }
+      }
+      return l;
+    }
+    p = a->resync_pos;
+    l = step_len(a, p, a->size);
+    if (sync_piece(a, p, l, MA_RESYNC) != 0) {
+      say(a, 1, "%s: the resync met an error it could not get round", a->name);
+      a->resync_blocked = true;
+      a->action = MA_IDLE;
+      return 0;
+    }
+    a->resync_pos = p + l;
+    a->action_pos = a->resync_pos;
+    if (a->resync_pos >= a->size) {
+      finish_action(a, "resync finished");
+      update_sb_bump(a, false);        /* resync_offset says so */
+    }
+    return l;
+  }
+  if (a->action == MA_RESYNC)
+    a->action = MA_IDLE;
+  /* A scrub asked for. */
+  if (a->scrub_wanted && !md_degraded(a) && a->level != MD_L0) {
+    uint32_t l;
+
+    if (a->action != MA_CHECK && a->action != MA_REPAIR) {
+      a->action = a->scrub_repair ? MA_REPAIR : MA_CHECK;
+      a->action_pos = 0;
+      a->action_total = a->size;
+      a->mismatches = 0;
+      say(a, 0, "%s: %s started", a->name, a->scrub_repair ? "repair" : "check");
+    }
+    if (a->action_pos >= a->size) {
+      char text[100];
+
+      snprintf(text, sizeof text, "%s finished, %llu mismatch%s", a->action == MA_REPAIR ? "repair" : "check",
+               (unsigned long long)a->mismatches, a->mismatches == 1 ? "" : "es");
+      a->scrub_wanted = false;
+      if (a->mismatches != 0)
+        say(a, 1, "%s: %s", a->name, text);
+      else
+        say(a, 0, "%s: %s", a->name, text);
+      a->action = MA_IDLE;
+      return 0;
+    }
+    l = step_len(a, a->action_pos, a->size);
+    if (sync_piece(a, a->action_pos, l, a->action) != 0) {
+      say(a, 1, "%s: the %s met an error it could not get round", a->name, a->action == MA_REPAIR ? "repair" : "check");
+      a->scrub_wanted = false;
+      a->action = MA_IDLE;
+      return 0;
+    }
+    a->action_pos += l;
+    return l;
+  }
+  if (a->scrub_wanted && (md_degraded(a) || a->level == MD_L0)) {
+    say(a, 0, "%s: a scrub needs a whole redundant array", a->name);
+    a->scrub_wanted = false;
+  }
+  if (a->action == MA_CHECK || a->action == MA_REPAIR)
+    a->action = MA_IDLE;
+  /* Quiet: the housekeeping. */
+  if (a->level != MD_L0 && t - a->last_write_ms >= MD_IDLE_MS) {
+    if (a->bitmap && bitmap_any(a)) {
+      bm_clear_quiet(a);
+    } else if (!a->bitmap && !a->clean && !need_any(a)) {
+      a->clean = true;
+      update_sb_bump(a, false);
+    }
+  }
+  return 0;
+}
+
+const char *md_scrub(md_array_t *a, bool repair)
+{
+  if (a->stopped || a->failed)
+    return "The array is not running";
+  if (a->level == MD_L0)
+    return "RAID 0 has no redundancy to check";
+  if (md_degraded(a))
+    return "A degraded array cannot be checked";
+  if (a->scrub_wanted)
+    return "A check is already running";
+  a->scrub_wanted = true;
+  a->scrub_repair = repair;
+  a->action_pos = 0;
+  return NULL;
+}
+
+void md_scrub_cancel(md_array_t *a)
+{
+  if (a->scrub_wanted) {
+    a->scrub_wanted = false;
+    if (a->action == MA_CHECK || a->action == MA_REPAIR)
+      a->action = MA_IDLE;
+    say(a, 0, "%s: the check was stopped", a->name);
+  }
+}
+
+bool md_busy(const md_array_t *a)
+{
+  if (a->stopped || a->failed)
+    return false;
+  for (int i = 0; i < a->nm; i++)
+    if (a->m[i].state == MM_REBUILD)
+      return true;
+  if (need_any(a) && !a->resync_blocked && !md_degraded(a) && a->level != MD_L0)
+    return true;
+  if (a->scrub_wanted)
+    return true;
+  return false;
+}
+
+void md_stop(md_array_t *a)
+{
+  if (a->stopped)
+    return;
+  a->stopped = true;
+  if (a->level != MD_L0 && !a->failed) {
+    if (a->bitmap) {
+      /* All bits that are not still wanted (a resync not finished) cleared. */
+      bm_clear_quiet(a);
+      a->clean = !bitmap_any(a);
+    } else if (!a->clean) {
+      a->clean = true;                  /* resync_offset keeps where a resync got to */
+    }
+  } else
+    a->clean = true;
+  update_sb_bump(a, false);             /* a rebuild's place is kept in the member's superblock */
+  say(a, 0, "%s: stopped, %s", a->name, a->clean ? "clean" : "not clean");
+}
+
+const char *md_state_text(const md_array_t *a)
+{
+  if (a->stopped)
+    return "stopped";
+  if (a->failed)
+    return "failed";
+  switch (a->action) {
+  case MA_RECOVER: return "rebuilding";
+  case MA_RESYNC:  return "resyncing";
+  case MA_CHECK:   return "checking";
+  case MA_REPAIR:  return "repairing";
+  default:         break;
+  }
+  if (md_degraded(a))
+    return "degraded";
+  if (need_any(a))
+    return "resync pending";
+  return a->clean || (a->bitmap && !bitmap_any(a)) ? "clean" : "active";
+}

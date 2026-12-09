@@ -179,6 +179,8 @@ NTFS     := ../../Sources/FileSys/NTFS
 # and MimeMap, which it uses.
 ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
 ADFS     := ../../Sources/FileSys/ADFS
+# Software RAID (Doc.Plans.RAID): arrays of block devices, as block devices, after the format drivers.
+RAID     := ../../Sources/HWSupport/RAID
 # Milestones 3 and 4 (Doc.Plans.PinebookPro 9.2): the SD slot (SDCard's
 # c.dwmmc), the panel U-Boot lit (RKVideo on the HAL's c.video), *TryBoot
 # through boot.scr (TryBoot's c.rk3399), and the Desktop with the Wayland
@@ -236,7 +238,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(PCI)/$(WORK)/PCI $(RGA)/$(WORK)/RGA $(PANFROST)/$(WORK)/Panfrost $(VDEC)/$(WORK)/VideoDecode $(VENC)/$(WORK)/VideoEncode \
-            $(SDCARD)/$(WORK)/SDCard $(NVME)/$(WORK)/NVMe $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
+            $(SDCARD)/$(WORK)/SDCard $(NVME)/$(WORK)/NVMe $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
             $(TRYBOOT)/$(WORK)/TryBootRK \
             $(USB)/$(WORK)/USB $(CAMERA)/$(WORK)/Camera $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth $(PORTABLE)/$(WORK)/Portable $(CPUPERF)/$(WORK)/CPUPerf \
             $(SOUNDMODS) \
@@ -248,7 +250,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(PICKER) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
-              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(CAST) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(DEBUGGER) \
+              $(INTERNET) $(DHCP) $(RESOLVER) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(CAST) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(ADFS) $(ARCHIVEFS) $(RAID) $(DEBUGGER) \
               $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 

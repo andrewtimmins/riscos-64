@@ -1,0 +1,1956 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RAID: the module (Doc.Plans.RAID).  It joins block devices (members) into
+ * arrays and gives each array to the block layer as a device of its own
+ * ("MD0"), so any format driver mounts it.  c.md does the RAID; this does
+ * what it needs of the machine: the members' I/O (OS_VFS BlockRead and
+ * BlockWrite), finding members (a superblock at sector 8 of each device the
+ * block layer announces), the worker thread that assembles, resyncs and
+ * rebuilds in the background, the SWIs and * commands, the notices on the
+ * desktop, and the clean stop at shut-down.
+ *
+ * Locks.  One for each array's state (set_t.lock), held across every md_*
+ * call and so across the member I/O it makes; never across a call that
+ * adds or removes a block device (the kernel reads the new device's
+ * partition table through b_read).  One for the table of sets and what was
+ * found (table_lock), held briefly, before a set's lock when both are
+ * wanted.  One for the notices (notice_lock), innermost. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "runtime.h"
+#include "services.h"
+#include "swis.h"
+#include "threads.h"
+#include "vfs.h"
+
+#include "RAIDHdr.h"
+#include "md.h"
+#include "raid.h"
+
+#define GID_WHEEL      10u
+#define MAX_SETS       8
+#define WAIT_MS        20000u          /* a set that could run degraded waits this long for late members */
+#define PENDING        64
+#define NOTICES        16
+#define Notify_Send    0x82800
+#define IO_MOST        2048u           /* sectors in one request to a member */
+
+typedef struct {
+  bool           used;
+  unsigned       number;
+  uint8_t        uuid[16];
+  md_found_t    *found;               /* what was seen, MD_MAX_MEMBERS of them */
+  int            nfound;
+  uint64_t       first_seen_ms;
+  bool           stopped_by_user;
+  bool           live;                /* arr is assembled */
+  md_array_t     arr;
+  void          *device;              /* the block layer's, while registered */
+  block_driver_t driver;
+  mtx_t          lock;
+  char           note[96];
+  char           name[RAID_NAME_MAX];
+  uint64_t       last_pos, last_ms, speed_kib;
+} set_t;
+
+static set_t             sets[MAX_SETS];
+static mtx_t             table_lock, notice_lock;
+static long              worker;
+static volatile uint32_t wakes;
+static volatile bool     stopping_module;
+static long              pending[PENDING];
+static unsigned          pending_n;
+static struct { char title[100]; char body[200]; long urgency; } notices[NOTICES];
+static unsigned          notice_n;
+static _kernel_oserror   errors[4];
+
+static _kernel_oserror *fail(unsigned number, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static _kernel_oserror *fail(unsigned number, const char *fmt, ...)
+{
+  static unsigned  next;
+  _kernel_oserror *e = &errors[__atomic_fetch_add(&next, 1u, __ATOMIC_RELAXED) & 3];
+  va_list          ap;
+
+  e->errnum = (int)number;
+  va_start(ap, fmt);
+  vsnprintf(e->errmess, sizeof e->errmess, fmt, ap);
+  va_end(ap);
+  return e;
+}
+
+/* --- time, saying ------------------------------------------------------------------ */
+
+static uint64_t mono_ms(void)
+{
+  uint64_t t, f;
+
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f == 0 ? 0 : (uint64_t)((__uint128_t)t * 1000u / f);
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[260];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static void wake(void)
+{
+  __atomic_add_fetch(&wakes, 1u, __ATOMIC_RELEASE);
+  runtime_futex_wake(&wakes, 1);
+}
+
+static void sleep_ms(uint64_t ms)
+{
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)(ms * 1000000u));
+}
+
+/* --- who ----------------------------------------------------------------------------- */
+
+static bool caller_is_admin(void)
+{
+  uint32_t ids[6 + 32];
+  bool     admin;
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  admin = ids[1] == 0 || ids[4] == GID_WHEEL;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      admin = true;
+  return admin;
+}
+
+#define NEED_ADMIN() \
+  do { if (!caller_is_admin()) return fail(RAID_E_NOT_ADMIN, "Only an administrator may change RAID arrays"); } while (0)
+
+/* --- the block layer ------------------------------------------------------------------ */
+
+static long find_device(const char *name)
+{
+  long d = 0;
+
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_FindBlock, name, &d) != NULL)
+    return 0;
+  return d;
+}
+
+static bool device_info(long dev, block_info_t *info)
+{
+  return dev != 0 && _swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, dev, info) == NULL;
+}
+
+static bool related(const char *a, const char *b)
+{
+  size_t la = strlen(a), lb = strlen(b);
+
+  if (strcmp(a, b) == 0)
+    return true;
+  if (la < lb && strncmp(a, b, la) == 0 && b[la] == '/')
+    return true;
+  if (lb < la && strncmp(a, b, lb) == 0 && a[lb] == '/')
+    return true;
+  return false;
+}
+
+/* Whether a device can be given to an array: why not, or NULL. */
+static const char *member_refusal(const char *name, block_info_t *info, long *dev)
+{
+  long             d = find_device(name);
+  long             from = 0, next = 0;
+  block_info_t     bi;
+  vfs_device_use_t use;
+  static char      why[120];
+
+  if (d == 0)
+    return "There is no such disc";
+  if (!device_info(d, info))
+    return "That disc cannot be read";
+  if (strcmp(info->kind, "MD") == 0)
+    return "An array cannot be a member of another";
+  if (info->sector_size != 512)
+    return "Only discs with 512-byte sectors can be used";
+  if ((info->flags & BLOCK_READ_ONLY) != 0)
+    return "That disc is read only";
+  if (info->sectors < MD_DATA_OFFSET + 4096u)
+    return "That disc is too small to use";
+  while (_swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_DeviceNames, from, &bi, &use, &next) == NULL && next != 0) {
+    from = next;
+    if (related(bi.name, name) && use.mounted != 0) {
+      snprintf(why, sizeof why, "%s has a disc mounted (%s::%s): dismount it first", bi.name, use.fs, use.disc);
+      return why;
+    }
+  }
+  if (info->partition != 0) {
+    char                   whole[16];
+    vfs_partition_table_t *t = malloc(sizeof *t);
+    const char            *slash = strchr(name, '/');
+
+    snprintf(whole, sizeof whole, "%.*s", slash != NULL ? (int)(slash - name) : 15, name);
+    if (t != NULL) {
+      if (_swix(OS_VFS, _INR(0, 3), (long)VFS_ReadPartitions, whole, t, (long)sizeof *t) == NULL)
+        for (uint32_t i = 0; i < t->count && i < VFS_PARTITIONS_MAX; i++)
+          if (t->part[i].number == info->partition &&
+              (t->part[i].flags & (VFS_PART_LOADER | VFS_PART_BOOT_DISC)) != 0) {
+            free(t);
+            return "That is the Loader or boot partition: it cannot be used";
+          }
+      free(t);
+    }
+  }
+  *dev = d;
+  return NULL;
+}
+
+/* --- members' I/O (what c.md is given) -------------------------------------------------- */
+
+static int io_read(md_array_t *a, int m, uint64_t sector, uint32_t count, void *buf)
+{
+  long     dev = (long)(intptr_t)a->m[m].dev;
+  uint8_t *p = buf;
+
+  if (dev == 0)
+    return -1;
+  while (count > 0) {
+    uint32_t n = count > IO_MOST ? IO_MOST : count;
+
+    if (_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, dev, (long)sector, (long)n, p) != NULL)
+      return -1;
+    sector += n;
+    count -= n;
+    p += (size_t)n * 512;
+  }
+  return 0;
+}
+
+static int io_write(md_array_t *a, int m, uint64_t sector, uint32_t count, const void *buf)
+{
+  long           dev = (long)(intptr_t)a->m[m].dev;
+  const uint8_t *p = buf;
+
+  if (dev == 0)
+    return -1;
+  while (count > 0) {
+    uint32_t n = count > IO_MOST ? IO_MOST : count;
+
+    if (_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, dev, (long)sector, (long)n, p) != NULL)
+      return -1;
+    sector += n;
+    count -= n;
+    p += (size_t)n * 512;
+  }
+  return 0;
+}
+
+static void io_barrier(md_array_t *a, int m)
+{
+  long dev = (long)(intptr_t)a->m[m].dev;
+
+  if (dev != 0)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, dev);
+}
+
+static void queue_notice(const char *title, const char *body, long urgency)
+{
+  mtx_lock(&notice_lock);
+  if (notice_n < NOTICES) {
+    snprintf(notices[notice_n].title, sizeof notices[notice_n].title, "%s", title);
+    snprintf(notices[notice_n].body, sizeof notices[notice_n].body, "%s", body);
+    notices[notice_n].urgency = urgency;
+    notice_n++;
+  }
+  mtx_unlock(&notice_lock);
+  wake();
+}
+
+static void io_event(md_array_t *a, int level, const char *text)
+{
+  set_t *s = a->ctx;
+
+  /* the one-line NOTICE for what a person should know */
+  say("RAID: %s%s", level > 0 ? "NOTICE: " : "", text);
+  snprintf(s->note, sizeof s->note, "%s", text);
+  if (level > 0)
+    queue_notice("RAID", text, 2);
+}
+
+static uint64_t io_now(md_array_t *a)
+{
+  (void)a;
+  return mono_ms();
+}
+
+static uint64_t io_time(md_array_t *a)
+{
+  long ns = 0;
+
+  (void)a;
+  if (_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns) != NULL)
+    return 0;
+  return (uint64_t)(ns / 1000000000L);
+}
+
+static void io_random(md_array_t *a, uint8_t *out, size_t n)
+{
+  static uint64_t counter;
+  uint32_t        w[4];
+  long            got = 0;
+  size_t          i = 0;
+
+  (void)a;
+  while (i < n) {
+    if (_swix(OS_Hardware, _INR(0, 1) | _IN(8) | _IN(9) | _OUT(0), w, 4L, 0L, 135L, &got) != NULL || got != 4) {
+      uint64_t t;
+
+      __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+      t = t * 6364136223846793005ull + (++counter) * 1442695040888963407ull;
+      w[0] = (uint32_t)t;
+      w[1] = (uint32_t)(t >> 32);
+      w[2] = (uint32_t)(t * 2862933555777941757ull);
+      w[3] = (uint32_t)((t * 2862933555777941757ull) >> 32);
+    }
+    for (size_t k = 0; k < sizeof w && i < n; k++)
+      out[i++] = ((uint8_t *)w)[k];
+  }
+}
+
+static const md_io_t engine_io = { io_read, io_write, io_barrier, io_event, io_now, io_random, io_time };
+
+/* --- the array as a block device ------------------------------------------------------------ */
+
+static const void *b_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  set_t *s = h;
+  int    rc;
+
+  mtx_lock(&s->lock);
+  rc = s->live ? md_read(&s->arr, sector, count, to) : -1;
+  mtx_unlock(&s->lock);
+  return rc == 0 ? NULL : fail(RAID_E_IO, "RAID: the array %s cannot be read", s->name);
+}
+
+static const void *b_write(void *h, uint64_t sector, uint32_t count, const void *from)
+{
+  set_t *s = h;
+  int    rc;
+
+  mtx_lock(&s->lock);
+  rc = s->live ? md_write(&s->arr, sector, count, from) : -1;
+  mtx_unlock(&s->lock);
+  return rc == 0 ? NULL : fail(RAID_E_IO, "RAID: the array %s cannot be written", s->name);
+}
+
+static const void *b_flush(void *h)
+{
+  set_t *s = h;
+
+  mtx_lock(&s->lock);
+  if (s->live)
+    for (int i = 0; i < s->arr.nm; i++)
+      if (s->arr.m[i].state == MM_SYNC || s->arr.m[i].state == MM_REBUILD)
+        io_barrier(&s->arr, i);
+  mtx_unlock(&s->lock);
+  return NULL;
+}
+
+static const char *level_text(int level)
+{
+  switch (level) {
+  case 0:  return "RAID 0";
+  case 1:  return "RAID 1";
+  case 5:  return "RAID 5";
+  default: return "RAID 10";
+  }
+}
+
+static void uuid_text(const uint8_t *u, char *out, size_t size)
+{
+  /* mdadm's grouping: 8 hex digits, four times, with colons */
+  snprintf(out, size, "%02x%02x%02x%02x:%02x%02x%02x%02x:%02x%02x%02x%02x:%02x%02x%02x%02x", u[0], u[1], u[2], u[3],
+           u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
+
+static bool b_identify(void *h, block_identity_t *to)
+{
+  set_t *s = h;
+  char   uuid[40];
+
+  memset(to, 0, sizeof *to);
+  snprintf(to->maker, sizeof to->maker, "RISC OS RAID");
+  snprintf(to->model, sizeof to->model, "%s array", level_text(s->arr.level));
+  snprintf(to->revision, sizeof to->revision, "md 1.2");
+  uuid_text(s->arr.uuid, uuid, sizeof uuid);
+  snprintf(to->serial, sizeof to->serial, "%s", uuid);
+  snprintf(to->details, sizeof to->details, "Name\t%s\nMembers\t%u active\nChunk\t%u KB\nBitmap\t%s\n", s->arr.name,
+           (unsigned)s->arr.raid_disks, (unsigned)s->arr.chunk / 2u, s->arr.bitmap ? "write-intent" : "none");
+  return true;
+}
+
+/* --- sets ------------------------------------------------------------------------------------- */
+
+static set_t *set_by_number(long n)
+{
+  if (n < 0 || n >= MAX_SETS || !sets[n].used)
+    return NULL;
+  return &sets[n];
+}
+
+static set_t *set_by_uuid(const uint8_t *uuid)
+{
+  for (int i = 0; i < MAX_SETS; i++)
+    if (sets[i].used && memcmp(sets[i].uuid, uuid, 16) == 0)
+      return &sets[i];
+  return NULL;
+}
+
+/* Under table_lock. */
+static set_t *set_alloc(void)
+{
+  for (int i = 0; i < MAX_SETS; i++)
+    if (!sets[i].used) {
+      set_t      *s = &sets[i];
+      md_found_t *f = calloc(MD_MAX_MEMBERS, sizeof *f);
+
+      if (f == NULL)
+        return NULL;
+      memset(&s->arr, 0, sizeof s->arr);
+      s->nfound = 0;
+      s->live = false;
+      s->device = NULL;
+      s->stopped_by_user = false;
+      s->note[0] = 0;
+      s->name[0] = 0;
+      s->first_seen_ms = mono_ms();
+      s->found = f;
+      s->used = true;
+      s->number = (unsigned)i;
+      return s;
+    }
+  return NULL;
+}
+
+/* Under table_lock; the set not live. */
+static void set_free(set_t *s)
+{
+  free(s->found);
+  s->found = NULL;
+  s->nfound = 0;
+  s->used = false;
+}
+
+static void set_name_of(set_t *s)
+{
+  const char *n = s->live ? s->arr.name : (s->nfound > 0 ? s->found[0].sb.set_name : "");
+
+  snprintf(s->name, sizeof s->name, "%s", n);
+}
+
+/* The device's name as the block layer has it, for a live set. */
+static void device_name_of(set_t *s, char *out, size_t size)
+{
+  block_info_t bi;
+
+  out[0] = 0;
+  if (s->device != NULL && device_info((long)(intptr_t)s->device, &bi))
+    snprintf(out, size, "%s", bi.name);
+}
+
+/* Reads the superblock of a device the block layer has: true if it has one
+ * (sb filled, name and sectors given). */
+static bool read_sb(long dev, md_found_t *f, md_sb_error_t *err)
+{
+  block_info_t bi;
+  uint8_t      buf[4096];
+  md_sb_error_t e;
+
+  if (!device_info(dev, &bi) || strcmp(bi.kind, "MD") == 0 || bi.sector_size != 512 ||
+      bi.sectors < MD_SB_SECTOR + 8u)
+    return false;
+  if (_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, dev, (long)MD_SB_SECTOR, 8L, buf) != NULL)
+    return false;
+  e = md_sb_decode(buf, sizeof buf, &f->sb);
+  if (err != NULL)
+    *err = e;
+  if (e != MDS_OK)
+    return false;
+  snprintf(f->name, sizeof f->name, "%s", bi.name);
+  f->dev = (void *)(intptr_t)dev;
+  f->dev_sectors = bi.sectors;
+  return true;
+}
+
+/* Under table_lock: the found list of s given this one (replacing any of that name). */
+static void found_put(set_t *s, const md_found_t *f)
+{
+  for (int i = 0; i < s->nfound; i++)
+    if (strcmp(s->found[i].name, f->name) == 0) {
+      s->found[i] = *f;
+      return;
+    }
+  if (s->nfound < (int)MD_MAX_MEMBERS)
+    s->found[s->nfound++] = *f;
+}
+
+static void found_drop_name(set_t *s, const char *name)
+{
+  for (int i = 0; i < s->nfound; i++)
+    if (strcmp(s->found[i].name, name) == 0) {
+      s->found[i] = s->found[--s->nfound];
+      return;
+    }
+}
+
+/* Registers a live set with the block layer: the kernel finds its partitions
+ * through b_read, so no lock is held. */
+static const char *register_set(set_t *s)
+{
+  _kernel_oserror *e;
+  long             dev = 0;
+
+  memset(&s->driver, 0, sizeof s->driver);
+  s->driver.version = BLOCK_DRIVER_VERSION;
+  s->driver.flags = BLOCK_UNCACHED;      /* it reads and writes devices itself: see h.vfs */
+  s->driver.name = "MD";
+  s->driver.handle = s;
+  s->driver.sectors = s->arr.array_sectors;
+  s->driver.sector_size = 512;
+  s->driver.read = b_read;
+  s->driver.write = b_write;
+  s->driver.identify = b_identify;
+  s->driver.flush = b_flush;
+  s->driver.discard = NULL;
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &s->driver, &dev)) != NULL) {
+    snprintf(s->note, sizeof s->note, "the block layer refused it: %s", e->errmess);
+    return s->note;
+  }
+  s->device = (void *)(intptr_t)dev;
+  return NULL;
+}
+
+/* Starts a set (the worker's or a SWI's thread): its members' superblocks
+ * read again, the array assembled, and given to the block layer. */
+static const char *start_set(set_t *s)
+{
+  md_found_t *f;
+  int         n = 0;
+  const char *why;
+  char        dev[16];
+
+  f = calloc(MD_MAX_MEMBERS, sizeof *f);
+  if (f == NULL)
+    return "No memory";
+  mtx_lock(&table_lock);
+  for (int i = 0; i < s->nfound; i++) {
+    md_found_t g = s->found[i];
+    long       d = find_device(g.name);
+
+    if (d != 0 && read_sb(d, &g, NULL) && memcmp(g.sb.set_uuid, s->uuid, 16) == 0)
+      f[n++] = g;
+  }
+  mtx_unlock(&table_lock);
+  if (n == 0) {
+    free(f);
+    snprintf(s->note, sizeof s->note, "its discs are gone");
+    return s->note;
+  }
+  mtx_lock(&s->lock);
+  md_init(&s->arr, &engine_io, s);
+  why = md_assemble(&s->arr, f, n);
+  if (why != NULL) {
+    snprintf(s->note, sizeof s->note, "%s", why);
+    md_release(&s->arr);
+    mtx_unlock(&s->lock);
+    free(f);
+    return s->note;
+  }
+  s->live = true;
+  s->stopped_by_user = false;
+  mtx_unlock(&s->lock);
+  free(f);
+  set_name_of(s);
+  if ((why = register_set(s)) != NULL) {
+    mtx_lock(&s->lock);
+    md_stop(&s->arr);
+    md_release(&s->arr);
+    s->live = false;
+    mtx_unlock(&s->lock);
+    return why;
+  }
+  device_name_of(s, dev, sizeof dev);
+  mtx_lock(&s->lock);
+  {
+    int degraded = md_degraded(&s->arr), unclean = !s->arr.clean;
+
+    say("RAID: %s (%s) assembled as %s: %s%s%s, %llu sectors", s->name, level_text(s->arr.level), dev,
+        md_state_text(&s->arr), degraded ? ", degraded" : "", unclean ? ", not cleanly stopped: resync needed" : "",
+        (unsigned long long)s->arr.array_sectors);
+    if (degraded)
+      queue_notice("RAID", "An array was started degraded: a disc is missing", 2);
+    snprintf(s->note, sizeof s->note, "assembled as %s", dev);
+  }
+  mtx_unlock(&s->lock);
+  wake();
+  return NULL;
+}
+
+/* Stops a live set: its device removed from the block layer (what is
+ * mounted dismounts, the cache is written back through the array), then the
+ * array stopped clean. */
+static void stop_set(set_t *s, bool by_user)
+{
+  void *dev;
+
+  mtx_lock(&s->lock);
+  if (!s->live) {
+    mtx_unlock(&s->lock);
+    return;
+  }
+  dev = s->device;
+  s->device = NULL;
+  mtx_unlock(&s->lock);
+  if (dev != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, (long)(intptr_t)dev);
+  mtx_lock(&s->lock);
+  md_stop(&s->arr);
+  s->live = false;
+  s->stopped_by_user = by_user;
+  mtx_unlock(&s->lock);
+  /* Its members' superblocks are new: read again when it is started. */
+  mtx_lock(&table_lock);
+  mtx_lock(&s->lock);
+  md_release(&s->arr);
+  memset(&s->arr, 0, sizeof s->arr);
+  mtx_unlock(&s->lock);
+  mtx_unlock(&table_lock);
+}
+
+/* --- finding members ---------------------------------------------------------------------------- */
+
+/* A device the block layer has announced (or that was there at the start). */
+static void process_device(long dev)
+{
+  md_found_t    f;
+  md_sb_error_t err = MDS_MAGIC;
+  set_t        *s;
+
+  memset(&f, 0, sizeof f);
+  if (!read_sb(dev, &f, &err)) {
+    if (err == MDS_UNSUPPORTED || err == MDS_CSUM) {
+      block_info_t bi;
+
+      if (device_info(dev, &bi))
+        say("RAID: %s has an md superblock that cannot be used: %s", bi.name, md_sb_error_text(err));
+    }
+    return;
+  }
+  mtx_lock(&table_lock);
+  s = set_by_uuid(f.sb.set_uuid);
+  if (s == NULL) {
+    s = set_alloc();
+    if (s == NULL) {
+      mtx_unlock(&table_lock);
+      say("RAID: %s is a member of an array, but there is no room to list another", f.name);
+      return;
+    }
+    memcpy(s->uuid, f.sb.set_uuid, 16);
+    say("RAID: %s is a member of the array \"%s\" (%s, %u discs)", f.name, f.sb.set_name,
+        level_text((int)f.sb.level), (unsigned)f.sb.raid_disks);
+  }
+  if (s->live) {
+    bool joined;
+
+    mtx_lock(&s->lock);
+    joined = md_rejoin(&s->arr, &f);
+    mtx_unlock(&s->lock);
+    if (!joined)
+      say("RAID: %s belongs to %s, which is running: it is not used (add it to rebuild it)", f.name, s->name);
+    else
+      say("RAID: %s has rejoined %s", f.name, s->name);
+  }
+  found_put(s, &f);
+  set_name_of(s);
+  mtx_unlock(&table_lock);
+  wake();
+}
+
+/* A device has gone: its members failed. */
+static void device_gone(long dev)
+{
+  mtx_lock(&table_lock);
+  for (int i = 0; i < MAX_SETS; i++) {
+    set_t *s = &sets[i];
+
+    if (!s->used)
+      continue;
+    for (int k = 0; k < s->nfound; k++)
+      if ((long)(intptr_t)s->found[k].dev == dev) {
+        s->found[k] = s->found[--s->nfound];
+        k--;
+      }
+    if (s->live) {
+      mtx_lock(&s->lock);
+      for (int m = 0; m < s->arr.nm; m++)
+        if ((long)(intptr_t)s->arr.m[m].dev == dev && s->arr.m[m].state != MM_FAULTY && s->arr.m[m].state != MM_NONE) {
+          (void)md_member_failed(&s->arr, m, "the disc was removed", true);
+          s->arr.m[m].dev = NULL;
+          /* The block layer's names are reused (a disc plugged in next is USB0
+           * again): the member that went is marked with a star, so that it is
+           * not taken for whatever comes to have its name. */
+          if (strchr(s->arr.m[m].name, '*') == NULL && strlen(s->arr.m[m].name) < sizeof s->arr.m[m].name - 1)
+            strcat(s->arr.m[m].name, "*");
+        } else if ((long)(intptr_t)s->arr.m[m].dev == dev)
+          s->arr.m[m].dev = NULL;
+      mtx_unlock(&s->lock);
+    } else if (s->nfound == 0 && !s->live) {
+      set_free(s);
+    }
+  }
+  mtx_unlock(&table_lock);
+  wake();
+}
+
+static void scan_all_devices(void)
+{
+  long d = 0, next = 0;
+
+  while (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NextBlock, d, &next) == NULL && next != 0) {
+    d = next;
+    mtx_lock(&table_lock);
+    if (pending_n < PENDING)
+      pending[pending_n++] = d;
+    mtx_unlock(&table_lock);
+  }
+}
+
+/* --- notices --------------------------------------------------------------------------------------- */
+
+static void send_notices(void)
+{
+  for (;;) {
+    char title[100], body[200];
+    long urgency;
+
+    mtx_lock(&notice_lock);
+    if (notice_n == 0) {
+      mtx_unlock(&notice_lock);
+      return;
+    }
+    memcpy(title, notices[0].title, sizeof title);
+    memcpy(body, notices[0].body, sizeof body);
+    urgency = notices[0].urgency;
+    memmove(&notices[0], &notices[1], (notice_n - 1) * sizeof notices[0]);
+    notice_n--;
+    mtx_unlock(&notice_lock);
+    (void)_swix(Notify_Send, _INR(0, 7), urgency, "RAID", title, body, 0L, -1L, 0L, 0L);
+  }
+}
+
+/* --- the worker ------------------------------------------------------------------------------------ */
+
+_kernel_oserror *raid_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *raid_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  while (!__atomic_load_n(&stopping_module, __ATOMIC_ACQUIRE)) {
+    uint32_t seen = __atomic_load_n(&wakes, __ATOMIC_ACQUIRE);
+    uint64_t sleep_for = 1000, now;
+    long     todo[PENDING];
+    unsigned ntodo;
+
+    /* new devices */
+    mtx_lock(&table_lock);
+    ntodo = pending_n;
+    memcpy(todo, pending, ntodo * sizeof todo[0]);
+    pending_n = 0;
+    mtx_unlock(&table_lock);
+    for (unsigned i = 0; i < ntodo; i++)
+      process_device(todo[i]);
+    now = mono_ms();                   /* after: a set found just now was first seen before it */
+    /* sets to start */
+    for (int i = 0; i < MAX_SETS; i++) {
+      set_t *s = &sets[i];
+      bool   go = false, complete = false;
+      md_found_t *copy = NULL;
+      int    nc = 0;
+
+      mtx_lock(&table_lock);
+      if (s->used && !s->live && !s->stopped_by_user && s->nfound > 0) {
+        copy = malloc(MD_MAX_MEMBERS * sizeof *copy);
+        if (copy != NULL) {
+          memcpy(copy, s->found, (size_t)s->nfound * sizeof *copy);
+          nc = s->nfound;
+          complete = md_set_complete(copy, nc);
+          go = complete || (md_set_runnable(copy, nc) && now >= s->first_seen_ms && now - s->first_seen_ms >= WAIT_MS);
+          if (!go) {
+            snprintf(s->note, sizeof s->note, "%s", md_set_runnable(copy, nc)
+                         ? "waiting for the other discs before starting without them"
+                         : "waiting for more discs: too few to run it");
+            if (sleep_for > 1000)
+              sleep_for = 1000;
+          }
+        }
+      }
+      mtx_unlock(&table_lock);
+      free(copy);
+      if (go) {
+        const char *why = start_set(s);
+
+        if (why != NULL) {
+          say("RAID: could not start \"%s\": %s", s->name, why);
+          mtx_lock(&table_lock);
+          s->stopped_by_user = true;     /* not tried again until asked */
+          mtx_unlock(&table_lock);
+        }
+      }
+    }
+    /* background work */
+    {
+      bool worked = false;
+
+      for (int i = 0; i < MAX_SETS; i++) {
+        set_t   *s = &sets[i];
+        uint32_t did = 0;
+        uint64_t t0, t1;
+        bool     recent_io;
+
+        if (!s->used || !s->live)
+          continue;
+        mtx_lock(&s->lock);
+        if (!s->live) {
+          mtx_unlock(&s->lock);
+          continue;
+        }
+        t0 = mono_ms();
+        did = md_step(&s->arr);
+        t1 = mono_ms();
+        recent_io = t1 - s->arr.last_io_ms < 1500;
+        /* the speed, for /proc/mdstat */
+        if (did > 0) {
+          if (s->last_ms == 0 || t1 - s->last_ms > 2000) {
+            s->last_ms = t1;
+            s->last_pos = s->arr.action_pos;
+          } else if (t1 - s->last_ms >= 1000 && s->arr.action_pos >= s->last_pos) {
+            s->speed_kib = (s->arr.action_pos - s->last_pos) / 2u * 1000u / (t1 - s->last_ms);
+            s->last_ms = t1;
+            s->last_pos = s->arr.action_pos;
+          }
+        } else {
+          s->speed_kib = 0;
+          s->last_ms = 0;
+        }
+        mtx_unlock(&s->lock);
+        if (did > 0) {
+          uint64_t took = t1 - t0 + 1;
+
+          worked = true;
+          /* Throttled: about a third of the time while the array is used,
+           * nine tenths when it is idle. */
+          sleep_for = recent_io ? took * 2 + 30 : took / 8 + 1;
+          if (sleep_for > 400)
+            sleep_for = 400;
+        }
+      }
+      if (!worked && sleep_for > 1000)
+        sleep_for = 1000;
+    }
+    send_notices();
+    if (__atomic_load_n(&wakes, __ATOMIC_ACQUIRE) != seen)
+      continue;
+    if (sleep_for <= 50)
+      sleep_ms(sleep_for);
+    else
+      (void)runtime_futex_wait(&wakes, seen, (int64_t)sleep_for * 1000000ll);
+  }
+  return NULL;
+}
+
+/* --- the operations (SWIs and commands both) ------------------------------------------------------- */
+
+static void found_from_array(set_t *s)
+{
+  mtx_lock(&table_lock);
+  mtx_lock(&s->lock);
+  s->nfound = 0;
+  for (int i = 0; i < s->arr.nm && s->nfound < (int)MD_MAX_MEMBERS; i++) {
+    const md_member_t *m = &s->arr.m[i];
+
+    if (m->state == MM_NONE)
+      continue;
+    memset(&s->found[s->nfound], 0, sizeof s->found[0]);
+    snprintf(s->found[s->nfound].name, sizeof s->found[0].name, "%s", m->name);
+    s->found[s->nfound].dev = m->dev;
+    s->found[s->nfound].dev_sectors = m->dev_sectors;
+    memcpy(s->found[s->nfound].sb.set_uuid, s->arr.uuid, 16);
+    s->nfound++;
+  }
+  mtx_unlock(&s->lock);
+  mtx_unlock(&table_lock);
+}
+
+static bool in_live_set(const char *name, set_t **which)
+{
+  for (int i = 0; i < MAX_SETS; i++)
+    if (sets[i].used && sets[i].live) {
+      bool in;
+
+      mtx_lock(&sets[i].lock);
+      in = md_find_member(&sets[i].arr, name) >= 0;
+      mtx_unlock(&sets[i].lock);
+      if (in) {
+        if (which != NULL)
+          *which = &sets[i];
+        return true;
+      }
+    }
+  return false;
+}
+
+/* Metadata of other sets that named these discs is gone (they were erased). */
+static void forget_discs(set_t *except, const char *name)
+{
+  mtx_lock(&table_lock);
+  for (int i = 0; i < MAX_SETS; i++) {
+    set_t *s = &sets[i];
+
+    if (!s->used || s == except)
+      continue;
+    if (!s->live) {
+      found_drop_name(s, name);
+      if (s->nfound == 0)
+        set_free(s);
+    }
+  }
+  mtx_unlock(&table_lock);
+}
+
+static _kernel_oserror *do_create(const raid_create_t *rc, long *number)
+{
+  md_create_t c;
+  long        dev[RAID_MAX_MEMBERS];
+  int         total;
+  set_t      *s;
+  const char *why;
+
+  NEED_ADMIN();
+  if (rc->level != 0 && rc->level != 1 && rc->level != 5 && rc->level != 10)
+    return fail(RAID_E_BAD_ARG, "The RAID level must be 0, 1, 5 or 10");
+  if (rc->ndisks < 2 || rc->ndisks + rc->nspares > RAID_MAX_MEMBERS || rc->ndisks > MD_MAX_DISKS)
+    return fail(RAID_E_BAD_ARG, "There must be from 2 to %u discs", (unsigned)MD_MAX_DISKS);
+  total = (int)(rc->ndisks + rc->nspares);
+  memset(&c, 0, sizeof c);
+  c.level = (int)rc->level;
+  c.chunk_sectors = rc->chunk_kib * 2u;
+  c.layout = rc->layout;
+  c.bitmap = (rc->flags & RAID_CREATE_BITMAP) != 0;
+  c.ndisks = (int)rc->ndisks;
+  c.nspares = (int)rc->nspares;
+  snprintf(c.name, sizeof c.name, "%.32s", rc->name);
+  for (int i = 0; i < total; i++) {
+    block_info_t bi;
+    const char  *refusal;
+    char         name[16];
+
+    snprintf(name, sizeof name, "%.15s", rc->device[i]);
+    if (in_live_set(name, NULL))
+      return fail(RAID_E_BUSY, "%s is already in an array", name);
+    refusal = member_refusal(name, &bi, &dev[i]);
+    if (refusal != NULL)
+      return fail(RAID_E_BUSY, "%s: %s", name, refusal);
+    snprintf(c.dev[i].name, sizeof c.dev[i].name, "%s", bi.name);
+    c.dev[i].sectors = bi.sectors;
+    c.dev[i].dev = (void *)(intptr_t)dev[i];
+  }
+  mtx_lock(&table_lock);
+  s = set_alloc();
+  mtx_unlock(&table_lock);
+  if (s == NULL)
+    return fail(RAID_E_TOO_MANY, "There are too many arrays");
+  mtx_lock(&s->lock);
+  md_init(&s->arr, &engine_io, s);
+  why = md_create(&s->arr, &c);
+  if (why != NULL) {
+    mtx_unlock(&s->lock);
+    mtx_lock(&table_lock);
+    set_free(s);
+    mtx_unlock(&table_lock);
+    return fail(RAID_E_FAILED, "%s", why);
+  }
+  memcpy(s->uuid, s->arr.uuid, 16);
+  s->live = true;
+  mtx_unlock(&s->lock);
+  set_name_of(s);
+  found_from_array(s);
+  if ((why = register_set(s)) != NULL) {
+    mtx_lock(&s->lock);
+    md_stop(&s->arr);
+    md_release(&s->arr);
+    s->live = false;
+    mtx_unlock(&s->lock);
+    mtx_lock(&table_lock);
+    set_free(s);
+    mtx_unlock(&table_lock);
+    return fail(RAID_E_FAILED, "%s", why);
+  }
+  for (int i = 0; i < total; i++)
+    forget_discs(s, c.dev[i].name);
+  {
+    char dn[16];
+
+    device_name_of(s, dn, sizeof dn);
+    say("RAID: %s created as %s", s->name, dn);
+  }
+  *number = (long)s->number;
+  wake();
+  return NULL;
+}
+
+static _kernel_oserror *do_assemble(long which, long *started)
+{
+  long n = 0;
+
+  NEED_ADMIN();
+  for (int i = 0; i < MAX_SETS; i++) {
+    set_t *s = &sets[i];
+    bool   go;
+
+    if (which >= 0 && i != which)
+      continue;
+    mtx_lock(&table_lock);
+    go = s->used && !s->live && s->nfound > 0;
+    if (go)
+      s->stopped_by_user = false;
+    mtx_unlock(&table_lock);
+    if (go) {
+      const char *why = start_set(s);
+
+      if (why == NULL)
+        n++;
+      else if (which >= 0)
+        return fail(RAID_E_FAILED, "%s", why);
+    }
+  }
+  if (which >= 0 && n == 0)
+    return fail(RAID_E_NO_SUCH, "That array is not there, or is running already");
+  *started = n;
+  return NULL;
+}
+
+static _kernel_oserror *do_stop_cmd(long n)
+{
+  set_t *s = set_by_number(n);
+
+  NEED_ADMIN();
+  if (s == NULL || !s->live)
+    return fail(RAID_E_NO_SUCH, "There is no running array %ld", n);
+  stop_set(s, true);
+  say("RAID: %s stopped", s->name);
+  return NULL;
+}
+
+static _kernel_oserror *do_add(long n, const char *name, unsigned flags)
+{
+  set_t       *s = set_by_number(n);
+  block_info_t bi;
+  const char  *refusal, *why;
+  long         dev = 0;
+  md_found_t   f;
+  md_sb_error_t err;
+
+  NEED_ADMIN();
+  if (s == NULL || !s->live)
+    return fail(RAID_E_NO_SUCH, "There is no running array %ld", n);
+  {
+    set_t *other = NULL;
+
+    if (in_live_set(name, &other)) {
+      int mi;
+
+      /* a failed member of this array may be added again: it is rebuilt */
+      mtx_lock(&other->lock);
+      mi = other == s ? md_find_member(&s->arr, name) : -1;
+      refusal = mi >= 0 && s->arr.m[mi].state == MM_FAULTY ? NULL : "in use";
+      mtx_unlock(&other->lock);
+      if (refusal != NULL)
+        return fail(RAID_E_BUSY, "%s is already in an array", name);
+    }
+  }
+  refusal = member_refusal(name, &bi, &dev);
+  if (refusal != NULL)
+    return fail(RAID_E_BUSY, "%s: %s", name, refusal);
+  memset(&f, 0, sizeof f);
+  if (read_sb(dev, &f, &err) && memcmp(f.sb.set_uuid, s->uuid, 16) != 0 && (flags & RAID_FORCE) == 0)
+    return fail(RAID_E_BUSY, "%s holds another array's metadata (\"%s\"): use Force to erase it", bi.name,
+                f.sb.set_name);
+  mtx_lock(&s->lock);
+  why = md_add(&s->arr, bi.name, (void *)(intptr_t)dev, bi.sectors);
+  mtx_unlock(&s->lock);
+  if (why != NULL)
+    return fail(RAID_E_FAILED, "%s", why);
+  forget_discs(s, bi.name);
+  found_from_array(s);
+  wake();
+  return NULL;
+}
+
+static _kernel_oserror *do_remove(long n, const char *name)
+{
+  set_t      *s = set_by_number(n);
+  const char *why;
+  int         mi;
+
+  NEED_ADMIN();
+  if (s == NULL || !s->live)
+    return fail(RAID_E_NO_SUCH, "There is no running array %ld", n);
+  mtx_lock(&s->lock);
+  mi = md_find_member(&s->arr, name);
+  why = mi < 0 ? "That disc is not in the array" : md_remove(&s->arr, mi);
+  mtx_unlock(&s->lock);
+  if (why != NULL)
+    return fail(RAID_E_FAILED, "%s", why);
+  found_from_array(s);
+  return NULL;
+}
+
+static _kernel_oserror *do_fail(long n, const char *name)
+{
+  set_t *s = set_by_number(n);
+  int    mi;
+  bool   ok = false;
+
+  NEED_ADMIN();
+  if (s == NULL || !s->live)
+    return fail(RAID_E_NO_SUCH, "There is no running array %ld", n);
+  mtx_lock(&s->lock);
+  mi = md_find_member(&s->arr, name);
+  if (mi >= 0 && s->arr.m[mi].state != MM_FAULTY)
+    ok = md_member_failed(&s->arr, mi, "marked failed by an administrator", false);
+  mtx_unlock(&s->lock);
+  wake();
+  if (mi < 0)
+    return fail(RAID_E_NO_SUCH, "That disc is not in the array");
+  if (!ok)
+    return fail(RAID_E_FAILED, "The last copy of a mirror cannot be marked failed");
+  return NULL;
+}
+
+static _kernel_oserror *do_scrub(long n, long mode)
+{
+  set_t      *s = set_by_number(n);
+  const char *why = NULL;
+
+  NEED_ADMIN();
+  if (s == NULL || !s->live)
+    return fail(RAID_E_NO_SUCH, "There is no running array %ld", n);
+  mtx_lock(&s->lock);
+  if (mode == 2)
+    md_scrub_cancel(&s->arr);
+  else
+    why = md_scrub(&s->arr, mode == 1);
+  mtx_unlock(&s->lock);
+  wake();
+  return why != NULL ? fail(RAID_E_FAILED, "%s", why) : NULL;
+}
+
+static _kernel_oserror *do_delete(long n)
+{
+  set_t *s = set_by_number(n);
+  uint8_t zero[1024];
+  char    names[MD_MAX_MEMBERS][16];
+  int     nn = 0;
+
+  NEED_ADMIN();
+  if (s == NULL)
+    return fail(RAID_E_NO_SUCH, "There is no array %ld", n);
+  if (s->live)
+    stop_set(s, true);
+  mtx_lock(&table_lock);
+  for (int i = 0; i < s->nfound && nn < (int)MD_MAX_MEMBERS; i++)
+    snprintf(names[nn++], sizeof names[0], "%s", s->found[i].name);
+  set_free(s);
+  mtx_unlock(&table_lock);
+  memset(zero, 0, sizeof zero);
+  for (int i = 0; i < nn; i++) {
+    long d = find_device(names[i]);
+
+    if (d != 0) {
+      (void)_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, d, (long)MD_SB_SECTOR, 2L, zero);
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d);
+    }
+  }
+  say("RAID: array %ld deleted; the RAID metadata of %d disc%s wiped", n, nn, nn == 1 ? "" : "s");
+  return NULL;
+}
+
+/* --- what it is ------------------------------------------------------------------------------------ */
+
+static const char *action_state(const md_array_t *a)
+{
+  return md_state_text(a);
+}
+
+/* Fills out for set s, under table_lock. */
+static void fill_info(set_t *s, raid_info_t *out)
+{
+  memset(out, 0, sizeof *out);
+  out->number = s->number;
+  memcpy(out->uuid, s->uuid, 16);
+  if (s->live) {
+    md_array_t *a = &s->arr;
+
+    mtx_lock(&s->lock);
+    device_name_of(s, out->device, sizeof out->device);
+    snprintf(out->name, sizeof out->name, "%s", a->name);
+    snprintf(out->state, sizeof out->state, "%s", action_state(a));
+    out->flags = RAID_F_RUNNING | (md_degraded(a) ? RAID_F_DEGRADED : 0) | (a->bitmap ? RAID_F_BITMAP : 0) |
+                 (a->failed ? RAID_F_FAILED : 0) | (a->clean ? RAID_F_CLEAN : 0);
+    out->level = (uint32_t)a->level;
+    out->chunk_kib = a->chunk / 2u;
+    out->layout = a->layout;
+    out->raid_disks = a->raid_disks;
+    out->action = (uint32_t)a->action;
+    out->sectors = a->array_sectors;
+    out->action_pos = a->action_pos;
+    out->action_total = a->action_total;
+    out->mismatches = a->mismatches;
+    for (int i = 0; i < a->nm && out->nmembers < RAID_MAX_MEMBERS; i++) {
+      raid_member_t *m = &out->member[out->nmembers];
+
+      if (a->m[i].state == MM_NONE)
+        continue;
+      snprintf(m->name, sizeof m->name, "%s", a->m[i].name);
+      m->state = (uint32_t)a->m[i].state;
+      m->role = a->m[i].role;
+      m->sectors = a->m[i].dev_sectors;
+      m->recovery = a->m[i].recovery;
+      m->errors = a->m[i].errors;
+      m->stale = a->m[i].stale ? 1u : 0u;
+      out->nmembers++;
+    }
+    snprintf(out->note, sizeof out->note, "%s", s->note);
+    mtx_unlock(&s->lock);
+    return;
+  }
+  {
+    const md_sb_t *best = NULL;
+    uint64_t       max = 0;
+
+    for (int i = 0; i < s->nfound; i++)
+      if (best == NULL || s->found[i].sb.events > max) {
+        best = &s->found[i].sb;
+        max = best->events;
+      }
+    out->flags = s->stopped_by_user ? RAID_F_STOPPED : RAID_F_WAITING;
+    snprintf(out->state, sizeof out->state, "%s", s->stopped_by_user ? "stopped" : "waiting");
+    if (best != NULL) {
+      snprintf(out->name, sizeof out->name, "%s", best->set_name);
+      out->level = best->level;
+      out->chunk_kib = best->chunksize / 2u;
+      out->layout = best->layout;
+      out->raid_disks = best->raid_disks;
+      /* the array's size from each member's: the stripe's data discs */
+      out->sectors = best->level == 5 ? best->size * (best->raid_disks - 1u) : best->level == 0 ? best->size * best->raid_disks
+                     : best->level == 10 ? best->size * best->raid_disks / 2u : best->size;
+    }
+    for (int i = 0; i < s->nfound && out->nmembers < RAID_MAX_MEMBERS; i++) {
+      raid_member_t *m = &out->member[out->nmembers++];
+      const md_sb_t *sb = &s->found[i].sb;
+      uint16_t       role = sb->dev_number < MD_MAX_DEV && best != NULL ? best->roles[sb->dev_number] : MD_ROLE_FAULTY;
+
+      snprintf(m->name, sizeof m->name, "%s", s->found[i].name);
+      m->sectors = s->found[i].dev_sectors;
+      if (sb->events + 1 < max || role == MD_ROLE_FAULTY) {
+        m->state = RAID_M_FAULTY;
+        m->stale = sb->events != max;
+        m->role = -1;
+      } else if (role == MD_ROLE_SPARE) {
+        m->state = RAID_M_SPARE;
+        m->role = -1;
+      } else {
+        m->state = RAID_M_SYNC;
+        m->role = role;
+      }
+    }
+    snprintf(out->note, sizeof out->note, "%s", s->note);
+  }
+}
+
+static _kernel_oserror *do_status(long index, raid_info_t *out, long size, long *number, long *next)
+{
+  if (size < (long)sizeof *out)
+    return fail(RAID_E_BAD_ARG, "The buffer is too small");
+  *number = -1;
+  *next = -1;
+  if (index < 0)
+    index = 0;
+  mtx_lock(&table_lock);
+  for (long i = index; i < MAX_SETS; i++)
+    if (sets[i].used) {
+      fill_info(&sets[i], out);
+      *number = i;
+      *next = i + 1 < MAX_SETS ? i + 1 : -1;
+      break;
+    }
+  mtx_unlock(&table_lock);
+  return NULL;
+}
+
+static const char *r5_algorithm(uint32_t layout)
+{
+  static const char *const names[4] = { "left-asymmetric", "right-asymmetric", "left-symmetric", "right-symmetric" };
+
+  return names[layout & 3u];
+}
+
+static void lower_name(const char *in, char *out, size_t size)
+{
+  size_t i = 0;
+
+  for (; in[i] != 0 && i + 1 < size; i++)
+    out[i] = in[i] == '/' ? 'p' : (char)((in[i] >= 'A' && in[i] <= 'Z') ? in[i] + 32 : in[i]);
+  out[i] = 0;
+}
+
+/* /proc/mdstat in Linux's format (fs/md's md_seq_show), from what is running. */
+static size_t build_mdstat(char *out, size_t size)
+{
+  size_t used = 0;
+  int    any = 0;
+
+#define PUT(...) do { if (used < size) used += (size_t)snprintf(out + used, size - used, __VA_ARGS__); } while (0)
+  PUT("Personalities : [raid0] [raid1] [raid10] [raid5] \n");
+  mtx_lock(&table_lock);
+  for (int i = 0; i < MAX_SETS; i++) {
+    set_t      *s = &sets[i];
+    md_array_t *a;
+    char        dn[16], mdname[16];
+    int         up = 0, order[MD_MAX_MEMBERS], no = 0;
+
+    if (!s->used)
+      continue;
+    mtx_lock(&s->lock);
+    a = &s->arr;
+    if (!s->live) {
+      mtx_unlock(&s->lock);
+      continue;
+    }
+    any++;
+    device_name_of(s, dn, sizeof dn);
+    lower_name(dn, mdname, sizeof mdname);
+    if (mdname[0] == 'm' && mdname[1] == 'd')
+      ;
+    else
+      snprintf(mdname, sizeof mdname, "md%u", s->number);
+    PUT("%s : active %s", mdname, a->level == 0 ? "raid0" : a->level == 1 ? "raid1" : a->level == 5 ? "raid5" : "raid10");
+    for (int k = 0; k < a->nm; k++)
+      if (a->m[k].state != MM_NONE)
+        order[no++] = k;
+    /* highest device number first, as Linux lists them */
+    for (int x = 0; x < no; x++)
+      for (int y = x + 1; y < no; y++)
+        if (a->m[order[y]].dev_number > a->m[order[x]].dev_number) {
+          int t = order[x];
+
+          order[x] = order[y];
+          order[y] = t;
+        }
+    for (int x = 0; x < no; x++) {
+      const md_member_t *m = &a->m[order[x]];
+      char               nm[16];
+
+      lower_name(m->name, nm, sizeof nm);
+      PUT(" %s[%u]%s", nm, (unsigned)m->dev_number,
+          m->state == MM_SPARE ? "(S)" : m->state == MM_FAULTY ? "(F)" : "");
+    }
+    PUT("\n      %llu blocks super 1.2", (unsigned long long)(a->array_sectors / 2u));
+    if (a->level == 5)
+      PUT(" level 5, %uk chunk, algorithm %u", (unsigned)(a->chunk / 2u), (unsigned)a->layout);
+    else if (a->level == 0)
+      PUT(" %uk chunks", (unsigned)(a->chunk / 2u));
+    else if (a->level == 10)
+      PUT(" %uK chunks %u near-copies", (unsigned)(a->chunk / 2u), (unsigned)a->copies);
+    if (a->level != 0) {
+      PUT(" [%u/", (unsigned)a->raid_disks);
+      for (uint32_t k = 0; k < a->raid_disks; k++)
+        if (a->slot[k] >= 0 && a->m[a->slot[k]].state == MM_SYNC)
+          up++;
+      PUT("%d] [", up);
+      for (uint32_t k = 0; k < a->raid_disks; k++)
+        PUT("%c", a->slot[k] >= 0 && a->m[a->slot[k]].state == MM_SYNC ? 'U' : '_');
+      PUT("]");
+    }
+    PUT("\n");
+    if (a->action != MA_IDLE && a->action_total != 0) {
+      uint64_t done = a->action_pos, total = a->action_total;
+      unsigned pct10 = (unsigned)(done * 1000u / total), bar = (unsigned)(done * 20u / total);
+      const char *what = a->action == MA_RECOVER ? "recovery" : a->action == MA_RESYNC ? "resync" :
+                         a->action == MA_CHECK ? "check" : "repair";
+      uint64_t speed = s->speed_kib;
+      uint64_t left_kib = (total - done) / 2u;
+
+      PUT("      [");
+      for (unsigned k = 0; k < 20; k++)
+        PUT("%c", k < bar ? '=' : k == bar ? '>' : '.');
+      PUT("]  %s = %u.%u%% (%llu/%llu) ", what, pct10 / 10, pct10 % 10, (unsigned long long)(done / 2u),
+          (unsigned long long)(total / 2u));
+      if (speed != 0)
+        PUT("finish=%u.%umin speed=%lluK/sec\n", (unsigned)(left_kib / speed / 60u),
+            (unsigned)(left_kib / speed % 60u / 6u), (unsigned long long)speed);
+      else
+        PUT("finish=0.0min speed=0K/sec\n");
+    }
+    if (a->bitmap && a->bits != NULL) {
+      unsigned pages = (unsigned)((256u + a->bm_bytes + 4095u) / 4096u), dirty = 0;
+
+      for (unsigned p = 0; p < pages; p++) {
+        size_t lo = p == 0 ? 0 : p * 4096u - 256u, hi = (p + 1) * 4096u - 256u;
+
+        if (hi > a->bm_bytes)
+          hi = a->bm_bytes;
+        for (size_t b = lo; b < hi; b++)
+          if (a->bits[b] != 0) {
+            dirty++;
+            break;
+          }
+      }
+      PUT("      bitmap: %u/%u pages [%uKB], %uKB chunk\n", dirty, pages, dirty * 4u, (unsigned)(a->bm_chunk / 2u));
+    }
+    PUT("\n");
+    mtx_unlock(&s->lock);
+  }
+  mtx_unlock(&table_lock);
+  if (!any)
+    PUT("unused devices: <none>\n");
+  else
+    PUT("unused devices: <none>\n");
+#undef PUT
+  return used < size ? used : size;
+}
+
+/* mdadm --examine's view of a device. */
+static _kernel_oserror *do_examine(const char *name, char *out, long size, long *found, long *used)
+{
+  long          dev = find_device(name);
+  md_found_t    f;
+  md_sb_error_t err = MDS_MAGIC;
+  long          n = 0;
+  char          uuid[40], devuuid[40];
+  const md_sb_t *sb = &f.sb;
+
+  *found = 0;
+  *used = 0;
+  if (size <= 0)
+    return fail(RAID_E_BAD_ARG, "The buffer is too small");
+  if (dev == 0)
+    return fail(RAID_E_NO_DEVICE, "There is no such disc");
+  memset(&f, 0, sizeof f);
+  if (!read_sb(dev, &f, &err)) {
+    n = snprintf(out, (size_t)size, "%s: no md superblock found (%s)\n", name, md_sb_error_text(err));
+    *used = n < size ? n : size - 1;
+    return NULL;
+  }
+  *found = 1;
+  uuid_text(sb->set_uuid, uuid, sizeof uuid);
+  uuid_text(sb->device_uuid, devuuid, sizeof devuuid);
+#define PUT(...) do { if (n < size) n += snprintf(out + n, (size_t)(size - n), __VA_ARGS__); } while (0)
+  PUT("%s:\n", f.name);
+  PUT("          Magic : a92b4efc\n        Version : 1.2\n");
+  PUT("     Array UUID : %s\n           Name : %s\n", uuid, sb->set_name);
+  PUT("     Raid Level : %s\n   Raid Devices : %u\n", sb->level == 0 ? "raid0" : sb->level == 1 ? "raid1" :
+      sb->level == 5 ? "raid5" : sb->level == 10 ? "raid10" : "other", (unsigned)sb->raid_disks);
+  PUT("     Array Size : %llu KiB\n  Used Dev Size : %llu sectors\n", (unsigned long long)(sb->size *
+      (sb->level == 5 ? sb->raid_disks - 1 : sb->level == 1 ? 1 : sb->level == 10 ? sb->raid_disks / 2 : sb->raid_disks) / 2),
+      (unsigned long long)sb->size);
+  PUT("    Data Offset : %llu sectors\n   Super Offset : %llu sectors\n", (unsigned long long)sb->data_offset,
+      (unsigned long long)sb->super_offset);
+  if (sb->level == 5)
+    PUT("         Layout : %s\n", r5_algorithm(sb->layout));
+  if (sb->level == 5 || sb->level == 0 || sb->level == 10)
+    PUT("     Chunk Size : %uK\n", (unsigned)(sb->chunksize / 2u));
+  PUT("    Device UUID : %s\n", devuuid);
+  PUT("Internal Bitmap : %s\n", (sb->feature_map & MD_FEATURE_BITMAP_OFFSET) != 0 ? "present" : "none");
+  PUT("         Events : %llu\n", (unsigned long long)sb->events);
+  PUT("          State : %s\n", sb->resync_offset == MD_MAX_RESYNC ? "clean" : "active (resync pending)");
+  {
+    uint16_t role = sb->dev_number < MD_MAX_DEV ? sb->roles[sb->dev_number] : MD_ROLE_FAULTY;
+
+    if (role == MD_ROLE_SPARE)
+      PUT("    Device Role : spare\n");
+    else if (role == MD_ROLE_FAULTY)
+      PUT("    Device Role : faulty\n");
+    else
+      PUT("    Device Role : Active device %u\n", (unsigned)role);
+  }
+  {
+    char states[MD_MAX_DISKS + 1];
+    uint32_t k;
+
+    for (k = 0; k < sb->raid_disks && k < MD_MAX_DISKS; k++)
+      states[k] = '.';
+    states[k] = 0;
+    for (uint32_t i = 0; i < MD_MAX_DEV && i < sb->max_dev; i++)
+      if (sb->roles[i] < sb->raid_disks && sb->roles[i] < MD_MAX_DISKS)
+        states[sb->roles[i]] = 'A';
+    PUT("    Array State : %s ('A' == active, '.' == missing)\n", states);
+  }
+#undef PUT
+  *used = n < size ? n : size - 1;
+  return NULL;
+}
+
+/* --- the SWIs ----------------------------------------------------------------------------------------- */
+
+_kernel_oserror *raid_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *raid_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  long             number = 0, next = 0, found = 0, used = 0;
+  _kernel_oserror *e;
+
+  (void)pw;
+  switch (swi_offset) {
+  case 0: {
+    raid_create_t rc;
+
+    memcpy(&rc, (const void *)(uintptr_t)r->r[1], sizeof rc);
+    e = do_create(&rc, &number);
+    if (e == NULL)
+      r->r[0] = number;
+    return e;
+  }
+  case 1:
+    e = do_assemble((long)r->r[1], &number);
+    if (e == NULL)
+      r->r[0] = number;
+    return e;
+  case 2:
+    return do_stop_cmd((long)r->r[1]);
+  case 3: {
+    char name[16];
+
+    snprintf(name, sizeof name, "%.15s", (const char *)(uintptr_t)r->r[2]);
+    return do_add((long)r->r[1], name, (unsigned)r->r[0]);
+  }
+  case 4: {
+    char name[16];
+
+    snprintf(name, sizeof name, "%.15s", (const char *)(uintptr_t)r->r[2]);
+    return do_remove((long)r->r[1], name);
+  }
+  case 5: {
+    char name[16];
+
+    snprintf(name, sizeof name, "%.15s", (const char *)(uintptr_t)r->r[2]);
+    return do_fail((long)r->r[1], name);
+  }
+  case 6:
+    e = do_status((long)r->r[1], (raid_info_t *)(uintptr_t)r->r[2], (long)r->r[3], &number, &next);
+    if (e == NULL) {
+      r->r[0] = number;
+      r->r[1] = next;
+    }
+    return e;
+  case 7:
+    return do_scrub((long)r->r[1], (long)r->r[0]);
+  case 8:
+    return do_delete((long)r->r[1]);
+  case 9: {
+    char name[16];
+
+    snprintf(name, sizeof name, "%.15s", (const char *)(uintptr_t)r->r[1]);
+    e = do_examine(name, (char *)(uintptr_t)r->r[2], (long)r->r[3], &found, &used);
+    if (e == NULL) {
+      r->r[0] = found;
+      r->r[3] = used;
+    }
+    return e;
+  }
+  case 10:
+    r->r[2] = (long)build_mdstat((char *)(uintptr_t)r->r[1], (size_t)r->r[2]);
+    return NULL;
+  default:
+    return fail(RAID_E_BAD_SWI, "No such RAID SWI");
+  }
+}
+
+/* --- the commands --------------------------------------------------------------------------------------- */
+
+static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void out(const char *fmt, ...)
+{
+  char    line[300];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+/* "2", "MD1" or "Set 2": the set. */
+static long parse_set(const char *text, _kernel_oserror **err)
+{
+  char *end;
+  long  n;
+
+  *err = NULL;
+  if (text[0] >= '0' && text[0] <= '9') {
+    n = strtol(text, &end, 10);
+    if (*end == 0 && set_by_number(n) != NULL)
+      return n;
+  } else {
+    for (int i = 0; i < MAX_SETS; i++) {
+      char dn[16];
+
+      if (!sets[i].used || !sets[i].live)
+        continue;
+      device_name_of(&sets[i], dn, sizeof dn);
+      if (strcasecmp(dn, text) == 0)
+        return i;
+    }
+  }
+  *err = fail(RAID_E_NO_SUCH, "There is no array \"%s\"", text);
+  return -1;
+}
+
+static const char *size_text(uint64_t sectors, char *buf, size_t size)
+{
+  uint64_t mb = sectors / 2048u;
+
+  if (mb >= 10240)
+    snprintf(buf, size, "%llu GB", (unsigned long long)(mb / 1024u));
+  else
+    snprintf(buf, size, "%llu MB", (unsigned long long)mb);
+  return buf;
+}
+
+static const char *member_state_text(uint32_t state)
+{
+  switch (state) {
+  case RAID_M_SYNC:    return "active";
+  case RAID_M_REBUILD: return "rebuilding";
+  case RAID_M_SPARE:   return "spare";
+  default:             return "faulty";
+  }
+}
+
+static void show_set(unsigned number)
+{
+  raid_info_t *info = malloc(sizeof *info);
+  char         sz[24];
+
+  if (info == NULL)
+    return;
+  mtx_lock(&table_lock);
+  if (set_by_number(number) != NULL)
+    fill_info(&sets[number], info);
+  else {
+    mtx_unlock(&table_lock);
+    free(info);
+    return;
+  }
+  mtx_unlock(&table_lock);
+  out("Array %u: %s%s%s \"%s\": %s, %s, %s%s", info->number, info->device[0] != 0 ? info->device : "(not running)",
+      "", "", info->name, level_text((int)info->level), size_text(info->sectors, sz, sizeof sz), info->state,
+      (info->flags & RAID_F_BITMAP) != 0 ? ", write-intent bitmap" : "");
+  if (info->action != 0 && info->action_total != 0)
+    out("  %s %u%% done", info->action == 2 ? "Rebuild" : info->action == 1 ? "Resync" : "Scrub",
+        (unsigned)(info->action_pos * 100u / info->action_total));
+  if (info->mismatches != 0)
+    out("  %llu mismatches found by the last check", (unsigned long long)info->mismatches);
+  for (uint32_t i = 0; i < info->nmembers; i++) {
+    const raid_member_t *m = &info->member[i];
+
+    out("  %-8s %-10s%s%s", m->name, member_state_text(m->state), m->state == RAID_M_REBUILD ? " " : "",
+        m->state == RAID_M_REBUILD && info->action_total != 0
+            ? "(being rebuilt)" : m->stale ? " (events behind: stale)" : "");
+  }
+  if (info->note[0] != 0)
+    out("  Note: %s", info->note);
+  free(info);
+}
+
+_kernel_oserror *raid_command(const char *args, int argc, int cmd_no, void *pw);
+_kernel_oserror *raid_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char             line[400], *tok[44];
+  int              n = 0;
+  _kernel_oserror *e = NULL;
+  long             set = -1, number = 0;
+
+  (void)argc;
+  (void)pw;
+  {
+    size_t i = 0;
+
+    while (args[i] != 0 && (unsigned char)args[i] >= ' ' && i + 1 < sizeof line) {
+      line[i] = args[i];
+      i++;
+    }
+    line[i] = 0;
+  }
+  for (char *p = line; *p != 0 && n < 43;) {
+    while (*p == ' ')
+      p++;
+    if (*p == 0)
+      break;
+    tok[n++] = p;
+    while (*p != 0 && *p != ' ')
+      p++;
+    if (*p != 0)
+      *p++ = 0;
+  }
+  tok[n] = NULL;
+  switch (cmd_no) {
+  case 0:                                    /* RAIDStatus */
+    if (n >= 1) {
+      set = parse_set(tok[0], &e);
+      if (e != NULL)
+        return e;
+      show_set((unsigned)set);
+      return NULL;
+    }
+    {
+      long index = 0, next = 0, num;
+      bool any = false;
+      raid_info_t *info = malloc(sizeof *info);
+
+      if (info == NULL)
+        return fail(RAID_E_NO_MEMORY, "No memory");
+      while (index >= 0 && do_status(index, info, (long)sizeof *info, &num, &next) == NULL && num >= 0) {
+        show_set((unsigned)num);
+        any = true;
+        index = next;
+      }
+      free(info);
+      if (!any)
+        out("No RAID arrays");
+    }
+    return NULL;
+  case 1: {                                  /* RAIDCreate */
+    raid_create_t *rc = calloc(1, sizeof *rc);
+    bool           yes = false, spare = false;
+    char          *end;
+    int            i = 0;
+
+    if (rc == NULL)
+      return fail(RAID_E_NO_MEMORY, "No memory");
+    rc->flags = RAID_CREATE_BITMAP;
+    snprintf(rc->name, sizeof rc->name, "riscos:0");
+    if (n < 3) {
+      free(rc);
+      return fail(RAID_E_BAD_ARG, "Syntax: *RAIDCreate <level> <disc> <disc> [<disc> ...] [-Spare <disc>] [-Chunk <KB>] [-Name <name>] [-NoBitmap] -Yes");
+    }
+    rc->level = (uint32_t)strtoul(tok[0], &end, 10);
+    for (i = 1; i < n; i++) {
+      if (strcasecmp(tok[i], "-Yes") == 0)
+        yes = true;
+      else if (strcasecmp(tok[i], "-NoBitmap") == 0)
+        rc->flags &= ~RAID_CREATE_BITMAP;
+      else if (strcasecmp(tok[i], "-Chunk") == 0 && i + 1 < n)
+        rc->chunk_kib = (uint32_t)strtoul(tok[++i], NULL, 10);
+      else if (strcasecmp(tok[i], "-Name") == 0 && i + 1 < n)
+        snprintf(rc->name, sizeof rc->name, "%.31s", tok[++i]);
+      else if (strcasecmp(tok[i], "-Spare") == 0)
+        spare = true;
+      else if (tok[i][0] == '-') {
+        free(rc);
+        return fail(RAID_E_BAD_ARG, "Unknown option %s", tok[i]);
+      } else if (rc->ndisks + rc->nspares < RAID_MAX_MEMBERS) {
+        if (spare) {
+          /* spares are kept after the active discs: collected below */
+          snprintf(rc->device[RAID_MAX_MEMBERS - 1 - rc->nspares], sizeof rc->device[0], "%.15s", tok[i]);
+          rc->nspares++;
+          spare = false;
+        } else
+          snprintf(rc->device[rc->ndisks++], sizeof rc->device[0], "%.15s", tok[i]);
+      }
+    }
+    /* the spares were put at the end of the table: moved next to the active discs */
+    for (uint32_t k = 0; k < rc->nspares; k++)
+      memmove(rc->device[rc->ndisks + k], rc->device[RAID_MAX_MEMBERS - 1 - k], sizeof rc->device[0]);
+    if (!yes) {
+      free(rc);
+      return fail(RAID_E_BAD_ARG, "The discs will be erased: repeat the command with -Yes to go ahead");
+    }
+    e = do_create(rc, &number);
+    free(rc);
+    if (e == NULL)
+      out("Array %ld created: *RAIDStatus %ld shows it", number, number);
+    return e;
+  }
+  case 2:                                    /* RAIDAssemble */
+    if (n >= 1) {
+      set = parse_set(tok[0], &e);
+      if (e != NULL)
+        return e;
+    }
+    e = do_assemble(set, &number);
+    if (e == NULL)
+      out("%ld array%s started", number, number == 1 ? "" : "s");
+    return e;
+  case 3:                                    /* RAIDStop */
+    set = parse_set(tok[0], &e);
+    return e != NULL ? e : do_stop_cmd(set);
+  case 4:                                    /* RAIDAdd */
+    set = parse_set(tok[0], &e);
+    if (e != NULL)
+      return e;
+    return do_add(set, tok[1], n >= 3 && strcasecmp(tok[2], "-Force") == 0 ? RAID_FORCE : 0u);
+  case 5:
+    set = parse_set(tok[0], &e);
+    return e != NULL ? e : do_remove(set, tok[1]);
+  case 6:
+    set = parse_set(tok[0], &e);
+    return e != NULL ? e : do_fail(set, tok[1]);
+  case 7:
+    set = parse_set(tok[0], &e);
+    if (e != NULL)
+      return e;
+    return do_scrub(set, n >= 2 && strcasecmp(tok[1], "-Repair") == 0 ? 1 : n >= 2 && strcasecmp(tok[1], "-Cancel") == 0 ? 2 : 0);
+  case 8:
+    set = parse_set(tok[0], &e);
+    if (e != NULL)
+      return e;
+    if (n < 2 || strcasecmp(tok[1], "-Yes") != 0)
+      return fail(RAID_E_BAD_ARG, "This wipes the RAID metadata and the data cannot be found again: repeat with -Yes");
+    return do_delete(set);
+  case 9: {
+    char *text = malloc(2048);
+    long  found = 0, used = 0;
+
+    if (text == NULL)
+      return fail(RAID_E_NO_MEMORY, "No memory");
+    e = do_examine(tok[0], text, 2048, &found, &used);
+    if (e == NULL) {
+      /* line by line, so each is a line on the screen */
+      for (char *p = text; *p != 0;) {
+        char *nl = strchr(p, '\n');
+
+        if (nl != NULL)
+          *nl = 0;
+        out("%s", p);
+        if (nl == NULL)
+          break;
+        p = nl + 1;
+      }
+    }
+    free(text);
+    return e;
+  }
+  default:
+    return fail(RAID_E_BAD_SWI, "No such RAID command");
+  }
+}
+
+/* --- the module ------------------------------------------------------------------------------------------ */
+
+void raid_service(int service, _kernel_swi_regs *r, void *pw);
+void raid_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (service) {
+  case 0x81C40:                            /* Service_BlockDeviceAdded */
+    mtx_lock(&table_lock);
+    if (pending_n < PENDING)
+      pending[pending_n++] = (long)r->r[2];
+    mtx_unlock(&table_lock);
+    wake();
+    break;
+  case 0x81C41:                            /* Service_BlockDeviceRemoved */
+    device_gone((long)r->r[2]);
+    break;
+  case 0x45:                               /* Service_PreReset: every array stopped clean */
+    for (int i = 0; i < MAX_SETS; i++) {
+      set_t *s = &sets[i];
+
+      if (!s->used || !s->live)
+        continue;
+      mtx_lock(&s->lock);
+      if (s->live) {
+        md_stop(&s->arr);                  /* the superblocks written and flushed, the bitmap clean */
+        s->live = false;
+        say("RAID: %s stopped for the restart, clean", s->name);
+      }
+      mtx_unlock(&s->lock);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+_kernel_oserror *raid_init(const char *tail, int podule, void *pw);
+_kernel_oserror *raid_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule;
+  mtx_init(&table_lock, mtx_plain);
+  mtx_init(&notice_lock, mtx_plain);
+  for (int i = 0; i < MAX_SETS; i++)
+    mtx_init(&sets[i].lock, mtx_plain);
+  e = _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, raid_work_entry, pw, "RAID", -1L, &worker);
+  if (e != NULL) {
+    worker = 0;
+    return e;
+  }
+  say("RAID: software RAID 0, 1, 5 and 10; looking for members on the block devices");
+  scan_all_devices();
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+_kernel_oserror *raid_final(int fatal, int podule, void *pw);
+_kernel_oserror *raid_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  __atomic_store_n(&stopping_module, true, __ATOMIC_RELEASE);
+  wake();
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  for (int i = 0; i < MAX_SETS; i++) {
+    if (sets[i].used && sets[i].live)
+      stop_set(&sets[i], false);
+    mtx_lock(&table_lock);
+    if (sets[i].used)
+      set_free(&sets[i]);
+    mtx_unlock(&table_lock);
+  }
+  return NULL;
+}

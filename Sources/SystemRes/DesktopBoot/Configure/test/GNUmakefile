@@ -114,8 +114,8 @@ work/inc/uipage.h: ../h/uipage
 # out here by pageshots and drawn with netrender: Scheduled jobs (c.
 # joblayout, with the Scheduler's rules, c.when).
 SCHEDULER := ../../../../Programmer/Scheduler
-PAGE_HEADERS := work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h work/inc/barpage.h
-PAGE_SOURCES := ../c/uikit ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout ../c/barlayout
+PAGE_HEADERS := work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/raidpage.h work/inc/raid.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h work/inc/barpage.h
+PAGE_SOURCES := ../c/uikit ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout ../c/raidlayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout ../c/barlayout
 
 work/inc/pinpage.h: ../h/pinpage
 	@mkdir -p work/inc
@@ -181,6 +181,14 @@ work/inc/printspool.h: ../../../../Lib/KernelLib/h/printspool
 	cp $< $@
 
 work/inc/jobpage.h: ../h/jobpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/raidpage.h: ../h/raidpage
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/raid.h: ../../../../HWSupport/RAID/h/raid
 	@mkdir -p work/inc
 	cp $< $@
 
