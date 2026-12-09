@@ -1479,6 +1479,68 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		CHECK(!fake::Window(frame::Handle())->open, "Discard closes the window");
 		frame::Show();
 	}
+	{
+		/* a project: the Makefile is one of the SDK's; the profile; the
+		 * brackets' colours and the enclosing block (14.10) */
+		std::string deep = "/* a ( in a comment */\nstatic int deep(int a)\n{\n\tint v[4] = { (a), 2 };\n";
+		for (int i = 0; i < 80; i++)
+			deep += "\tv[0] += a;\n";
+		deep += "\treturn v[0];\n}\n";
+		mkdir((fake::root + "/sdkproj").c_str(), 0777);
+		mkdir((fake::root + "/sdkproj/c").c_str(), 0777);
+		Spit(fake::root + "/sdkproj/c/deep", deep);
+		Spit(fake::root + "/sdkproj/Makefile", "COMPONENT = deep\nOBJS      = deep\n\ninclude $(SDK)/Makefiles/CUtil\n");
+		frame::OpenFolder("sdkproj");
+		settings.profile = "release";
+		CHECK(project::IsProject(), "a folder whose Makefile includes CUtil is a project");
+		CHECK(project::Command("sdkproj", nullptr) == "make -C sdkproj PROFILE=release" &&
+			      project::Command("sdkproj", "clean") == "make -C sdkproj PROFILE=release clean",
+		      "Build's command names the profile");
+		frame::StatusChanged();
+		CHECK(frame::Describe().find("Release") != std::string::npos, "the profile is in the status bar");
+		CHECK(RunCommand("profile.debug") || (frame::Do("profile.debug"), true), "the profile's command");
+		CHECK(settings.profile == "debug" && frame::Describe().find("Debug") != std::string::npos &&
+			      project::Command("sdkproj", nullptr) == "make -C sdkproj PROFILE=debug",
+		      "Debug: the status bar and the command follow");
+		frame::Do("profile.release");
+		frame::OpenFolder("proj");
+		frame::Status("");                              /* the profile's own message has the word in it */
+		CHECK(!project::IsProject() && project::Command("proj", nullptr) == "make -C proj" &&
+			      frame::Describe().find("Release") == std::string::npos,
+		      "a folder with a Makefile of its own is not a project: plain make, no profile shown");
+		frame::OpenFile("sdkproj.c.deep");
+		View *v = frame::Active();
+		v->Send(SCI_COLOURISE, 0, -1);
+		v->Send(SCI_GOTOPOS, 0);
+		frame::StatusChanged();
+		const long comment = static_cast<long>(deep.find('(')), open0 = static_cast<long>(deep.find('(', static_cast<size_t>(comment) + 1)),
+			   brace = static_cast<long>(deep.find('{')), inner = static_cast<long>(deep.find("{ (a)")),
+			   innermost = inner + 2;
+		auto colour = [&](long at) {
+			for (int k = 0; k < 3; k++)
+				if (v->Send(SCI_INDICATORVALUEAT, static_cast<uptr_t>(10 + k), at) != 0)
+					return k;
+			return -1;
+		};
+		CHECK(colour(comment) == -1, "a bracket in a comment has no colour");
+		CHECK(colour(open0) == 0 && colour(brace) == 0 && colour(inner) == 1 && colour(innermost) == 2 && colour(innermost + 2) == 2,
+		      "brackets are coloured by how deep they are, a closing one as its opening one");
+		CHECK(colour(open0 + 1) == -1, "and nothing else is");
+		frame::Do("view.brackets");
+		CHECK(colour(open0) == -1 && !settings.bracketColours, "Display > Bracket colours turns them off");
+		frame::Do("view.brackets");
+		frame::StatusChanged();
+		CHECK(colour(open0) == 0, "and on again");
+		CHECK(frame::Describe().find("block: \n") != std::string::npos, "at the top of the text there is no enclosing block");
+		v->Send(SCI_SETFIRSTVISIBLELINE, 40);
+		frame::StatusChanged();
+		CHECK(frame::Describe().find("block: static int deep(int a) @2\n") != std::string::npos,
+		      "scrolled into a function, its first line ends the path (a brace alone is the line before's)");
+		frame::Do("view.context");
+		frame::StatusChanged();
+		CHECK(frame::Describe().find("block: \n") != std::string::npos, "Display > Enclosing block turns it off");
+		frame::Do("view.context");
+	}
 	memset(block, 0, sizeof block);
 	block[0] = frame::Handle();
 	frame::Event(3, block);

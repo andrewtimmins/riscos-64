@@ -3214,6 +3214,9 @@ void OpenFolder(const std::string &path) {
 	BuildSidebar();
 	Show();
 	Watch(STUDIO_FOLDER, path);
+	/* the status bar says whether it is a project, and for which profile */
+	dirtyStatus = true;
+	Settle();
 }
 
 bool MayQuit(std::function<void()> discard) {
@@ -4083,6 +4086,7 @@ std::string Describe() {
 	       ", find: " + (findOpen ? "open" : "closed") + ", palette: " + std::to_string(static_cast<int>(palMode)) + "\n";
 	out += "status: " + statusText + " | " + statusRight + "\n";
 	out += "tip: " + toolbar::TipText() + "\n";
+	out += "block: " + contextText + (contextLine >= 0 ? " @" + std::to_string(contextLine + 1) : std::string()) + "\n";
 	return out;
 }
 
