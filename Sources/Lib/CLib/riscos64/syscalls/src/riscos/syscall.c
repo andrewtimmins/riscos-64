@@ -63,7 +63,7 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	if (fd < 0) return dispatch(n, a, b, c, d, e, f);
 
 	long v[6] = { a, b, c, d, e, f }, r;
-	char line[200], *p = line;
+	char line[400], *p = line;
 	int exits = n == SYS_exit || n == SYS_exit_group || n == SYS_execve || n == SYS_rt_sigreturn;
 	p = strace_dec(p, dispatch(SYS_gettid, 0, 0, 0, 0, 0, 0));
 	*p++ = ' ';
@@ -83,6 +83,27 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	*p++ = ' ', *p++ = '=', *p++ = ' ';
 	if (r < 0 && r > -4096) p = strace_dec(p, r);
 	else *p++ = '0', *p++ = 'x', p = strace_hex(p, r);
+	/* What the call named or carried, for the calls that name a file or write
+	 * bytes: ' "..."' (up to 100 bytes, non-printing ones as '.'), so that
+	 * the trace says which file was not there and what was written. */
+	{
+		const unsigned char *s = 0; long len = 0;
+		switch (n) {
+		case SYS_openat: case SYS_faccessat: case SYS_newfstatat: case SYS_readlinkat:
+		case SYS_unlinkat: case SYS_mkdirat: case SYS_statx: case SYS_faccessat2:
+			s = (const unsigned char *)b; len = -1; break;
+		case SYS_execve: s = (const unsigned char *)a; len = -1; break;
+		case SYS_connect: s = (const unsigned char *)b + 2; len = -1; break;
+		case SYS_write: case SYS_sendto: s = (const unsigned char *)b; len = (n == SYS_sendto || r >= 0) ? c : 0; break;
+		}
+		if (s && len) {
+			int i;
+			*p++ = ' '; *p++ = '"';
+			for (i = 0; i < 100 && (len < 0 ? s[i] != 0 : i < len); i++)
+				*p++ = (s[i] >= 32 && s[i] < 127 && s[i] != '"') ? s[i] : '.';
+			*p++ = '"';
+		}
+	}
 	*p++ = '\n';
 	dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
 	return r;
