@@ -896,7 +896,7 @@ bool Verb(const std::vector<std::string> &w, std::string &report) {
 	if (arg(1) == "state") {
 		report = std::string("project: box ") + (wimp::IsOpen(projectWin) ? "open" : "closed") + ", new " +
 			 (wimp::IsOpen(newWin) ? "open" : "closed") + ", is project " + (IsProject() ? "yes" : "no") + ", profile " +
-			 settings.profile + ", sdk '" + SdkDir() + "'";
+			 settings.profile + ", sdk '" + SdkDir() + "', set up '" + Var("RiscOS64SDK$Dir") + "'";
 		if (wimp::IsOpen(projectWin))
 			report += ", name '" + Get(projectWin, PJ_NAME) + "' kind '" + Get(projectWin, PJ_KIND) + "' sources '" +
 				  Get(projectWin, PJ_SOURCES) + "' command '" + Get(projectWin, PJ_COMMAND) + "'";
