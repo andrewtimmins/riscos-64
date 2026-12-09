@@ -36,20 +36,33 @@ messages of its own**; its interface is its directory layout, its system
 variables, Filer_Action's option and `*Filer_OpenDir Bin:`
 (`Filer/h/bin`, header).
 
-Layout, freedesktop.org's Trash specification with RISC OS names. Each
-disc has its own Bin at its root, one directory per account (the Users
-module's console id; 0 with no Users):
+Layout, freedesktop.org's Trash specification with RISC OS names. The Bin is
+in one place for every disc, `<Boot$Dir>.Resources.!Bin` (`!Boot.Resources.!Bin`),
+one directory per account (the Users module's console id; 0 with no Users):
 
 ```
-<fs>::<disc>.$.Bin.<id>.Files.<name>   the object, moved whole
-<fs>::<disc>.$.Bin.<id>.Info.<name>    text:  [Trash Info]
-                                              Path=<where it was>
-                                              DeletionDate=YYYY-MM-DDThh:mm:ss
-                                              X-Size=<bytes>
+!Bin.<id>.Files.<name>   the object, moved whole
+!Bin.<id>.Info.<name>    text:  [Trash Info]
+                                Path=<where it was: full path, any disc>
+                                DeletionDate=YYYY-MM-DDThh:mm:ss
+                                X-Size=<bytes>
 ```
 
-- Moving is a rename on the same disc, so it is as fast as a delete, and an
-  object open elsewhere stays open.
+`!Bin` is an application directory (`!Run`, `!Help`, `!Sprites`): double-clicking
+it opens the Bin's window, and its `!Help` says not to edit it by hand.
+
+- A delete on the boot disc is a rename, so it is as fast as a delete, and an
+  object open elsewhere stays open. A delete on another local writable disc (a
+  second ADFS or SCSI disc, a USB stick, a RAM disc) is copied into the Bin and
+  then deleted, if it is within Bin$MaxMB and the boot disc has room; otherwise
+  the program asks "Delete permanently" or "Cancel" (`bin_plan`,
+  `bin_ask_toobig`, error `BIN_E_TOOBIG`). Restore puts an item back at its
+  `Path`, on whichever disc that was.
+- **Migration** (`bin_migrate`): before 09/12/2026 each disc had its own `$.Bin`.
+  When the Filer starts it moves each local disc's `$.Bin.<id>` into the Bin,
+  keeping the Info files, and removes the `$.Bin` when it is empty. A name that
+  clashes becomes `name_2`. Nothing is deleted that has not been moved: an item
+  that cannot be moved stays where it is and is logged in `!Bin.MigrateLog`.
 - **No Bin** on network discs (NetFS, ShareFS, NFS, SMB, SFTP, WebDAV, the
   cloud drives), on a disc that cannot be written, or on one listed in
   Bin$Off: a delete there deletes, after a warning (`bin_kind`: `BIN_OK`,
