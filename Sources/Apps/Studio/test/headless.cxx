@@ -935,8 +935,8 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 	CHECK(RunCommand("build.build"), "Build runs");
 	term_build_t *build = studio_term_build();
 	term_session_t *bs = term_build_session(build);
-	CHECK(fake::startedTasks.size() == 1 && fake::startedTasks[0].find("make -C proj") != std::string::npos,
-	      "a task window is started with make in the folder");
+	CHECK(fake::startedTasks.size() == 1 && fake::startedTasks[0].find("make -C /proj") != std::string::npos,
+	      "a task window is started with make in the folder, by its POSIX name (the board: make knows no other)");
 	CHECK(bs != nullptr && term_build_running(build), "and the build is running");
 	if (bs != nullptr) {
 		const uint32_t id = term_session_id(bs);
@@ -1493,21 +1493,26 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		frame::OpenFolder("sdkproj");
 		settings.profile = "release";
 		CHECK(project::IsProject(), "a folder whose Makefile includes CUtil is a project");
-		CHECK(project::Command("sdkproj", nullptr) == "make -C sdkproj PROFILE=release" &&
-			      project::Command("sdkproj", "clean") == "make -C sdkproj PROFILE=release clean",
+		CHECK(project::Command("sdkproj", nullptr) == "make -C /sdkproj PROFILE=release" &&
+			      project::Command("sdkproj", "clean") == "make -C /sdkproj PROFILE=release clean",
 		      "Build's command names the profile");
 		frame::StatusChanged();
 		CHECK(frame::Describe().find("Release") != std::string::npos, "the profile is in the status bar");
 		CHECK(RunCommand("profile.debug") || (frame::Do("profile.debug"), true), "the profile's command");
 		CHECK(settings.profile == "debug" && frame::Describe().find("Debug") != std::string::npos &&
-			      project::Command("sdkproj", nullptr) == "make -C sdkproj PROFILE=debug",
+			      project::Command("sdkproj", nullptr) == "make -C /sdkproj PROFILE=debug",
 		      "Debug: the status bar and the command follow");
 		frame::Do("profile.release");
 		frame::OpenFolder("proj");
 		frame::Status("");                              /* the profile's own message has the word in it */
-		CHECK(!project::IsProject() && project::Command("proj", nullptr) == "make -C proj" &&
+		CHECK(!project::IsProject() && project::Command("proj", nullptr) == "make -C /proj" &&
 			      frame::Describe().find("Release") == std::string::npos,
 		      "a folder with a Makefile of its own is not a project: plain make, no profile shown");
+		/* a part's item at the left of the status bar (git's branch) */
+		studio_status_item("test", "main", nullptr);
+		CHECK(frame::Describe().find("main    ") != std::string::npos, "a part's status item is shown");
+		studio_status_item("test", "", nullptr);
+		CHECK(frame::Describe().find("main    ") == std::string::npos, "and goes when its text is empty");
 		frame::OpenFile("sdkproj.c.deep");
 		View *v = frame::Active();
 		v->Send(SCI_COLOURISE, 0, -1);

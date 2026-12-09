@@ -493,6 +493,12 @@ void StartBuild(const char *target) {
 		studio_status("A build is running: stop it first");
 		return;
 	}
+	if (settings.buildCommand.empty() && project::IsProject() && !project::SdkReady()) {
+		/* said here, not left to make ("No rule to make target
+		 * '/Makefiles/CApp'", as the board showed) */
+		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder (RiscOS64SDK) in a directory display, or double-click its !SDKSetup, and build again");
+		return;
+	}
 	(void)RunCommand("file.saveall");
 	term_build_options_t o = {};
 	/* make in the folder, with the profile if it is one of the SDK's

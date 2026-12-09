@@ -53,10 +53,14 @@ std::string RenamedSprites(const std::string &data, const std::string &name);
 
 std::string SdkDir();                           /* <RiscOS64SDK$Dir>, "" if the SDK has not been seen */
 extern std::string sdkDirForTest;
+/* The SDK's commands can be run (its !SDKSetup has been seen, or is
+ * beside !Studio and has now been run). */
+bool SdkReady();
 bool IsProject();                               /* the open folder's Makefile is one of the SDK's kinds */
 /* What Build runs: make in the folder, with the profile if it is a
  * project, and the target if there is one. */
 std::string Command(const std::string &folder, const char *target);
+std::string PosixName(const std::string &riscos);   /* /ADFS/HardDisc/Work for ADFS::HardDisc.$.Work */
 void SetProfile(const std::string &profile);    /* "debug" or "release" */
 std::vector<std::string> GuideChapters();       /* the leaf names in the SDK's Docs */
 

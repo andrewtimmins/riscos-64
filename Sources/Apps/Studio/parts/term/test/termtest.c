@@ -749,6 +749,22 @@ static void test_diagnostics(void)
         strcmp(q->text, "missing separator.  Stop.") == 0);
   CHECK(strcmp(problems_at(p, 5)->file, "ADFS::HardDisc4.$.Work.c.main") == 0);
   problems_free(p);
+  /* make's own word that it stopped: a problem when no tool's message
+   * was understood, so a failed build never counts no errors */
+  {
+    problems_t *m = problems_new();
+
+    CHECK(term_diagnostic_line(m, "ADFS::HardDisc4.$.Work", "make: *** [Makefile:12: hello] Error 1"));
+    CHECK(problems_count(m) == 1 && problems_at(m, 0)->severity == PROBLEM_ERROR &&
+          strcmp(problems_at(m, 0)->file, "ADFS::HardDisc4.$.Work.Makefile") == 0 &&
+          strcmp(problems_at(m, 0)->text, "make stopped: [Makefile:12: hello] Error 1") == 0);
+    CHECK(!term_diagnostic_line(m, NULL, "make[1]: *** [Makefile:12: hello] Error 1"));
+    CHECK(term_diagnostic_line(m, "/w", "make[2]: *** No rule to make target 'x'.  Stop."));
+    CHECK(problems_count(m) == 2 && strcmp(problems_at(m, 1)->file, "/w/Makefile") == 0);
+    CHECK(!term_diagnostic_line(m, NULL, "make: Entering directory '/w'"));
+    CHECK(!term_diagnostic_line(m, NULL, "makefile.c:3: nothing"));
+    problems_free(m);
+  }
 }
 
 /* --- building -------------------------------------------------------------- */

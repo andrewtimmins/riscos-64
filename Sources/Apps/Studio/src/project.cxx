@@ -52,6 +52,7 @@
 extern "C" {
 #include "appspace.h"
 #include "studio_parts.h"
+#include "git.h"
 }
 
 namespace project {
@@ -272,6 +273,18 @@ void OpenBox(int32_t win, int caretIcon) {
 			    static_cast<long>(Get(win, caretIcon).size()));
 }
 
+/* A template window's title (indirected, with the room mkapp gave it),
+ * before the box is opened. */
+void SetBoxTitle(int32_t win, const std::string &title) {
+	int32_t b[23] = { win };
+	if (win == 0 || _swix(Wimp_GetWindowInfo, _IN(1), reinterpret_cast<int32_t *>(reinterpret_cast<uintptr_t>(b) | 1)) != nullptr)
+		return;
+	if ((static_cast<uint32_t>(b[15]) & 0x100) == 0 || b[21] < 2)
+		return;
+	snprintf(reinterpret_cast<char *>(static_cast<uintptr_t>(static_cast<uint32_t>(b[19]))), static_cast<size_t>(b[21]), "%s",
+		 title.c_str());
+}
+
 void CloseBox(int32_t win) {
 	wimp::Close(win);
 	frame::Focus();
@@ -282,8 +295,8 @@ void CloseBox(int32_t win) {
 std::string MakefileOf(const std::string &folder) { return folder + ".Makefile"; }
 
 void ShowCommand() {
-	const std::string profile = On(projectWin, PJ_DEBUG) ? "debug" : "release";
-	Set(projectWin, PJ_COMMAND, "make -C " + boxFolder + " PROFILE=" + profile);
+	/* what is typed in the project's folder to do what Build does */
+	Set(projectWin, PJ_COMMAND, std::string("make PROFILE=") + (On(projectWin, PJ_DEBUG) ? "debug" : "release"));
 }
 
 void FillProject(const Info &i) {
@@ -679,8 +692,19 @@ bool IsProject() {
 	return knownIs;
 }
 
+std::string PosixName(const std::string &riscos) {
+	char posix[1024];
+	if (!riscos.empty() && git_name_to_posix(riscos.c_str(), posix, sizeof posix))
+		return posix;
+	return riscos;
+}
+
 std::string Command(const std::string &folder, const char *target) {
-	std::string c = "make -C " + folder;
+	/* make is GNU's and takes the folder's POSIX name
+	 * (/ADFS/HardDisc/Work/Clock), in quotes for the spaces a hard
+	 * space in a RISC OS name may have become */
+	const std::string posix = PosixName(folder);
+	std::string c = "make -C " + (posix.find(' ') != std::string::npos ? "'" + posix + "'" : posix);
 	if (IsProject())
 		c += std::string(" PROFILE=") + (settings.profile == "debug" ? "debug" : "release");
 	if (target != nullptr && *target != 0)
@@ -742,7 +766,7 @@ void Options() {
 		return;
 	}
 	boxFolder = folder;
-	wimp::SetTitle(projectWin, "Project " + Leaf(folder));
+	SetBoxTitle(projectWin, "Project: " + Leaf(folder));
 	FillProject(i);
 	OpenBox(projectWin, PJ_SOURCES);
 }
@@ -933,17 +957,23 @@ bool Verb(const std::vector<std::string> &w, std::string &report) {
 
 }
 
+/* The SDK's commands are on Run$Path once its !SDKSetup has been seen
+ * (the Filer does that when its folder is opened).  If it has not, and
+ * the SDK is beside us (both are in Developer), its set-up is run now. */
+bool SdkReady() {
+	if (!Var("RiscOS64SDK$Dir").empty())
+		return true;
+	const std::string beside = studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot";
+	int type = 0;
+	if (FileInfo(beside, &type, nullptr, nullptr) && type == 1)
+		(void)_swix(Wimp_StartTask, _IN(0), ("Run " + beside).c_str());
+	return !Var("RiscOS64SDK$Dir").empty();
+}
+
 void Start() {
 	studio_watch(Watch);
 	script::Register(Verb);
-	/* The SDK beside us (both are in Developer) and not yet seen by the
-	 * Filer: its set-up is run, as opening its folder would. */
-	if (sdkDirForTest.empty() && Var("RiscOS64SDK$Dir").empty()) {
-		const std::string beside = studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot";
-		int type = 0;
-		if (FileInfo(beside, &type, nullptr, nullptr) && type == 1)
-			(void)_swix(Wimp_StartTask, _IN(0), ("Run " + beside).c_str());
-	}
+	(void)SdkReady();
 }
 
 }
