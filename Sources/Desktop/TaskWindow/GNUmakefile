@@ -72,7 +72,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBS) | headers
 # task and the command it runs; c.window is the window it opens when no
 # editor gives it one.
 TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o $(OBJ)/sdk/term.o $(OBJ)/sdk/vt.o \
-             $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o
+             $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o $(OBJ)/sdk/tabbar.o
 
 $(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
@@ -81,6 +81,11 @@ $(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBS)
 # what makes *Run run it (Tools.resgen).
 $(WORK)/TaskWindow,e1f: $(WORK)/TaskWindowTask
 	$(CROSS)strip -o $@ $<
+
+# The bar's pictures (mktw), 22 and 44 pixels.
+$(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: mktw
+	@mkdir -p $(WORK)
+	python3 -I mktw $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9
 
 # The program is the only resource: this task builds its window itself
 # rather than loading a template, because the 32-bit TaskWindow has no
@@ -98,6 +103,8 @@ $(WORK)/CLI,e1f: $(WORK)/CLITask
 RES_NAME  := TaskWindow
 RES_FILES :=
 RES_EXTRA := $(WORK)/TaskWindow,e1f Resources.TaskWindow.TaskWindow \
+             $(WORK)/Sprites,ff9 Resources.TaskWindow.Sprites \
+             $(WORK)/Sprites11,ff9 Resources.TaskWindow.Sprites11 \
              $(WORK)/CLI,e1f Resources.TaskWindow.CLI \
              Resources/UK/Messages Resources.TaskWindow.Messages
 include $(TOOLS)/mk/resources.mk

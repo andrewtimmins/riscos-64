@@ -30,7 +30,7 @@ work/inc:
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
 
 work/vttest: vttest.c ../c/vt ../c/config ../c/selftest ../h/vt ../h/taskwindow | work/inc
-	$(CC) $(CFLAGS) -o $@ vttest.c -x c ../c/vt -x c ../c/config -x c ../c/selftest
+	$(CC) $(CFLAGS) -o $@ vttest.c -x c ../c/vt -x c ../c/config -x c ../c/tabbar -x c ../c/selftest
 
 clean:
 	rm -rf work
