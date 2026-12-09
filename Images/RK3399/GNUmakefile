@@ -277,6 +277,8 @@ $(IMAGE): components
 # Pi's hardware that a missing module does not skip.  work/disc/!Boot.
 CLIB     := ../../Sources/Lib/CLib
 DESKBOOT := ../../Sources/SystemRes/DesktopBoot
+PORTSROOT := $(abspath $(ROOT)/Sources/Ports/work/root)
+UNIXROOT ?= $(if $(wildcard $(PORTSROOT)/usr/bin),$(PORTSROOT))
 OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
 boot: components
 	@$(MAKE) -s -C $(DESKBOOT)/Natives
@@ -285,7 +287,7 @@ boot: components
 	@python3 -I $(TOOLS)/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip \
 	   --utility $(OSVER) --translator $(TRANSLATOR) --report $(WORK)/rmensure \
-	   --modules $(MODULES)
+	   --modules $(MODULES) $(if $(UNIXROOT),--unixroot $(UNIXROOT))
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
 	@cp $(USERS)/$(WORK)/bin/passwd,e1f $(USERS)/$(WORK)/bin/su,e1f $(USERS)/$(WORK)/bin/sudo,e1f $(KEYRING)/$(WORK)/bin/keyring,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# locate, over the file index (Doc.Plans.FileSearch 6).
@@ -295,17 +297,28 @@ boot: components
 	@CROSS=$(CROSS) bash ../../Tools/mkdiscapps '$(WORK)/disc/Apps'
 	@$(MAKE) -s -C $(CLIB) sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
-	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd'
-	@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd'
+	$(if $(UNIXROOT),,@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd')
+	$(if $(UNIXROOT),,@cp $(CLIB)/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd')
 
 # The SD card (Tools.rk3399 mkcard): gmake card [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
-# With the desktop's !Boot on partition 2 (gmake boot).
+# Partition 2 is the same HardDisc as the Pi's: Tools/rk3399/card.list
+# includes Tools/card/common.list, staged by Tools.pi.mkimage --stage-only.
+# CARD_SIZE 7200 is an 8 GB card, the smallest supported (Andy, 09/12/2026).
+# The parts built outside the image (Tools.card.mkparts) come first; the
+# finished image is checked by Tools.cardcheck against the list, and a part
+# the ports' long build has not made is PENDING and fails the card unless
+# CARD_ALLOW_PENDING=1.
 CARD_VERSION ?= m3
-CARD_SIZE    ?= 1024
+CARD_SIZE    ?= 7200
 CARD     := $(WORK)/RiscOS-64-pbp-$(CARD_VERSION)-$(shell date +%d%m%Y).img
 card: $(IMAGE) boot
+	bash $(TOOLS)/card/mkparts
+	python3 -I $(TOOLS)/pi/mkimage --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
+	  --stage-only $(WORK)/harddisc
 	python3 -I $(TOOLS)/rk3399/mkcard --image $(IMAGE) --script boot.cmd --txt riscos.txt \
-	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/disc' --out $(CARD)
+	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/harddisc' --out $(CARD)
+	python3 -I $(TOOLS)/cardcheck $(CARD) --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
+	  || [ $$? = 2 -a -n "$(CARD_ALLOW_PENDING)" ]
 
 clean:
 	rm -rf $(WORK)

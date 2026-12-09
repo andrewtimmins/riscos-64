@@ -447,6 +447,12 @@ USR      ?=
 UNIXROOT ?=
 DESKBOOT := ../../Sources/SystemRes/DesktopBoot
 OSVER    := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
+# !Unix from the ports' packages (@base) once Sources.Ports has been made
+# (gmake ports): UNIXROOT=<root> overrides, UNIXROOT= (empty) forces the
+# thin one.  Without the ports' root the card's !Unix is thin and
+# Tools.cardcheck says so (need? lines in Tools/card/common.list).
+PORTSROOT := $(abspath $(ROOT)/Sources/Ports/work/root)
+UNIXROOT ?= $(if $(wildcard $(PORTSROOT)/usr/bin),$(PORTSROOT))
 boot: components
 	@$(MAKE) -s -C $(DESKBOOT)/Natives
 	@$(MAKE) -s -C $(DESKBOOT)/Configure
@@ -500,9 +506,16 @@ $(WORK)/test-hal-%/kernel8.img: components
 # A card image for testers, from Tools.pi.mkimage.list: work/RiscOS-64-
 # <version>-<date>.img and .img.xz (Doc.Testing.CardImage).
 # gmake image [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
+# CARD_SIZE 7200: laid out for an 8 GB card, the smallest supported (Andy,
+# 09/12/2026).  The card's parts built outside the image (the App Store,
+# !UnixGUI and AppsUnix, the SDK: Tools.card.mkparts) come first, and
+# mkimage ends by running Tools.cardcheck on the finished image: a part the
+# ports' long build has not made is PENDING and fails the build unless
+# CARD_ALLOW_PENDING=1.
 CARD_VERSION ?= dev
-CARD_SIZE    ?= 896
+CARD_SIZE    ?= 7200
 image: all
+	bash ../../Tools/card/mkparts
 	python3 ../../Tools/pi/mkimage --version $(CARD_VERSION) --size $(CARD_SIZE)
 
 run: $(IMAGE)
