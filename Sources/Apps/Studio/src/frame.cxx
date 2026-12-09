@@ -1150,8 +1150,15 @@ void Layout() {
 		if (want) {
 			OpenAt(s.win, place);
 			s.open = true;
-			if (s.panel->shown)
+			if (s.panel->shown) {
 				s.panel->shown(s.panel->data, true, place.W(), place.H());
+				/* shown sets the work area for the room there is; the
+				 * Wimp opened the window no bigger than the work area
+				 * it had (a few lines of output), so open it again
+				 * (seen on the Pinebook, 09/12/2026: the frame showing
+				 * under a short Build panel) */
+				OpenAt(s.win, place);
+			}
 		} else if (s.open) {
 			wimp::Close(s.win);
 			s.open = false;
