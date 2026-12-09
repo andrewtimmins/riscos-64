@@ -1,0 +1,946 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Where a file's blocks are: the extent tree of an ext4 file, and the
+ * direct and indirect block pointers of an ext2 or ext3 one (h.ext).
+ *
+ * Reading never changes anything.  The functions that change a map
+ * (ext_map_alloc, ext_map_truncate, ext_map_unwritten) change the inode
+ * in memory, and the blocks of the tree in the transaction; their caller
+ * puts the inode (ext_inode_put) before the transaction is committed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "ext.h"
+
+#define MAX_DEPTH 5
+
+/* --- blocks being given back, in runs ------------------------------------- */
+
+typedef struct {
+  uint64_t start;
+  uint64_t count;
+  uint64_t total;
+} batch_t;
+
+static _kernel_oserror *batch_flush(ext_volume_t *v, ext_inode_t *in, batch_t *b)
+{
+  _kernel_oserror *e = NULL;
+
+  if (b->count != 0) {
+    e = ext_bfree(v, b->start, b->count);
+    ext_i_add_blocks(v, in, -(int64_t)b->count);
+    b->count = 0;
+  }
+  return e;
+}
+
+static _kernel_oserror *batch_add(ext_volume_t *v, ext_inode_t *in, batch_t *b, uint64_t start,
+                                  uint64_t count)
+{
+  if (start < v->first_data_block || start + count > v->blocks_count)
+    return &ext_err_corrupt;
+  if (b->count != 0 && b->start + b->count == start) {
+    b->count += count;
+    return NULL;
+  }
+  {
+    _kernel_oserror *e = batch_flush(v, in, b);
+
+    if (e != NULL)
+      return e;
+  }
+  b->start = start;
+  b->count = count;
+  return NULL;
+}
+
+/* --- extents ------------------------------------------------------------------ */
+
+#define EH_ENTRIES(h) ext_le16((h) + 2)
+#define EH_MAX(h)     ext_le16((h) + 4)
+#define EH_DEPTH(h)   ext_le16((h) + 6)
+
+static uint8_t *ent(uint8_t *hdr, unsigned i) { return hdr + 12 + 12u * i; }
+
+static uint64_t ex_start(const uint8_t *e)
+{
+  return ext_le32(e + 8) | (uint64_t)ext_le16(e + 6) << 32;
+}
+
+static uint32_t ex_len(const uint8_t *e)
+{
+  uint32_t l = ext_le16(e + 4);
+
+  return l > 32768u ? l - 32768u : l;
+}
+
+static bool ex_unwritten(const uint8_t *e) { return ext_le16(e + 4) > 32768u; }
+
+static uint64_t ix_leaf(const uint8_t *e)
+{
+  return ext_le32(e + 4) | (uint64_t)ext_le16(e + 8) << 32;
+}
+
+static uint32_t ex_block(const uint8_t *e) { return ext_le32(e); }
+
+static void ex_set(uint8_t *e, uint32_t block, uint32_t len, bool unwritten, uint64_t start)
+{
+  ext_put32(e, block);
+  ext_put16(e + 4, unwritten ? len + 32768u : len);
+  ext_put16(e + 6, (uint32_t)(start >> 32));
+  ext_put32(e + 8, (uint32_t)start);
+}
+
+static void ix_set(uint8_t *e, uint32_t block, uint64_t leaf)
+{
+  ext_put32(e, block);
+  ext_put32(e + 4, (uint32_t)leaf);
+  ext_put16(e + 8, (uint32_t)(leaf >> 32));
+  ext_put16(e + 10, 0);
+}
+
+/* The checksum at the end of a block of the tree. */
+static uint32_t node_csum(const ext_volume_t *v, const ext_inode_t *in, const uint8_t *blk)
+{
+  uint8_t  le[4];
+  uint32_t crc;
+
+  ext_put32(le, in->ino);
+  crc = ext_crc32c(v->csum_seed, le, 4);
+  ext_put32(le, ext_le32(in->raw + 100));
+  crc = ext_crc32c(crc, le, 4);
+  return ext_crc32c(crc, blk, 12u + 12u * EH_MAX(blk));
+}
+
+static void node_seal(const ext_volume_t *v, const ext_inode_t *in, uint8_t *blk)
+{
+  if (v->metadata_csum)
+    ext_put32(blk + 12 + 12u * EH_MAX(blk), node_csum(v, in, blk));
+}
+
+/* A header read off the disc, checked.  bytes is how much room the node
+ * has (60 for the inode's). */
+static _kernel_oserror *node_check(const ext_volume_t *v, const ext_inode_t *in,
+                                   const uint8_t *hdr, unsigned bytes, unsigned depth,
+                                   bool root)
+{
+  unsigned max = EH_MAX(hdr), n = EH_ENTRIES(hdr);
+
+  if (ext_le16(hdr) != EXT_EXTENT_MAGIC || n > max || max > (bytes - 12u) / 12u ||
+      EH_DEPTH(hdr) != depth || depth > MAX_DEPTH)
+    return &ext_err_corrupt;
+  if (!root && v->metadata_csum) {
+    if (12u + 12u * max + 4u > bytes)
+      return &ext_err_corrupt;
+    if (ext_le32(hdr + 12 + 12u * max) != node_csum(v, in, hdr))
+      return &ext_err_checksum;
+  }
+  return NULL;
+}
+
+static bool phys_ok(const ext_volume_t *v, uint64_t start, uint64_t len)
+{
+  return start >= v->first_data_block && len <= v->blocks_count && start <= v->blocks_count - len;
+}
+
+static _kernel_oserror *ext_lookup(ext_volume_t *v, const ext_inode_t *in, uint64_t lblk,
+                                   uint64_t max, ext_run_t *run)
+{
+  const uint8_t   *hdr = in->raw + 40;
+  unsigned         bytes = 60, depth = EH_DEPTH(hdr);
+  uint64_t         bound = ~0ull;
+  _kernel_oserror *e;
+
+  if (lblk > 0xFFFFFFFFull) {
+    run->pblk = 0;
+    run->len = (uint32_t)(max > 0xFFFFFFFFu ? 0xFFFFFFFFu : max);
+    run->unwritten = false;
+    return NULL;
+  }
+  if ((e = node_check(v, in, hdr, bytes, depth, true)) != NULL)
+    return e;
+  for (;;) {
+    unsigned n = EH_ENTRIES(hdr), i;
+
+    if (EH_DEPTH(hdr) == 0) {
+      /* the last extent that starts at or before lblk */
+      for (i = 0; i < n && ex_block(ent((uint8_t *)hdr, i)) <= lblk; i++)
+        ;
+      if (i > 0) {
+        const uint8_t *x = ent((uint8_t *)hdr, i - 1);
+        uint64_t       first = ex_block(x), len = ex_len(x);
+
+        if (lblk < first + len) {
+          uint64_t start = ex_start(x);
+
+          if (!phys_ok(v, start, len))
+            return &ext_err_corrupt;
+          run->pblk = start + (lblk - first);
+          run->len = (uint32_t)(first + len - lblk < max ? first + len - lblk : max);
+          run->unwritten = ex_unwritten(x);
+          return NULL;
+        }
+      }
+      {
+        uint64_t next = i < n ? ex_block(ent((uint8_t *)hdr, i)) : bound;
+
+        if (next <= lblk)
+          return &ext_err_corrupt;
+        run->pblk = 0;
+        run->unwritten = false;
+        run->len = (uint32_t)(next - lblk < max ? next - lblk : max);
+        if (next == ~0ull)
+          run->len = (uint32_t)(max > 0xFFFFFFFFu ? 0xFFFFFFFFu : max);
+        return NULL;
+      }
+    }
+    /* an index node: the last entry whose key is at or before lblk */
+    for (i = 0; i < n && ex_block(ent((uint8_t *)hdr, i)) <= lblk; i++)
+      ;
+    if (i == 0) {
+      uint64_t next = n > 0 ? ex_block(ent((uint8_t *)hdr, 0)) : bound;
+
+      if (next > bound)
+        next = bound;
+      run->pblk = 0;
+      run->unwritten = false;
+      run->len = (uint32_t)(next - lblk < max ? next - lblk : max);
+      if (next <= lblk)
+        return &ext_err_corrupt;
+      return NULL;
+    }
+    if (i < n)
+      bound = ex_block(ent((uint8_t *)hdr, i));
+    {
+      uint64_t child = ix_leaf(ent((uint8_t *)hdr, i - 1));
+      unsigned want = EH_DEPTH(hdr) - 1u;
+
+      if (child < v->first_data_block || child >= v->blocks_count)
+        return &ext_err_corrupt;
+      if ((e = ext_read_block(v, child, v->mbuf)) != NULL)
+        return e;
+      hdr = v->mbuf;
+      bytes = v->block_size;
+      if ((e = node_check(v, in, hdr, bytes, want, false)) != NULL)
+        return e;
+    }
+  }
+}
+
+/* --- extent trees: changing ---------------------------------------------------- */
+
+typedef struct {
+  uint8_t *hdr;
+  uint64_t blk;               /* 0: the inode's own */
+  unsigned pos;               /* the entry taken (index) or the place to insert (leaf) */
+} level_t;
+
+typedef struct {
+  level_t  lv[MAX_DEPTH + 1];
+  unsigned depth;
+} path_t;
+
+static bool full(const uint8_t *hdr) { return EH_ENTRIES(hdr) >= EH_MAX(hdr); }
+
+static void seal_level(const ext_volume_t *v, const ext_inode_t *in, const level_t *l)
+{
+  if (l->blk != 0)
+    node_seal(v, in, l->hdr);
+}
+
+/* The path to where lblk is or would go, every block of it in the
+ * transaction. */
+static _kernel_oserror *descend(ext_volume_t *v, ext_inode_t *in, uint64_t lblk, path_t *p)
+{
+  uint8_t         *hdr = in->raw + 40;
+  unsigned         bytes = 60, depth = EH_DEPTH(hdr);
+  _kernel_oserror *e;
+
+  if ((e = node_check(v, in, hdr, bytes, depth, true)) != NULL)
+    return e;
+  p->depth = depth;
+  for (unsigned l = 0;; l++) {
+    unsigned n = EH_ENTRIES(hdr), i;
+
+    p->lv[l].hdr = hdr;
+    p->lv[l].blk = l == 0 ? 0 : p->lv[l].blk;
+    for (i = 0; i < n && ex_block(ent(hdr, i)) <= lblk; i++)
+      ;
+    if (l == depth) {
+      p->lv[l].pos = i;
+      return NULL;
+    }
+    if (n == 0)
+      return &ext_err_corrupt;
+    p->lv[l].pos = i > 0 ? i - 1 : 0;
+    {
+      uint64_t child = ix_leaf(ent(hdr, p->lv[l].pos));
+      uint8_t *b;
+
+      if (child < v->first_data_block || child >= v->blocks_count)
+        return &ext_err_corrupt;
+      if ((e = ext_stage(v, child, &b)) != NULL)
+        return e;
+      bytes = v->block_size;
+      if ((e = node_check(v, in, b, bytes, depth - l - 1u, false)) != NULL)
+        return e;
+      p->lv[l + 1].blk = child;
+      hdr = b;
+    }
+  }
+}
+
+/* The first key of a node has changed: its parents' keys follow. */
+static void fix_keys(ext_volume_t *v, ext_inode_t *in, path_t *p, uint32_t key)
+{
+  for (int l = (int)p->depth - 1; l >= 0; l--) {
+    ext_put32(ent(p->lv[l].hdr, p->lv[l].pos), key);
+    seal_level(v, in, &p->lv[l]);
+    if (p->lv[l].pos != 0)
+      break;
+  }
+}
+
+static void node_init(ext_volume_t *v, const ext_inode_t *in, uint8_t *blk, unsigned depth)
+{
+  memset(blk, 0, v->block_size);
+  ext_put16(blk, EXT_EXTENT_MAGIC);
+  ext_put16(blk + 2, 0);
+  ext_put16(blk + 4, (v->block_size - 12u) / 12u);
+  ext_put16(blk + 6, depth);
+  node_seal(v, in, blk);
+}
+
+static _kernel_oserror *node_new(ext_volume_t *v, ext_inode_t *in, uint64_t goal, uint8_t **blk,
+                                 uint64_t *where, unsigned depth)
+{
+  uint32_t         got;
+  _kernel_oserror *e = ext_balloc(v, goal, 1, where, &got);
+
+  if (e != NULL)
+    return e;
+  if ((e = ext_stage_zero(v, *where, blk)) != NULL)
+    return e;
+  ext_i_add_blocks(v, in, 1);
+  node_init(v, in, *blk, depth);
+  return NULL;
+}
+
+/* The inode's root is full: its entries move into a block of their own
+ * and the root points at that. */
+static _kernel_oserror *grow(ext_volume_t *v, ext_inode_t *in, uint64_t goal)
+{
+  uint8_t         *root = in->raw + 40, *b;
+  uint64_t         where;
+  unsigned         depth = EH_DEPTH(root), n = EH_ENTRIES(root);
+  _kernel_oserror *e;
+
+  if (depth + 1u > MAX_DEPTH)
+    return &ext_err_big;
+  if ((e = node_new(v, in, goal, &b, &where, depth)) != NULL)
+    return e;
+  memcpy(b + 12, root + 12, 12u * n);
+  ext_put16(b + 2, n);
+  node_seal(v, in, b);
+  ext_put16(root + 2, 1);
+  ext_put16(root + 6, depth + 1u);
+  ix_set(ent(root, 0), ex_block(ent(b, 0)), where);
+  return NULL;
+}
+
+/* The node at level l is full, and its parent is not: a new node beside
+ * it.  When the new entry would go past the end of everything, the new
+ * node (and a chain of empty ones below it) is empty and takes it; else
+ * the node is split in half. */
+static _kernel_oserror *split(ext_volume_t *v, ext_inode_t *in, path_t *p, unsigned l,
+                              uint64_t lblk, bool append, uint64_t goal)
+{
+  uint8_t         *parent = p->lv[l - 1].hdr, *b;
+  uint64_t         where;
+  unsigned         pn = EH_ENTRIES(parent), at = p->lv[l - 1].pos + 1u;
+  _kernel_oserror *e;
+  unsigned         depth = p->depth - l;       /* the node's own depth in the tree */
+
+  if (append) {
+    uint64_t top = 0;
+    uint8_t *up = NULL;
+
+    /* a chain from depth down to 0 */
+    for (int d = (int)depth; d >= 0; d--) {
+      uint8_t *nb;
+      uint64_t w;
+
+      if ((e = node_new(v, in, goal, &nb, &w, (unsigned)d)) != NULL)
+        return e;
+      if (up != NULL) {
+        ix_set(ent(up, 0), (uint32_t)lblk, w);
+        ext_put16(up + 2, 1);
+        node_seal(v, in, up);
+      } else {
+        top = w;
+        b = nb;
+      }
+      up = nb;
+    }
+    where = top;
+    (void)b;
+  } else {
+    unsigned n = EH_ENTRIES(p->lv[l].hdr), keep = n / 2u;
+
+    if ((e = node_new(v, in, goal, &b, &where, depth)) != NULL)
+      return e;
+    memcpy(b + 12, ent(p->lv[l].hdr, keep), 12u * (n - keep));
+    ext_put16(b + 2, n - keep);
+    node_seal(v, in, b);
+    ext_put16(p->lv[l].hdr + 2, keep);
+    seal_level(v, in, &p->lv[l]);
+  }
+  /* an index in the parent, after the one that led to the full node */
+  memmove(ent(parent, at + 1u), ent(parent, at), 12u * (pn - at));
+  {
+    uint32_t key;
+
+    if (append) {
+      key = (uint32_t)lblk;
+    } else {
+      uint8_t *nb;
+
+      if ((e = ext_stage(v, where, &nb)) != NULL)
+        return e;
+      key = ex_block(ent(nb, 0));
+    }
+    ix_set(ent(parent, at), key, where);
+  }
+  ext_put16(parent + 2, pn + 1u);
+  seal_level(v, in, &p->lv[l - 1]);
+  return NULL;
+}
+
+static uint32_t max_len(bool unwritten) { return unwritten ? 32767u : 32768u; }
+
+/* A new extent, which overlaps none. */
+static _kernel_oserror *ext_insert(ext_volume_t *v, ext_inode_t *in, uint64_t lblk64,
+                                   uint64_t pblk, uint32_t len, bool unwritten)
+{
+  uint32_t lblk = (uint32_t)lblk64;
+
+  if (lblk64 > 0xFFFFFFFFull || lblk64 + len > 0x100000000ull)
+    return &ext_err_big;
+  for (unsigned tries = 0; tries < 64; tries++) {
+    path_t           p;
+    level_t         *leaf;
+    uint8_t         *hdr;
+    unsigned         n, pos;
+    _kernel_oserror *e = descend(v, in, lblk, &p);
+
+    if (e != NULL)
+      return e;
+    leaf = &p.lv[p.depth];
+    hdr = leaf->hdr;
+    n = EH_ENTRIES(hdr);
+    pos = leaf->pos;
+    if (pos > 0) {
+      uint8_t *prev = ent(hdr, pos - 1);
+
+      if (ex_unwritten(prev) == unwritten && (uint64_t)ex_block(prev) + ex_len(prev) == lblk &&
+          ex_start(prev) + ex_len(prev) == pblk && ex_len(prev) + len <= max_len(unwritten)) {
+        ex_set(prev, ex_block(prev), ex_len(prev) + len, unwritten, ex_start(prev));
+        seal_level(v, in, leaf);
+        return NULL;
+      }
+    }
+    if (n < EH_MAX(hdr)) {
+      memmove(ent(hdr, pos + 1u), ent(hdr, pos), 12u * (n - pos));
+      ex_set(ent(hdr, pos), lblk, len, unwritten, pblk);
+      ext_put16(hdr + 2, n + 1u);
+      seal_level(v, in, leaf);
+      if (pos == 0 && p.depth > 0)
+        fix_keys(v, in, &p, lblk);
+      return NULL;
+    }
+    /* No room: find the top of the chain of full nodes ending here. */
+    {
+      unsigned l = p.depth;
+      bool     append = pos == n;
+
+      while (l > 0 && full(p.lv[l - 1].hdr))
+        l--;
+      if (l == 0) {
+        if ((e = grow(v, in, pblk)) != NULL)
+          return e;
+        continue;
+      }
+      for (unsigned k = l; k < p.depth && append; k++)
+        if (p.lv[k].pos + 1u != EH_ENTRIES(p.lv[k].hdr))
+          append = false;
+      if (append && p.lv[l - 1].pos + 1u != EH_ENTRIES(p.lv[l - 1].hdr))
+        append = false;
+      if ((e = split(v, in, &p, l, lblk, append, pblk)) != NULL)
+        return e;
+    }
+  }
+  return &ext_err_corrupt;
+}
+
+/* Everything from from_lblk on, out of the node whose header this is. */
+static _kernel_oserror *trunc_node(ext_volume_t *v, ext_inode_t *in, uint8_t *hdr, bool is_root,
+                                   uint64_t from, batch_t *b, unsigned depth_left)
+{
+  unsigned         n = EH_ENTRIES(hdr);
+  _kernel_oserror *e;
+
+  if (EH_DEPTH(hdr) == 0) {
+    while (n > 0) {
+      uint8_t *x = ent(hdr, n - 1);
+      uint64_t first = ex_block(x), len = ex_len(x), start = ex_start(x);
+
+      if (!phys_ok(v, start, len))
+        return &ext_err_corrupt;
+      if (first >= from) {
+        if ((e = batch_add(v, in, b, start, len)) != NULL)
+          return e;
+        n--;
+      } else if (first + len > from) {
+        uint64_t keep = from - first;
+
+        if ((e = batch_add(v, in, b, start + keep, len - keep)) != NULL)
+          return e;
+        ex_set(x, (uint32_t)first, (uint32_t)keep, ex_unwritten(x), start);
+        break;
+      } else {
+        break;
+      }
+    }
+    ext_put16(hdr + 2, n);
+    if (!is_root)
+      node_seal(v, in, hdr);
+    return NULL;
+  }
+  if (depth_left == 0)
+    return &ext_err_corrupt;
+  while (n > 0) {
+    uint8_t *x = ent(hdr, n - 1);
+    uint64_t key = ex_block(x), child = ix_leaf(x);
+    uint8_t *cb;
+    bool     whole = key >= from;
+
+    if (child < v->first_data_block || child >= v->blocks_count)
+      return &ext_err_corrupt;
+    if ((e = ext_stage(v, child, &cb)) != NULL)
+      return e;
+    if ((e = node_check(v, in, cb, v->block_size, EH_DEPTH(hdr) - 1u, false)) != NULL)
+      return e;
+    if ((e = trunc_node(v, in, cb, false, whole ? 0 : from, b, depth_left - 1u)) != NULL)
+      return e;
+    if (whole || EH_ENTRIES(cb) == 0) {
+      /* the child is empty: its block goes, and its entry */
+      if ((e = batch_add(v, in, b, child, 1)) != NULL)
+        return e;
+      n--;
+      if (!whole)
+        break;
+    } else {
+      break;
+    }
+  }
+  ext_put16(hdr + 2, n);
+  if (!is_root)
+    node_seal(v, in, hdr);
+  return NULL;
+}
+
+static _kernel_oserror *ext_truncate(ext_volume_t *v, ext_inode_t *in, uint64_t from)
+{
+  uint8_t         *root = in->raw + 40;
+  batch_t          b = { 0, 0, 0 };
+  _kernel_oserror *e;
+
+  if ((e = node_check(v, in, root, 60, EH_DEPTH(root), true)) != NULL)
+    return e;
+  if (from > 0xFFFFFFFFull)
+    return NULL;
+  e = trunc_node(v, in, root, true, from, &b, EH_DEPTH(root));
+  {
+    _kernel_oserror *e2 = batch_flush(v, in, &b);
+
+    if (e == NULL)
+      e = e2;
+  }
+  if (e == NULL && EH_ENTRIES(root) == 0)
+    ext_put16(root + 6, 0);               /* an empty tree is a leaf */
+  return e;
+}
+
+/* --- direct and indirect blocks ------------------------------------------------ */
+
+/* The way to a block: the slot of i_block, then a slot in each
+ * indirect block on the way.  *levels is how many indirect blocks. */
+static bool bm_path(const ext_volume_t *v, uint64_t lblk, unsigned *levels, uint32_t idx[4])
+{
+  uint64_t ppb = v->block_size / 4u;
+
+  if (lblk < 12) {
+    *levels = 0;
+    idx[0] = (uint32_t)lblk;
+    return true;
+  }
+  lblk -= 12;
+  if (lblk < ppb) {
+    *levels = 1;
+    idx[0] = 12;
+    idx[1] = (uint32_t)lblk;
+    return true;
+  }
+  lblk -= ppb;
+  if (lblk < ppb * ppb) {
+    *levels = 2;
+    idx[0] = 13;
+    idx[1] = (uint32_t)(lblk / ppb);
+    idx[2] = (uint32_t)(lblk % ppb);
+    return true;
+  }
+  lblk -= ppb * ppb;
+  if (lblk < ppb * ppb * ppb) {
+    *levels = 3;
+    idx[0] = 14;
+    idx[1] = (uint32_t)(lblk / (ppb * ppb));
+    idx[2] = (uint32_t)(lblk / ppb % ppb);
+    idx[3] = (uint32_t)(lblk % ppb);
+    return true;
+  }
+  return false;
+}
+
+static _kernel_oserror *bm_lookup(ext_volume_t *v, const ext_inode_t *in, uint64_t lblk,
+                                  uint64_t *pblk)
+{
+  unsigned         levels;
+  uint32_t         idx[4];
+  uint64_t         ptr;
+  _kernel_oserror *e;
+
+  *pblk = 0;
+  if (!bm_path(v, lblk, &levels, idx))
+    return NULL;
+  ptr = ext_le32(in->raw + 40 + 4u * idx[0]);
+  for (unsigned l = 1; l <= levels && ptr != 0; l++) {
+    if (ptr < v->first_data_block || ptr >= v->blocks_count)
+      return &ext_err_corrupt;
+    if ((e = ext_read_block(v, ptr, v->mbuf)) != NULL)
+      return e;
+    ptr = ext_le32(v->mbuf + 4u * idx[l]);
+  }
+  if (ptr != 0 && (ptr < v->first_data_block || ptr >= v->blocks_count))
+    return &ext_err_corrupt;
+  *pblk = ptr;
+  return NULL;
+}
+
+static _kernel_oserror *bm_run(ext_volume_t *v, const ext_inode_t *in, uint64_t lblk,
+                               uint64_t max, ext_run_t *run)
+{
+  uint64_t         first;
+  _kernel_oserror *e = bm_lookup(v, in, lblk, &first);
+  uint32_t         n = 1;
+
+  if (e != NULL)
+    return e;
+  run->pblk = first;
+  run->unwritten = false;
+  while (n < max && n < 64) {
+    uint64_t next;
+
+    if ((e = bm_lookup(v, in, lblk + n, &next)) != NULL)
+      return e;
+    if (first == 0 ? next != 0 : next != first + n)
+      break;
+    n++;
+  }
+  run->len = n;
+  return NULL;
+}
+
+/* A block of the file made, with the indirect blocks on the way to it. */
+static _kernel_oserror *bm_alloc(ext_volume_t *v, ext_inode_t *in, uint64_t lblk, uint64_t goal,
+                                 uint64_t *out)
+{
+  unsigned         levels;
+  uint32_t         idx[4];
+  uint8_t         *parent = NULL;        /* the indirect block holding the slot; NULL: i_block */
+  _kernel_oserror *e;
+
+  if (!bm_path(v, lblk, &levels, idx))
+    return &ext_err_big;
+  for (unsigned l = 0; l <= levels; l++) {
+    uint64_t ptr = parent == NULL ? ext_le32(in->raw + 40 + 4u * idx[0])
+                                  : ext_le32(parent + 4u * idx[l]);
+
+    if (ptr == 0) {
+      uint64_t where;
+      uint32_t got;
+      uint8_t *nb = NULL;
+
+      if ((e = ext_balloc(v, goal, 1, &where, &got)) != NULL)
+        return e;
+      if (where > 0xFFFFFFFFull)
+        return &ext_err_big;
+      if (l < levels && (e = ext_stage_zero(v, where, &nb)) != NULL)
+        return e;
+      ext_i_add_blocks(v, in, 1);
+      if (parent == NULL)
+        ext_put32(in->raw + 40 + 4u * idx[0], (uint32_t)where);
+      else
+        ext_put32(parent + 4u * idx[l], (uint32_t)where);
+      goal = where;
+      if (l == levels) {
+        *out = where;
+        return NULL;
+      }
+      parent = nb;                       /* empty: every slot below is empty too */
+      continue;
+    }
+    if (l == levels) {
+      *out = ptr;
+      return NULL;
+    }
+    if (ptr < v->first_data_block || ptr >= v->blocks_count)
+      return &ext_err_corrupt;
+    if ((e = ext_stage(v, ptr, &parent)) != NULL)
+      return e;
+  }
+  return &ext_err_corrupt;
+}
+
+static _kernel_oserror *bm_free_tree(ext_volume_t *v, ext_inode_t *in, uint64_t node, unsigned level,
+                                     uint64_t first, uint64_t from, batch_t *b, bool *empty)
+{
+  uint64_t         ppb = v->block_size / 4u, span = 1;
+  uint8_t         *nb;
+  bool             any = false;
+  _kernel_oserror *e;
+
+  for (unsigned k = 1; k < level; k++)
+    span *= ppb;
+  if (node < v->first_data_block || node >= v->blocks_count)
+    return &ext_err_corrupt;
+  if ((e = ext_stage(v, node, &nb)) != NULL)
+    return e;
+  for (uint64_t i = 0; i < ppb; i++) {
+    uint64_t child = ext_le32(nb + 4u * i);
+    uint64_t cfirst = first + i * span;
+
+    if (child == 0)
+      continue;
+    if (cfirst + span <= from) {
+      any = true;
+      continue;
+    }
+    if (level == 1) {
+      if (cfirst >= from) {
+        if ((e = batch_add(v, in, b, child, 1)) != NULL)
+          return e;
+        ext_put32(nb + 4u * i, 0);
+      } else {
+        any = true;
+      }
+    } else {
+      bool child_empty = false;
+
+      if ((e = bm_free_tree(v, in, child, level - 1u, cfirst, from, b, &child_empty)) != NULL)
+        return e;
+      if (child_empty) {
+        if ((e = batch_add(v, in, b, child, 1)) != NULL)
+          return e;
+        ext_put32(nb + 4u * i, 0);
+      } else {
+        any = true;
+      }
+    }
+  }
+  *empty = !any;
+  return NULL;
+}
+
+static _kernel_oserror *bm_truncate(ext_volume_t *v, ext_inode_t *in, uint64_t from)
+{
+  batch_t          b = { 0, 0, 0 };
+  uint64_t         ppb = v->block_size / 4u;
+  _kernel_oserror *e = NULL;
+  uint64_t         base[3] = { 12, 12 + ppb, 12 + ppb + ppb * ppb };
+
+  for (unsigned i = 0; i < 12 && e == NULL; i++) {
+    uint64_t p = ext_le32(in->raw + 40 + 4u * i);
+
+    if (p != 0 && i >= from) {
+      e = batch_add(v, in, &b, p, 1);
+      ext_put32(in->raw + 40 + 4u * i, 0);
+    }
+  }
+  for (unsigned k = 0; k < 3 && e == NULL; k++) {
+    uint64_t p = ext_le32(in->raw + 40 + 48 + 4u * k);
+    uint64_t span = k == 0 ? ppb : k == 1 ? ppb * ppb : ppb * ppb * ppb;
+    bool     empty = false;
+
+    if (p == 0 || base[k] + span <= from)
+      continue;
+    if ((e = bm_free_tree(v, in, p, k + 1u, base[k], from, &b, &empty)) != NULL)
+      break;
+    if (empty) {
+      e = batch_add(v, in, &b, p, 1);
+      ext_put32(in->raw + 40 + 48 + 4u * k, 0);
+    }
+  }
+  {
+    _kernel_oserror *e2 = batch_flush(v, in, &b);
+
+    if (e == NULL)
+      e = e2;
+  }
+  return e;
+}
+
+/* --- the public part ------------------------------------------------------------ */
+
+static bool uses_extents(const ext_inode_t *in)
+{
+  return (ext_i_flags(in) & EXT_FL_EXTENTS) != 0;
+}
+
+_kernel_oserror *ext_map(ext_volume_t *v, const ext_inode_t *in, uint64_t lblk, uint64_t max,
+                         ext_run_t *run)
+{
+  if (max == 0)
+    max = 1;
+  if (uses_extents(in)) {
+    if (!v->has_extents)
+      return &ext_err_corrupt;
+    return ext_lookup(v, in, lblk, max, run);
+  }
+  return bm_run(v, in, lblk, max, run);
+}
+
+_kernel_oserror *ext_map_init(ext_volume_t *v, ext_inode_t *in)
+{
+  (void)v;
+  memset(in->raw + 40, 0, 60);
+  if (uses_extents(in)) {
+    ext_put16(in->raw + 40, EXT_EXTENT_MAGIC);
+    ext_put16(in->raw + 44, 4);
+  }
+  return NULL;
+}
+
+_kernel_oserror *ext_map_alloc(ext_volume_t *v, ext_inode_t *in, uint64_t lblk, uint32_t count,
+                               ext_run_t *run)
+{
+  ext_run_t        hole;
+  uint64_t         goal = 0, start;
+  uint32_t         got;
+  _kernel_oserror *e;
+
+  if ((e = ext_map(v, in, lblk, count, &hole)) != NULL)
+    return e;
+  if (hole.pblk != 0) {
+    *run = hole;
+    return NULL;
+  }
+  if (hole.len < count)
+    count = hole.len;
+  if (count > 32768u)
+    count = 32768u;
+  if (lblk > 0) {
+    ext_run_t before;
+
+    if ((e = ext_map(v, in, lblk - 1u, 1, &before)) != NULL)
+      return e;
+    if (before.pblk != 0)
+      goal = before.pblk + 1u;
+  }
+  if (goal == 0) {
+    uint32_t g = (in->ino - 1u) / v->inodes_per_group;
+
+    goal = ext_group_first_block(v, g);
+  }
+  if (!uses_extents(in)) {
+    if ((e = bm_alloc(v, in, lblk, goal, &start)) != NULL)
+      return e;
+    run->pblk = start;
+    run->len = 1;
+    run->unwritten = false;
+    return NULL;
+  }
+  if ((e = ext_balloc(v, goal, count, &start, &got)) != NULL)
+    return e;
+  ext_i_add_blocks(v, in, got);
+  if ((e = ext_insert(v, in, lblk, start, got, false)) != NULL)
+    return e;
+  run->pblk = start;
+  run->len = got;
+  run->unwritten = false;
+  return NULL;
+}
+
+_kernel_oserror *ext_map_truncate(ext_volume_t *v, ext_inode_t *in, uint64_t from_lblk)
+{
+  if (uses_extents(in))
+    return ext_truncate(v, in, from_lblk);
+  return bm_truncate(v, in, from_lblk);
+}
+
+/* A block inside an unwritten extent is about to be written: the extent
+ * is made an ordinary one, its blocks written as zeros first. */
+_kernel_oserror *ext_map_unwritten(ext_volume_t *v, ext_inode_t *in, uint64_t lblk)
+{
+  path_t           p;
+  uint8_t         *x;
+  uint8_t         *zeros;
+  uint64_t         start;
+  uint32_t         len;
+  _kernel_oserror *e;
+
+  if (!uses_extents(in))
+    return NULL;
+  if ((e = descend(v, in, lblk, &p)) != NULL)
+    return e;
+  {
+    level_t *leaf = &p.lv[p.depth];
+
+    if (leaf->pos == 0)
+      return NULL;
+    x = ent(leaf->hdr, leaf->pos - 1);
+    if (!ex_unwritten(x) || lblk >= (uint64_t)ex_block(x) + ex_len(x))
+      return NULL;
+    start = ex_start(x);
+    len = ex_len(x);
+    if (!phys_ok(v, start, len))
+      return &ext_err_corrupt;
+    if ((zeros = calloc(1, v->block_size)) == NULL)
+      return &ext_err_memory;
+    for (uint32_t i = 0; i < len && e == NULL; i++)
+      e = ext_write_data(v, start + i, 1, zeros);
+    free(zeros);
+    if (e != NULL)
+      return e;
+    ex_set(x, ex_block(x), len, false, start);
+    seal_level(v, in, leaf);
+  }
+  return NULL;
+}
