@@ -121,6 +121,51 @@ int main(void)
   wimp_icon_drop_texts(&w);
   check(w.text[0] == NULL && w.text[1] == NULL && w.text[2] == NULL, "all copies freed");
 
+  /* The origin of the text of the icon with the caret (s.Wimp04, the end
+   * of findtextorigin).  A box 100 to 300 inside its border, so the
+   * limits are 106 and 294 - width. */
+  /* Text that fits is never moved, wherever the caret: left-justified
+   * (origin x0+6), right-justified (x1-width-6) and centred. */
+  for (int32_t cx = 2; cx <= 82; cx += 20) {
+    check(wimp_icon_text_scroll(106, 100, 300, 80, cx) == 106, "fits, left: not moved");
+    check(wimp_icon_text_scroll(214, 100, 300, 80, cx) == 214, "fits, right: not moved");
+    check(wimp_icon_text_scroll(160, 100, 300, 80, cx) == 160, "fits, centred: not moved");
+  }
+  /* 500 wide in 200, left-justified.  The caret at the start: the start
+   * shows.  Up to the middle of the box the text stays where it is. */
+  check(wimp_icon_text_scroll(106, 100, 300, 500, 2) == 106, "long, caret at start: start shows");
+  check(wimp_icon_text_scroll(106, 100, 300, 500, 94) == 106, "long, caret left of the middle");
+  /* Past the middle the caret is kept in the middle of the box... */
+  check(wimp_icon_text_scroll(106, 100, 300, 500, 250) == 200 - 250, "long, caret centred");
+  check(200 - 250 + 250 == 200, "the caret is then at the middle");
+  /* ...until the end of the text reaches the right margin: no further. */
+  check(wimp_icon_text_scroll(106, 100, 300, 500, 502) == 294 - 500, "long, caret at end: end shows");
+  check(294 - 500 + 502 <= 300 && 294 - 500 + 502 >= 100, "the caret at the end is inside the box");
+  check(wimp_icon_text_scroll(106, 100, 300, 500, 450) == 294 - 500, "long, near the end: end at the margin");
+  /* Every caret position is inside the box, and the text never leaves a
+   * gap at either margin. */
+  for (int32_t cx = 2; cx <= 502; cx += 4) {
+    int32_t tx = wimp_icon_text_scroll(106, 100, 300, 500, cx);
+
+    check(tx + cx >= 100 && tx + cx <= 300, "the caret is always in the box");
+    check(tx <= 106 && tx + 500 >= 294, "no gap at either margin");
+  }
+  /* Right-justified and too long (and centred, which findtextorigin makes
+   * right-justified): the origin starts at x1-width-6, left of the box. */
+  check(wimp_icon_text_scroll(-206, 100, 300, 500, 502) == -206, "long, right: caret at end, end shows");
+  check(wimp_icon_text_scroll(-206, 100, 300, 500, 2) == 106, "long, right: caret at start, start shows");
+  check(wimp_icon_text_scroll(-206, 100, 300, 500, 250) == -50, "long, right: caret centred");
+  for (int32_t cx = 2; cx <= 502; cx += 4) {
+    int32_t tx = wimp_icon_text_scroll(-206, 100, 300, 500, cx);
+
+    check(tx + cx >= 100 && tx + cx <= 300, "right: the caret is always in the box");
+  }
+  {
+    wimp_icon_t wr = icon(15u << IF_BUTTON_SHIFT, "", 0), cl = icon(3u << IF_BUTTON_SHIFT, "", 0);
+
+    check(wimp_icon_is_writable(&wr) && !wimp_icon_is_writable(&cl), "writable is button type 14 or 15");
+  }
+
   puts(failed ? "FAILED" : "all passed");
   return failed;
 }
