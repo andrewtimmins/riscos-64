@@ -32,12 +32,12 @@
  *   the New project box   Tools > New project...: a name, one of the four
  *                      kinds, and the folder to drag to a directory
  *                      display, as a file is saved.  The folder is the
- *                      SDK's skeleton of that kind (RiscOS64SDK.Skeletons)
+ *                      SDK's skeleton of that kind (Developer.Skeletons)
  *                      with "Skeleton" renamed throughout; it becomes the
  *                      folder that is open.
  *   the profile        the choice "profile": make is given PROFILE=debug
  *                      or PROFILE=release when the folder is a project.
- *   the SDK's guide    Help > SDK guide: the chapters of RiscOS64SDK.Docs,
+ *   the SDK's guide    Help > SDK guide: the chapters of Developer.Docs,
  *                      each opened in a tab.
  *
  * The boxes are Wimp windows from our Templates ("Project" and
@@ -446,7 +446,7 @@ bool Create(const std::string &dest) {
 	}
 	const std::string from = SdkDir() + ".Skeletons." + skeletonOf[kind];
 	if (!FileInfo(from, &type, nullptr, nullptr) || type != 2) {
-		wimp::Report("The RiscOS-64 SDK's skeletons were not found: open the SDK's folder (RiscOS64SDK) so that it is known, and try again");
+		wimp::Report("The RiscOS-64 SDK's skeletons were not found: open the SDK's folder ($.Developer) so that it is known, and try again");
 		return false;
 	}
 	if (!CopyTree(from, dest, name)) {
@@ -780,7 +780,7 @@ void New() {
 	if (newWin == 0)
 		return;
 	if (SdkDir().empty()) {
-		wimp::Report("The RiscOS-64 SDK is not known yet: open its folder (RiscOS64SDK) in a directory display, and try again");
+		wimp::Report("The RiscOS-64 SDK is not known yet: open its folder ($.Developer) in a directory display, and try again");
 		return;
 	}
 	if (!wimp::IsOpen(newWin)) {
@@ -963,7 +963,7 @@ bool Verb(const std::vector<std::string> &w, std::string &report) {
 
 /* The SDK's commands are on Run$Path once its !SDKSetup has been seen
  * (the Filer does that when its folder is opened).  If it has not, and
- * we are in the SDK's Apps folder (RiscOS64SDK.Apps.!Studio), its set-up
+ * we are in the SDK's Apps folder ($.Developer.Apps.!Studio), its set-up
  * is run now; an older !Studio kept in Developer beside the SDK is also
  * looked after. */
 bool SdkReady() {
@@ -977,9 +977,9 @@ bool SdkReady() {
 	/* not set since the computer started: run the SDK's !SDKSetup, found beside !Studio (it is
 	 * in the SDK's Apps), where the SDK was last seen, or where it is installed by default */
 	const std::string candidates[4] = {studioDir + ".^.^.!SDKSetup.!Boot",
-	                                   studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot",
+	                                   studioDir + ".^.!SDKSetup.!Boot",
 	                                   settings.sdkDir + ".!SDKSetup.!Boot",
-	                                   "ADFS::HardDisc.$.Developer.RiscOS64SDK.!SDKSetup.!Boot"};
+	                                   "ADFS::HardDisc.$.Developer.!SDKSetup.!Boot"};
 	for (const std::string &beside : candidates) {
 		int type = 0;
 		if (beside.compare(0, 1, ".") != 0 && FileInfo(beside, &type, nullptr, nullptr) && type == 1) {

@@ -540,7 +540,7 @@ bool Launch(const std::string &command, const std::string &where, const char *la
 	if (needsSdk && !buildplan::SdkReady()) {
 		/* said here, not left to make ("No rule to make target
 		 * '/Makefiles/CApp'", as the board showed) */
-		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder (RiscOS64SDK) in a directory display, or double-click its !SDKSetup, and try again");
+		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder ($.Developer) in a directory display, or double-click its !SDKSetup, and try again");
 		return false;
 	}
 	(void)RunCommand("file.saveall");
