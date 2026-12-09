@@ -87,8 +87,12 @@ static int clock_page_ready(void)
 	if (clock_call(C_PAGE, 0, 0, 0, 0, 0, out) == 0 && out[0] != 0) {
 		const volatile struct clock_page *p = (const volatile struct clock_page *)out[0];
 		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-		if (p->version == 1 && p->counter == 0 && p->frequency == f && f != 0 &&
-		    p->ns_q != 0) {
+		/* CNTFRQ_EL0 is 0 where the firmware never set it; the kernel then uses
+		 * 19.2 MHz in software and its page says so (Kernel h.clock): trust the
+		 * page when the register is not a frequency, as before when it is. */
+		int usable = f >= 1000000ul && f <= 1000000000ul;
+		if (p->version == 1 && p->counter == 0 && p->frequency != 0 &&
+		    (usable ? p->frequency == f : 1) && p->ns_q != 0) {
 			clock_page = p;
 			state = 1;
 		}
