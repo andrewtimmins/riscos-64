@@ -61,6 +61,18 @@ PNG2SPRITE = os.path.join(TREE, "Sources/Ports/apps/png2sprite.py")
 PAPER_THEME = os.path.join(TREE, "Sources/SystemRes/DesktopBoot/Themes/Modern")
 CROSS = os.environ.get("CROSS", "aarch64-elf-")
 MULTI = "usr/lib/aarch64-linux-gnu"
+
+
+def ro_name(rel):
+    """A path in the application as RISC OS writes it, for a UnixFS$ variable
+    in !Boot: "." and "/" change places, so lib/webkit2gtk-4.1 is
+    lib.webkit2gtk-4/1.  (Written "lib.webkit2gtk-4.1" it named a directory
+    1 inside lib.webkit2gtk-4, and WebKitGTK's processes, which it runs by
+    their compiled-in /usr/lib/aarch64-linux-gnu/webkit2gtk-4.1, were not
+    found: WasIstLos on the Pinebook, 08/12/2026.)"""
+    return rel.replace(".", "\0").replace("/", ".").replace("\0", "/")
+
+
 # The C++ runtime a Debian C++ program gets from Debian, whatever we give.
 CXX_SONAMES = ("libstdc++.so.6", "libgcc_s.so.1")
 CXX_PACKAGES = ("libstdc++6", "libgcc-s1")
@@ -496,6 +508,55 @@ def desktop_keys(path):
     return keys
 
 
+def entry_score(package, entry, keys):
+    """How well a desktop entry stands for its package: the higher the better.
+    A suite's package has an entry for each of its programs, all named after
+    it (kicad: org.kicad.bitmap2component, .eeschema, .gerbview, .kicad,
+    .pcbcalculator, .pcbnew), and the first by name is not the application:
+    !Kicad ran the image converter.  So the entry that is the package itself
+    comes first: its program (the Exec's, past any "env VAR=...") or its own
+    name (the last part of a reverse-DNS name) is the package's."""
+    words = keys["Exec"].replace('"', "").split()
+    if words and words[0] == "env":
+        words = [w for w in words[1:] if "=" not in w or w.startswith("-")]
+    prog = os.path.basename(words[0]) if words else ""
+    base = os.path.basename(entry)[:-len(".desktop")]
+    own = package in (prog, base, base.rsplit(".", 1)[-1])
+    return own * 4 + (package in base) * 2 + any(c in keys["Exec"] for c in ("%f", "%F", "%u", "%U"))
+
+
+# GTK 3 on X (Doc.Plans.Wayland 16.7).  Our GTK 3 is Wayland only, so a
+# GTK 3 program that must draw on X carries Debian's, with its cairo (the
+# Xlib surfaces ours lacks) and whatever those need that RiscOS-64 does not
+# give, in lib/x11: used only with an X display (the Launch's X11=yes).
+X11_GTK3 = ("libgtk-3.so.0", "libgdk-3.so.0", "libcairo.so.2")
+
+
+def forces_gdk_x11(paths):
+    """Whether one of a program's own files sets GDK's backend to X itself:
+    it holds the two strings "GDK_BACKEND" and "x11", each whole, as C or
+    wide (wxWidgets') strings.  KiCad does (libs/kiplatform's
+    KIPLATFORM::ENV::Init: wxSetEnv("GDK_BACKEND", "x11"), whenever its
+    wxWidgets has no EGL canvas, as Debian's has not), after the launcher
+    has set the environment, so nothing outside the program can stop it;
+    on a GTK 3 with no X backend gtk_init then fails and the program ends
+    before it has drawn anything.  Only its own packages' files are read:
+    libwx_gtk3u_core names GDK_BACKEND=x11 in a message's text, which is
+    not this (one string, not two)."""
+    def has(data, word):
+        return (b"\0" + word.encode() + b"\0") in data or \
+               (b"\0\0\0\0" + word.encode("utf-32-le") + b"\0\0\0\0") in data
+    for q in paths:
+        try:
+            with open(q, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if data[:4] == b"\x7fELF" and has(data, "GDK_BACKEND") and has(data, "x11"):
+            return os.path.basename(q)
+    return None
+
+
 # Directories of /usr/share that are the system's (ours in !Unix or
 # !UnixGUI, or nobody's on RiscOS-64) or that mkdebapp handles itself:
 # never mapped, and the ones in DROP not carried at all.
@@ -797,6 +858,9 @@ def build(a):
             if os.environ.get("MKDEBAPP_DROP_DEBS") and n not in getattr(ar, "local", {}):
                 os.remove(debs[n])          # the machine: not kept, to halve what the work needs
 
+    # Whose build it is, for the texts written below: Debian's, or the
+    # maker's own .deb (--deb: not Debian's archive, nor Debian's licence).
+    whose = "its maker's own arm64 .deb of" if deb else "Debian 13's own arm64"
     say("%s %s: %d packages" % (a.package, top["Version"], len(order)))
     unpack(order)
 
@@ -875,7 +939,10 @@ def build(a):
         order += o2
         unpack(o2)
     borrowed = []
-    for line in words(os.path.join(HERE, "borrow")):
+    # (quirks/<package>/borrow: the same for one application alone.)
+    for line in words(os.path.join(HERE, "borrow")) + \
+            (words(os.path.join(HERE, "quirks", a.package, "borrow"))
+             if os.path.isfile(os.path.join(HERE, "quirks", a.package, "borrow")) else []):
         so, pkg = line.split()
         if so in needed and pkg in ar.pk:
             x = os.path.join(work, "borrow-" + pkg)
@@ -887,6 +954,27 @@ def build(a):
                 if pkg not in order:
                     order.append(pkg)
                     why[pkg] = "borrowed " + so
+                    files[pkg] = []
+                    cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
+                    if os.path.exists(cp):
+                        os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
+                        shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
+    # "together": a Debian library carried with one that is the same build
+    # as it, in place of ours of the same soname (see the file).
+    paired = []
+    for line in words(os.path.join(HERE, "together")):
+        so, pkg, with_so, sub = line.split()
+        if with_so in needed and with_so not in provided and so in provided and pkg in ar.pk:
+            x = os.path.join(work, "together-" + pkg)
+            if not os.path.isdir(x):
+                purepy.deb_extract(ar.deb(pkg), x)
+            f = next((q for q in sorted(glob.glob(os.path.join(x, "**", so + "*"), recursive=True))
+                      if not os.path.islink(q) and (elf_info(q) or ("",))[0] == so), None)
+            if f:
+                paired.append((so, pkg, f, with_so, sub))
+                if pkg not in order:
+                    order.append(pkg)
+                    why[pkg] = "one build with " + with_so
                     files[pkg] = []
                     cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
                     if os.path.exists(cp):
@@ -914,7 +1002,7 @@ def build(a):
         k = desktop_keys(os.path.join(root, e))
         if k.get("Type", "Application") != "Application" or k.get("NoDisplay") == "true" or not k.get("Exec"):
             continue
-        score = (a.package in os.path.basename(e)) * 2 + any(c in k["Exec"] for c in ("%f", "%F", "%u", "%U"))
+        score = entry_score(a.package, e, k)
         if best is None or score > best[0]:
             best = (score, e, k)
     if not best:
@@ -988,6 +1076,9 @@ def build(a):
         interp = head[2:].split(b"\n")[0].strip().decode(errors="replace")
         note("the program is a script for %s" % interp)
     priv = re.match(r"usr/lib/(?:aarch64-linux-gnu/)?([^/]+)/(.+)$", relreal)
+    share_priv = None if interp else re.match(r"usr/share/([^/]+/.+)$", relreal)
+    if share_priv and (share_priv.group(1).split("/")[0] in DROP or head[:4] != b"\x7fELF"):
+        share_priv = None
     if priv and priv.group(1) != "aarch64-linux-gnu":
         pdir = re.match(r"(usr/lib/(?:aarch64-linux-gnu/)?[^/]+)/", relreal).group(1)
         inside = os.path.relpath(real, os.path.join(root, pdir))
@@ -995,6 +1086,16 @@ def build(a):
             f.write("#!/bin/sh\n# %s: Debian's %s, run where it is in the application's lib (mkdebapp).\n"
                     'exec "$(dirname "$0")/../lib/%s/%s" "$@"\n' % (prog, "/" + relreal, os.path.basename(pdir), inside))
         os.chmod(os.path.join(A, "bin", prog), 0o755)
+    elif share_priv:
+        # A program among its own files in /usr/share/<x> (Electron: Visual
+        # Studio Code's /usr/share/code/code finds its .pak files, snapshots
+        # and resources beside /proc/self/exe): run where it is in share,
+        # which is carried whole below, not copied to bin without them.
+        with open(os.path.join(A, "bin", prog), "w") as f:
+            f.write("#!/bin/sh\n# %s: the package's %s, run where it is in the application's share (mkdebapp).\n"
+                    'exec "$(dirname "$0")/../share/%s" "$@"\n' % (prog, "/" + relreal, share_priv.group(1)))
+        os.chmod(os.path.join(A, "bin", prog), 0o755)
+        note("the program is run where it is, in share/%s" % os.path.dirname(share_priv.group(1)))
     else:
         stage(root, real, os.path.join(A, "bin", prog))
     if terminal and os.path.exists(os.path.join(root, "usr/bin/foot")):
@@ -1030,6 +1131,10 @@ def build(a):
         shutil.copy(f, os.path.join(A, "lib", so))
         kept.append(so)
         note("%s: Debian's, from %s (borrow)" % (so, pkg))
+    for so, pkg, f, with_so, sub in paired:
+        os.makedirs(os.path.join(A, "lib", sub), exist_ok=True)
+        shutil.copy(f, os.path.join(A, "lib", sub, so))
+        note("lib/%s/%s: Debian's, from %s, the same build as %s (together)" % (sub, so, pkg, with_so))
     for so, f in sorted(aliases.items()):
         if so in needed and not os.path.exists(os.path.join(A, "lib", so)):
             shutil.copy(f, os.path.join(A, "lib", so))
@@ -1041,6 +1146,13 @@ def build(a):
             if i and i[0] and not os.path.exists(os.path.join(A, "lib", i[0])):
                 stage(root, alt, os.path.join(A, "lib", i[0]))
                 kept.append(i[0])
+    # A program with Python inside it (NEEDED libpython3.N: KiCad's
+    # scripting, started with the program) needs Debian's standard library
+    # and its packages' modules, or Py_Initialize ends the program ("No
+    # module named 'encodings'").  They are carried as lib/python3.N and
+    # lib/python3 and found through PYTHONHOME (the Launch, below), never
+    # through a UnixFS$ map: /usr/lib/python3.N is our own Python's too.
+    pyver = next((m.group(1) for so in sorted(needed) for m in [re.match(r"libpython(3\.\d+)\.so", so)] if m), None)
     privdirs = {}       # "/usr/lib/x" -> path in the app, relative
     for base, kind in ((MULTI, "multi"), ("usr/lib", "lib"), ("usr/libexec", "libexec")):
         d = os.path.join(root, base)
@@ -1048,6 +1160,9 @@ def build(a):
             continue
         for fn in sorted(os.listdir(d)):
             p = os.path.join(d, fn)
+            if pyver and kind == "lib" and fn in ("python3", "python" + pyver):
+                stage(root, p, os.path.join(A, "lib", fn))
+                continue
             if fn in ("aarch64-linux-gnu", "debug", "locale", "python3", "python3.13", "mime", "sysusers.d",
                       "tmpfiles.d", "udev", "systemd", "binfmt.d", "modules-load.d", "sysctl.d", "pkgconfig",
                       "os-release", "valgrind", "cgi-bin", "bfd-plugins", "compat-ld", "gold-ld", "dpkg"):
@@ -1178,13 +1293,13 @@ def build(a):
         if pre == "/usr/share/":
             if x in SHARED or not os.path.isdir(os.path.join(A, "share", x)):
                 continue
-            maps[posix] = "share." + x
+            maps[posix] = ro_name("share/" + x)
         elif pre in ("/usr/lib/aarch64-linux-gnu/", "/usr/lib/", "/usr/libexec/"):
             dest = privdirs.get(posix)
             if dest and x not in ("qt5", "qt6", "gstreamer-1.0", "gtk-4.0", "aarch64-linux-gnu"):
-                maps[posix] = dest.replace("/", ".")
+                maps[posix] = ro_name(dest)
         elif pre == "/etc/" and posix in etcdirs:
-            maps[posix] = etcdirs[posix].replace("/", ".")
+            maps[posix] = ro_name(etcdirs[posix])
 
     # 6. Missing pieces, and the environment.
     app_libs = {os.path.basename(p): p for p in glob.glob(os.path.join(A, "lib", "*.so*"))}
@@ -1240,8 +1355,82 @@ def build(a):
                                                                flags["qt6"] or flags["sdl"])
     if x11_only:
         note("X11 only: the program draws through Xlib, on the WaylandServer's Xwayland (X11=yes)")
+    # GTK 3 on X: a program whose own code sets GDK_BACKEND=x11 (KiCad), or
+    # whose quirks ask (quirks/<package>/x11: FreetuxTV hands VLC its window's
+    # X id), gets lib/x11 (X11_GTK3, above).  From Debian's packages: each of
+    # the three, then what they need that neither we nor the application's
+    # lib give (libXcursor, libcloudproviders), by soname.
+    own_base = {os.path.basename(f) for n in own for f in files[n]}
+    forced = flags["gtk3"] and forces_gdk_x11(sorted(p for p in app_elves if os.path.basename(p) in own_base))
+    gtk_x11 = bool(forced) or os.path.exists(os.path.join(HERE, "quirks", a.package, "x11"))
+    if gtk_x11:
+        X = os.path.join(A, "lib", "x11")
+        os.makedirs(X, exist_ok=True)
+        todo, seen, xlibs = list(X11_GTK3), set(), {}
+        while todo:
+            so = todo.pop(0)
+            if so in seen:
+                continue
+            seen.add(so)
+            pkg = next((n for n in sorted(ar.sonames.get(so, ())) if n in ar.pk), None)
+            if not pkg:
+                note("MISSING soname %s (GTK 3 on X needs it; no Debian package has it)" % so)
+                continue
+            x = os.path.join(work, "x11-" + pkg)
+            if not os.path.isdir(x):
+                purepy.deb_extract(ar.deb(pkg), x)
+            f = next((resolve(x, c) for c in sorted(glob.glob(os.path.join(x, "**", so), recursive=True))), None)
+            if not f or not os.path.isfile(f):
+                note("MISSING soname %s (not in Debian's %s)" % (so, pkg))
+                continue
+            shutil.copy(f, os.path.join(X, so))
+            os.chmod(os.path.join(X, so), 0o644)
+            xlibs[so] = os.path.join(X, so)
+            if pkg not in order:
+                order.append(pkg)
+                why[pkg] = "GTK 3 on X (lib/x11)"
+                files.setdefault(pkg, [])
+                cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
+                if os.path.exists(cp):
+                    os.makedirs(os.path.join(root, "usr/share/doc", pkg), exist_ok=True)
+                    shutil.copy(cp, os.path.join(root, "usr/share/doc", pkg, "copyright"))
+            for n in (elf_info(f) or (None, []))[1]:
+                if n not in provided and n not in CLIB_SONAMES and n not in app_libs and \
+                        not any(os.path.exists(os.path.join(d, n)) for d in ours):
+                    todo.append(n)
+        # The GLX names our libepoxy lacks (compat/epoxyglx.c).
+        eg = os.path.join(X, "libepoxyglx.so")
+        if cc:
+            run(cc + ["-Wl,-soname=libepoxyglx.so", "-o", eg, os.path.join(HERE, "compat/epoxyglx.c")])
+        elif prebuilt and os.path.exists(os.path.join(prebuilt, "libepoxyglx.so")):
+            shutil.copy(os.path.join(prebuilt, "libepoxyglx.so"), eg)
+        else:
+            note("MISSING libepoxyglx.so (no compiler and no prebuilt one): Debian's GDK will not load")
+        note("GTK 3 on X (%s): lib/x11 has Debian's %s" % (
+            "%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package,
+            " ".join(sorted(xlibs))))
+        # What those ask for that nothing gives is stubbed with the rest.
+        # What they define is not taken out of the stubs: without X the
+        # application's own libraries still import it.  With X the launcher
+        # preloads lib/x11's libraries before libdebstubs.so, so theirs win
+        # (cairo_xlib_surface_create: a stub of it once hid cairo's).
+        if checked and xlibs:
+            xl = dict(app_libs)
+            xl.update(xlibs)
+            if os.path.exists(eg):
+                xl["libepoxyglx.so"] = eg
+            msos, miss, gver = symbol_check(sorted(xlibs.values()), xl, ours, libc)
+            for so in sorted(msos):
+                note("MISSING soname %s (needed by lib/x11)" % so)
+            have = {x for x, _ in stubs}
+            for sname, (typ, who, vers) in sorted(miss.items()):
+                note("MISSING symbol %s (%s) in lib/x11's %s" % (sname, typ, ", ".join(sorted(who))[:160]))
+                if stubbable(sname, typ) and sname not in have:
+                    stubs.append((sname, typ))
+            for sname, who in sorted(gver.items()):
+                note("MISSING glibc version %s (lib/x11's %s)" % (sname, ", ".join(sorted(who))[:160]))
     if flags["glx"]:
-        note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX itself fails (no X server)")
+        note("links libGL.so.1: its GL functions work on a context from EGL (SDL on Wayland); GLX only on X, through !UnixGUI's libglxegl.so (the launcher preloads it)")
     if flags["pulse"]:
         note("PulseAudio client (libpulse.so.0): ours in !UnixGUI.lib, on SoundStream (no server)")
     if flags["qt5"] or flags["qt6"]:
@@ -1293,7 +1482,7 @@ def build(a):
 
     # Launch.
     L = ["# !%s.Launch: read by !UnixGUI's launcher (Doc.Plans.Packages 9.1).  Made by" % name,
-         "# mkdebapp from Debian 13's %s %s, unchanged; the Debian libraries" % (a.package, top["Version"]),
+         "# mkdebapp from %s %s %s, unchanged; the Debian libraries" % (whose, a.package, top["Version"]),
          "# it needs that RiscOS-64 does not give are in lib.", "prepare() {",
          "  export LD_LIBRARY_PATH=$A/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"]
     if preload:
@@ -1302,6 +1491,11 @@ def build(a):
               '  export LD_PRELOAD="%s"' % " ".join(preload)]
     for v in env_vars:
         L.append("  export %s" % v)
+    if pyver and os.path.isdir(os.path.join(A, "lib", "python" + pyver)):
+        L += ["  # Python inside the program (libpython%s): Debian's standard library and" % pyver,
+              "  # modules are the application's (lib/python%s, lib/python3/dist-packages)." % pyver,
+              "  export PYTHONHOME=$A"]
+        note("Python inside the program (libpython%s): its library carried, PYTHONHOME=$A" % pyver)
     if flags["sdl"]:
         L.append("  export SDL_VIDEODRIVER=wayland")
         if flags["gl"]:
@@ -1331,7 +1525,7 @@ def build(a):
         # WebKitGTK sandboxes its web processes with bubblewrap (not here)
         # and composites through GL and DMA-BUF: neither, as Firefox runs.
         L += ["  export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 WEBKIT_DISABLE_COMPOSITING_MODE=1",
-              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_FORCE_SANDBOX=0"]
+              "  export WEBKIT_DISABLE_DMABUF_RENDERER=1"]
     if flags["webengine"]:
         # Qt WebEngine is Chromium: no sandbox (Chromium's needs Linux
         # namespaces), no GPU process, as !Chromium runs.
@@ -1353,12 +1547,22 @@ def build(a):
     L += ["  export NO_AT_BRIDGE=1",
           '  if [ "${X11:-no}" = yes ]; then',
           "    export DISPLAY=${XWAYLAND_DISPLAY:-:0} QT_QPA_PLATFORM=xcb GDK_BACKEND=x11",
+          "    # EGL is told its native display is X: our libEGL is Mesa built for",
+          "    # Wayland alone, which took the Xlib Display an X program gives",
+          "    # eglGetDisplay for a wl_display and crashed in eglInitialize (Qt 5's",
+          "    # xcb EGL integration, then VLC's own egl_x11, 08/12/2026).  Told so,",
+          "    # eglInitialize fails (no X platform is built) and the program draws",
+          "    # without OpenGL.",
+          "    export EGL_PLATFORM=x11",
           "    unset SDL_VIDEODRIVER",
-          "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo for FreetuxTV),",
-          "    # first; libepoxyglx.so, the GLX names our libepoxy lacks, preloaded.",
+          "    # Libraries for X alone (lib/x11: Debian's GTK 3 and cairo), first, and",
+          "    # preloaded before everything else: libepoxyglx.so, the GLX names our",
+          "    # libepoxy lacks, and the libraries themselves, so that what they define",
+          "    # (cairo's Xlib surfaces) is theirs and not libdebstubs.so's stub of it.",
           "    if [ -d $A/lib/x11 ]; then",
           "      export LD_LIBRARY_PATH=$A/lib/x11:$LD_LIBRARY_PATH",
-          '      [ -f $A/lib/x11/libepoxyglx.so ] && export LD_PRELOAD="$A/lib/x11/libepoxyglx.so${LD_PRELOAD:+ $LD_PRELOAD}"',
+          "      p=; for l in $A/lib/x11/libepoxyglx.so $A/lib/x11/lib*.so.[0-9]*; do [ -f $l ] && p=\"$p $l\"; done",
+          '      export LD_PRELOAD="${p# }${LD_PRELOAD:+ $LD_PRELOAD}"',
           "      # lib/x11's own libdebstubs.so, without the stubs of what lib/x11 defines",
           "      # (cairo_xlib_surface_create: the application's, preloaded, hid cairo's).",
           "      if [ -f $A/lib/x11/libdebstubs.so ]; then",
@@ -1371,9 +1575,25 @@ def build(a):
           "  fi", "}"]
     if x11_only:
         L.insert(L.index("prepare() {"), "X11=yes")
+    if gtk_x11:
+        # Only with an X display (the WaylandServer publishes
+        # PosixEnv$XWAYLAND_DISPLAY); the launcher says so in the log if not.
+        i = L.index("prepare() {")
+        L[i:i] = ["# GTK 3 on X, through the WaylandServer's Xwayland (lib/x11).",
+                  '[ -n "$XWAYLAND_DISPLAY" ] && X11=yes']
+        if forced:
+            L[i + 2:i + 2] = ['[ -n "$XWAYLAND_DISPLAY" ] || echo "%s: the program sets GDK_BACKEND=x11 itself and '
+                              'there is no X display (PosixEnv\\$XWAYLAND_DISPLAY): it cannot open a window"' % name]
     if flags["electron"]:
         L += ["start() {", '  "$BIN" --no-sandbox --ozone-platform=wayland --disable-gpu --no-zygote "$@"', "}"]
     q = os.path.join(HERE, "quirks", a.package)
+    if os.path.isfile(os.path.join(q, "Prepare")):
+        # Lines for the end of prepare(), which the launcher calls with HOME
+        # and the XDG places settled (the Launch itself is read before).
+        i = L.index("}", L.index("prepare() {"))
+        L[i:i] = ["  # quirks/%s/Prepare (mkdebapp)" % a.package] + \
+                 ["  " + x if x else x for x in open(os.path.join(q, "Prepare")).read().rstrip("\n").split("\n")]
+        note("quirks: quirks/%s/Prepare" % a.package)
     if os.path.isfile(os.path.join(q, "Launch")):
         L += ["", "# quirks/%s (mkdebapp)" % a.package] + open(os.path.join(q, "Launch")).read().rstrip("\n").split("\n")
         note("quirks: quirks/%s/Launch" % a.package)
@@ -1407,7 +1627,7 @@ def build(a):
             B.append('If "<Alias$@RunType_%s>" = "" Then Set Alias$@RunType_%s Run <%s$Dir>.!Run %%%%*0' % (t, t, name))
     open(os.path.join(A, "!Boot,feb"), "w").write("\n".join(B) + "\n")
     R = ["| !%s.!Run: %s" % (name, comment[:70]),
-         "| Debian 13's own arm64 %s %s, unchanged, run on CLib's glibc front door" % (a.package, top["Version"]),
+         "| %s %s %s, unchanged, run on CLib's glibc front door" % (whose[0].upper() + whose[1:], a.package, top["Version"]),
          "| and the shared libraries in !Unix.lib, !UnixGUI.lib and its own lib,",
          "| through !UnixGUI's launcher (its output goes to %s.log).  Made by mkdebapp." % name,
          "/<Obey$Dir>.!Boot",
@@ -1419,13 +1639,15 @@ def build(a):
     long = "\n".join(l[1:] for l in ctl.split("\nDescription:", 1)[-1].split("\n")[1:] if l.startswith(" "))
     long = re.sub(r"(?m)^\.$", "", long).strip()
     H = ["%s" % keys.get("Name", name), "", comment, "", long, "",
-         "This is Debian 13's own arm64 build (%s %s), unchanged," % (a.package, top["Version"]),
+         ("This is its maker's own arm64 build (%s %s, from a .deb file, not" if deb else
+          "This is Debian 13's own arm64 build (%s %s), unchanged,") % (a.package, top["Version"]),
+         "Debian's archive), unchanged, under its maker's licence," if deb else None,
          "with the Debian libraries it needs that RiscOS-64 does not give in its",
          "lib directory.  It runs on the desktop's Wayland server; what it prints",
          "goes to %s.log in your runtime directory." % name, "",
          "Its licences, and those of every Debian package it carries, are in",
          "Copyright."]
-    open(os.path.join(A, "!Help,fff"), "w").write("\n".join(H) + "\n")
+    open(os.path.join(A, "!Help,fff"), "w").write("\n".join(l for l in H if l is not None) + "\n")
     png = icon_png(root, keys.get("Icon", a.package), work)
     if png:
         try:

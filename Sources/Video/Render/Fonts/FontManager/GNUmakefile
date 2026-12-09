@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := font cache outlines raster encoding paint blend blendv painttest listfonts fontpath \
+SOURCES  := font context cache outlines raster encoding paint blend blendv painttest listfonts fontpath \
             scan fields bitmap faces sfnt cff type1 woff inflate png colour
 # Brotli's decoder (MIT, upstream/brotli, unchanged), for WOFF2 (c.woff).
 BROTLI   := $(addprefix upstream/brotli/c/common/,constants context dictionary platform \

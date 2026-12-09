@@ -120,6 +120,8 @@ uint32_t epoll_events_of(epoll_t *e, unsigned fd)
   return events;
 }
 
+static void queue_changed(epoll_t *e);
+
 const os_error_t *epoll_control(epoll_t *e, unsigned op, unsigned fd, uint32_t events,
                                 uint64_t data)
 {
@@ -141,6 +143,8 @@ const os_error_t *epoll_control(epoll_t *e, unsigned op, unsigned fd, uint32_t e
           e->watched[i].data = data;
         }
         spinlock_release(&e->lock, state);
+        if (op != EPOLL_REMOVE)
+          queue_changed(e);               /* it may be ready for what is asked now */
         return NULL;
       }
       if (!e->watched[i].used && free_slot == e->size)
@@ -156,6 +160,7 @@ const os_error_t *epoll_control(epoll_t *e, unsigned op, unsigned fd, uint32_t e
       e->watched[free_slot].events = events;
       e->watched[free_slot].data = data;
       spinlock_release(&e->lock, state);
+      queue_changed(e);                   /* it may be ready already */
       return NULL;
     }
     /* Full: twice the room, claimed with the lock let go. */
@@ -220,6 +225,37 @@ void epoll_changed_key(const void *key)
   spinlock_release(&lock, state);
 }
 
+/* What e watches, or what for, has changed (epoll_control: a descriptor
+ * added, or one's events modified): whoever waits in e looks again, as on
+ * Linux, where epoll_ctl wakes a waiter if the descriptor is ready for
+ * what is now asked (fs/eventpoll.c ep_insert, ep_modify).  A thread
+ * already asleep in the queue holds the keys of what it watched when it
+ * looked, so until 08/12/2026 a descriptor added from another thread,
+ * ready or not, was not heard of until the waiter next looked for
+ * another reason or by itself (LOOK_AGAIN_NS): "a wake was lost".  A
+ * queue that watches this one too (its waiters hear every change). */
+static void queue_changed(epoll_t *e)
+{
+  uint64_t state;
+
+  if (e->own)
+    return;
+  state = spinlock_acquire(&lock);
+
+  generation++;
+  for (waiter_t **q = &waiting; *q != NULL;) {
+    waiter_t *w = *q;
+    if (w->queue == e || w->all) {
+      *q = w->next;
+      w->next = NULL;
+      woken++;
+      wake_waiter(w);
+    } else
+      q = &w->next;
+  }
+  spinlock_release(&lock, state);
+}
+
 void epoll_changed(void)
 {
   epoll_changed_key(NULL);
@@ -260,6 +296,28 @@ static void unwait(waiter_t *me)
       break;
     }
   spinlock_release(&lock, state);
+}
+
+/* Whether anything e watches is ready for what it is watched for: what
+ * makes the queue itself readable to a queue, a poll or a select that
+ * watches it (c.osdescriptor descriptor_ready_within).  The descriptors
+ * are p's, the task asking, as its own wait's are. */
+bool epoll_any_ready(process_t *p, epoll_t *e, unsigned depth)
+{
+  for (unsigned i = 0;; i++) {
+    epoll_watch_t w;
+    uint64_t      state = spinlock_acquire(&e->lock);
+
+    if (i >= e->size) {
+      spinlock_release(&e->lock, state);
+      return false;
+    }
+    w = e->watched[i];
+    spinlock_release(&e->lock, state);
+    if (w.used && (descriptor_ready_within(p, w.fd, depth) &
+                   (w.events | EPOLLERR | EPOLLHUP | EPOLLNVAL)) != 0)
+      return true;
+  }
 }
 
 /* What each watched descriptor is ready for now.  Each entry is read
@@ -386,14 +444,34 @@ const os_error_t *epoll_wait(process_t *p, epoll_t *e, epoll_event_t *out, unsig
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
     if (!me.woken) {
       /* Its own time: a look now that finds something is a lost wake. */
-      unsigned found;
+      unsigned    found, held = me.nkeys;
+      bool        held_all = me.all;
+      const void *was[EPOLL_WAIT_KEYS];
 
+      /* What it slept on, kept for the report: look fills them in again. */
+      memcpy(was, me.keys, sizeof was);
       unwait(&me);
       if ((found = look(p, e, out, most, &me)) != 0) {
         uint64_t lost = __atomic_add_fetch(&lost_wakes, 1u, __ATOMIC_RELAXED);
-        if (lost <= 8 || (lost & (lost - 1)) == 0)
+        if (lost <= 8 || (lost & (lost - 1)) == 0) {
+          /* Which of the two it was: the descriptor's keys now were among
+           * those it slept on (a change that told nobody), or were not
+           * (it slept on other keys than the descriptor has now). */
+          const void *now[EPOLL_WAIT_KEYS];
+          int         k = descriptor_wait_keys(p, out[0].fd, now, EPOLL_WAIT_KEYS);
+          unsigned    among = 0;
+
+          for (int j = 0; j < k; j++)
+            for (unsigned h = 0; h < held; h++)
+              if (was[h] == now[j]) {
+                among++;
+                break;
+              }
           klog("epoll: a wake was lost (%lu so far): thread %u found fd %u ready &%X on its own "
-               "look", (unsigned long)lost, me.thread->id, out[0].fd, out[0].events);
+               "look; it slept on %s%u keys, the descriptor has %d now, %u of them among those",
+               (unsigned long)lost, me.thread->id, out[0].fd, out[0].events,
+               held_all ? "every change and " : "", held, k, among);
+        }
         *count = found;
         return NULL;
       }
@@ -414,7 +492,8 @@ void epoll_dump(void (*say)(const char *line))
   struct {
     unsigned    thread, nkeys, nfds;
     bool        all;
-    process_t  *p;
+    unsigned    pid;                    /* 0: none */
+    process_t  *p;                      /* pinned below, while it is asked */
     const void *keys[KEYS];
     unsigned    fds[FDS];
     uint32_t    want[FDS];
@@ -429,7 +508,8 @@ void epoll_dump(void (*say)(const char *line))
     got[n].thread = w->thread->id;
     got[n].nkeys = w->nkeys;
     got[n].all = w->all;
-    got[n].p = w->process;
+    got[n].pid = w->process != NULL ? w->process->id : 0u;
+    got[n].p = NULL;
     for (unsigned k = 0; k < KEYS; k++)
       got[n].keys[k] = k < w->nkeys ? w->keys[k] : NULL;
     got[n].nfds = 0;
@@ -453,6 +533,12 @@ void epoll_dump(void (*say)(const char *line))
     for (unsigned k = 0; k < KEYS && k < got[i].nkeys && m > 0 && (size_t)m < sizeof line; k++)
       m += snprintf(line + m, sizeof line - (size_t)m, " %p", got[i].keys[k]);
     say(line);
+    /* The task by its id, held while its descriptors are asked about: the
+     * waiter's own pointer is the waiter's, and a task that ended after
+     * the list was read left it pointing at freed memory, whose lock
+     * this then waited on for ever (*Threads not coming back while
+     * programs were ending, 08/12/2026). */
+    got[i].p = got[i].pid != 0 ? process_pin(got[i].pid) : NULL;
     for (unsigned f = 0; f < got[i].nfds && got[i].p != NULL; f++) {
       const void *now[EPOLL_WAIT_KEYS];
       int         k = descriptor_wait_keys(got[i].p, got[i].fds[f], now, EPOLL_WAIT_KEYS);
@@ -461,7 +547,9 @@ void epoll_dump(void (*say)(const char *line))
       m = snprintf(line, sizeof line, "      fd %u wants &%X ready &%X keys", got[i].fds[f],
                    (unsigned)got[i].want[f], (unsigned)descriptor_ready(got[i].p, got[i].fds[f]));
       for (int j = 0; j < k && j < KEYS && m > 0 && (size_t)m < sizeof line; j++) {
-        bool held = got[i].all;
+        /* (Only the first KEYS of its keys are kept above: with more,
+         * nothing is said of a key not among them.) */
+        bool held = got[i].all || got[i].nkeys > KEYS;
         for (unsigned h = 0; h < got[i].nkeys && h < KEYS; h++)
           held |= got[i].keys[h] == now[j];
         lost |= !held;
@@ -472,5 +560,7 @@ void epoll_dump(void (*say)(const char *line))
       say(line);
       (void)lost;
     }
+    if (got[i].p != NULL)
+      process_unpin(got[i].p);
   }
 }

@@ -59,10 +59,13 @@ static struct {
   uint8_t last_status;
   unsigned attaches;         /* entries to TYPEC_ATTACH_WAIT */
   unsigned sinks;            /* entries to TYPEC_SINK */
+  bool    vconn_dead;        /* the FUSB302's VCONN input not powered: the switch gives 0 V */
 } f;
 
 static unsigned failures, checks;
 static char     lastlog[512];
+static char     vconnlog[512];          /* the last line naming VCONN or Ra */
+static char     attachlog[512];         /* the last "a sink is attached" line */
 static unsigned logs;
 
 void hlog(const char *format, ...)
@@ -71,6 +74,10 @@ void hlog(const char *format, ...)
   va_start(a, format);
   vsnprintf(lastlog, sizeof lastlog, format, a);
   va_end(a);
+  if (strstr(lastlog, "VCONN") != NULL)
+    strcpy(vconnlog, lastlog);
+  if (strstr(lastlog, "a sink is attached") != NULL)
+    strcpy(attachlog, lastlog);
   logs++;
   if (getenv("TYPEC_VERBOSE"))
     printf("    log: %s\n", lastlog);
@@ -93,8 +100,11 @@ static double cc_volts(unsigned p)
 {
   uint8_t s = f.reg[0x02];
   bool    pu = (s & (p == 1 ? 0x40 : 0x80)) != 0, pd = (s & (p == 1 ? 0x01 : 0x02)) != 0;
+  bool    vconn = (s & (p == 1 ? 0x10 : 0x20)) != 0;
   term_t  t = f.cc[p];
 
+  if (vconn)
+    return f.vconn_dead ? 0.0 : 5.0;    /* VCONN, through the switch */
   if (pu && pd)
     return 0.0;                         /* nonsense: treat as shorted */
   if (pu) {
@@ -263,6 +273,23 @@ static void looks(unsigned n, const char *what)
     else
       f.rd_seen_ms = 0;
     CHECK(!f.gpio || partner_is_safe_sink(), "%s: 5 V on with no safe sink (look %u)", what, i);
+    {
+      /* VCONN: only with our 5 V on, only on a pin with Ra (the other pin
+       * the sink's Rd), and never with a pull-up or pull-down there. */
+      uint8_t s = f.reg[0x02];
+      for (unsigned p = 1; p <= 2; p++) {
+        uint8_t vb = p == 1 ? 0x10 : 0x20, own = p == 1 ? 0x41 : 0x82;
+        if ((s & vb) == 0 || f.dead)
+          continue;                     /* a dead bus: nothing can be written */
+        CHECK(f.gpio && typec_state() == TYPEC_SOURCE, "%s: VCONN on CC%u without our 5 V", what, p);
+        CHECK(f.cc[p] == T_RA && f.cc[3 - p] == T_RD, "%s: VCONN on CC%u, not an Ra (Switches0 &%02X)",
+              what, p, s);
+        CHECK((s & own) == 0, "%s: VCONN and Rp or Rd on CC%u: Switches0 &%02X", what, p, s);
+      }
+      CHECK((s & 0x30) != 0x30, "%s: VCONN on both pins", what);
+      CHECK(typec_vconn_on() == ((s & 0x30) != 0) || f.dead, "%s: VCONN recorded %d, Switches0 &%02X",
+            what, typec_vconn_on(), s);
+    }
     if (f.backfeed && (f.reg[0x02] & 0xC0) != 0)
       f.residual = f.residual + 1.5 > 3.0 ? 3.0 : f.residual + 1.5;
     else if (f.residual > 0 && !f.gpio)
@@ -889,6 +916,130 @@ static void test_hotplug_and_events(void)
   CHECK(typec_power_events() == e + 3, "stick: %u events", typec_power_events() - e);
 }
 
+/* 07/12/2026, the USB-C to HDMI dock: Rd on CC1 and Ra on CC2.  VCONN goes
+ * on CC2 before our 5 V (Rp left on CC1 only), PD starts tVCONNStable
+ * later with VCONN kept, and both go at the unplug. */
+static void test_vconn(void)
+{
+  fresh();
+  looks(3, "before the dock");
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;
+  vconnlog[0] = attachlog[0] = 0;
+  looks(12, "dock with Ra");
+  CHECK(typec_state() == TYPEC_SOURCE && f.gpio, "vconn: state %d", typec_state());
+  CHECK(typec_vconn_on() && (f.reg[0x02] & 0xF0) == (0x40 | 0x20),
+        "vconn: not on CC2 with Rp on CC1 alone: Switches0 &%02X", f.reg[0x02]);
+  CHECK(strstr(vconnlog, "VCONN on there") && strstr(vconnlog, "above 2.69 V"), "vconn: said %s",
+        vconnlog);
+  CHECK(strstr(attachlog, "Rd on CC1, Ra on CC2"), "vconn: attach said %s", attachlog);
+  /* PD waits tVCONNStable, then comes on with VCONN kept. */
+  CHECK(typec_service() > 0 && !usbpd_on(), "vconn: PD on at once after VCONN");
+  for (unsigned i = 0; i < 100 && !usbpd_on(); i++)
+    (void)typec_service();
+  CHECK(usbpd_on() && usbpd_source() && usbpd_pin() == 1, "vconn: PD not on as the source");
+  CHECK(f.reg[0x02] == (0x40 | 0x20 | 0x04), "vconn: PD's Switches0 &%02X", f.reg[0x02]);
+  looks(10, "dock powered");
+  CHECK(f.reg[0x02] == (0x40 | 0x20 | 0x04) && typec_vconn_on(), "vconn: a look moved Switches0 &%02X",
+        f.reg[0x02]);
+  {
+    char line[600];
+    typec_describe(line, sizeof line);
+    CHECK(strstr(line, "VCONN on CC2") != NULL, "vconn: describe: %s", line);
+  }
+  /* PD gives up (the partner not PD): VCONN stays while it is attached. */
+  usbpd_detach();
+  CHECK((f.reg[0x02] & 0xF0) == (0x40 | 0x20) && typec_vconn_on(), "vconn: PD off took VCONN: &%02X",
+        f.reg[0x02]);
+  looks(5, "dock powered, PD off");
+  CHECK((f.reg[0x02] & 0xF0) == (0x40 | 0x20), "vconn: PD off, Switches0 &%02X", f.reg[0x02]);
+  /* Unplugged: 5 V and VCONN off at the same look. */
+  f.cc[1] = T_OPEN;
+  f.cc[2] = T_OPEN;
+  looks(1, "dock unplugged");
+  CHECK(!f.gpio && !typec_vconn_on() && (f.reg[0x02] & 0x30) == 0,
+        "vconn: unplug: 5 V %d VCONN %d Switches0 &%02X", f.gpio, typec_vconn_on(), f.reg[0x02]);
+  CHECK(strstr(lastlog, "and VCONN") != NULL, "vconn: unplug said %s", lastlog);
+  looks(5, "after the dock");
+  CHECK(typec_state() == TYPEC_UNATTACHED, "vconn: after: state %d", typec_state());
+
+  /* Flipped: Rd on CC2, Ra on CC1: VCONN on CC1. */
+  fresh();
+  f.cc[2] = T_RD;
+  f.cc[1] = T_RA;
+  looks(12, "flipped dock");
+  CHECK(f.gpio && (f.reg[0x02] & 0xF0) == (0x80 | 0x10), "vconn flipped: Switches0 &%02X", f.reg[0x02]);
+  for (unsigned i = 0; i < 100 && !usbpd_on(); i++)
+    (void)typec_service();
+  CHECK(f.reg[0x02] == (0x80 | 0x10 | 0x08), "vconn flipped: PD's Switches0 &%02X", f.reg[0x02]);
+  f.cc[2] = T_OPEN;
+  looks(1, "flipped dock unplugged");
+  CHECK(!f.gpio && !typec_vconn_on(), "vconn flipped: still on after the unplug");
+
+  /* No Ra on the other pin (the earlier adaptor, a stick): no VCONN, PD at once. */
+  fresh();
+  f.cc[1] = T_RD;
+  looks(12, "adaptor without Ra");
+  CHECK(f.gpio && !typec_vconn_on() && (f.reg[0x02] & 0x30) == 0, "no Ra: VCONN on (&%02X)",
+        f.reg[0x02]);
+  CHECK(strstr(attachlog, "Rd on CC1, open on CC2"), "no Ra: attach said %s", attachlog);
+  (void)typec_service();
+  CHECK(usbpd_on() && f.reg[0x02] == (0xC0 | 0x04), "no Ra: PD's Switches0 &%02X", f.reg[0x02]);
+  usbpd_detach();
+
+  /* VCONN not reaching the pin (the VCONN input unpowered): said. */
+  fresh();
+  f.vconn_dead = true;
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;
+  vconnlog[0] = 0;
+  looks(12, "dock, VCONN input dead");
+  CHECK(strstr(vconnlog, "not reaching the pin") != NULL, "vconn dead: said %s", vconnlog);
+
+  /* The battery falls while powering the dock: VCONN off with the 5 V. */
+  fresh();
+  f.percent = 30;
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;
+  looks(12, "dock on battery");
+  CHECK(typec_vconn_on(), "vconn cut: not on");
+  f.percent = 7;
+  looks(60, "battery low");
+  CHECK(!f.gpio && !typec_vconn_on() && (f.reg[0x02] & 0x30) == 0, "vconn cut: Switches0 &%02X",
+        f.reg[0x02]);
+
+  /* typec_stop, and the I2C bus failing: VCONN off. */
+  fresh();
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;
+  looks(12, "dock");
+  typec_stop();
+  CHECK(!typec_vconn_on() && (f.reg[0x02] & 0x30) == 0, "vconn stop: Switches0 &%02X", f.reg[0x02]);
+  fresh();
+  f.cc[1] = T_RD;
+  f.cc[2] = T_RA;
+  looks(12, "dock");
+  f.dead = true;
+  looks(1, "bus failed");
+  CHECK(!typec_vconn_on() && typec_state() == TYPEC_FAULT, "vconn fault: still recorded on");
+  f.dead = false;
+  looks(60, "bus back");
+  CHECK(typec_state() == TYPEC_SOURCE && f.gpio && typec_vconn_on() &&
+        (f.reg[0x02] & 0xF0) == (0x40 | 0x20), "vconn: bus back: state %d Switches0 &%02X",
+        typec_state(), f.reg[0x02]);
+
+  /* Not the source: VCONN refused. */
+  fresh();
+  looks(3, "empty");
+  CHECK(!typec_vconn(true) && !typec_vconn_on(), "vconn: on while unattached");
+  /* Ra on both pins (an audio accessory): never VCONN. */
+  fresh();
+  f.cc[1] = T_RA;
+  f.cc[2] = T_RA;
+  looks(30, "Ra on both");
+  CHECK(!typec_vconn_on() && (f.reg[0x02] & 0x30) == 0, "Ra on both: VCONN on");
+}
+
 int main(void)
 {
   test_nothing();
@@ -917,6 +1068,7 @@ int main(void)
   test_stale_reads();
   test_flapping_source();
   test_hotplug_and_events();
+  test_vconn();
   printf("typectest: %u checks, %u failures\n", checks, failures);
   return failures != 0;
 }

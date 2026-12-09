@@ -154,6 +154,11 @@ static void test_crypto(void)
 
 static const uint8_t AP[6] = { 0x02, 0, 0, 0, 0, 0x01 };
 static const uint8_t STA[6] = { 0x02, 0, 0, 0, 0, 0x02 };
+/* Another BSSID of the same network (the hub's other radio: above STA, so
+ * the PTK's address order differs), and a station that is not the AP. */
+static const uint8_t AP2[6] = { 0x02, 0, 0, 0, 0, 0x03 };
+static const uint8_t FOREIGN[6] = { 0x02, 0, 0, 0, 0, 0x09 };
+static const uint8_t *cur_ap = AP;                   /* whom the frames should go to */
 static uint8_t SNONCE[32], ANONCE[32];
 
 static struct {
@@ -161,6 +166,7 @@ static struct {
   size_t   len;
   unsigned sent;
   uint8_t  tk[16], gtk[32], igtk[16], rsc[6];
+  uint8_t  tk_addr[6];
   unsigned gtk_index, igtk_index, gtk_cipher, keys;
   bool     done, ok;
   char     why[96];
@@ -170,7 +176,7 @@ static struct {
 static int t_send(void *ctx, const uint8_t addr[6], const uint8_t *pdu, size_t len)
 {
   (void)ctx;
-  check(memcmp(addr, AP, 6) == 0, "a frame goes to the AP");
+  check(memcmp(addr, cur_ap, 6) == 0, "a frame goes to the AP");
   memcpy(out.frame, pdu, len);
   out.len = len;
   out.sent++;
@@ -181,11 +187,11 @@ static int t_key(void *ctx, supp_key_kind_t kind, unsigned index, unsigned ciphe
                  const uint8_t *key, size_t keylen, const uint8_t rsc[6], const uint8_t addr[6])
 {
   (void)ctx;
-  (void)addr;
   out.keys++;
-  if (kind == SUPP_KEY_PAIRWISE)
+  if (kind == SUPP_KEY_PAIRWISE) {
     memcpy(out.tk, key, 16);
-  else if (kind == SUPP_KEY_GROUP) {
+    memcpy(out.tk_addr, addr, 6);
+  } else if (kind == SUPP_KEY_GROUP) {
     memcpy(out.gtk, key, keylen);
     out.gtk_index = index;
     out.gtk_cipher = cipher;
@@ -258,8 +264,9 @@ static const supp_driver_t drv_sae = { NULL, t_send, t_key, t_rand_any, t_log, t
 static void ap_ptk(const uint8_t pmk[32], unsigned akm, uint8_t ptk[48])
 {
   uint8_t d[76];
-  memcpy(d, AP, 6);                                  /* AP < STA here */
-  memcpy(d + 6, STA, 6);
+  bool ap_first = memcmp(cur_ap, STA, 6) < 0;
+  memcpy(d, ap_first ? cur_ap : STA, 6);
+  memcpy(d + 6, ap_first ? STA : cur_ap, 6);
   memcpy(d + 12, memcmp(ANONCE, SNONCE, 32) < 0 ? ANONCE : SNONCE, 32);
   memcpy(d + 44, memcmp(ANONCE, SNONCE, 32) < 0 ? SNONCE : ANONCE, 32);
   if (akm == SUPP_AKM_PSK)
@@ -649,6 +656,184 @@ static void test_sae(bool h2e, bool wrong)
   }
 }
 
+/* --- rekeys and roams (the Pinebook's Virgin Media hub, 08/12/2026: the
+ * firmware roamed between the hub's 5 GHz and 2.4 GHz BSSIDs, and the new
+ * one's message 1 was dropped as "another station's" until it sent us
+ * away) ------------------------------------------------------------------------------ */
+
+#define I_M1   (0x0008 | 0x0080)
+#define I_M3   (0x0008 | 0x0080 | 0x0040 | 0x0100 | 0x0200 | 0x1000)
+#define I_G1   (0x0080 | 0x0100 | 0x0200 | 0x1000)
+
+/* A 4-way with cur_ap from its message 1 (replay r, then r + 1); the PTK
+ * the AP works out in ptk; true if both answers came and the keys went in. */
+static bool four_way(supp_t *s, uint64_t r, const uint8_t gtk[16], unsigned gidx, uint8_t ptk[48])
+{
+  uint8_t  f[512], kd[200];
+  size_t   len, kdl;
+  unsigned sent = out.sent, keys = out.keys;
+
+  len = ap_frame(f, I_M1, SUPP_AKM_PSK, r, ANONCE, NULL, 0, NULL);
+  supp_receive(s, cur_ap, f, len);
+  if (out.sent != sent + 1 || supp_state(s) != SUPP_WAIT_M3)
+    return false;
+  ap_ptk(s->pmk, SUPP_AKM_PSK, ptk);
+  kdl = ap_keydata(ptk + 16, AP_RSNE_PSK, sizeof AP_RSNE_PSK, gtk, gidx, false, kd);
+  len = ap_frame(f, I_M3, SUPP_AKM_PSK, r + 1, ANONCE, kd, kdl, ptk);
+  out.done = false;
+  supp_receive(s, cur_ap, f, len);
+  return out.sent == sent + 2 && out.keys == keys + 2 && out.done && out.ok &&
+         supp_state(s) == SUPP_DONE && memcmp(out.tk, ptk + 32, 16) == 0 &&
+         memcmp(out.tk_addr, cur_ap, 6) == 0 && memcmp(out.gtk, gtk, 16) == 0 &&
+         out.gtk_index == gidx;
+}
+
+/* Group key message 1 from cur_ap: a new GTK at gidx, replay r; true if it
+ * went in and message 2 came back right. */
+static bool group_rekey(supp_t *s, uint64_t r, const uint8_t ptk[48], const uint8_t gtk[16],
+                        unsigned gidx)
+{
+  uint8_t  f[512], kd[40], mic[16];
+  uint8_t  p[24] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 1, 0, 0 };
+  size_t   len;
+  unsigned sent = out.sent;
+
+  p[6] = (uint8_t)gidx;
+  memcpy(p + 8, gtk, 16);
+  wpa_aes_wrap(ptk + 16, p, 24, kd);
+  len = ap_frame(f, I_G1, SUPP_AKM_PSK, r, NULL, kd, 32, ptk);
+  out.done = false;
+  supp_receive(s, cur_ap, f, len);
+  if (out.sent != sent + 1 || memcmp(out.gtk, gtk, 16) != 0 || out.gtk_index != gidx ||
+      !out.done || !out.ok)
+    return false;
+  ap_mic(ptk, SUPP_AKM_PSK, out.frame, out.len, mic);
+  /* 12.7.7.3: MIC and Secure, not pairwise, no ack, no install; message 1's
+   * replay counter; no key data. */
+  return memcmp(mic, out.frame + 81, 16) == 0 && (out.frame[5] & 0x03) == 0x03 &&
+         (out.frame[6] & 0xC8) == 0 && out.frame[16] == (uint8_t)r && out.frame[97] == 0 &&
+         out.frame[98] == 0 && out.len == 99;
+}
+
+static void test_rekey_and_roam(void)
+{
+  supp_t     s;
+  supp_rsn_t ap;
+  uint8_t    own[40], pmk[32], ptk[48], ptk2[48], f[512], gtk[16], kd[200];
+  unsigned   akm = 0, sent;
+  size_t     own_len, len, kdl;
+
+  memset(&out, 0, sizeof out);
+  for (unsigned i = 0; i < 32; i++) {
+    pmk[i] = (uint8_t)(0x10 + i);
+    ANONCE[i] = (uint8_t)(0xB0 + i % 16);
+    SNONCE[i] = (uint8_t)(0x60 + i % 16);
+  }
+  supp_parse_rsne(AP_RSNE_PSK, sizeof AP_RSNE_PSK, &ap);
+  own_len = supp_rsne(&ap, false, false, &akm, own);
+  supp_init(&s, &drv);
+  cur_ap = AP;
+  supp_start(&s, STA, AP, pmk, akm, own, own_len, AP_RSNE_PSK, sizeof AP_RSNE_PSK);
+  memset(gtk, 0x51, 16);
+  check(four_way(&s, 10, gtk, 1, ptk), "rekey: the first AP's 4-way, group key 1");
+
+  /* The AP's group rekey (its GTK timer): index 2, then back to 1. */
+  memset(gtk, 0x52, 16);
+  check(group_rekey(&s, 12, ptk, gtk, 2), "group rekey from the AP: key 2 installed, 2 of 2 sent");
+  memset(gtk, 0x53, 16);
+  check(group_rekey(&s, 13, ptk, gtk, 1), "a second group rekey: key 1 updated, 2 of 2 sent");
+
+  /* A group key message replayed: ignored, nothing sent or installed. */
+  sent = out.sent;
+  {
+    uint8_t p[24] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 1, 2, 0 };
+    memset(p + 8, 0x5F, 16);
+    wpa_aes_wrap(ptk + 16, p, 24, kd);
+    len = ap_frame(f, I_G1, akm, 13, NULL, kd, 32, ptk);
+  }
+  supp_receive(&s, AP, f, len);
+  check(out.sent == sent && out.gtk[0] == 0x53, "a replayed group key message is ignored");
+
+  /* A truly foreign station: its message 1, and a group key message MICed
+   * with our KCK (as if it knew it), are both ignored. */
+  sent = out.sent;
+  len = ap_frame(f, I_M1, akm, 100, ANONCE, NULL, 0, NULL);
+  supp_receive(&s, FOREIGN, f, len);
+  {
+    uint8_t p[24] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 1, 2, 0 };
+    memset(p + 8, 0x66, 16);
+    wpa_aes_wrap(ptk + 16, p, 24, kd);
+    len = ap_frame(f, I_G1, akm, 101, NULL, kd, 32, ptk);
+  }
+  supp_receive(&s, FOREIGN, f, len);
+  check(out.sent == sent && supp_state(&s) == SUPP_DONE && out.gtk[0] == 0x53 &&
+        memcmp(s.ap, AP, 6) == 0,
+        "frames from a foreign station are ignored: nothing sent, no key, still keyed");
+
+  /* The AP's PTK rekey: a new message 1 (new ANonce) on the same
+   * association, a new pairwise key. */
+  for (unsigned i = 0; i < 32; i++)
+    ANONCE[i] = (uint8_t)(0xC0 + i % 16);
+  memset(gtk, 0x54, 16);
+  check(four_way(&s, 20, gtk, 2, ptk2) && memcmp(ptk2 + 32, ptk + 32, 16) != 0,
+        "PTK rekey: a new 4-way on the same association installs a new pairwise key");
+  memcpy(ptk, ptk2, 48);
+
+  /* The firmware roams to the hub's other BSSID.  Before the driver says
+   * so, the new AP's message 1 is another station's... */
+  for (unsigned i = 0; i < 32; i++)
+    ANONCE[i] = (uint8_t)(0xD0 + i % 16);
+  sent = out.sent;
+  len = ap_frame(f, I_M1, akm, 1, ANONCE, NULL, 0, NULL);
+  supp_receive(&s, AP2, f, len);
+  check(out.sent == sent, "before the roam is known, the new BSSID's message 1 is ignored");
+
+  /* ...and after, it is the AP's: a new 4-way from its own (lower) replay
+   * counter, the keys installed for its address, then its group rekey. */
+  supp_reassociated(&s, AP2, AP_RSNE_PSK, sizeof AP_RSNE_PSK);
+  check(supp_state(&s) == SUPP_WAIT_M1 && memcmp(s.ap, AP2, 6) == 0 && !s.ptk_set,
+        "roam: the new BSSID followed, the PTK and replay counter dropped");
+  cur_ap = AP2;
+  memset(gtk, 0x55, 16);
+  check(four_way(&s, 1, gtk, 1, ptk2), "roam: the new BSSID's 4-way from replay counter 1, "
+                                       "the pairwise key for its address");
+  memset(gtk, 0x56, 16);
+  check(group_rekey(&s, 3, ptk2, gtk, 2), "a group rekey after the roam: key 2 installed, "
+                                          "2 of 2 sent to the new BSSID");
+
+  /* The old BSSID is now someone else: its frames are ignored. */
+  sent = out.sent;
+  {
+    uint8_t p[24] = { 0xDD, 22, 0x00, 0x0F, 0xAC, 1, 1, 0 };
+    memset(p + 8, 0x77, 16);
+    wpa_aes_wrap(ptk + 16, p, 24, kd);
+    len = ap_frame(f, I_G1, akm, 50, NULL, kd, 32, ptk);
+  }
+  supp_receive(&s, AP, f, len);
+  check(out.sent == sent && out.gtk[0] == 0x56, "after the roam, the old BSSID's frames are ignored");
+
+  /* A roam whose new AP's message 3 carries another RSN element than its
+   * beacon's: still refused (the check follows the new AP's element). */
+  {
+    uint8_t other[sizeof AP_RSNE_PSK];
+    memcpy(other, AP_RSNE_PSK, sizeof other);
+    other[7] = 2;
+    supp_reassociated(&s, AP, other, sizeof other);
+    cur_ap = AP;
+    len = ap_frame(f, I_M1, akm, 1, ANONCE, NULL, 0, NULL);
+    supp_receive(&s, AP, f, len);
+    ap_ptk(pmk, akm, ptk);
+    kdl = ap_keydata(ptk + 16, AP_RSNE_PSK, sizeof AP_RSNE_PSK, gtk, 1, false, kd);
+    len = ap_frame(f, I_M3, akm, 2, ANONCE, kd, kdl, ptk);
+    out.done = false;
+    supp_receive(&s, AP, f, len);
+    check(out.done && !out.ok && supp_state(&s) == SUPP_FAILED,
+          "roam: message 3 not matching the new AP's own element is refused");
+  }
+  supp_stop(&s);
+  cur_ap = AP;
+}
+
 int main(int argc, char **argv)
 {
   verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
@@ -674,6 +859,8 @@ int main(int argc, char **argv)
     supp_receive(&s, AP, f, len);
     check(out.sent == 0 && out.done && !out.ok, "no random source: no message 2, the join fails");
   }
+  test_rekey_and_roam();
+  check(supp_selftest(), "the module's self-test (supp_selftest): rekey, roam, foreign station");
   test_8021x();
   test_sae(false, false);
   test_sae(true, false);

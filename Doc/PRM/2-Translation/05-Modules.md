@@ -199,6 +199,26 @@ code, +&2C messages, +&30 flags word offset (`c/mod32`, header comment).
 The private word lives in the area's module table, so its address
 (R12) never moves.
 
+### Instances
+
+A 32-bit module may have any number of instances, as on 5.30
+(`OS_Module 14`, `Module%Postfix`). The kernel keeps their names and order; the translator keeps
+their private words, Base's in the module table and each other's in
+the area's `instances` table, and is asked through the handler:
+
+| X0 | Reason | X2, X3 | Out |
+|----|--------|--------|-----|
+| 8 | New instance (`mod32_instance_new`): its initialisation, R10 the environment, R11 the instances already there, R12 the new private word's address | the environment, the count | X0 the private word's address |
+| 9 | Kill one instance (`mod32_instance_kill`): finalisation with R11 its index; the module stays | the private word's address, the index | |
+| 10 | The preferred instance (`mod32_instance_prefer`) | the private word's address | |
+
+Kill (1) finalises every instance left; Enter (3) takes X3, the
+instance's private word's address, and a native caller's enter becomes
+`*Translate -enter &base,&pw`. The module's SWIs and * commands are given
+the preferred instance's R12, its service entry is called once for each
+instance, and `OS_Module 12`, `18` and `22` give each instance's own
+private word. `OS_ExitAndDie` kills the module R3 names before the exit.
+
 ### Entry points
 
 All entries are called in SVC mode by `bridge_call`, which saves the
@@ -420,7 +440,7 @@ live in, and the chain. Its number is RiscOS-64's own.
 |--------|------|-------|------|-------|
 | 0 | MapArea | R0 = 0 | R0 the area's start (&0200_0000), R1 its size (&0100_0000) | Maps the shared area into the calling task and lends page zero read-only; refused for a task linked over the area |
 | 1 | SetHandler | R1 the handler (in an SMP-safe module), or 0; R2 its R12 | | The handler the kernel calls for what only 32-bit code can do (below) |
-| 2 | Add | R1 its image (the kernel takes a copy), R2 size, R3 its address in the area, R4 private word's value (for *Modules), R5 bit 0 set for 26-bit | | Adds a loaded and started module to the end of the chain |
+| 2 | Add | R1 its image (the kernel takes a copy), R2 size, R3 its address in the area, R4 its private word's address in the area (0 if listed, not started), R5 bit 0 set for 26-bit | | Adds a loaded and started module to the end of the chain |
 | 3 | Remove | R1 its address in the area | | Takes it out of the chain without finalising it |
 | 4 | PageZero | R0 = 4 | | After MapArea: &0 to &7FFF become the task's own zeroed RAM, for 26-bit code |
 
