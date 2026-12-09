@@ -117,8 +117,12 @@ check (the same as md).
   A scrub reads every member and compares: mirrors against each other,
   RAID 5 parity against the data; it counts mismatches (RAID_Scrub 1
   repairs them).
-* Clean stop: Service_ShutDown stops every array (flush, bitmap cleared,
-  superblocks marked clean); *RAIDStop does it for one.
+* Clean stop: Service_PreReset (&45, which OS_Reset and *Reboot send
+  before the machine resets; Service_ShutDown, &7E, is the Switcher's
+  vetoable announcement and is not used) stops every array (members flushed,
+  bitmap cleared, superblocks marked clean); *RAIDStop does it for one.  A
+  power cut, or a reset that sends no service, leaves the array unclean and
+  the next start resyncs it.
 * Every step is logged on the serial console (boot-shows-everything).
 
 6. Interfaces
@@ -157,3 +161,40 @@ far and offset RAID 10, write-behind, journal and PPL, bad block lists,
 members of other than 512-byte sectors, v0.90 and 1.0/1.1 placement of
 the superblock, and md's partial re-add of a stale member from the
 bitmap (a stale member is rebuilt whole).
+
+
+9. Status (09/12/2026, branch traid)
+-----------------------------------
+
+Done: levels 0, 1, 5 and 10; the md v1.2 superblock and bitmap; assembly by
+UUID at boot and on hot plug; degraded running; spare take-over; rebuild,
+resync (bitmap-driven), scrub; failure on error and on removal; notices;
+SWIs, * commands, /proc/mdstat; Configure's RAID page.
+
+Tested: host (test/raidtest: 22 thousand checks under the address and
+undefined behaviour checkers: every level whole, degraded for each member,
+rebuilt onto a spare and a replacement, stopped and assembled again, power
+cut at each point of a write for RAID 1, 5 and 10 with and without bitmap,
+write errors, stale members, arrays laid out by hand); interchange with
+Linux (test/interop, needs mdadm and loop devices): arrays made by mdadm
+read by the engine and arrays made by the engine examined and assembled
+by mdadm, for RAID 0, 1, 5 (two shapes, with and without bitmap) and 10,
+and the mdadm-made ones read degraded; in QEMU (Doc.Testing.QEMU; USB
+mass storage discs): RAID 1 and RAID 5 made, formatted ADFS and filled
+through Configure's page by real clicks, a disc pulled mid-copy (the
+copy carried on, a spare took over, the rebuild ran under the copy,
+checksums of every file matched), a replacement added, a check
+started and stopped, a clean *Reboot (array reassembled clean, files
+matched), a power cut mid-copy (array assembled, resynced from its bitmap
+in seconds; the ADFS volume on it was left half-written by the cut, as
+a bare disc's would be: ADFS has no journal), both themes.
+
+Not done, or not proved: see section 8, and: the Configure page's view-only
+mode for non-administrators is drawn and the module refuses them, but no
+non-administrator account was available to click as; the Discs section lists
+every disc but does not yet read a free disc's contents to say whether it
+holds a filing system; assembly waits 20 seconds for late members before
+starting degraded (fixed, not a setting); RAID_Add of a disc that is the same
+size as the array's members only (a larger disc is cut to the array's size);
+no *RAIDGrow; /proc/mdstat has no write side; the Pinebook Pro was not
+touched (the module is in its image's list, untested there).
