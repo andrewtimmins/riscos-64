@@ -26,7 +26,7 @@ KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash splashlook
-OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o \
+OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o $(OBJ)/splashback.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -35,7 +35,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean preview FORCE
+.PHONY: all headers libraries tools clean preview backdrop FORCE
 .SECONDARY:
 
 all: $(WORK)/VDU
@@ -89,6 +89,7 @@ KERNEL_H   := ../../../Kernel/h
 HOST       := $(WORK)/host
 SPLASH_FONTS   := $(FONTMGR)/Resources/UK/Fonts
 SPLASH_ART_SCALE   := 384
+SPLASH_INTER       := ../../../SystemRes/DesktopBoot/Fonts
 SPLASH_LOGO        := mksplash/Resources/RISCOSCog.png
 SPLASH_LOGO_HEIGHT := 112
 MKSPLASH_SRC   := mksplash/c/mksplash mksplash/c/riscos $(FONTMGR)/c/outlines \
@@ -106,8 +107,8 @@ $(HOST)/inc/.made: $(HOST_HEADERS)
 $(HOST)/mksplash: $(MKSPLASH_SRC) $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc $(foreach f,$(MKSPLASH_SRC),-x c $(f)) -o $@
 
-$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) GNUmakefile
-	$(HOST)/mksplash $(SPLASH_FONTS) $@ $(SPLASH_ART_SCALE)
+$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) $(wildcard $(SPLASH_INTER)/Inter/*/*) GNUmakefile
+	$(HOST)/mksplash $(SPLASH_FONTS) $@ $(SPLASH_ART_SCALE) $(SPLASH_INTER)
 
 $(WORK)/splashlogo.c: mksplash/mklogo $(SPLASH_LOGO) GNUmakefile
 	@mkdir -p $(WORK)
@@ -116,6 +117,18 @@ $(WORK)/splashlogo.c: mksplash/mklogo $(SPLASH_LOGO) GNUmakefile
 $(OBJ)/splashlogo.o: $(WORK)/splashlogo.c | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# The Paper look's wallpaper is kept made, not made at build time (it
+# needs Pillow to read the Themes' JPEGs): mksplash/mkbackdrop makes it
+# again if the Themes' Backdrop changes.
+SPLASH_BACK := mksplash/Resources/splashback.c
+
+$(OBJ)/splashback.o: $(SPLASH_BACK) | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+backdrop:
+	python3 mksplash/mkbackdrop ../../../SystemRes/DesktopBoot/Themes $(SPLASH_BACK)
 
 $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 	@mkdir -p $(OBJ)
@@ -126,10 +139,10 @@ $(OBJ)/splashart.o: $(WORK)/splashart.c | libraries headers
 PREVIEW_SIZE   ?= 1920 1080
 PREVIEW_STATUS ?= Starting modules: 12 of 33, FileSwitch
 
-$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(WORK)/splashlogo.c \
+$(HOST)/splashpreview: mksplash/c/preview c/splashlook $(WORK)/splashart.c $(WORK)/splashlogo.c $(SPLASH_BACK) \
                        $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc -x c mksplash/c/preview -x c c/splashlook \
-	          -x c $(WORK)/splashart.c -x c $(WORK)/splashlogo.c -o $@
+	          -x c $(WORK)/splashart.c -x c $(WORK)/splashlogo.c -x c $(SPLASH_BACK) -o $@
 
 preview: $(HOST)/splashpreview
 	$(HOST)/splashpreview $(WORK)/preview.ppm $(PREVIEW_SIZE) 1 3 "$(PREVIEW_STATUS)"
