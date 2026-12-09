@@ -876,12 +876,80 @@ static void test_foreign(void)
   env_free(&e);
 }
 
+/* An mdadm RAID 0: size 0 in the superblock (the size is each member's data_size),
+ * feature bit 0x1000 (the layout field is meant), layout 1. */
+static void test_foreign_raid0(void)
+{
+  env_t       e;
+  md_found_t  f[3];
+  md_array_t  a;
+  uint8_t    *tmp = malloc(16 * 512);
+  const uint32_t chunk = 8, n = 3;
+  uint64_t    data_size = 2048 + 5;           /* not a whole number of chunks */
+
+  printf("  an mdadm RAID 0\n");
+  env_init(&e, 6);
+  for (uint32_t d = 0; d < n; d++) {
+    md_sb_t sb;
+    uint8_t buf[1024];
+    size_t  bytes;
+
+    memset(&sb, 0, sizeof sb);
+    for (int i = 0; i < 16; i++)
+      sb.set_uuid[i] = (uint8_t)(0x70 + i);
+    memcpy(sb.set_name, "host:0", 6);
+    sb.feature_map = MD_FEATURE_RAID0_LAYOUT;
+    sb.level = 0;
+    sb.layout = 1;
+    sb.size = 0;
+    sb.chunksize = chunk;
+    sb.raid_disks = n;
+    sb.data_offset = 4096;
+    sb.data_size = data_size;
+    sb.super_offset = 8;
+    sb.dev_number = d;
+    sb.events = 3;
+    sb.resync_offset = MD_MAX_RESYNC;
+    sb.max_dev = 128;
+    for (int i = 0; i < 128; i++)
+      sb.roles[i] = MD_ROLE_FAULTY;
+    for (uint32_t i = 0; i < n; i++)
+      sb.roles[i] = (uint16_t)i;
+    bytes = md_sb_encode(&sb, buf);
+    memcpy(e.disc[d] + 8 * 512, buf, bytes);
+    e.sectors[d] = 4096 + data_size + 50;
+  }
+  for (uint32_t d = 0; d < n; d++) {
+    uint8_t buf[4096];
+
+    memcpy(buf, e.disc[d] + 8 * 512, sizeof buf);
+    CHECK(md_sb_decode(buf, sizeof buf, &f[d].sb) == MDS_OK);
+    snprintf(f[d].name, sizeof f[d].name, "T%u", d);
+    f[d].dev = (void *)(intptr_t)d;
+    f[d].dev_sectors = e.sectors[d];
+  }
+  /* chunk k lives on disc k % 3 at row k / 3 */
+  for (uint64_t k = 0; k < 6; k++)
+    memset(e.disc[k % 3] + (4096 + (k / 3) * chunk) * 512, (int)(0x10 + k), (size_t)chunk * 512);
+  md_init(&a, &io, &e);
+  CHECK(md_assemble(&a, f, 3) == NULL);
+  CHECK(a.array_sectors == (data_size - data_size % chunk) * 3);
+  for (uint64_t k = 0; k < 6; k++) {
+    CHECK(md_read(&a, k * chunk, 1, tmp) == 0);
+    CHECK(tmp[0] == (uint8_t)(0x10 + k));
+  }
+  md_release(&a);
+  free(tmp);
+  env_free(&e);
+}
+
 int main(void)
 {
   printf("raidtest\n");
   test_superblock();
   test_layouts();
   test_foreign();
+  test_foreign_raid0();
   level_test(MD_L1, 2, 1, 0, true, 11);
   level_test(MD_L1, 3, 0, 0, false, 12);
   level_test(MD_L0, 3, 0, 16, false, 13);
