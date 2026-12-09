@@ -9,6 +9,7 @@
 
 #include "studio.h"
 #include "project.h"
+#include "buildplan.h"
 #include "wimp.h"
 #include "host/fakeos.h"
 #include "BBCBasic.h"
@@ -933,6 +934,8 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 	Focus();
 	Send(SCI_GOTOPOS, 0);
 	fake::startedTasks.clear();
+	Spit(fake::root + "/proj/Makefile", "all:\n\t@echo made\n");            /* a project's own: Build is make in its folder */
+	buildplan::Invalidate();
 	CHECK(RunCommand("build.build"), "Build runs");
 	term_build_t *build = studio_term_build();
 	term_session_t *bs = term_build_session(build);
@@ -954,7 +957,7 @@ void Parts(const std::string &apiIndex, const std::string &recorded) {
 		Throwback(0x42584, 0, 0, nullptr);
 		FromChild(0x7001, 0x808C3, id, nullptr);                       /* Morio */
 		CHECK(!term_build_running(build), "the build ends when its task does");
-		CHECK(frame::StatusText().find("Build finished") != std::string::npos, "and its result is in the status bar");
+		CHECK(frame::StatusText().find("Build failed: 1 error") != std::string::npos, "and its result is in the status bar");
 		problems_t *p = studio_term_problems();
 		if (getenv("STUDIO_TEST_REPORT"))
 			for (unsigned i = 0; i < problems_count(p); i++)
@@ -1499,6 +1502,31 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		CHECK(project::Command("sdkproj", nullptr) == "make -C /sdkproj PROFILE=release" &&
 			      project::Command("sdkproj", "clean") == "make -C /sdkproj PROFILE=release clean",
 		      "Build's command names the profile");
+		{
+			/* what is open decides what Build and Run do: a BASIC program is never built */
+			using namespace buildplan;
+			Plan b = For("sdkproj.c.deep", 0xFFF, "C", "sdkproj");
+			CHECK(b.kind == K_PROJECT && b.build && b.run && b.clean && b.check && b.root == "sdkproj" && b.runKind == R_PROGRAM,
+			      "a C file under a Makefile is part of the project: make in its folder, Run runs the program");
+			b = For("sdkproj.prog", 0xFFB, "BBC BASIC", "sdkproj");
+			CHECK(b.kind == K_BASIC && !b.build && b.run && !b.clean && !b.check && b.runKind == R_BASIC && !b.buildWhy.empty(),
+			      "a BASIC program in a project folder is not built, not checked, and is run as it is");
+			b = For("sdkproj.go", 0xFEB, "Obey", "sdkproj");
+			CHECK(b.kind == K_OBEY && !b.build && b.run && !b.check && b.runKind == R_OBEY, "an Obey file is run, not built");
+			b = For("", -1, "", "sdkproj");
+			CHECK(b.kind == K_PROJECT && b.build, "the folder alone, with a Makefile, is a project");
+			Spit(fake::root + "/lonely/c/lone", "int main(void) { return 0; }\n");
+			b = For("lonely.c.lone", 0xFFF, "C", "");
+			CHECK(b.kind == K_CFILE && b.build && b.buildKind == B_LONE && b.check && b.loneOut == "lonely.lone",
+			      "a lone C file with no Makefile is compiled alone, beside its c folder");
+			b = For("lonely.ReadMe", 0xFFF, "Text", "");
+			CHECK(b.kind == K_OTHER && !b.build && !b.run && !b.check && !b.buildWhy.empty(), "a text file with no Makefile has nothing to build");
+			mkdir((fake::root + "/basonly").c_str(), 0777);
+			Spit(fake::root + "/basonly/Prog", "x");
+			b = For("", -1, "", "basonly");
+			CHECK(b.kind == K_FOLDER && !b.build && !b.check && b.checkWhy.find("No C sources") != std::string::npos,
+			      "a folder with no C sources says so when asked to check it");
+		}
 		frame::StatusChanged();
 		CHECK(frame::Describe().find("Release") != std::string::npos, "the profile is in the status bar");
 		CHECK(RunCommand("profile.debug") || (frame::Do("profile.debug"), true), "the profile's command");
