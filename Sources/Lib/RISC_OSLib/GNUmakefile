@@ -16,7 +16,7 @@
 # AArch64 from RISC OS Open's Sources.Lib.RISC_OSLib (Apache 2.0).
 #
 #   gmake          work/libriscoslib.a and the headers in work/inc
-#   gmake test     also build the test application, work/test/!RunImage
+#   gmake test     also build Examples.RLibDemo against it, work/test/rlibdemo
 #   gmake clean
 #
 # It is built with the SDK CLib builds (../CLib: gmake sdk first), as a
@@ -37,7 +37,7 @@ OBJ      := $(WORK)/o
 
 # gnu89: the library is K&R-era C.  The warnings left off are the original's
 # style, not faults.
-CFLAGS   := -B$(CLIB_SDK)/ -specs=riscos64.specs -std=gnu89 -O2 -g -fPIC -ffixed-x18 \
+CFLAGS   := -B$(CLIB_SDK)/ -specs=riscos64.specs -std=gnu89 -O2 -g -fPIC -ffixed-x18 -fno-strict-aliasing \
             -include appspace.h -Dmalloc=appspace_malloc -Dcalloc=appspace_calloc \
             -Drealloc=appspace_realloc -Dfree=appspace_free \
             -Wall -Wno-unused -Wno-comment -Wno-parentheses -Wno-pointer-sign -Wno-switch \
@@ -66,13 +66,14 @@ $(WORK)/libriscoslib.a: $(OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-# The test application (test/ReadMe): a classic RISC_OSLib program.
-$(WORK)/test/!RunImage,e1f: test/c/rltest $(WORK)/libriscoslib.a
+# The test application: Examples.RLibDemo, a classic RISC_OSLib program,
+# built on the library as a program of yours is (it is run on the machine).
+$(WORK)/test/rlibdemo: ../../../Examples/RLibDemo/c/rlibdemo $(WORK)/libriscoslib.a
 	@mkdir -p $(WORK)/test
-	$(CC) $(CFLAGS) -x c -c -o $(WORK)/test/rltest.o $<
-	$(CC) -B$(CLIB_SDK)/ -specs=riscos64.specs -o $@ $(WORK)/test/rltest.o $(WORK)/libriscoslib.a
+	$(CC) $(CFLAGS) -x c -c -o $(WORK)/test/rlibdemo.o $<
+	$(CC) -B$(CLIB_SDK)/ -specs=riscos64.specs -o $@ $(WORK)/test/rlibdemo.o $(WORK)/libriscoslib.a
 
-test: $(WORK)/test/!RunImage,e1f
+test: $(WORK)/test/rlibdemo
 
 clean:
 	rm -rf $(WORK)
