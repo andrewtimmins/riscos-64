@@ -82,6 +82,25 @@ Bin folders, DDE (commercial).
 * The Makefiles use the ports' root (Sources/Ports/work/root) as !Unix (@base)
   when it exists.
 
+## QEMU proof (09/12/2026, rq instance 6, RQ_HOME /projects/riscos-64/qemu-tfresh)
+
+A fresh disc from Tools/pi/mkimage.list (8 GB image, 8127 MiB HardDisc) on the
+tfresh kernel (with t3bqemu's speed-up); screenshots in Doc/Testing/FreshMachine.
+
+| Check | Result |
+|---|---|
+| First run (01-boot, 04, 09) | starts by itself; account "tester" made (Home.tester, etc passwd/group/shadow/users in !Boot.Choices.Unix.etc) |
+| !Unix booted | UnixFS$ set (/usr, /etc, /var, /root, /lib, /bin, /home...); /etc, /var, root, local created from the template on first boot: no manual step |
+| Desktop (11) | Pinboard, HardDisc, Apps, Bin on the icon bar |
+| Configure pages (15) | all 35 pages of RO800Hook.Res.Configure started from the card (Accounts, Board, Firewall, Phone, Network...) |
+| $.AppsUnix | exists (empty until the ports build) |
+| Unix shell | `Sh` runs under WimpTask (dash): output file written; no `ls`: @base not built |
+| App Store (14, 15) | opens, lists packages from its bundled catalogue, but its worker needs !Unix python3: "cannot run its worker (python3 ...)" until @base |
+| SDK | $.Developer holds the SDK; RiscOS64SDK$Dir = $.Developer set after boot by Tasks.SDKSetup (a few minutes into the desktop under QEMU's load) |
+| !Studio (24, 26) | opens on the Hello project from $.Developer.Examples; Build fails "sdkrun: cannot run ..." because Tools/GNU (native make, gcc) is pending the ports build |
+| !UnixGUI | NOT on the card: pending (no GUI packages built) |
+| Bin | the icon bar Bin shows; Resources.!Bin is tbinloc's, not merged |
+
 ## Open
 
 * The ports' long build (gmake ports) is not run: !UnixGUI, AppsUnix
