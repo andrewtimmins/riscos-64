@@ -72,7 +72,7 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/TaskWindowHdr.h $(SDK_LIBS) | headers
 # task and the command it runs; c.window is the window it opens when no
 # editor gives it one.
 TASK_OBJS := $(OBJ)/sdk/taskwin.o $(OBJ)/sdk/window.o $(OBJ)/sdk/term.o $(OBJ)/sdk/vt.o \
-             $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o
+             $(OBJ)/sdk/config.o $(OBJ)/sdk/selftest.o $(OBJ)/sdk/tabbar.o
 
 $(WORK)/TaskWindowTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
