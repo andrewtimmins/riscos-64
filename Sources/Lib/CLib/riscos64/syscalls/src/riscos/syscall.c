@@ -56,12 +56,54 @@ static char *strace_hex(char *p, unsigned long u)
 	return p;
 }
 
+/* With the trace on, the program's SIGSEGV handler is wrapped: it first says
+ * the registers and fault address of the interrupted code, in the trace
+ * ("segv fault=... pc=... sp=... x0=... x30=..."), then runs the handler
+ * the program asked for.  A crash that is a signal the runtime takes itself
+ * (.NET's) leaves nothing else to find x0..x30 by. */
+static void (*segv_orig)(int, void *, void *);
+static unsigned long segv_flags;
+
+static void segv_wrap(int sig, void *info, void *uc)
+{
+	/* ucontext (Linux AArch64): flags, link, stack_t (24), sigmask (128),
+	 * pad to 16, then fault_address, regs[31], sp, pc, pstate. */
+	unsigned long *m = (unsigned long *)((char *)uc + 8 + 8 + 24 + 128 + 8 + 8);
+	char line[900], *p = line;
+	int fd = strace_fd, i;
+	const char *t = "segv fault=";
+	while (*t) *p++ = *t++;
+	p = strace_hex(p, m[0]);
+	t = " pc="; while (*t) *p++ = *t++;
+	p = strace_hex(p, m[33]);
+	t = " sp="; while (*t) *p++ = *t++;
+	p = strace_hex(p, m[32]);
+	for (i = 0; i < 31; i++) {
+		*p++ = ' '; *p++ = 'x'; p = strace_dec(p, i); *p++ = '=';
+		p = strace_hex(p, m[1 + i]);
+	}
+	*p++ = '\n';
+	dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+	if (segv_orig && (segv_flags & 4)) segv_orig(sig, info, uc);
+	else if (segv_orig) ((void (*)(int))segv_orig)(sig);
+}
+
 hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, long f)
 {
 	int fd = strace_fd;
 	if (fd == 0) fd = strace_look();
 	if (fd < 0) return dispatch(n, a, b, c, d, e, f);
 
+	if (n == SYS_rt_sigaction && a == 11 && b) {
+		unsigned long *k = (unsigned long *)b, copy[5];
+		for (int i = 0; i < 5; i++) copy[i] = k[i];
+		if (copy[0] > 1) {
+			segv_orig = (void (*)(int, void *, void *))copy[0];
+			segv_flags = copy[1];
+			copy[0] = (unsigned long)segv_wrap;
+			b = (long)copy;
+		}
+	}
 	long v[6] = { a, b, c, d, e, f }, r;
 	char line[400], *p = line;
 	int exits = n == SYS_exit || n == SYS_exit_group || n == SYS_execve || n == SYS_rt_sigreturn;

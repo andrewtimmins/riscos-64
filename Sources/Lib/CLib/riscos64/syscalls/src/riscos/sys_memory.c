@@ -532,6 +532,14 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		return protect_range((unsigned long)a, (unsigned long)b, c);
 	case SYS_msync:
 		if ((c & MS_INVALIDATE) && __riscos_mlocked(a, b)) return -EBUSY;   /* sys_mlock.c */
+		/* Application space (a stack, the program's image: below OS_VM's
+		 * range) has nothing to write back, and is what a caller asking
+		 * "is this address mapped?" asks about (libunwind's validate_mem,
+		 * which .NET's runtime unwinds by): answer 0, as mincore does,
+		 * not OS_VM's "not my range", which that caller reads as an
+		 * address that must not be touched and stops unwinding. */
+		if ((unsigned long)a < VM_FLOOR && (unsigned long)a + (unsigned long)b <= VM_FLOOR)
+			return (a & 4095) ? -EINVAL : 0;
 		return vm(VM_SYNC, a, b, 0, 0, 0, 0, NULL);
 	case SYS_madvise:
 		/* MADV_FREE as MADV_DONTNEED: what was there may read as zeros
