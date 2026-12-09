@@ -216,6 +216,8 @@ NTFS     := ../../Sources/FileSys/NTFS
 # and MimeMap, which it uses.
 ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
 ADFS     := ../../Sources/FileSys/ADFS
+# Software RAID (Doc.Plans.RAID): arrays of block devices, as block devices, after the format drivers.
+RAID     := ../../Sources/HWSupport/RAID
 # Networking: TCP/IP, then its DHCP client and DNS resolver.  The USB
 # Ethernet drivers are in the USB module, which comes first, so that the
 # Internet module finds them when it asks (Service_EnumerateNetworkDrivers).
@@ -307,7 +309,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
@@ -409,6 +411,7 @@ components:
 	@$(MAKE) -s -C $(NTFS)
 	@$(MAKE) -s -C $(ARCHIVEFS)
 	@$(MAKE) -s -C $(ADFS)
+	@$(MAKE) -s -C $(RAID)
 	@$(MAKE) -s -C $(DEBUGGER)
 	@$(MAKE) -s -C $(REMOTEDBG)
 	@$(MAKE) -s -C ../../Sources/HWSupport/GPIO
