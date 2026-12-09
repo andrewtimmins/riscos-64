@@ -967,15 +967,33 @@ bool Verb(const std::vector<std::string> &w, std::string &report) {
  * is run now; an older !Studio kept in Developer beside the SDK is also
  * looked after. */
 bool SdkReady() {
-	if (!Var("RiscOS64SDK$Dir").empty())
+	if (!Var("RiscOS64SDK$Dir").empty()) {
+		if (settings.sdkDir != Var("RiscOS64SDK$Dir")) {
+			settings.sdkDir = Var("RiscOS64SDK$Dir");
+			SettingsSave();
+		}
 		return true;
-	const std::string candidates[2] = {studioDir + ".^.^.!SDKSetup.!Boot",
-	                                   studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot"};
+	}
+	/* not set since the computer started: run the SDK's !SDKSetup, found beside !Studio (it is
+	 * in the SDK's Apps), where the SDK was last seen, or where it is installed by default */
+	const std::string candidates[4] = {studioDir + ".^.^.!SDKSetup.!Boot",
+	                                   studioDir + ".^.RiscOS64SDK.!SDKSetup.!Boot",
+	                                   settings.sdkDir + ".!SDKSetup.!Boot",
+	                                   "ADFS::HardDisc.$.Developer.RiscOS64SDK.!SDKSetup.!Boot"};
 	for (const std::string &beside : candidates) {
 		int type = 0;
-		if (FileInfo(beside, &type, nullptr, nullptr) && type == 1) {
+		if (beside.compare(0, 1, ".") != 0 && FileInfo(beside, &type, nullptr, nullptr) && type == 1) {
 			(void)_swix(Wimp_StartTask, _IN(0), ("Run " + beside).c_str());
-			break;
+			/* the task has ended or polled when this returns; give it a moment all the same */
+			for (int i = 0; i < 50 && Var("RiscOS64SDK$Dir").empty(); i++) {
+				long t = 0, now = 0;
+				(void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+				do
+					(void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+				while (now - t < 10);
+			}
+			if (!Var("RiscOS64SDK$Dir").empty())
+				break;
 		}
 	}
 	return !Var("RiscOS64SDK$Dir").empty();

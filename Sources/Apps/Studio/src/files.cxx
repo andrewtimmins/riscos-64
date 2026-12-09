@@ -161,7 +161,7 @@ std::vector<Item> Items(Settings &s) {
 		{ "tabwidth", Item::INT, &s.tabWidth }, { "ruler", Item::INT, &s.ruler },
 		{ "sidebarwidth", Item::INT, &s.sidebarWidth }, { "folder", Item::STR, &s.folder }, { "recent", Item::STR, &s.recent },
 		{ "opentypes", Item::STR, &s.openTypes }, { "restoretabs", Item::BOOL, &s.restoreTabs },
-		{ "buildcommand", Item::STR, &s.buildCommand }, { "runtarget", Item::STR, &s.runTarget },
+		{ "buildcommand", Item::STR, &s.buildCommand }, { "runtarget", Item::STR, &s.runTarget }, { "sdkdir", Item::STR, &s.sdkDir },
 		{ "profile", Item::STR, &s.profile }, { "stickyscroll", Item::BOOL, &s.stickyScroll },
 		{ "bracketcolours", Item::BOOL, &s.bracketColours },
 	};

@@ -131,6 +131,7 @@ struct Settings {
 	bool restoreTabs = true;         /* open again what was open */
 	std::string buildCommand;        /* "" for make -C <folder> */
 	std::string runTarget = "run";
+	std::string sdkDir;                    /* where the SDK was last seen: !SDKSetup is found there if it is not beside !Studio */
 	std::string profile = "release"; /* what a project is built for: release or debug (make PROFILE=) */
 	bool stickyScroll = true;        /* the line that opens the block the top line is in, kept in sight */
 	bool bracketColours = true;      /* brackets in three colours by how deep they are */
