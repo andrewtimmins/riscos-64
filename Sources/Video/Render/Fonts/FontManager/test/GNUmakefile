@@ -15,8 +15,9 @@ NOTO_SRC := notosanstest.c $(MKSPLASH)/c/riscos ../c/outlines ../c/raster ../c/e
 HEADERS  := $(wildcard $(MKSPLASH)/h/*) ../h/font $(KERNEL_H)/version
 FONTS    := ../Resources/UK/Fonts
 NOTOSANS := ../../../../../SystemRes/DesktopBoot/Fonts/NotoSans
-all: work/rastertest work/notosanstest work/fonts/.made facetest
+all: work/rastertest work/notosanstest work/contexttest work/fonts/.made facetest
 	./work/rastertest $(FONTS)
+	./work/contexttest
 	./work/notosanstest work/fonts
 
 # The readers of modern fonts (h.face, facetest.c), with AddressSanitizer
@@ -75,6 +76,11 @@ work/inc/.made: $(HEADERS)
 	          "work/inc/$$(basename "$$h").h"; \
 	 done
 	@touch $@
+# The current font and colours, one set for each thread (c.context).
+CTX_SRC  := contexttest.c ../c/context
+work/contexttest: $(CTX_SRC) work/inc/.made
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ $(foreach f,$(CTX_SRC),-x c $(f))
+
 work/rastertest: $(SOURCES) work/inc/.made
 	$(CC) $(CFLAGS) -o $@ $(foreach f,$(SOURCES),-x c $(f))
 clean:
