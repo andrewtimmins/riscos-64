@@ -140,6 +140,22 @@ static int cancel_waits(long timed, int rounds)
 	return 0;
 }
 
+static void *by_pid(void *arg)
+{
+	cpu_set_t set;
+	struct sched_param param;
+	long bad = 0;
+
+	(void)arg;
+	CPU_ZERO(&set);
+	if (sched_getaffinity(getpid(), sizeof set, &set) != 0 || CPU_COUNT(&set) < 1) bad |= 1;
+	if (sched_setaffinity(0, sizeof set, &set) != 0) bad |= 2;
+	if (sched_getparam(getpid(), &param) != 0) bad |= 4;
+	if (sched_getscheduler(getpid()) != SCHED_OTHER) bad |= 8;
+	if (sched_getaffinity(0x7ffffff0, sizeof set, &set) != -1 || errno != ESRCH) bad |= 16;
+	return (void *)bad;
+}
+
 int main(int argc, char **argv)
 {
 	pthread_t p[PRODUCERS], c[CONSUMERS], d, s;
@@ -195,6 +211,18 @@ int main(int argc, char **argv)
 		printf("cancelled in a condition variable wait: %s, timed: %s\n",
 		       a == 0 ? "yes" : "no", b == 0 ? "yes" : "no");
 		CHECK(a == 0 && b == 0);
+	}
+	{
+		/* The process id names the process's first thread, as on Linux:
+		 * .NET's runtime reads the process's affinity so from each thread
+		 * it starts, and sets it on itself (tvsext, 09/12/2026). */
+		pthread_t t;
+		void *r = NULL;
+		CHECK(pthread_create(&t, NULL, by_pid, NULL) == 0);
+		CHECK(pthread_join(t, &r) == 0);
+		printf("affinity and policy by process id, from a second thread: %s\n",
+		       r == NULL ? "yes" : "no");
+		CHECK(r == NULL);
 	}
 	return test_end("t_pthread");
 }

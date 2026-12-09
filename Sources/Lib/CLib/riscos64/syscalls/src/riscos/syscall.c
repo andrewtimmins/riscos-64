@@ -8,7 +8,150 @@
 #include "syscall.h"
 #include "riscos.h"
 
+static long dispatch(long n, long a, long b, long c, long d, long e, long f);
+
+/* RISCOS_STRACE=<fd> in the environment (2 if not a digit): every call,
+ * its six arguments and its answer, one line each to that descriptor, as
+ * "tid call(a, b, c, d, e, f) = r".  Numbers only (Linux's AArch64 call
+ * numbers, hexadecimal arguments, the answer in decimal, -errno on a
+ * failure): it is for finding the first call a Linux program does not
+ * get what it wants from.  Read from the environment once it is there
+ * (the loader's own first calls come before it), with no library call
+ * that could make a system call itself. */
+extern char **__environ;
+static int strace_fd;	/* 0 not looked yet, -1 off, else the descriptor */
+
+static int strace_look(void)
+{
+	char **e = __environ;
+	if (!e) return -1;	/* too early: look again next time */
+	strace_fd = -1;
+	for (; *e; e++) {
+		const char *v = *e, *k = "RISCOS_STRACE=";
+		while (*k && *v == *k) v++, k++;
+		if (*k) continue;
+		strace_fd = (*v >= '0' && *v <= '9') ? *v - '0' : 2;
+		if (*v >= '0' && *v <= '9' && v[1] >= '0' && v[1] <= '9')
+			strace_fd = strace_fd * 10 + (v[1] - '0');
+		if (strace_fd == 0) strace_fd = -1;
+	}
+	return strace_fd;
+}
+
+static char *strace_dec(char *p, long v)
+{
+	char t[24]; int i = 0;
+	unsigned long u = v < 0 ? -(unsigned long)v : (unsigned long)v;
+	if (v < 0) *p++ = '-';
+	do t[i++] = '0' + u % 10; while (u /= 10);
+	while (i) *p++ = t[--i];
+	return p;
+}
+
+static char *strace_hex(char *p, unsigned long u)
+{
+	int i = 60;
+	while (i && !(u >> i)) i -= 4;
+	for (; i >= 0; i -= 4) *p++ = "0123456789abcdef"[(u >> i) & 15];
+	return p;
+}
+
+/* With the trace on, the program's SIGSEGV handler is wrapped: it first says
+ * the registers and fault address of the interrupted code, in the trace
+ * ("segv fault=... pc=... sp=... x0=... x30=..."), then runs the handler
+ * the program asked for.  A crash that is a signal the runtime takes itself
+ * (.NET's) leaves nothing else to find x0..x30 by. */
+static void (*segv_orig)(int, void *, void *);
+static unsigned long segv_flags;
+
+static void segv_wrap(int sig, void *info, void *uc)
+{
+	/* ucontext (Linux AArch64): flags, link, stack_t (24), sigmask (128),
+	 * pad to 16, then fault_address, regs[31], sp, pc, pstate. */
+	unsigned long *m = (unsigned long *)((char *)uc + 8 + 8 + 24 + 128 + 8 + 8);
+	char line[900], *p = line;
+	int fd = strace_fd, i;
+	const char *t = "segv fault=";
+	while (*t) *p++ = *t++;
+	p = strace_hex(p, m[0]);
+	t = " pc="; while (*t) *p++ = *t++;
+	p = strace_hex(p, m[33]);
+	t = " sp="; while (*t) *p++ = *t++;
+	p = strace_hex(p, m[32]);
+	for (i = 0; i < 31; i++) {
+		*p++ = ' '; *p++ = 'x'; p = strace_dec(p, i); *p++ = '=';
+		p = strace_hex(p, m[1 + i]);
+	}
+	*p++ = '\n';
+	dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+	if (segv_orig && (segv_flags & 4)) segv_orig(sig, info, uc);
+	else if (segv_orig) ((void (*)(int))segv_orig)(sig);
+}
+
 hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, long f)
+{
+	int fd = strace_fd;
+	if (fd == 0) fd = strace_look();
+	if (fd < 0) return dispatch(n, a, b, c, d, e, f);
+
+	if (n == SYS_rt_sigaction && a == 11 && b) {
+		unsigned long *k = (unsigned long *)b, copy[5];
+		for (int i = 0; i < 5; i++) copy[i] = k[i];
+		if (copy[0] > 1) {
+			segv_orig = (void (*)(int, void *, void *))copy[0];
+			segv_flags = copy[1];
+			copy[0] = (unsigned long)segv_wrap;
+			b = (long)copy;
+		}
+	}
+	long v[6] = { a, b, c, d, e, f }, r;
+	char line[400], *p = line;
+	int exits = n == SYS_exit || n == SYS_exit_group || n == SYS_execve || n == SYS_rt_sigreturn;
+	p = strace_dec(p, dispatch(SYS_gettid, 0, 0, 0, 0, 0, 0));
+	*p++ = ' ';
+	p = strace_dec(p, n);
+	*p++ = '(';
+	for (int i = 0; i < 6; i++) {
+		if (i) *p++ = ',', *p++ = ' ';
+		p = strace_hex(p, v[i]);
+	}
+	*p++ = ')';
+	if (exits) {	/* may not come back: say so first */
+		*p++ = '\n';
+		dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+		return dispatch(n, a, b, c, d, e, f);
+	}
+	r = dispatch(n, a, b, c, d, e, f);
+	*p++ = ' ', *p++ = '=', *p++ = ' ';
+	if (r < 0 && r > -4096) p = strace_dec(p, r);
+	else *p++ = '0', *p++ = 'x', p = strace_hex(p, r);
+	/* What the call named or carried, for the calls that name a file or write
+	 * bytes: ' "..."' (up to 100 bytes, non-printing ones as '.'), so that
+	 * the trace says which file was not there and what was written. */
+	{
+		const unsigned char *s = 0; long len = 0;
+		switch (n) {
+		case SYS_openat: case SYS_faccessat: case SYS_newfstatat: case SYS_readlinkat:
+		case SYS_unlinkat: case SYS_mkdirat: case SYS_statx: case SYS_faccessat2:
+			s = (const unsigned char *)b; len = -1; break;
+		case SYS_execve: s = (const unsigned char *)a; len = -1; break;
+		case SYS_connect: s = (const unsigned char *)b + 2; len = -1; break;
+		case SYS_write: case SYS_sendto: s = (const unsigned char *)b; len = (n == SYS_sendto || r >= 0) ? c : 0; break;
+		}
+		if (s && len) {
+			int i;
+			*p++ = ' '; *p++ = '"';
+			for (i = 0; i < 100 && (len < 0 ? s[i] != 0 : i < len); i++)
+				*p++ = (s[i] >= 32 && s[i] < 127 && s[i] != '"') ? s[i] : '.';
+			*p++ = '"';
+		}
+	}
+	*p++ = '\n';
+	dispatch(SYS_write, fd, (long)line, p - line, 0, 0, 0);
+	return r;
+}
+
+static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
 	case SYS_read: case SYS_write: case SYS_readv: case SYS_writev: case SYS_pread64:
