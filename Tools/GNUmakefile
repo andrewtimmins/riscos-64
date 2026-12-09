@@ -28,7 +28,7 @@ CFLAGS   := -std=c99 -pedantic -Wall -Wextra -Werror -Wshadow \
 WORK     := work
 BIN      := $(WORK)/bin
 INC      := $(WORK)/inc
-TOOLS    := cmhg swigen resgen modlink romlink
+TOOLS    := cmhg swigen resgen modlink romlink asmport
 
 # What the tools that read ELF share (shared/): files and failure, byte
 # order, ELF.  cmhg reads only text and needs none of it.
@@ -42,8 +42,8 @@ all: $(addprefix $(BIN)/,$(TOOLS))
 headers:
 	$(call link_headers,$(INC),shared)
 
-# Each tool is one source file, <tool>/c/<tool>.  cmhg, swigen and resgen
-# read only text and files, and need nothing shared.
+# Each tool is one source file, <tool>/c/<tool>.  cmhg, swigen, resgen and
+# asmport read only text and files, and need nothing shared.
 $(BIN)/cmhg: cmhg/c/cmhg | $(BIN)
 	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
 
@@ -51,6 +51,9 @@ $(BIN)/swigen: swigen/c/swigen | $(BIN)
 	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
 
 $(BIN)/resgen: resgen/c/resgen | $(BIN)
+	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
+
+$(BIN)/asmport: asmport/c/asmport | $(BIN)
 	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
 
 .SECONDEXPANSION:
