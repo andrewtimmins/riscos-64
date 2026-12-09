@@ -54,6 +54,7 @@ work/inc/.links: GNUmakefile
 	@ln -sf "$$(cd ../../../Networking/DCI && pwd)/h/dci" work/inc/dci.h
 	@ln -sf "$$(cd ../../Sound/Common/h && pwd)/soundinput" work/inc/soundinput.h
 	@ln -sf "$$(cd ../../Sound/Common/h && pwd)/soundsys" work/inc/soundsys.h
+	@ln -sf "$$(pwd)/stub/platform.h" work/inc/platform.h
 	@: > work/inc/kernel.h; : > work/inc/swis.h   # c.hub includes them and uses neither here
 	@touch $@
 work/smsc95xxtest: smsc95xxtest.c ../c/smsc95xx ../h/smsc95xx | work/inc
