@@ -101,3 +101,64 @@ Inline data, encryption, casefolding, bigalloc and quota writing, fast
 commit, external journals, MMP, htree insertion (an indexed directory that
 is added to is de-indexed), ACL translation (POSIX ACL xattrs are shown as
 stored), `mknod` of devices (the VFS has none), the lazy-init thread.
+
+## Results (09/12/2026, branch textfs)
+
+Host (`gmake -C Sources/FileSys/ExtFS/test test`, address and undefined
+behaviour sanitisers, oracle mke2fs, debugfs and e2fsck 1.47.0): 431
+checks, 0 failures.
+
+* **Read**, 16 feature combinations (ext2, ext3, ext4; 1, 2 and 4 KiB blocks;
+  inode sizes 128, 256, 512; 32 and 64 bit; with and without
+  metadata_csum, uninit_bg, flex_bg, meta_bg, extents, journal, dir_index;
+  many small groups) against a tree that mke2fs -d copied in (several
+  thousand files, 2000 in one directory, sparse and large files, links,
+  FIFOs, typed names): every name, size, mode, link count, mtime, type and
+  content CRC. Indexed directories (e2fsck -fD) with and without
+  checksums.
+* **Write**, 15 combinations, a random workload of 250 operations each
+  (create, write at and past the end, truncate, remove, rmdir, rename and
+  move of files and directories, hard and symbolic links, chmod, chown,
+  utimes, xattrs of every size, type changes, FIFOs): `e2fsck -fn` clean
+  after the run and after a remount, the walk equal to the model, and
+  debugfs (not this driver) reading sixty of the files back byte for byte.
+  Adding to an indexed directory, a full volume (Disc full and no inodes
+  left, then e2fsck clean).
+* **Journal**, five volumes (ext4 with and without checksums, 1 KiB blocks,
+  ext3, and a version 3 journal checksum): the machine stopped after each
+  of about fifty places in a run of fifteen operations; the volume is then
+  mounted (journal replayed) and e2fsck -fn is clean and the volume is one
+  of the states between operations, never another; stopped just after a
+  commit, the replay agrees with e2fsck's own; a journal made by debugfs
+  (several transactions, revoke records, with and without checksums)
+  replays to the same blocks as e2fsck's replay.
+* **Damage**, 240 flipped-byte images of each of four volume kinds (read
+  and written), and truncated images: no fault, no hang; a volume larger
+  than its device, a bad superblock, group descriptor or inode checksum is
+  refused or reported.
+
+QEMU (Doc.Testing.QEMU, instance 3, RQ_HOME qemu-extfs, ext4 image attached
+as a USB stick, the driver loaded with *RMLoad): mounted as ExtFS::ExtTest;
+the Filer shows it with typed names; the Discs page lists it with the
+ext2/3/4 key; a 3 MB file copied both ways with *Copy (byte for byte equal
+by debugfs), files made by rd put, *CDir, *Rename, *SetType, *Delete and by
+Dash (`/bin/sh`: redirections, `read`, `test`) through /ExtFS/ExtTest;
+`*RMKill ExtFS` dismounts and clears needs_recovery; e2fsck on the host is
+clean. Screenshots: /projects/riscos-64/qemu-extfs/shots (filer3, filer4,
+discs4, discs9).
+
+## Gaps
+
+* Not run on a real board (the boards were away); USB timing, real-clock
+  stamps (QEMU has no RTC, so new files there are stamped 1970 plus uptime).
+* Added to the Pi and Pinebook image lists (Images/*/GNUmakefile) but those
+  images were not built here; the module was loaded by hand.
+* A file's RISC OS type is in its name; get_attr and a type change need the
+  type cache (32768 entries, 4 ways) to still hold the file, and show &FFD
+  or the extension's type if it does not. &FFD is "no type" and is written
+  as no suffix; the type is then the extension's on the next read.
+* Lookup in a big directory is a linear scan (an htree is read as a list).
+* Deleting a block-mapped file of more than about 16 GB needs more blocks
+  of change than one transaction holds (4096).
+* "Format as ext4" in the Discs page, a `check` operation: not done.
+* e2fsck's orphan_file feature: mounted if empty, read only if not.
