@@ -97,6 +97,7 @@ void StatusDone(git_repo *r, git_result *result, void *) {
 	status = nullptr;
 	statusError.clear();
 	if (result->error != GIT_OK || result->status == nullptr) {
+		studio_status_item("git", "", nullptr);
 		statusError = result->message != nullptr && *result->message ? result->message : "git gave no status";
 		studio_panel_badge(&gitPanel, -1);
 		RedrawPanel();
@@ -104,6 +105,8 @@ void StatusDone(git_repo *r, git_result *result, void *) {
 	}
 	git_result_keep(result);
 	status = result;
+	/* the branch, at the left of the status bar: a click shows this panel */
+	studio_status_item("git", status->status->branch != nullptr ? status->status->branch : "detached", "panel.git");
 	int shown = 0;
 	for (size_t i = 0; i < status->status->count; i++) {
 		const git_file &f = status->status->files[i];
@@ -178,6 +181,7 @@ void OpenRepo() {
 	statusError.clear();
 	studio_file_states_clear("git");
 	studio_marks_clear("git", nullptr);
+	studio_status_item("git", "", nullptr);
 	studio_panel_badge(&gitPanel, -1);
 	if (*folder)
 		repo = git_open(folder);

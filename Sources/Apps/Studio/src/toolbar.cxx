@@ -59,6 +59,16 @@ bool Dark() {
 	return ((bg >> 16) & 0xFF) + ((bg >> 8) & 0xFF) + (bg & 0xFF) < 384;
 }
 
+/* a to b by t (0 to 1), each of red, green and blue. */
+uint32_t Mix(uint32_t a, uint32_t b, double t) {
+	uint32_t out = 0;
+	for (int shift = 0; shift < 24; shift += 8) {
+		const double x = ((a >> shift) & 255) * (1 - t) + ((b >> shift) & 255) * t;
+		out |= static_cast<uint32_t>(x + 0.5) << shift;
+	}
+	return out;
+}
+
 void PlotSprite(int x0, int y0, int x1, int y1, const char *name, bool shaded) {
 	static char n[16];
 	struct { int32_t x0, y0, x1, y1; uint32_t flags; uint32_t data[3]; } ic;
@@ -110,6 +120,7 @@ void Draw(const Button *b, int n, int ox, int oy, int width, const std::function
 	const uint32_t back = Col("toolbar", Col("panel", 0xF6F8FA)), line = Col("border", 0xC8CDD3),
 		       on = Col("sidebarselection", 0xD0E4FF);
 	const bool dark = Dark();
+	const uint32_t light = Mix(back, 0xFFFFFF, dark ? 0.22 : 1.0), shadow = Mix(back, 0x000000, dark ? 0.55 : 0.30);
 	wimp::Fill(ox, oy - H, ox + width, oy, back);
 	wimp::Fill(ox, oy - H, ox + width, oy - H + 2, line);
 	for (int i = 0; i < n; i++) {
@@ -119,10 +130,19 @@ void Draw(const Button *b, int n, int ox, int oy, int width, const std::function
 		const int top = oy - (H - BTN) / 2, bottom = top - BTN;
 		if (b[i].gap)
 			wimp::Fill(ox + x0 - GAP / 2 - 1, bottom + 10, ox + x0 - GAP / 2 + 1, top - 10, line);
-		if (st == ON) {
-			/* a rounded place: the corners taken off */
-			wimp::Fill(ox + x0 + 2, bottom + 4, ox + x1 - 2, top - 4, on);
-			wimp::Fill(ox + x0 + 4, bottom + 2, ox + x1 - 4, top - 2, on);
+		/* A button looks like one (SG: tools are 3D, "raised" until they
+		 * are on, then "pressed in"): a slab two units proud of the bar,
+		 * lit from the top left; one that is on is sunk, and tinted.
+		 * One that cannot be used now is flat, with its picture faded. */
+		if (st != OFF) {
+			const uint32_t lit = st == ON ? shadow : light, shade = st == ON ? light : shadow;
+			const int bx0 = ox + x0 + 2, bx1 = ox + x1 - 2, by0 = bottom + 2, by1 = top - 2;
+			if (st == ON)
+				wimp::Fill(bx0, by0, bx1, by1, on);
+			wimp::Fill(bx0, by1 - 2, bx1, by1, lit);            /* top */
+			wimp::Fill(bx0, by0, bx0 + 2, by1, lit);            /* left */
+			wimp::Fill(bx0 + 2, by0, bx1, by0 + 2, shade);      /* bottom */
+			wimp::Fill(bx1 - 2, by0, bx1, by1 - 2, shade);      /* right */
 		}
 		char name[16];
 		snprintf(name, sizeof name, "%s_%s", dark ? "td" : "tb", b[i].sprite);

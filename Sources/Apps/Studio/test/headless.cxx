@@ -8,6 +8,7 @@
  */
 
 #include "studio.h"
+#include "project.h"
 #include "wimp.h"
 #include "host/fakeos.h"
 #include "BBCBasic.h"
@@ -367,7 +368,72 @@ void Themes(const std::string &dir) {
 	CHECK(ContrastRatio(0, 0xFFFFFF) > 20.9, "black on white is 21 to 1");
 }
 
+/* The open folder as a project (src/project.cxx): what a Makefile says,
+ * and its lines written back. */
+void Project() {
+	using namespace project;
+	const std::string mk = "# A program\n\nCOMPONENT = hello\nOBJS      = hello util\nCFLAGS    =\n\n"
+			       "include $(or $(SDK),$(RISCOS64_SDK))/Makefiles/CUtil\n\nrun: all\n\tOBJS = not this\n";
+	Info i = Parse(mk);
+	CHECK(i.kind == "CUtil" && i.Value("COMPONENT") == "hello" && i.Value("OBJS") == "hello util" && i.Has("CFLAGS") &&
+		      i.Value("CFLAGS").empty() && !i.Has("LIBS"), "a Makefile's kind and variables are read as far as its include");
+	CHECK(strcmp(KindWords(i.kind), "A command-line program") == 0, "the kind in words");
+	CHECK(Apply(mk, i) == mk, "a Makefile nothing was changed in is written back byte for byte");
+	i.vars["OBJS"] = "hello util more";
+	i.vars["CFLAGS"] = "-DX=1";
+	i.vars["LIBS"] = "-lz";
+	i.vars["LINK_TYPE"] = "";
+	const std::string made = Apply(mk, i);
+	CHECK(made.find("OBJS      = hello util more\n") != std::string::npos && made.find("CFLAGS    = -DX=1\n") != std::string::npos,
+	      "changed variables keep their lines and their spacing");
+	CHECK(made.find("LIBS      = -lz\n\ninclude") != std::string::npos, "a new variable goes in before the include");
+	CHECK(made.find("LINK_TYPE") == std::string::npos, "an empty variable the Makefile has not got is not added");
+	CHECK(made.find("# A program\n") == 0 && made.find("run: all\n\tOBJS = not this\n") != std::string::npos,
+	      "comments and the rules after the include are as they were");
+	const Info again = Parse(made);
+	CHECK(again.Value("LIBS") == "-lz" && again.Value("OBJS") == "hello util more", "what was written reads back");
+	Info c = Parse("COMPONENT = App\nOBJS = a \\\n  b\nCFLAGS = -O1\nCFLAGS += -g\ninclude x/Makefiles/CApp\n");
+	CHECK(c.kind == "CApp" && c.complex.count("OBJS") == 1 && c.complex.count("CFLAGS") == 1,
+	      "a variable over several lines, or set twice, is not ours to rewrite");
+	c.vars["OBJS"] = "z";
+	CHECK(Apply("COMPONENT = App\nOBJS = a \\\n  b\ninclude x/Makefiles/CApp\n", c).find("OBJS = a \\\n  b\n") != std::string::npos,
+	      "and it is left alone");
+	CHECK(Parse("all:\n\tcc x\n").kind.empty(), "a Makefile of no SDK kind is not a project");
+	i = Parse("COMPONENT = App\nLINK_TYPE = C++\ninclude $(SDK)/Makefiles/CApp\n");
+	i.vars["LINK_TYPE"] = "";
+	CHECK(Apply("COMPONENT = App\nLINK_TYPE = C++\ninclude $(SDK)/Makefiles/CApp\n", i) ==
+		      "COMPONENT = App\nLINK_TYPE =\ninclude $(SDK)/Makefiles/CApp\n", "C++ turned off empties its line");
+
+	std::string why;
+	CHECK(ValidName("Hello2", true, &why) && !ValidName("", false, &why) && !ValidName("2go", false, &why) &&
+		      !ValidName("my app", false, &why) && !ValidName("a.b", false, &why) && !ValidName("TenLetters", true, &why) &&
+		      ValidName("TenLetters", false, &why), "a project's name");
+	CHECK(Renamed("COMPONENT = Skeleton\n#include \"skeleton.h\"\n#ifndef SKELETON_H\n", "Clock") ==
+		      "COMPONENT = Clock\n#include \"clock.h\"\n#ifndef CLOCK_H\n", "a skeleton's text renamed in its three cases");
+	CHECK(Renamed("!Skeleton", "Clock") == "!Clock" && Renamed("SkeletonHdr", "Clock") == "ClockHdr", "and its files' names");
+	/* a sprite file of two sprites, as mkres writes them */
+	std::string sprites;
+	auto word = [&](uint32_t w) { sprites.append(reinterpret_cast<const char *>(&w), 4); };
+	word(2); word(16); word(16 + 2 * 48);
+	for (const char *n : { "!skeleton", "sm!skeleton" }) {
+		char name[12] = {};
+		strcpy(name, n);
+		word(48);
+		sprites.append(name, 12);
+		sprites.append(32, '\x55');
+	}
+	const std::string renamed = RenamedSprites(sprites, "Clock");
+	CHECK(renamed.size() == sprites.size() && memcmp(renamed.data() + 16, "!clock\0\0\0\0\0\0", 12) == 0 &&
+		      memcmp(renamed.data() + 12 + 48 + 4, "sm!clock\0\0\0\0", 12) == 0 && renamed[12 + 16] == '\x55',
+	      "a sprite file's sprites renamed where they are, nothing else touched");
+	CHECK(RenamedSprites("short", "Clock") == "short", "what is not a sprite file is left");
+	Settings s;
+	SettingsParse(s, "profile: debug\n");
+	CHECK(s.profile == "debug" && SettingsText(s).find("profile: debug") != std::string::npos, "the profile is a choice");
+}
+
 void Logic() {
+	Project();
 	CHECK(strcmp(LanguageFor("ADFS::HardDisc4.$.Src.c.main", 0xFFF)->name, "C") == 0, "c.main is C");
 	CHECK(strcmp(LanguageFor("ADFS::HardDisc4.$.Src.h.main", 0xFFF)->name, "C") == 0, "h.main is C");
 	CHECK(strcmp(LanguageFor("$.Src.main/c", 0xFFF)->name, "C") == 0, "main/c is C");

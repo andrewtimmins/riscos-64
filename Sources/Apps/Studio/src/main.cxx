@@ -35,6 +35,7 @@
 
 #include "studio.h"
 #include "wimp.h"
+#include "project.h"
 
 extern "C" {
 #include "appspace.h"
@@ -225,6 +226,8 @@ int main(int argc, char *argv[]) {
 			settings.folder = argv[++i];
 		else if (strcmp(argv[i], "-script") == 0 && i + 1 < argc)
 			scriptFile = argv[++i];
+		else if (strcmp(argv[i], "-sdk") == 0 && i + 1 < argc)
+			project::sdkDirForTest = argv[++i];    /* an SDK that !SDKSetup has not named (one being tried) */
 		else
 			files.push_back(argv[i]);
 	}

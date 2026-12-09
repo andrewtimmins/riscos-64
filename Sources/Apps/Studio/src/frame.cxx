@@ -31,6 +31,7 @@
 
 #include "studio.h"
 #include "wimp.h"
+#include "project.h"
 #include "../parts/panel.h"
 #include "../parts/tabkind.h"
 
@@ -45,7 +46,7 @@ namespace {
 constexpr int TOOL_H = toolbar::H, TAB_H = 56, STATUS_H = 44, FIND_H = 64, MINIMAP_W = 200, ROW_H = 44, GAP = 4, SIDE_EDGE = 2, SIDE_HEAD = 56, SIDE_INDENT = 28, STRIP_H = 44,
 	      PAL_ROWS = 12, PAL_W = 1040, INPUT_H = 48, SIDE_SCROLL = 44;
 constexpr long LARGE_FILE = 4L << 20;
-constexpr int MARK_BOOKMARK = 1, MARK_PART = 10, INDIC_FIND = 8, INDIC_PART = 9;
+constexpr int MARK_BOOKMARK = 1, MARK_PART = 10, INDIC_FIND = 8, INDIC_PART = 9, INDIC_BRACKET = 10, BRACKET_COLOURS = 3;
 
 /* Places in the frame: OS units from its top left, y down. */
 struct Rect {
@@ -134,6 +135,9 @@ std::vector<const studio_completion *> completions;
 std::vector<Mark> marks;
 std::string statusText, statusRight;
 bool dirtyStatus = true, dirtyTabs = true, dirtyMap = true, inLayout = false;
+bool dirtyContext = true;                       /* the brackets' colours and the enclosing block */
+std::string contextText;                        /* the line that opens the block the top line is in */
+long contextLine = -1;
 Rect rTool, rTabs, rStatus, rFind, rStrip, rPanel, rSide, rEditors, rAct, rBread, rSideHead;
 /* The activity strip down the left edge chooses what the side shows: the
  * folder list (-1) or one of the panels that live there (Search, Git),
@@ -146,6 +150,11 @@ struct StatusSeg {
 	Rect r;
 };
 std::vector<StatusSeg> statusSegs;
+/* What the parts show at the left of the status bar (git's branch). */
+struct StatusItem {
+	std::string owner, text, command;
+};
+std::vector<StatusItem> statusItems;
 int tabScroll = 0;
 bool pointerIn = false;
 std::vector<int> toolStates;
@@ -341,6 +350,16 @@ void ApplyStyle(View &v, const Doc *doc, bool minimap) {
 	v.Send(SCI_INDICSETFORE, INDIC_FIND, Bgr(theme.col[C_ACCENT]));
 	v.Send(SCI_INDICSETSTYLE, INDIC_PART, INDIC_SQUIGGLE);
 	v.Send(SCI_INDICSETFORE, INDIC_PART, Bgr(theme.tok[T_ERROR].fg));
+	{
+		/* brackets by depth: three colours that stand apart from each
+		 * other and from the text, on a light and on a dark page */
+		static const uint32_t light[BRACKET_COLOURS] = { 0x0431FA, 0x2E8B2E, 0x9A4A00 };
+		static const uint32_t darkc[BRACKET_COLOURS] = { 0xFFD24A, 0xDA7BD6, 0x35A7FF };
+		for (int k = 0; k < BRACKET_COLOURS; k++) {
+			v.Send(SCI_INDICSETSTYLE, static_cast<uptr_t>(INDIC_BRACKET + k), INDIC_TEXTFORE);
+			v.Send(SCI_INDICSETFORE, static_cast<uptr_t>(INDIC_BRACKET + k), Bgr(theme.dark ? darkc[k] : light[k]));
+		}
+	}
 	v.Send(SCI_SETWHITESPACEFORE, 1, Bgr(theme.col[C_GUIDE]));
 	v.Send(SCI_SETEDGECOLOUR, static_cast<uptr_t>(Bgr(theme.col[C_GUIDE])));
 	if (!minimap && settings.lineNumbers) {
@@ -509,7 +528,7 @@ void ShowDoc(Pane &p, Doc *d) {
 		return;
 	SaveState(p);
 	p.doc = d;
-	dirtyTabs = dirtyStatus = dirtyMap = true;
+	dirtyTabs = dirtyStatus = dirtyMap = dirtyContext = true;
 	if (sideWin != 0)
 		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);         /* the row of the file in front */
 	if (d->kind == nullptr) {
@@ -954,6 +973,7 @@ std::string DocSprite(const Doc *d, bool *half) {
 struct Crumb {
 	std::string text, dir;         /* dir: the directory a click opens ("" for the file itself) */
 	Rect r;
+	long line = -1;                /* the enclosing block's: the line a click goes to */
 };
 std::vector<Crumb> Crumbs() {
 	std::vector<Crumb> out;
@@ -985,6 +1005,13 @@ std::vector<Crumb> Crumbs() {
 		for (Crumb &c : out)
 			if (!c.dir.empty() && c.dir.find('$') == std::string::npos && c.dir.find(':') != std::string::npos)
 				c.dir.clear();
+	}
+	/* after the file, the block the top of the text is inside (13: what
+	 * sticky scroll is for, without a line of the text given up to it) */
+	if (settings.stickyScroll && d->kind == nullptr && !contextText.empty()) {
+		Crumb c { contextText, "", Rect() };
+		c.line = contextLine;
+		out.push_back(c);
 	}
 	int x = rBread.x0 + 20;
 	for (Crumb &c : out) {
@@ -1180,6 +1207,12 @@ void UpdateStatus() {
 		const int n = std::max(0, panels[static_cast<size_t>(prob)].badge);
 		segs.push_back({ "Problems: " + std::to_string(n), "status.problems", Rect() });
 	}
+	for (const StatusItem &i : statusItems)
+		if (!i.text.empty())
+			segs.push_back({ i.text, i.command, Rect() });
+	/* the profile the next build is for, when the folder is a project */
+	if (project::IsProject())
+		segs.push_back({ settings.profile == "debug" ? "Debug" : "Release", "status.profile", Rect() });
 	const size_t leftCount = segs.size();
 	if (p.doc != nullptr && p.doc->kind == nullptr) {
 		View &v = *p.view;
@@ -1411,9 +1444,13 @@ void DrawFrame(int32_t *b) {
 			F(rBread, theme.col[C_BACK]);
 			for (size_t i = 0; i < crumbs.size(); i++) {
 				const Crumb &c = crumbs[i];
-				if (c.r.x1 > rBread.x1 - 20)
+				if (c.r.x1 > rBread.x1 - 20 && c.line < 0)
 					break;
-				T(c.r.x0, c.r, c.text, i + 1 == crumbs.size() ? theme.col[C_TEXT] : theme.col[C_LINENUMBERS], theme.col[C_BACK]);
+				const bool last = i + 1 == crumbs.size() || crumbs[i + 1].line >= 0;
+				if (c.line >= 0)
+					T(c.r.x0, c.r, wimp::Fit(c.text, std::max(40, rBread.x1 - 20 - c.r.x0)), theme.tok[T_KEYWORD].fg, theme.col[C_BACK]);
+				else
+					T(c.r.x0, c.r, c.text, last ? theme.col[C_TEXT] : theme.col[C_LINENUMBERS], theme.col[C_BACK]);
 				if (i + 1 < crumbs.size()) {
 					/* a chevron between two */
 					const int cx = ox + c.r.x1 + 18, cy = oy - (c.r.y0 + c.r.y1) / 2;
@@ -2104,6 +2141,164 @@ void CharAdded(Pane &p, int ch) {
 		Complete(p, false);
 }
 
+/* Which of a language's styles are code: a bracket in a comment or a
+ * string is not counted or coloured. */
+const std::array<bool, 256> &CodeStyles(View &v, const Language *lang) {
+	static std::map<const Language *, std::array<bool, 256>> known;
+	const auto at = known.find(lang);
+	if (at != known.end())
+		return at->second;
+	std::array<bool, 256> code;
+	code.fill(true);
+	const int named = static_cast<int>(v.Send(SCI_GETNAMEDSTYLES));
+	for (int style = 0; style < 128; style++) {
+		char tags[256] = "";
+		if (style < named && v.Send(SCI_TAGSOFSTYLE, static_cast<uptr_t>(style), 0) < static_cast<sptr_t>(sizeof tags))
+			v.Send(SCI_TAGSOFSTYLE, static_cast<uptr_t>(style), reinterpret_cast<sptr_t>(tags));
+		const Tok t = TokOfStyle(lang, style, tags);
+		code[static_cast<size_t>(style)] = t != T_COMMENT && t != T_STRING;
+	}
+	return known.emplace(lang, code).first->second;
+}
+
+void ClearBrackets(View &v) {
+	const sptr_t length = v.Send(SCI_GETLENGTH);
+	for (int k = 0; k < BRACKET_COLOURS; k++) {
+		v.Send(SCI_SETINDICATORCURRENT, static_cast<uptr_t>(INDIC_BRACKET + k));
+		v.Send(SCI_INDICATORCLEARRANGE, 0, length);
+	}
+}
+
+/* Brackets in three colours by how deep they are (13), for the lines in
+ * sight: the depth is counted from the top of the text, and only what is
+ * wrongly coloured is changed, so that nothing is repainted when nothing
+ * has moved. */
+void BracketColours(Pane &p) {
+	constexpr sptr_t MOST = 1 << 20;
+	View &v = *p.view;
+	const Doc *d = p.doc;
+	if (d == nullptr || d->kind != nullptr || d->large || d->lang == nullptr || !settings.bracketColours)
+		return;
+	const sptr_t length = v.Send(SCI_GETLENGTH);
+	if (length == 0 || length > MOST)
+		return;
+	const sptr_t top = v.Send(SCI_GETFIRSTVISIBLELINE);
+	const sptr_t firstLine = v.Send(SCI_DOCLINEFROMVISIBLE, static_cast<uptr_t>(top));
+	const sptr_t lastLine = v.Send(SCI_DOCLINEFROMVISIBLE, static_cast<uptr_t>(top + v.Send(SCI_LINESONSCREEN) + 1));
+	const sptr_t start = v.Send(SCI_POSITIONFROMLINE, static_cast<uptr_t>(firstLine));
+	const sptr_t end = std::min(length, v.Send(SCI_GETLINEENDPOSITION, static_cast<uptr_t>(lastLine)));
+	if (start < 0 || end <= start)
+		return;
+	if (v.Send(SCI_GETENDSTYLED) < end)
+		v.Send(SCI_COLOURISE, static_cast<uptr_t>(v.Send(SCI_GETENDSTYLED)), end);
+	const std::array<bool, 256> &code = CodeStyles(v, d->lang);
+	const char *text = reinterpret_cast<const char *>(v.Send(SCI_GETRANGEPOINTER, 0, end));
+	if (text == nullptr)
+		return;
+	auto isCode = [&](sptr_t at) { return code[static_cast<size_t>(v.Send(SCI_GETSTYLEAT, static_cast<uptr_t>(at)) & 255)]; };
+	long depth = 0;
+	std::vector<std::pair<sptr_t, int>> want;       /* a bracket in sight and its colour */
+	for (sptr_t at = 0; at < end; at++) {
+		const char c = text[at];
+		const bool open = c == '(' || c == '[' || c == '{', close = c == ')' || c == ']' || c == '}';
+		if ((!open && !close) || !isCode(at))
+			continue;
+		if (close && depth > 0)
+			depth--;
+		if (at >= start)
+			want.push_back({ at, static_cast<int>(depth % BRACKET_COLOURS) });
+		if (open)
+			depth++;
+	}
+	for (int k = 0; k < BRACKET_COLOURS; k++) {
+		const uptr_t ind = static_cast<uptr_t>(INDIC_BRACKET + k);
+		bool current = false;
+		auto use = [&] {
+			if (!current)
+				v.Send(SCI_SETINDICATORCURRENT, ind);
+			current = true;
+		};
+		/* what has this colour and should not: a bracket that changed
+		 * depth, a letter typed beside one */
+		size_t w = 0;
+		for (sptr_t at = start; at < end;) {
+			const bool on = v.Send(SCI_INDICATORVALUEAT, ind, at) != 0;
+			sptr_t runEnd = v.Send(SCI_INDICATOREND, ind, at);
+			if (runEnd <= at || runEnd > end)
+				runEnd = end;
+			if (on)
+				for (sptr_t q = at; q < runEnd; q++) {
+					while (w < want.size() && want[w].first < q)
+						w++;
+					if (w >= want.size() || want[w].first != q || want[w].second != k) {
+						use();
+						v.Send(SCI_INDICATORCLEARRANGE, static_cast<uptr_t>(q), 1);
+					}
+				}
+			at = runEnd;
+		}
+		for (const auto &b : want)
+			if (b.second == k && v.Send(SCI_INDICATORVALUEAT, ind, b.first) == 0) {
+				use();
+				v.Send(SCI_INDICATORFILLRANGE, static_cast<uptr_t>(b.first), 1);
+			}
+	}
+}
+
+/* The line that opens the block the top line of the text is in: the
+ * nearest fold header above the top of the view (a brace alone on its
+ * line is the line before's). */
+void EnclosingBlock(Pane &p) {
+	std::string text;
+	long line = -1;
+	const Doc *d = p.doc;
+	if (d != nullptr && d->kind == nullptr && !d->large && settings.stickyScroll) {
+		View &v = *p.view;
+		const sptr_t top = v.Send(SCI_DOCLINEFROMVISIBLE, static_cast<uptr_t>(v.Send(SCI_GETFIRSTVISIBLELINE)));
+		sptr_t parent = top > 0 ? v.Send(SCI_GETFOLDPARENT, static_cast<uptr_t>(top)) : -1;
+		/* the line at the top may itself open a block: its own parent then */
+		while (parent >= top)
+			parent = v.Send(SCI_GETFOLDPARENT, static_cast<uptr_t>(parent));
+		auto lineText = [&](sptr_t l) {
+			std::string s;
+			const sptr_t n = v.Send(SCI_LINELENGTH, static_cast<uptr_t>(l));
+			if (n <= 0 || n > 4000)
+				return s;
+			s.resize(static_cast<size_t>(n));
+			v.Send(SCI_GETLINE, static_cast<uptr_t>(l), reinterpret_cast<sptr_t>(s.data()));
+			std::string out;
+			bool space = false;
+			for (char c : s) {
+				if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+					space = !out.empty();
+					continue;
+				}
+				if (space)
+					out += ' ';
+				space = false;
+				out += c;
+			}
+			return out;
+		};
+		if (parent >= 0) {
+			sptr_t at = parent;
+			text = lineText(at);
+			if ((text == "{" || text.empty()) && at > 0)
+				text = lineText(--at);
+			while (!text.empty() && (text.back() == '{' || text.back() == ' '))
+				text.pop_back();
+			if (text.size() > 120)
+				text.resize(120);
+			line = static_cast<long>(at);
+		}
+	}
+	if (text != contextText || line != contextLine) {
+		contextText = text;
+		contextLine = line;
+		RedrawPlace(rBread);
+	}
+}
+
 void BraceMatch(Pane &p) {
 	View &v = *p.view;
 	if (p.doc == nullptr || p.doc->large)
@@ -2138,6 +2333,8 @@ void Notify(int index, const NotificationData &n) {
 		break;
 	case SCN_UPDATEUI:
 		dirtyStatus = true;
+		if (static_cast<int>(n.updated) & (SC_UPDATE_V_SCROLL | SC_UPDATE_CONTENT))
+			dirtyContext = true;
 		if (static_cast<int>(n.updated) & (SC_UPDATE_V_SCROLL | SC_UPDATE_CONTENT))
 			dirtyMap = true;
 		BraceMatch(p);
@@ -2321,7 +2518,9 @@ void BuildMenu() {
 		Item("Minimap", "view.minimap", false, settings.minimap),
 		Item("Line numbers", "view.linenumbers", false, settings.lineNumbers),
 		Item("Window wrap", "view.wrap", false, settings.wrap),
-		Line(Item("White space", "view.whitespace", false, settings.whitespace)),
+		Item("White space", "view.whitespace", false, settings.whitespace),
+		Item("Bracket colours", "view.brackets", false, settings.bracketColours),
+		Line(Item("Enclosing block", "view.context", false, settings.stickyScroll)),
 		Item("Zoom in", "view.zoomin", off),
 		Line(Item("Zoom out", "view.zoomout", off)),
 		Sub("Split", { Item("Side by side", "view.splitright", off, false), Item("One above the other", "view.splitdown", off, false),
@@ -2342,14 +2541,45 @@ void BuildMenu() {
 		Item("Next tab", "view.nexttab", docs.size() < 2),
 		Item("Previous tab", "view.prevtab", docs.size() < 2),
 	}));
+	/* building, in the order it is done: the project, its profile, build,
+	 * run, the problems (Doc.Plans.DevTools 14.10) */
+	const bool isProject = project::IsProject();
 	top.push_back(Sub("Tools", {
-		Item("Commands...", "palette.commands"),
-		Line(Item("Welcome", "help.welcome")),
-		Item("Terminal", "view.terminal", false, panelOpen),
+		Line(Item("Commands...", "palette.commands")),
+		Item("New project...", "project.new"),
+		Item("Project...", "project.options", !isProject),
+		Line(Sub("Profile", { Item("Release", "profile.release", !isProject, isProject && settings.profile != "debug"),
+				      Item("Debug", "profile.debug", !isProject, isProject && settings.profile == "debug") })),
 		Item("Build", "build.build", folder.empty()),
 		Item("Run", "build.run", folder.empty()),
-		Item("Next problem", "problem.next"),
+		Item("Clean", "build.clean", folder.empty()),
+		Item("Stop", "build.stop", folder.empty()),
+		Line(Item("Next problem", "problem.next")),
+		Item("Terminal", "view.terminal", false, panelOpen),
 	}));
+	/* help: ours, and the SDK's guide chapter by chapter (each opens in a
+	 * tab, as any text does) */
+	{
+		std::vector<wimp::MenuItem> guide;
+		for (const std::string &c : project::GuideChapters()) {
+			wimp::MenuItem m;
+			m.text = c;
+			m.command = "help.sdk." + c;
+			guide.push_back(m);
+		}
+		wimp::MenuItem sdk = Sub("SDK guide", guide);
+		if (guide.empty()) {
+			sdk.sub.clear();
+			sdk.shade = true;
+		}
+		top.push_back(Sub("Help", {
+			Item("Studio", "help.studio"),
+			Line(Item("Welcome", "help.welcome")),
+			sdk,
+			Item("SDK examples", "help.examples", project::SdkDir().empty()),
+			Item("SDK skeletons", "help.skeletons", project::SdkDir().empty()),
+		}));
+	}
 }
 
 void ShowMenu(int x, int y) {
@@ -2437,7 +2667,13 @@ void FrameClick(int x, int y, int buttons) {
 	if (rBread.Has(x, y)) {
 		/* a piece of the path opens that directory's display */
 		for (const Crumb &c : Crumbs())
-			if (c.r.Has(x, y) && !c.dir.empty())
+			if (c.r.Has(x, y) && c.line >= 0 && Act().doc != nullptr && Act().doc->kind == nullptr) {
+				/* the block's first line, at the top */
+				View &v = *Act().view;
+				v.Send(SCI_GOTOLINE, static_cast<uptr_t>(c.line));
+				v.Send(SCI_SETFIRSTVISIBLELINE, static_cast<uptr_t>(v.Send(SCI_VISIBLEFROMDOCLINE, static_cast<uptr_t>(c.line))));
+				FocusEditor();
+			} else if (c.r.Has(x, y) && !c.dir.empty())
 				(void)_swix(OS_CLI, _IN(0), ("Filer_OpenDir " + c.dir).c_str());
 		return;
 	}
@@ -2450,6 +2686,14 @@ void FrameClick(int x, int y, int buttons) {
 						studio_panel_hide();
 					else if (pi >= 0)
 						studio_panel_show(panels[static_cast<size_t>(pi)].panel);
+				} else if (g.command == "status.profile") {
+					winMenu.title = "Profile";
+					winMenu.items = { Item("Release", "profile.release", false, settings.profile != "debug"),
+							  Item("Debug", "profile.debug", false, settings.profile == "debug") };
+					menuChosen = nullptr;
+					winMenuUp = true;
+					popupMenu = true;
+					wimp::MenuOpen(winMenu, fs.x0 + g.r.x0 + 64, fs.y1 - rStatus.y0 + 8 + 2 * wimp::MenuItemHeight());
 				} else if (g.command == "status.indent" || g.command == "status.eol") {
 					/* a pop-up menu over the item */
 					const bool eol = g.command == "status.eol";
@@ -2466,7 +2710,7 @@ void FrameClick(int x, int y, int buttons) {
 					winMenuUp = true;
 					popupMenu = true;
 					wimp::MenuOpen(winMenu, fs.x0 + g.r.x0 + 64, fs.y1 - rStatus.y0 + 8 + static_cast<int>(winMenu.items.size()) * wimp::MenuItemHeight());
-				} else
+				} else if (!RunCommand(g.command.c_str()))
 					frame::Do(g.command.c_str());
 				return;
 			}
@@ -2928,7 +3172,7 @@ void OpenFile(const std::string &path) {
 	}
 	ApplyMarks(p);
 	inLayout = false;
-	dirtyTabs = dirtyStatus = dirtyMap = true;
+	dirtyTabs = dirtyStatus = dirtyMap = dirtyContext = true;
 	Show();
 	if (sideWin != 0)
 		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
@@ -3308,6 +3552,12 @@ void Settle() {
 		dirtyStatus = false;
 		UpdateStatus();
 	}
+	if (dirtyContext) {
+		dirtyContext = false;
+		for (int i = 0; i < nPanes; i++)
+			BracketColours(panes[i]);
+		EnclosingBlock(Act());
+	}
 	if (dirtyTabs) {
 		dirtyTabs = false;
 		UpdateTitle();
@@ -3343,6 +3593,10 @@ bool Event(int reason, int32_t *b) {
 	if (reason == 6 || reason == 8)
 		toolbar::TipClose();
 	if (PartEvent(reason, b)) {
+		After();
+		return true;
+	}
+	if (project::Event(reason, b)) {
 		After();
 		return true;
 	}
@@ -3503,7 +3757,7 @@ bool Message(int reason, int32_t *b) {
 		After();
 		return true;
 	}
-	if (shell::Message(reason, b)) {
+	if (project::Message(reason, b) || shell::Message(reason, b)) {
 		After();
 		return true;
 	}
@@ -3559,6 +3813,15 @@ void Do(const char *what) {
 	if (w == "file.new") NewFile();
 	else if (w == "file.open") { Show(); OpenPalette(PAL_OPEN, folder.empty() ? std::string() : folder + "."); }
 	else if (w == "help.welcome") { welcome::Show(); }
+	else if (w == "help.studio") { OpenFile(studioDir + ".!Help"); }
+	else if (w.compare(0, 9, "help.sdk.") == 0) { OpenFile(project::SdkDir() + ".Docs." + w.substr(9)); }
+	else if (w == "help.examples" || w == "help.skeletons") {
+		/* a directory display: an example is copied out of it to be built */
+		(void)_swix(OS_CLI, _IN(0), ("Filer_OpenDir " + project::SdkDir() + (w == "help.examples" ? ".Examples" : ".Skeletons")).c_str());
+	}
+	else if (w == "project.options") { project::Options(); }
+	else if (w == "project.new") { project::New(); }
+	else if (w == "profile.release" || w == "profile.debug") { project::SetProfile(w.substr(8)); }
 	else if (w == "folder.refresh") { folderScanned = false; BuildSidebar(); }
 	else if (w == "folder.collapse") { openDirs.clear(); BuildSidebar(); }
 	else if (w == "folder.newdir") { if (!folder.empty()) { Show(); OpenPalette(PAL_NEWDIR, std::string()); } }
@@ -3656,6 +3919,15 @@ void Do(const char *what) {
 	else if (w == "view.minimap") { settings.minimap = !settings.minimap; Layout(); }
 	else if (w == "view.wrap") { settings.wrap = !settings.wrap; ApplySettings(); }
 	else if (w == "view.whitespace") { settings.whitespace = !settings.whitespace; ApplySettings(); }
+	else if (w == "view.brackets") {
+		settings.bracketColours = !settings.bracketColours;
+		if (!settings.bracketColours)
+			for (int i = 0; i < nPanes; i++)
+				if (panes[i].doc != nullptr && panes[i].doc->kind == nullptr)
+					ClearBrackets(*panes[i].view);
+		dirtyContext = true;
+	}
+	else if (w == "view.context") { settings.stickyScroll = !settings.stickyScroll; dirtyContext = true; }
 	else if (w == "view.linenumbers") { settings.lineNumbers = !settings.lineNumbers; ApplySettings(); }
 	else if (w == "view.nexttab" || w == "view.prevtab") {
 		for (size_t i = 0; i < docs.size(); i++)
@@ -3820,6 +4092,32 @@ void Focus() {
 		FocusEditor();
 }
 
+bool IsModified(const std::string &path) {
+	const Doc *d = FindDoc(path);
+	return d != nullptr && d->dirty;
+}
+
+void Reload(const std::string &path) {
+	Doc *d = FindDoc(path);
+	std::string text;
+	if (d == nullptr || d->kind != nullptr || !FileRead(path, text, nullptr))
+		return;
+	Pane &p = Act();
+	Doc *was = p.doc;
+	if (was != d)
+		ShowDoc(p, d);
+	FillDoc(p, *d, text);
+	if (was != d && was != nullptr)
+		ShowDoc(p, was);
+	dirtyTabs = dirtyStatus = true;
+}
+
+void StatusChanged() {
+	dirtyStatus = true;
+	if (Visible())
+		Settle();
+}
+
 void NewTemplates() {
 	for (const studio_tabkind *k : tabKinds)
 		if (strcmp(k->name, "Design") == 0) {
@@ -3866,6 +4164,20 @@ const char *studio_active_text(size_t *length) {
 }
 
 void studio_status(const char *text) { frame::Status(text); }
+
+void studio_status_item(const char *owner, const char *text, const char *command) {
+	for (StatusItem &i : statusItems)
+		if (i.owner == owner) {
+			if (i.text == text)
+				return;
+			i.text = text;
+			i.command = command != nullptr ? command : "";
+			frame::StatusChanged();
+			return;
+		}
+	statusItems.push_back({ owner, text, command != nullptr ? command : "" });
+	frame::StatusChanged();
+}
 
 void studio_mark(const char *owner, const char *path, int line, int kind, const char *text) {
 	marks.push_back({ owner, path, text != nullptr ? text : "", line, kind });
@@ -4063,6 +4375,7 @@ void frame::Quit() { Watch(STUDIO_QUIT, std::string()); }
 void frame::StartParts() {
 	welcome::Start();
 	shell::Start();
+	project::Start();
 #define PART(name) studio_part_##name##_init();
 #include "../parts/parts.def"
 #undef PART

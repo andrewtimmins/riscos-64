@@ -91,6 +91,8 @@ std::vector<Command> table = {
 	{ "view.minimap", "Show or hide the minimap", DO("view.minimap"), 0, 0 },
 	{ "view.wrap", "Word wrap on or off", DO("view.wrap"), 0, 0 },
 	{ "view.whitespace", "Show or hide spaces and tabs", DO("view.whitespace"), 0, 0 },
+	{ "view.brackets", "Brackets in colours by depth, or not", DO("view.brackets"), 0, 0 },
+	{ "view.context", "Show or hide the enclosing block in the path above the text", DO("view.context"), 0, 0 },
 	{ "view.linenumbers", "Show or hide line numbers", DO("view.linenumbers"), 0, 0 },
 	{ "view.splitright", "Split: two views side by side", DO("view.splitright"), 0, 0 },
 	{ "view.splitdown", "Split: two views, one above the other", DO("view.splitdown"), 0, 0 },

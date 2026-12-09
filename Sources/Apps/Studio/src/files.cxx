@@ -162,6 +162,8 @@ std::vector<Item> Items(Settings &s) {
 		{ "sidebarwidth", Item::INT, &s.sidebarWidth }, { "folder", Item::STR, &s.folder }, { "recent", Item::STR, &s.recent },
 		{ "opentypes", Item::STR, &s.openTypes }, { "restoretabs", Item::BOOL, &s.restoreTabs },
 		{ "buildcommand", Item::STR, &s.buildCommand }, { "runtarget", Item::STR, &s.runTarget },
+		{ "profile", Item::STR, &s.profile }, { "stickyscroll", Item::BOOL, &s.stickyScroll },
+		{ "bracketcolours", Item::BOOL, &s.bracketColours },
 	};
 }
 

@@ -30,6 +30,7 @@
 
 #include "studio.h"
 #include "mono.h"
+#include "project.h"
 #include "../parts/panel.h"
 
 extern "C" {
@@ -494,8 +495,16 @@ void StartBuild(const char *target) {
 	}
 	(void)RunCommand("file.saveall");
 	term_build_options_t o = {};
+	/* make in the folder, with the profile if it is one of the SDK's
+	 * projects; or the person's own command (the choice "buildcommand") */
+	std::string made;
+	for (const char c : project::Command(folder, target)) {
+		made += c;
+		if (c == '%')
+			made += '%';
+	}
 	o.folder = folder.c_str();
-	o.command = settings.buildCommand.empty() ? nullptr : settings.buildCommand.c_str();
+	o.command = settings.buildCommand.empty() ? made.c_str() : settings.buildCommand.c_str();
 	o.target = target;
 	if (!term_build_start(build, &o)) {
 		studio_status("The build could not be started");
@@ -518,8 +527,8 @@ void TermMenu(void *, int item) {
 }
 
 void BuildMenu(void *, int item) {
-	static const char *const ids[] = { "build.build", "build.run", "build.stop" };
-	if (item >= 0 && item < 3)
+	static const char *const ids[] = { "build.build", "build.run", "build.clean", "build.stop" };
+	if (item >= 0 && item < 4)
 		(void)RunCommand(ids[item]);
 }
 
@@ -550,8 +559,8 @@ bool ViewEvent(ScreenView &v, int reason, int32_t *b) {
 					items[i] = names[static_cast<size_t>(i)].c_str();
 				studio_menu("Terminal", items, n, b[0], b[1], TermMenu, nullptr);
 			} else {
-				static const char *const items[] = { "Build", "Run", "Stop" };
-				studio_menu("Build", items, 3, b[0], b[1], BuildMenu, nullptr);
+				static const char *const items[] = { "Build", "Run", "Clean", "Stop" };
+				studio_menu("Build", items, 4, b[0], b[1], BuildMenu, nullptr);
 			}
 		} else
 			wimp::SetCaret(v.win);
@@ -682,6 +691,7 @@ extern "C" void studio_part_term_init(void) {
 	studio_command_register("build.build", "Build: make in the folder", [] { StartBuild(nullptr); }, 0x1A5);
 	studio_command_register("build.run", "Run: make run in the folder",
 				[] { StartBuild(settings.runTarget.empty() ? "run" : settings.runTarget.c_str()); }, 0x1B5);
+	studio_command_register("build.clean", "Clean: remove what the build made (make clean)", [] { StartBuild("clean"); }, 0);
 	studio_command_register("build.stop", "Stop the build", [] { if (build != nullptr) term_build_stop(build); }, 0);
 	studio_command_register("problem.next", "Next problem", [] { ProblemStep(1); }, 0x1A9);
 	studio_command_register("problem.previous", "Previous problem", [] { ProblemStep(-1); }, 0x1B9);

@@ -124,6 +124,9 @@ struct Settings {
 	bool restoreTabs = true;         /* open again what was open */
 	std::string buildCommand;        /* "" for make -C <folder> */
 	std::string runTarget = "run";
+	std::string profile = "release"; /* what a project is built for: release or debug (make PROFILE=) */
+	bool stickyScroll = true;        /* the line that opens the block the top line is in, kept in sight */
+	bool bracketColours = true;      /* brackets in three colours by how deep they are */
 };
 extern Settings settings;
 extern std::string choicesFile;         /* "" for Choices:Studio.Choices */
@@ -209,6 +212,9 @@ void FakePointer(int32_t window, int x, int y);   /* the script's: 0 for the rea
 void OnTick(void (*fn)());                     /* called on each of those */
 void NewTemplates();
 void Focus();                                  /* the caret to the editor */
+bool IsModified(const std::string &path);      /* open in a tab, with changes not saved */
+void Reload(const std::string &path);          /* a tab's file has been written by us: read it again */
+void StatusChanged();                          /* the status bar's items are to be worked out again */
 std::vector<std::string> RecentFolders();      /* the folders open lately, the latest first */
 }
 extern int32_t barIconHandle;

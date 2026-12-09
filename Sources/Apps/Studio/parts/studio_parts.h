@@ -65,6 +65,10 @@ const char *studio_active_text(size_t *length);
 /* A line in the status bar. */
 void studio_status(const char *text);
 
+/* An item of the part's at the left of the status bar (git's branch): its
+ * text, "" for none, and the command a click on it runs (NULL for none). */
+void studio_status_item(const char *owner, const char *text, const char *command);
+
 /* Marks on a file's lines, shown in its margin and underlined in the
  * text when it is open (kept for when it is opened): errors and warnings
  * (throwback), changed lines (git).  owner names who set them, so that

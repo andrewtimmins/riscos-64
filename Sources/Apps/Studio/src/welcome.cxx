@@ -41,11 +41,16 @@ std::vector<Row> Rows() {
 	rows.push_back({ "Start", "", "", true, false });
 	rows.push_back({ "New file", "file.new", "", false, false });
 	rows.push_back({ "New Templates file", "file.newtemplates", "", false, false });
+	rows.push_back({ "New project: a program, an application, a module or a library", "project.new", "", false, false });
 	rows.push_back({ "Every command, by name (F10)", "palette.commands", "", false, false });
 	rows.push_back({ "", "", "", false, true });
 	rows.push_back({ "Open", "", "", true, false });
 	rows.push_back({ "Double-click a file, or drag it to this window or to the Studio icon.", "", "", false, true });
 	rows.push_back({ "Drag a folder here to list its files at the left.", "", "", false, true });
+	rows.push_back({ "", "", "", false, true });
+	rows.push_back({ "Help", "", "", true, false });
+	rows.push_back({ "Studio's help", "help.studio", "", false, false });
+	rows.push_back({ "The SDK's guide: where to start", "help.sdk.ReadMe", "", false, false });
 	const std::vector<std::string> recent = frame::RecentFolders();
 	if (!recent.empty()) {
 		rows.push_back({ "", "", "", false, true });
