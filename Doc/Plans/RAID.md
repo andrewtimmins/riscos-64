@@ -196,5 +196,5 @@ every disc but does not yet read a free disc's contents to say whether it
 holds a filing system; assembly waits 20 seconds for late members before
 starting degraded (fixed, not a setting); RAID_Add of a disc that is the same
 size as the array's members only (a larger disc is cut to the array's size);
-no *RAIDGrow; /proc/mdstat has no write side; the Pinebook Pro was not
+a disc larger than the members is used up to the array's size; no *RAIDGrow; /proc/mdstat has no write side; the Pinebook Pro was not
 touched (the module is in its image's list, untested there).
