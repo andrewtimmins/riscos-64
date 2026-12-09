@@ -115,6 +115,43 @@ void Close(int32_t window) noexcept;
 /* Open as a child of parent at screen coordinates, on top of its
  * siblings, following the parent's work area. */
 void OpenChild(int32_t window, int32_t parent, int x0, int y0, int x1, int y1, int sx, int sy) noexcept;
+
+/* --- a pane's scroll bar ----------------------------------------------------------
+ * A window nested in the frame has none of the Wimp's furniture: no
+ * border (RiscOS-64's WF2_NOBORDER, Doc.Interface.Desktop "A window with
+ * no border") and no scroll bar of the Wimp's, whose colours are the
+ * desktop's and not the theme's (seen on the Pinebook, 09/12/2026: white
+ * bars and pale hairlines all through the dark theme).  Create, asked
+ * for WF_VSCROLL on such a window, gives it a bar drawn here instead: a
+ * window of its own beside it, in the theme's colours, which scrolls it
+ * by sending it the Open_Window_Request the Wimp's bar would have.  The
+ * wheel comes as extended Scroll_Requests (5.30's bit 1 of the same
+ * flags byte, which WindowScroll looks for). */
+constexpr int BAR_W = 28;
+bool OwnScroll(int32_t window) noexcept;           /* it has a bar of ours */
+int32_t BarOf(int32_t window) noexcept;            /* that bar's window, or 0 */
+int32_t BarTarget(int32_t bar) noexcept;           /* the window a bar scrolls; 0 if it is not a bar */
+/* OpenChild puts a window's bar down its right edge, inside the place
+ * given; a window whose bar is somewhere else (an editor's, beyond its
+ * minimap) is detached, and its bar opened with BarOpen. */
+void BarDetach(int32_t window) noexcept;
+void BarOpen(int32_t window, int32_t parent, int x0, int y0, int x1, int y1) noexcept;
+/* The track's and the slider's colours for a window's bar, asked at each
+ * redraw. */
+void BarColours(void (*fn)(int32_t window, uint32_t *track, uint32_t *thumb)) noexcept;
+void BarDraw(int32_t *block);                      /* Redraw_Window_Request for a bar */
+void BarClick(const int32_t *block);               /* Mouse_Click on a bar */
+bool BarDragging() noexcept;
+void BarDrag();                                    /* a null event while the slider is held */
+void BarsSync();                                   /* after each event: bars whose windows moved are drawn again */
+void BarsRedraw();                                 /* all of them (the theme changed) */
+void ScrollBy(int32_t window, int up);             /* OS units; as the bar would */
+
+/* The Wimp's colour (0 to 15) nearest a true colour in the palette the
+ * desktop has now, for the icons the Wimp draws; and an icon given the
+ * nearest to a text and a background colour. */
+int NearestColour(uint32_t rgb) noexcept;
+void IconColours(int32_t window, int32_t icon, uint32_t fg, uint32_t bg) noexcept;
 void ForceRedraw(int32_t window, int x0, int y0, int x1, int y1) noexcept;
 void SetCaret(int32_t window) noexcept;
 bool Held(int internalKey) noexcept;               /* 0 Shift, 1 Ctrl, 2 Alt */

@@ -318,6 +318,14 @@ uint32_t gcolNow = 0xFFFFFFFFu;
 bool gcolValid = false;
 long fontColourHandle = -1;
 uint32_t fontFore = 0, fontBack = 0;
+/* What the Font Manager says its colours are once ours are set
+ * (Font_CurrentRGB): see Paint. */
+long fontSaysBack = -1, fontSaysFore = -1;
+
+bool FontColoursOurs() noexcept {
+	long b = 0, f = 0;
+	return _swix(Font_CurrentRGB, _OUTR(1, 2), &b, &f) != nullptr || (b == fontSaysBack && f == fontSaysFore);
+}
 
 void Plot(long code, long x, long y) noexcept {
 	(void)_swix(OS_Plot, _INR(0, 2), code, x, y);
@@ -485,14 +493,6 @@ public:
 		const uint64_t t0 = T0();
 		const uint32_t fp = PaletteOf(fore);
 		const uint32_t bp = back ? PaletteOf(*back) : PaletteOf(fore);
-		if (fontColourHandle != f->handle || fontFore != fp || fontBack != bp) {
-			(void)_swix(ColourTrans_SetFontColours, _INR(0, 3), f->handle, static_cast<long>(bp),
-				    static_cast<long>(fp), 14L);
-			RiscOS::Count().colourCalls++;
-			fontColourHandle = f->handle;
-			fontFore = fp;
-			fontBack = bp;
-		}
 		/* x to the millipoint, y on the baseline's pixel boundary */
 		const long xm = static_cast<long>(std::lround((static_cast<double>(target->ox) +
 							       rc.left * static_cast<double>(1 << xeig)) * 400.0));
@@ -512,8 +512,35 @@ public:
 			s = converted.data();
 			n = converted.size();
 		}
-		(void)_swix(Font_Paint, _INR(0, 4) | _IN(7), f->handle, s, flags, xm, ym, static_cast<long>(n));
-		RiscOS::Count().paintCalls++;
+		/* The Font Manager's colours are one setting for the whole
+		 * machine, and tasks are pre-emptive: another's text can be
+		 * painted between these colours being set and this Font_Paint,
+		 * and the run then comes out in the other's ink (seen on the
+		 * Pinebook, 09/12/2026: words in a flat near-black all over the
+		 * dark theme, where it shows; on a white page it passed for
+		 * text).  So what was set is not trusted: the Manager is asked
+		 * what its colours are (a read) before the paint, and again
+		 * after; if they were changed under the paint the run is done
+		 * again, its background first when it has one. */
+		for (int attempt = 0; attempt < 3; attempt++) {
+			if (attempt > 0 || fontColourHandle != f->handle || fontFore != fp || fontBack != bp || !FontColoursOurs()) {
+				(void)_swix(ColourTrans_SetFontColours, _INR(0, 3), f->handle, static_cast<long>(bp),
+					    static_cast<long>(fp), 14L);
+				RiscOS::Count().colourCalls++;
+				fontColourHandle = f->handle;
+				fontFore = fp;
+				fontBack = bp;
+				fontSaysBack = fontSaysFore = -1;
+				(void)_swix(Font_CurrentRGB, _OUTR(1, 2), &fontSaysBack, &fontSaysFore);
+			}
+			(void)_swix(Font_Paint, _INR(0, 4) | _IN(7), f->handle, s, flags, xm, ym, static_cast<long>(n));
+			RiscOS::Count().paintCalls++;
+			if (FontColoursOurs())
+				break;
+			RiscOS::Count().colourClashes++;
+			if (back)
+				FillRect(rc, *back);
+		}
 		T1(RiscOS::Count().paintNs, t0);
 	}
 

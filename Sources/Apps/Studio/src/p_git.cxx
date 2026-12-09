@@ -302,7 +302,7 @@ void DrawDiff(DiffTab &t, int32_t *b) {
 	const mono::Font &f = mono::Get();
 	const uint32_t back = Rgb("background", 0xFFFFFF), fore = Rgb("text", 0), dim = Rgb("linenumbers", 0x707070);
 	const bool dark = ((back >> 16) & 0xFF) + ((back >> 8) & 0xFF) + (back & 0xFF) < 384;
-	const uint32_t gone = dark ? 0x4A2226 : 0xFFE3E3, added = dark ? 0x1F3D27 : 0xDDF5DD, blank = dark ? 0x2A2D33 : 0xF0F0F0;
+	const uint32_t gone = dark ? 0x4A2226 : 0xFFE3E3, added = dark ? 0x1F3D27 : 0xDDF5DD, blank = dark ? 0x2A2A2A : 0xF0F0F0;
 	const int half = std::max(200, t.w / 2), num = 6 * f.cellW;
 	mono::Redraw(t.win, b, [&](int ox, int oy, int cx0, int cy0, int cx1, int cy1) {
 		wimp::Fill(cx0, cy0, cx1, cy1, back);
@@ -396,6 +396,13 @@ void PlaceIcons() {
 		    static_cast<long>(w - 244), -120L, static_cast<long>(w - 60), -64L);
 }
 
+/* The field and the button are the Wimp's to draw: the Wimp's colours
+ * nearest the theme's. */
+void IconTheme() {
+	wimp::IconColours(panelWin, messageIcon, Rgb("paneltext", 0), Rgb("input", 0xFFFFFF));
+	wimp::IconColours(panelWin, commitIcon, Rgb("paneltext", 0), Rgb("border", 0xDDDDDD));
+}
+
 int32_t PanelCreate(void *) {
 	static char valid[] = "Pptr_write";
 	panelWin = wimp::Create(wimp::WF_NEW | wimp::WF_VSCROLL, 3, 4096, 4096, 255);
@@ -417,6 +424,7 @@ int32_t PanelCreate(void *) {
 	memcpy(ic.data, "Commit", 7);
 	if (_swix(Wimp_CreateIcon, _INR(0, 1) | _OUT(0), 0L, &ic, &handle) == nullptr)
 		commitIcon = static_cast<int32_t>(handle);
+	IconTheme();
 	return panelWin;
 }
 
@@ -530,7 +538,7 @@ void PanelShown(void *, bool, int w, int h) {
 	RedrawPanel();
 }
 
-void PanelTheme(void *) { RedrawPanel(); }
+void PanelTheme(void *) { IconTheme(); RedrawPanel(); }
 
 const studio_panel gitPanel = { "Git", nullptr, PanelCreate, PanelOwns, PanelEvent, nullptr, PanelShown, PanelTheme, nullptr,
 				nullptr };

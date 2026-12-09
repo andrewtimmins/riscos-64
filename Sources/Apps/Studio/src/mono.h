@@ -83,9 +83,21 @@ inline void Paint(int x, int y, const char *s, size_t n, uint32_t fg, uint32_t b
 	const long h = bold ? f.bold : f.regular;
 	if (h == 0 || n == 0)
 		return;
-	(void)_swix(ColourTrans_SetFontColours, _INR(0, 3), h, wimp::Palette(bg), wimp::Palette(fg), 14L);
-	(void)_swix(Font_Paint, _INR(0, 4) | _IN(7), h, s, (1L << 4) | (1L << 7) | (1L << 8), static_cast<long>(x),
-		    static_cast<long>(y + f.base), static_cast<long>(n));
+	/* The Font Manager's colours are the whole machine's, and another
+	 * task's text can be painted between ours being set and our paint
+	 * (Sources.Lib.Scintilla riscos64 PlatRISCOS.cxx, Paint, has the
+	 * story): if they are not what was set once the paint is done, it is
+	 * done again. */
+	for (int attempt = 0; attempt < 3; attempt++) {
+		long saysBack = -1, saysFore = -1, nowBack = -2, nowFore = -2;
+		(void)_swix(ColourTrans_SetFontColours, _INR(0, 3), h, wimp::Palette(bg), wimp::Palette(fg), 14L);
+		const bool known = _swix(Font_CurrentRGB, _OUTR(1, 2), &saysBack, &saysFore) == nullptr;
+		(void)_swix(Font_Paint, _INR(0, 4) | _IN(7), h, s, (1L << 4) | (1L << 7) | (1L << 8), static_cast<long>(x),
+			    static_cast<long>(y + f.base), static_cast<long>(n));
+		if (!known || _swix(Font_CurrentRGB, _OUTR(1, 2), &nowBack, &nowFore) != nullptr ||
+		    (nowBack == saysBack && nowFore == saysFore))
+			break;
+	}
 }
 
 /* The redraw loop every window of ours has: draw is given the screen

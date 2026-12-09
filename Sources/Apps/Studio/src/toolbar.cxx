@@ -120,7 +120,11 @@ void Draw(const Button *b, int n, int ox, int oy, int width, const std::function
 	const uint32_t back = Col("toolbar", Col("panel", 0xF6F8FA)), line = Col("border", 0xC8CDD3),
 		       on = Col("sidebarselection", 0xD0E4FF);
 	const bool dark = Dark();
-	const uint32_t light = Mix(back, 0xFFFFFF, dark ? 0.22 : 1.0), shadow = Mix(back, 0x000000, dark ? 0.55 : 0.30);
+	/* on a dark bar the slab's lit and shaded edges are a little of
+	 * white and of black, or they shout; its face is a touch lighter
+	 * than the bar */
+	const uint32_t light = Mix(back, 0xFFFFFF, dark ? 0.16 : 1.0), shadow = Mix(back, 0x000000, dark ? 0.60 : 0.30);
+	const uint32_t face = dark ? Mix(back, 0xFFFFFF, 0.05) : back;
 	wimp::Fill(ox, oy - H, ox + width, oy, back);
 	wimp::Fill(ox, oy - H, ox + width, oy - H + 2, line);
 	for (int i = 0; i < n; i++) {
@@ -139,6 +143,8 @@ void Draw(const Button *b, int n, int ox, int oy, int width, const std::function
 			const int bx0 = ox + x0 + 2, bx1 = ox + x1 - 2, by0 = bottom + 2, by1 = top - 2;
 			if (st == ON)
 				wimp::Fill(bx0, by0, bx1, by1, on);
+			else if (face != back)
+				wimp::Fill(bx0, by0, bx1, by1, face);
 			wimp::Fill(bx0, by1 - 2, bx1, by1, lit);            /* top */
 			wimp::Fill(bx0, by0, bx0 + 2, by1, lit);            /* left */
 			wimp::Fill(bx0 + 2, by0, bx1, by0 + 2, shade);      /* bottom */
@@ -207,10 +213,15 @@ bool Event(int reason, int32_t *b) {
 		if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
 			return true;
 		const bool dark = Dark();
-		const uint32_t bg = dark ? 0xE6E8EB : 0x2B3036, fg = dark ? 0x1F2328 : 0xFFFFFF;
+		/* on a light page a dark slip; on a dark one a slip a shade
+		 * lighter than the page with a hairline round it (a white one
+		 * glares) */
+		const uint32_t bg = dark ? Col("input", 0x2A2A2A) : 0x2B3036, fg = dark ? Col("text", 0xD4D4D4) : 0xFFFFFF;
+		const uint32_t edge = dark ? Col("scrollbar", 0x4F4F4F) : bg;
 		while (more != 0) {
 			const int ox = b[1] - b[5], oy = b[4] - b[6];
-			wimp::Fill(b[7], b[8], b[9], b[10], bg);
+			wimp::Fill(b[7], b[8], b[9], b[10], edge);
+			wimp::Fill(b[1] + 2, b[2] + 2, b[3] - 2, b[4] - 2, bg);
 			wimp::Text(ox + 16, oy - 24, tipText.c_str(), fg, bg);
 			if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
 				break;

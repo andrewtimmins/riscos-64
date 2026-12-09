@@ -302,6 +302,12 @@ void Go(int row) {
 	studio_open_at(fileNames[h.file], static_cast<int>(h.line), static_cast<int>(h.column));
 }
 
+/* The field is the Wimp's to draw: the Wimp's colours nearest the
+ * theme's for a field and its text. */
+void IconTheme() {
+	wimp::IconColours(win, queryIcon, Rgb("paneltext", 0), Rgb("input", 0xFFFFFF));
+}
+
 int32_t Create(void *) {
 	static char valid[] = "Pptr_write";
 	win = wimp::Create(wimp::WF_NEW | wimp::WF_VSCROLL, 3, 4096, 4096, 255);
@@ -317,6 +323,7 @@ int32_t Create(void *) {
 	ic.data[2] = sizeof query;
 	if (_swix(Wimp_CreateIcon, _INR(0, 1) | _OUT(0), 0L, &ic, &handle) == nullptr)
 		queryIcon = static_cast<int32_t>(handle);
+	IconTheme();
 	return win;
 }
 
@@ -405,6 +412,7 @@ void Shown(void *, bool visible, int w, int h) {
 }
 
 void ThemeChanged(void *) {
+	IconTheme();
 	if (win != 0)
 		wimp::ForceRedraw(win, 0, -10000000, 4096, 0);
 }

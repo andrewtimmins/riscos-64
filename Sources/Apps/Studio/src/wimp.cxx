@@ -31,7 +31,60 @@ namespace {
 std::map<int32_t, char *> titles;              /* each titled window's indirected title */
 std::map<std::string, bool> sprites;
 
+/* A pane's own scroll bar (wimp.h). */
+struct Bar {
+	int32_t window = 0, bar = 0;
+	bool detached = false;
+	int sy = 1, shown = -1, extent = -1;   /* as last drawn */
+};
+std::map<int32_t, Bar> bars;                   /* by the window scrolled */
+std::map<int32_t, int32_t> barTargets;         /* a bar's window to the window it scrolls */
+void (*barColours)(int32_t, uint32_t *, uint32_t *) = nullptr;
+int32_t dragBar = 0;                           /* the window whose slider is held */
+int dragGrab = 0;                              /* from the pointer up to the slider's top */
+
+constexpr int THUMB_MIN = 48, THUMB_INSET = 6;
+
+/* What there is to scroll: the height shown, the height of the work
+ * area, and how far down it is now. */
+bool Scrolled(int32_t window, State &s, int *shown, int *extent) noexcept {
+	if (!GetState(window, s))
+		return false;
+	*shown = s.y1 - s.y0;
+	*extent = *shown;
+	int32_t info[24] = { window };
+	/* bit 0 of the pointer: the window without its icons */
+	if (_swix(Wimp_GetWindowInfo, _IN(1), reinterpret_cast<uintptr_t>(info) | 1u) == nullptr)
+		*extent = std::max(info[14] - info[12], *shown);
+	return true;
 }
+
+/* The slider's place in a bar `length` high: from its top down to `top`,
+ * `size` long; false if everything is showing. */
+bool Slider(int length, int shown, int extent, int sy, int *top, int *size) noexcept {
+	if (extent <= shown || shown <= 0 || length <= 0)
+		return false;
+	*size = std::clamp(static_cast<int>(static_cast<int64_t>(length) * shown / extent), std::min(THUMB_MIN, length), length);
+	const int room = length - *size, range = extent - shown;
+	*top = static_cast<int>(static_cast<int64_t>(room) * std::clamp(-sy, 0, range) / range);
+	return true;
+}
+
+void ScrollTo(int32_t window, int sy) {
+	State s {};
+	int shown = 0, extent = 0;
+	if (!Scrolled(window, s, &shown, &extent))
+		return;
+	sy = std::clamp(sy, -(extent - shown), 0);
+	if (sy == s.sy)
+		return;
+	int32_t b[8] = { window, s.x0, s.y0, s.x1, s.y1, s.sx, sy, s.behind };
+	(void)_swix(Wimp_SendMessage, _INR(0, 2), 2L, b, static_cast<long>(window));
+}
+
+}
+
+static bool barMaking = false;                 /* Create is making a bar's own window */
 
 int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int workBg, bool box) {
 	int32_t def[22] = {};
@@ -47,6 +100,15 @@ int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int wor
 		 * xfer_send: 7, 2, 7, 1, 12, 14, 2, 0) */
 		colours[4] = 12; colours[5] = 14; colours[6] = 2;
 	}
+	/* a pane: nothing of the Wimp's round it, and its scroll bar ours
+	 * (wimp.h); one with both bars (the Designer's canvas) keeps the
+	 * Wimp's */
+	const bool pane = !box && (flags & (WF_TITLE | WF_BACK | WF_CLOSE | WF_TOGGLE | WF_SIZE | WF_HSCROLL)) == 0;
+	const bool ownBar = pane && (flags & WF_VSCROLL) != 0;
+	if (ownBar)
+		def[7] = static_cast<int32_t>(flags &= ~WF_VSCROLL);
+	if (pane)
+		colours[7] = static_cast<unsigned char>(0x40 | (ownBar || barMaking ? 0x02 : 0));
 	def[11] = -extentH;
 	def[12] = extentW;
 	def[15] = buttonType << 12;
@@ -70,7 +132,194 @@ int32_t Create(uint32_t flags, int buttonType, int extentW, int extentH, int wor
 		return 0;
 	if (title != nullptr)
 		titles[static_cast<int32_t>(h)] = title;
+	if (ownBar) {
+		Bar bar;
+		bar.window = static_cast<int32_t>(h);
+		barMaking = true;
+		bar.bar = Create(WF_NEW, 3, BAR_W, 1 << 16, 255);
+		barMaking = false;
+		if (bar.bar != 0) {
+			bars[bar.window] = bar;
+			barTargets[bar.bar] = bar.window;
+		}
+	}
 	return static_cast<int32_t>(h);
+}
+
+/* --- a pane's scroll bar --------------------------------------------------------- */
+
+bool OwnScroll(int32_t window) noexcept { return bars.find(window) != bars.end(); }
+
+int32_t BarOf(int32_t window) noexcept {
+	const auto it = bars.find(window);
+	return it == bars.end() ? 0 : it->second.bar;
+}
+
+int32_t BarTarget(int32_t bar) noexcept {
+	const auto it = barTargets.find(bar);
+	return it == barTargets.end() ? 0 : it->second;
+}
+
+void BarDetach(int32_t window) noexcept {
+	const auto it = bars.find(window);
+	if (it != bars.end())
+		it->second.detached = true;
+}
+
+void BarColours(void (*fn)(int32_t, uint32_t *, uint32_t *)) noexcept { barColours = fn; }
+
+void BarOpen(int32_t window, int32_t parent, int x0, int y0, int x1, int y1) noexcept {
+	const auto it = bars.find(window);
+	if (it == bars.end())
+		return;
+	int32_t b[8] = { it->second.bar, x0, y0, std::max(x1, x0 + 4), std::max(y1, y0 + 4), 0, 0, -1 };
+	(void)_swix(Wimp_OpenWindow, _INR(1, 4), b, static_cast<long>(TASK), static_cast<long>(parent), 0L);
+	it->second.shown = -1;
+	ForceRedraw(it->second.bar, 0, -(1 << 16), BAR_W, 0);
+}
+
+void BarDraw(int32_t *b) {
+	const int32_t window = BarTarget(b[0]);
+	long more = 0;
+	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
+		return;
+	uint32_t track = 0xFFFFFF, thumb = 0xBDBDBD;
+	if (barColours != nullptr)
+		barColours(window, &track, &thumb);
+	State s {};
+	int shown = 0, extent = 0, top = 0, size = 0;
+	const bool any = Scrolled(window, s, &shown, &extent);
+	const auto it = bars.find(window);
+	if (it != bars.end() && any) {
+		it->second.sy = s.sy;
+		it->second.shown = shown;
+		it->second.extent = extent;
+	}
+	long xeig = 1, yeig = 1;
+	(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xeig);
+	(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 5L, &yeig);
+	const int px = 1 << xeig, py = 1 << yeig;
+	while (more != 0) {
+		const int x0 = b[1], y1 = b[4], length = b[4] - b[2];
+		Fill(b[7], b[8], b[9], b[10], track);
+		if (any && Slider(length, shown, extent, s.sy, &top, &size)) {
+			/* a pill: the corners of a slab cut back, a pixel row at a time */
+			static const int cut[4] = { 3, 2, 1, 1 };
+			const int tx0 = x0 + THUMB_INSET, tx1 = x0 + BAR_W - THUMB_INSET, ty1 = y1 - top, ty0 = ty1 - size;
+			const int rows = std::min(4, size / (2 * py));
+			for (int r = 0; r < rows; r++) {
+				const int in = cut[4 - rows + r] * px;
+				Fill(tx0 + in, ty1 - (r + 1) * py, tx1 - in, ty1 - r * py, thumb);
+				Fill(tx0 + in, ty0 + r * py, tx1 - in, ty0 + (r + 1) * py, thumb);
+			}
+			Fill(tx0, ty0 + rows * py, tx1, ty1 - rows * py, thumb);
+		}
+		if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more) != nullptr)
+			break;
+	}
+}
+
+void BarClick(const int32_t *b) {
+	const int32_t window = BarTarget(b[3]);
+	State bar {}, s {};
+	int shown = 0, extent = 0, top = 0, size = 0;
+	if (window == 0 || (b[2] & 5) == 0 || !GetState(b[3], bar) || !Scrolled(window, s, &shown, &extent) ||
+	    !Slider(bar.y1 - bar.y0, shown, extent, s.sy, &top, &size))
+		return;
+	const int y = bar.y1 - b[1];                   /* down from the bar's top */
+	if (y < top)
+		ScrollTo(window, s.sy + shown);        /* above the slider: a page up */
+	else if (y >= top + size)
+		ScrollTo(window, s.sy - shown);
+	else {
+		dragBar = window;
+		dragGrab = y - top;
+	}
+}
+
+bool BarDragging() noexcept { return dragBar != 0; }
+
+void BarDrag() {
+	int32_t ptr[5] = {};
+	State bar {}, s {};
+	int shown = 0, extent = 0, top = 0, size = 0;
+	const int32_t barWin = BarOf(dragBar);
+	if (dragBar == 0)
+		return;
+	if (_swix(Wimp_GetPointerInfo, _IN(1), ptr) != nullptr || (ptr[2] & 5) == 0 || !GetState(barWin, bar) ||
+	    !Scrolled(dragBar, s, &shown, &extent) || !Slider(bar.y1 - bar.y0, shown, extent, s.sy, &top, &size)) {
+		dragBar = 0;
+		return;
+	}
+	const int room = (bar.y1 - bar.y0) - size;
+	if (room <= 0)
+		return;
+	const int want = std::clamp((bar.y1 - ptr[1]) - dragGrab, 0, room);
+	ScrollTo(dragBar, -static_cast<int>(static_cast<int64_t>(want) * (extent - shown) / room));
+}
+
+void BarsSync() {
+	for (auto &[window, bar] : bars) {
+		State s {};
+		int shown = 0, extent = 0;
+		const bool open = IsOpen(bar.bar);
+		if (!IsOpen(window)) {
+			if (open)
+				Close(bar.bar);
+			continue;
+		}
+		if (!open || !Scrolled(window, s, &shown, &extent))
+			continue;
+		if (s.sy != bar.sy || shown != bar.shown || extent != bar.extent) {
+			bar.sy = s.sy;
+			bar.shown = shown;
+			bar.extent = extent;
+			ForceRedraw(bar.bar, 0, -(1 << 16), BAR_W, 0);
+		}
+	}
+}
+
+void BarsRedraw() {
+	for (auto &[window, bar] : bars)
+		if (IsOpen(bar.bar))
+			ForceRedraw(bar.bar, 0, -(1 << 16), BAR_W, 0);
+}
+
+void ScrollBy(int32_t window, int up) {
+	State s {};
+	if (GetState(window, s))
+		ScrollTo(window, s.sy + up);
+}
+
+int NearestColour(uint32_t rgb) noexcept {
+	uint32_t pal[20] = {};
+	if (_swix(Wimp_ReadPalette, _INR(1, 2), pal, 0x45555254L) != nullptr)
+		return 7;
+	int best = 7;
+	long least = 1L << 40;
+	for (int i = 0; i < 16; i++) {
+		const long dr = static_cast<long>((pal[i] >> 8) & 0xFF) - static_cast<long>((rgb >> 16) & 0xFF);
+		const long dg = static_cast<long>((pal[i] >> 16) & 0xFF) - static_cast<long>((rgb >> 8) & 0xFF);
+		const long db = static_cast<long>((pal[i] >> 24) & 0xFF) - static_cast<long>(rgb & 0xFF);
+		const long d = 3 * dr * dr + 6 * dg * dg + db * db;
+		if (d < least) {
+			least = d;
+			best = i;
+		}
+	}
+	return best;
+}
+
+void IconColours(int32_t window, int32_t icon, uint32_t fg, uint32_t bg) noexcept {
+	if (window == 0 || icon < 0)
+		return;
+	int f = NearestColour(fg);
+	const int k = NearestColour(bg);
+	if (f == k)                                     /* never ink on itself */
+		f = NearestColour(fg ^ 0xFFFFFF) == k ? (k == 7 ? 0 : 7) : NearestColour(fg ^ 0xFFFFFF);
+	int32_t st[4] = { window, icon, static_cast<int32_t>((static_cast<uint32_t>(f) << 24) | (static_cast<uint32_t>(k) << 28)),
+			  static_cast<int32_t>(0xFF000000u) };
+	(void)_swix(Wimp_SetIconState, _IN(1), st);
 }
 
 void SetTitle(int32_t window, const std::string &title) {
@@ -114,11 +363,24 @@ void Close(int32_t window) noexcept {
 		return;
 	int32_t b[1] = { window };
 	(void)_swix(Wimp_CloseWindow, _IN(1), b);
+	const int32_t bar = BarOf(window);
+	if (bar != 0 && IsOpen(bar)) {
+		b[0] = bar;
+		(void)_swix(Wimp_CloseWindow, _IN(1), b);
+	}
+	if (dragBar == window)
+		dragBar = 0;
 }
 
 void OpenChild(int32_t window, int32_t parent, int x0, int y0, int x1, int y1, int sx, int sy) noexcept {
+	const auto bar = bars.find(window);
+	const bool beside = bar != bars.end() && !bar->second.detached && x1 - x0 > 2 * BAR_W;
+	if (beside)
+		x1 -= BAR_W;
 	int32_t b[8] = { window, x0, y0, std::max(x1, x0 + 4), std::max(y1, y0 + 4), sx, sy, -1 };
 	(void)_swix(Wimp_OpenWindow, _INR(1, 4), b, static_cast<long>(TASK), static_cast<long>(parent), 0L);
+	if (beside)
+		BarOpen(window, parent, x1, y0, x1 + BAR_W, y1);
 }
 
 void ForceRedraw(int32_t window, int x0, int y0, int x1, int y1) noexcept {

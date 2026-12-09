@@ -57,6 +57,7 @@ std::string HostPath(const std::string &name) {
 
 using namespace fake;
 
+static long fontBack = 0, fontFore = 0;
 static _kernel_oserror lastError, notFound = { 0xD6, "Not found" }, badWindow = { 0x288, "Illegal window handle" },
 		       unknown = { 0x1E6, "SWI not known to the test" };
 
@@ -204,7 +205,14 @@ static _kernel_oserror *Swi(int swi, long *r) {
 		return nullptr;
 	}
 	case ColourTrans_SetGCOL:
+	case Font_CurrentRGB:
+		/* nobody else paints here: the colours are as they were set */
+		r[1] = fontBack;
+		r[2] = fontFore;
+		return nullptr;
 	case ColourTrans_SetFontColours:
+		fontBack = r[1];
+		fontFore = r[2];
 		return nullptr;
 	case Font_FindFont: {
 		static long next = 1;
@@ -343,6 +351,17 @@ static _kernel_oserror *Swi(int swi, long *r) {
 			return Fail(&badWindow);
 		b[1] = w->x0; b[2] = w->y0; b[3] = w->x1; b[4] = w->y1; b[5] = w->sx; b[6] = w->sy; b[7] = -1;
 		b[8] = static_cast<int32_t>((w->flags & ~(1u << 16)) | (w->open ? 1u << 16 : 0));
+		return nullptr;
+	}
+	case Wimp_GetWindowInfo: {
+		/* the header only (bit 0 of the pointer), as wimp.cxx asks */
+		int32_t *b = reinterpret_cast<int32_t *>(r[1] & ~3L);
+		FakeWindow *w = Window(b[0]);
+		if (w == nullptr)
+			return Fail(&badWindow);
+		b[1] = w->x0; b[2] = w->y0; b[3] = w->x1; b[4] = w->y1; b[5] = w->sx; b[6] = w->sy; b[7] = -1;
+		b[8] = static_cast<int32_t>((w->flags & ~(1u << 16)) | (w->open ? 1u << 16 : 0));
+		memcpy(b + 11, w->extent, sizeof w->extent);
 		return nullptr;
 	}
 	case Wimp_GetWindowOutline: {

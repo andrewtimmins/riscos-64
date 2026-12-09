@@ -349,7 +349,7 @@ void ProblemStep(int direction) {
 }
 
 void DrawProblems(int32_t *b) {
-	const uint32_t back = Rgb("panel", 0xFFFFFF), fore = Rgb("paneltext", 0), sel = Rgb("sidebarsel", 0xD0D8E8);
+	const uint32_t back = Rgb("panel", 0xFFFFFF), fore = Rgb("paneltext", 0), sel = Rgb("sidebarselection", 0xD0D8E8);
 	mono::Redraw(probWin, b, [&](int ox, int oy, int cx0, int cy0, int cx1, int cy1) {
 		wimp::Fill(cx0, cy0, cx1, cy1, back);
 		if (probRows.empty()) {

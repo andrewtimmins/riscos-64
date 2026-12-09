@@ -36,16 +36,17 @@ const char *const colNames[C_COUNT] = {
 	"background", "text", "selection", "currentline", "linenumbers", "margin", "caret", "guide",
 	"brace", "findmark", "bookmark", "sidebar", "sidebartext", "sidebarselection", "tabbar", "tab",
 	"tabactive", "tabtext", "tabactivetext", "status", "statustext", "panel", "paneltext",
-	"border", "accent" };
+	"border", "accent", "toolbar", "scrollbar", "minimap", "input" };
 
 Theme::Theme() {
 	static const uint32_t light[C_COUNT] = {
 		0xFFFFFF, 0x1F2328, 0xB6D7FF, 0xF2F4F7, 0x5F6B76, 0xF6F8FA, 0x000000, 0xD0D7DE,
 		0xFFD866, 0xFFF2A8, 0x1F5FC4, 0xF0F2F4, 0x1F2328, 0xD0E4FF, 0xE4E7EB, 0xE4E7EB,
 		0xFFFFFF, 0x4A5158, 0x1F2328, 0xF6F8FA, 0x4A5158, 0xF6F8FA, 0x1F2328,
-		0xC8CDD3, 0x1F5FC4 };
-	for (int i = 0; i < C_COUNT; i++)
+		0xC8CDD3, 0x1F5FC4, 0, 0, 0, 0 };
+	for (int i = 0; i < C_TOOLBAR; i++)
 		col[i] = light[i];
+	ThemeDerive(*this);
 	static const struct { Tok t; uint32_t fg; bool bold, italic; } toks[] = {
 		{ T_DEFAULT, 0x1F2328, false, false }, { T_COMMENT, 0x5F6B76, false, true },
 		{ T_KEYWORD, 0xB3261E, true, false }, { T_TYPE, 0x6639BA, false, false },
@@ -106,6 +107,24 @@ double Luminance(uint32_t c) {
 	return l;
 }
 
+}
+
+/* What a theme did not say for itself (studio.h). */
+void ThemeDerive(Theme &t) {
+	auto mix = [](uint32_t a, uint32_t b, int percent) {
+		uint32_t out = 0;
+		for (int shift = 0; shift < 24; shift += 8)
+			out |= ((((a >> shift) & 255) * static_cast<uint32_t>(100 - percent) + ((b >> shift) & 255) * static_cast<uint32_t>(percent) + 50) / 100) << shift;
+		return out;
+	};
+	if (!t.given[C_TOOLBAR])
+		t.col[C_TOOLBAR] = t.col[C_PANEL];
+	if (!t.given[C_SCROLLBAR])
+		t.col[C_SCROLLBAR] = mix(t.col[C_BACK], t.col[C_TEXT], 28);
+	if (!t.given[C_MINIMAP])
+		t.col[C_MINIMAP] = t.col[C_SELECTION];
+	if (!t.given[C_INPUT])
+		t.col[C_INPUT] = t.col[C_BACK];
 }
 
 double ContrastRatio(uint32_t a, uint32_t b) {
@@ -196,6 +215,8 @@ bool ThemeParse(Theme &t, const std::string &text, int *badLine) {
 			if (badLine) *badLine = line;
 			return false;
 		}
+		t.given[c] = true;
 	}
+	ThemeDerive(t);
 	return true;
 }

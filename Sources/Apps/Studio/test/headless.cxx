@@ -599,7 +599,8 @@ void Pump() {
 int32_t NewestWindow() {
 	int32_t best = 0;
 	for (const FakeWindow *w : fake::OpenWindows())
-		best = std::max(best, w->handle);
+		if (wimp::BarTarget(w->handle) == 0)       /* not a pane's scroll bar, made after its pane */
+			best = std::max(best, w->handle);
 	return best;
 }
 
@@ -1318,9 +1319,9 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 	Key(13);
 	int editors = 0;
 	for (const FakeWindow *w : fake::OpenWindows())
-		/* a vertical scroll bar and scroll requests: an editor (the folder
+		/* a scroll bar of ours and scroll requests: an editor (the folder
 		 * list, always there now, scrolls itself) */
-		if (w->parent == fw->handle && (w->flags & (1u << 28)) && (w->flags & (1u << 8)))
+		if (w->parent == fw->handle && wimp::OwnScroll(w->handle) && (w->flags & (1u << 8)))
 			editors++;
 	CHECK(editors == 2, "the palette ran Split: two editors");
 	frame::Do("view.unsplit");
@@ -1377,7 +1378,7 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 		frame::Event(6, click);
 		int two = 0;
 		for (const FakeWindow *w : fake::OpenWindows())
-			if (w->parent == frame::Handle() && (w->flags & (1u << 28)) && (w->flags & (1u << 8)))
+			if (w->parent == frame::Handle() && wimp::OwnScroll(w->handle) && (w->flags & (1u << 8)))
 				two++;
 		CHECK(two == 2, "a click on the toolbar's Split button splits");
 		frame::Event(6, click);
@@ -1419,8 +1420,10 @@ void Program(const std::string &themes, const std::string &apiIndex, const std::
 
 	/* themes */
 	frame::Do("theme.Dark");
-	CHECK(studio_theme_colour("background") == 0x1E1F22, "the Dark theme is read from its file");
-	CHECK(Send(SCI_STYLEGETBACK, STYLE_DEFAULT) == 0x221F1E, "and is on the editor");
+	CHECK(studio_theme_colour("background") == 0x1F1F1F, "the Dark theme is read from its file");
+	CHECK(studio_theme_colour("scrollbar") == 0x4F4F4F && studio_theme_colour("input") == 0x2A2A2A,
+	      "with the colours only it gives: a slider's, a field's");
+	CHECK(Send(SCI_STYLEGETBACK, STYLE_DEFAULT) == 0x1F1F1F, "and is on the editor");
 	RedrawAll();
 	frame::Do("theme.Nothing");
 	CHECK(studio_theme_colour("background") == 0xFFFFFF, "a theme that is not there leaves the built-in one");

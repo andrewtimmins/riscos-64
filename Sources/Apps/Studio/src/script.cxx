@@ -39,6 +39,12 @@
  *                             tab, palette...) or handle: x, y from the
  *                             top left of its work area, y downwards
  *   bar [menu]                click the icon on the icon bar
+ *   wheel <window> <notches>  the wheel over a pane ("panel": the panel
+ *                             in front): an extended Scroll_Request,
+ *                             as WindowScroll sends; positive is up
+ *   barclick <window> <percent>
+ *                             click that pane's scroll bar (ours:
+ *                             wimp.h) that far down it
  *   menu <a> [<b>...]         choose from the menu that is open
  *   warn <x> <y> <a> [<b>...] the pointer over that item's arrow: its box
  *                             opens as its submenu at x, y on the screen
@@ -201,6 +207,21 @@ void Run(const std::string &line) {
 			Click(win, x, y, w.size() > 4 ? static_cast<int>(Number(arg(4))) : 4, w.size() > 5 ? static_cast<int>(Number(arg(5))) : -1);
 		else
 			Say("click " + arg(1) + ": no such window open");
+	} else if (v == "wheel") {
+		const int32_t win = Window(arg(1));
+		wimp::State s {};
+		if (win != 0 && wimp::GetState(win, s)) {
+			int32_t b[10] = { win, s.x0, s.y0, s.x1, s.y1, s.sx, s.sy, s.behind, 0, static_cast<int32_t>(Number(arg(2)) * 4) };
+			(void)_swix(Wimp_SendMessage, _INR(0, 2), 10L, b, static_cast<long>(win));
+		} else
+			Say("wheel " + arg(1) + ": no such window open");
+	} else if (v == "barclick") {
+		const int32_t bar = wimp::BarOf(Window(arg(1)));
+		wimp::State s {};
+		if (bar != 0 && wimp::GetState(bar, s))
+			Click(bar, (s.x0 + s.x1) / 2, s.y1 - static_cast<int>((s.y1 - s.y0) * Number(arg(2)) / 100) - 2, 4, -1);
+		else
+			Say("barclick " + arg(1) + ": it has no scroll bar open");
 	} else if (v == "bar") {
 		int32_t st[10] = { -2, barIconHandle };
 		(void)_swix(Wimp_GetIconState, _IN(1), st);

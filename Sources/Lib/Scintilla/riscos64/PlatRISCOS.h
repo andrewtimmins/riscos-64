@@ -77,6 +77,7 @@ struct Counters {
 	uint64_t scanCalls, scanNs;
 	uint64_t plotCalls, plotNs;
 	uint64_t colourCalls;
+	uint64_t colourClashes;                /* runs painted again: another task had changed the font colours */
 };
 Counters &Count() noexcept;
 void ResetCounters() noexcept;

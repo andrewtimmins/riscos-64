@@ -59,7 +59,7 @@ struct TokStyle {
 enum Col { C_BACK, C_TEXT, C_SELECTION, C_CURRENTLINE, C_LINENUMBERS, C_MARGIN, C_CARET, C_GUIDE,
 	   C_BRACE, C_FINDMARK, C_BOOKMARK, C_SIDEBAR, C_SIDEBARTEXT, C_SIDEBARSEL, C_TABBAR, C_TAB,
 	   C_TABACTIVE, C_TABTEXT, C_TABACTIVETEXT, C_STATUS, C_STATUSTEXT, C_PANEL, C_PANELTEXT,
-	   C_BORDER, C_ACCENT, C_COUNT };
+	   C_BORDER, C_ACCENT, C_TOOLBAR, C_SCROLLBAR, C_MINIMAP, C_INPUT, C_COUNT };
 extern const char *const colNames[C_COUNT];
 
 struct Theme {
@@ -68,8 +68,15 @@ struct Theme {
 	uint32_t col[C_COUNT];
 	TokStyle tok[T_COUNT];
 	std::map<std::string, std::array<TokStyle, T_COUNT>> lang;     /* per-language overrides */
+	/* The colours a theme file may leave out, which then follow the ones
+	 * it gives (ThemeDerive): toolbar (the panel's), scrollbar (a
+	 * slider's: between the background and the text), minimap (the part
+	 * of the minimap that is on the screen: the selection's) and input
+	 * (a field to type in: the background's). */
+	bool given[C_COUNT] = {};
 	Theme();                                                       /* the built-in light theme */
 };
+void ThemeDerive(Theme &t);
 
 /* A theme file's text into t (which starts as the built-in light one);
  * false, with the line number, if a line is not understood. */

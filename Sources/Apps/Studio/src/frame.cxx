@@ -44,7 +44,7 @@ using namespace Scintilla;
 namespace {
 
 constexpr int TOOL_H = toolbar::H, TAB_H = 56, STATUS_H = 44, FIND_H = 64, MINIMAP_W = 200, ROW_H = 44, GAP = 4, SIDE_EDGE = 2, SIDE_HEAD = 56, SIDE_INDENT = 28, STRIP_H = 44,
-	      PAL_ROWS = 12, PAL_W = 1040, INPUT_H = 48, SIDE_SCROLL = 44;
+	      PAL_ROWS = 12, PAL_W = 1040, INPUT_H = 48, PAL_EDGE = 2, SIDE_SCROLL = wimp::BAR_W;
 constexpr long LARGE_FILE = 4L << 20;
 constexpr int MARK_BOOKMARK = 1, MARK_PART = 10, INDIC_FIND = 8, INDIC_PART = 9, INDIC_BRACKET = 10, BRACKET_COLOURS = 3;
 
@@ -267,6 +267,13 @@ void LoadTheme() {
 	}
 }
 
+/* The row that is chosen in a list that floats over the text (the
+ * palette's, the completions'): on a light page the accent with the
+ * page's colour on it; on a dark one that would glare, so the list's
+ * quieter selection, as the folder list has. */
+uint32_t ChosenBack() noexcept { return theme.dark ? theme.col[C_SIDEBARSEL] : theme.col[C_ACCENT]; }
+uint32_t ChosenInk() noexcept { return theme.dark ? theme.col[C_TABACTIVETEXT] : theme.col[C_BACK]; }
+
 void StyleSet(View &v, int style, const TokStyle &t) {
 	v.Send(SCI_STYLESETFORE, static_cast<uptr_t>(style), Bgr(t.fg));
 	v.Send(SCI_STYLESETBOLD, static_cast<uptr_t>(style), t.bold);
@@ -319,15 +326,17 @@ void ApplyStyle(View &v, const Doc *doc, bool minimap) {
 	v.Send(SCI_STYLESETFORE, STYLE_CALLTIP, Bgr(theme.col[C_PANELTEXT]));
 	v.Send(SCI_STYLESETBACK, STYLE_CALLTIP, Bgr(theme.col[C_PANEL]));
 	v.Send(SCI_SETSELECTIONLAYER, SC_LAYER_BASE);
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, Rgba(theme.col[C_SELECTION]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_ADDITIONAL_BACK, Rgba(theme.col[C_SELECTION]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, Rgba(theme.col[C_SELECTION]));
+	/* the minimap's selection is the part of the text on the screen */
+	const sptr_t selection = Rgba(theme.col[minimap ? C_MINIMAP : C_SELECTION]);
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, selection);
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_ADDITIONAL_BACK, selection);
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_INACTIVE_BACK, selection);
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET, Rgba(theme.col[C_CARET]));
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_ADDITIONAL, Rgba(theme.col[C_CARET]));
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST, Rgba(theme.col[C_PANELTEXT]));
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_BACK, Rgba(theme.col[C_PANEL]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, Rgba(theme.col[C_BACK]));
-	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, Rgba(theme.col[C_ACCENT]));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED, Rgba(ChosenInk()));
+	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_LIST_SELECTED_BACK, Rgba(ChosenBack()));
 	v.Send(SCI_SETCARETLINELAYER, SC_LAYER_BASE);
 	if (settings.highlightLine && !minimap)
 		v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET_LINE_BACK, Rgba(theme.col[C_CURRENTLINE]));
@@ -437,7 +446,7 @@ void StyleInput(View &v) {
 	v.Send(SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(settings.font.c_str()));
 	v.Send(SCI_STYLESETSIZEFRACTIONAL, STYLE_DEFAULT, 1100);
 	v.Send(SCI_STYLESETFORE, STYLE_DEFAULT, Bgr(theme.col[C_TEXT]));
-	v.Send(SCI_STYLESETBACK, STYLE_DEFAULT, Bgr(theme.col[C_BACK]));
+	v.Send(SCI_STYLESETBACK, STYLE_DEFAULT, Bgr(theme.col[C_INPUT]));
 	v.Send(SCI_STYLECLEARALL);
 	v.Send(SCI_SETSELECTIONLAYER, SC_LAYER_BASE);
 	v.Send(SCI_SETELEMENTCOLOUR, SC_ELEMENT_SELECTION_BACK, Rgba(theme.col[C_SELECTION]));
@@ -1094,13 +1103,17 @@ void Layout() {
 			p.mapOpen = false;
 			continue;
 		}
+		/* the text, its minimap, and at the far right the scroll bar
+		 * (ours: wimp.h), with nothing ruled between them */
 		p.edit = p.mini = p.rect;
 		p.mapOpen = settings.minimap && !p.doc->large && p.rect.W() > 4 * MINIMAP_W;
+		p.edit.x1 = p.mini.x1 = p.rect.x1 - wimp::BAR_W;
 		if (p.mapOpen) {
-			p.edit.x1 = p.rect.x1 - MINIMAP_W - 2;
-			p.mini.x0 = p.rect.x1 - MINIMAP_W;
+			p.edit.x1 -= MINIMAP_W;
+			p.mini.x0 = p.edit.x1;
 		}
 		OpenView(*p.view, p.win, p.edit);
+		wimp::BarOpen(p.win, frameWin, fs.x0 + p.rect.x1 - wimp::BAR_W, fs.y1 - p.rect.y1, fs.x0 + p.rect.x1, fs.y1 - p.rect.y0);
 		if (p.mapOpen)
 			OpenView(*p.map, p.mapWin, p.mini);
 		else
@@ -1165,14 +1178,15 @@ void Layout() {
 		const int cx = (rEditors.x0 + rEditors.x1) / 2, w = std::min(PAL_W, rEditors.W() - 16);
 		const int rows = std::min<int>(PAL_ROWS, static_cast<int>(palItems.size()));
 		palIn.rect = { cx - w / 2, rTabs.y1 + 8, cx + w / 2, rTabs.y1 + 8 + INPUT_H };
+		/* the list's window is behind the field too, a hairline bigger
+		 * all round: the two are one box with an edge (the Wimp draws
+		 * none round a pane: wimp.h) */
+		const Rect list = { palIn.rect.x0 - PAL_EDGE, palIn.rect.y0 - PAL_EDGE, palIn.rect.x1 + PAL_EDGE,
+				    palIn.rect.y1 + (rows > 0 ? rows * ROW_H + 4 : 0) + PAL_EDGE };
+		OpenAt(palListWin, list);
+		wimp::ForceRedraw(palListWin, 0, -8192, 8192, 0);
 		OpenView(*palIn.view, palIn.win, palIn.rect);
 		palIn.open = true;
-		if (rows > 0) {
-			const Rect list = { palIn.rect.x0, palIn.rect.y1, palIn.rect.x1, palIn.rect.y1 + rows * ROW_H + 4 };
-			OpenAt(palListWin, list);
-			wimp::ForceRedraw(palListWin, 0, -8192, 8192, 0);
-		} else
-			wimp::Close(palListWin);
 	} else if (palIn.open) {
 		wimp::Close(palIn.win);
 		wimp::Close(palListWin);
@@ -1325,9 +1339,12 @@ void DrawFind(int32_t *b) {
 		F(rFind, theme.col[C_BORDER]);
 		F({ rFind.x0 + 2, rFind.y0, rFind.x1 - 2, rFind.y1 - 2 }, theme.col[C_PANEL]);
 		F({ rFind.x0, rFind.y0, rFind.x0 + 6, rFind.y1 }, theme.col[C_ACCENT]);
+		/* an edge round each field (its window is over this one) */
+		for (const Rect &f : { g.find, g.repl })
+			F({ f.x0 - 2, f.y0 - 2, f.x1 + 2, f.y1 + 2 }, theme.col[C_BORDER]);
 		for (int i = 0; i < 4; i++) {
-			const uint32_t bg = on[i] ? theme.col[C_ACCENT] : theme.col[C_TAB];
-			const uint32_t fg = on[i] ? theme.col[C_BACK] : theme.col[C_TABTEXT];
+			const uint32_t bg = on[i] ? ChosenBack() : theme.col[C_TAB];
+			const uint32_t fg = on[i] ? ChosenInk() : theme.col[C_TABTEXT];
 			F(g.tog[i], bg);
 			T(g.tog[i].x0 + (g.tog[i].W() - wimp::TextWidth(togText[i])) / 2, g.tog[i], togText[i], fg, bg);
 		}
@@ -1492,6 +1509,10 @@ void DrawFrame(int32_t *b) {
 				F(r, on ? theme.col[C_PANEL] : theme.col[C_TABBAR]);
 				T(x + 20, r, name, on ? theme.col[C_PANELTEXT] : theme.col[C_TABTEXT],
 				  on ? theme.col[C_PANEL] : theme.col[C_TABBAR]);
+				/* where the strip and the panel are one colour (the dark
+				 * theme), a line under the name says which is in front */
+				if (on && theme.col[C_PANEL] == theme.col[C_TABBAR])
+					F({ r.x0 + 12, r.y1 - 4, r.x1 - 12, r.y1 - 2 }, theme.col[C_ACCENT]);
 				x += w + 2;
 			}
 			Cross(ox + rStrip.x1 - 30, oy - (rStrip.y0 + rStrip.y1) / 2, theme.col[C_TABTEXT]);
@@ -1952,13 +1973,14 @@ void DrawPalette(int32_t *b) {
 	if (_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more) != nullptr)
 		return;
 	while (more != 0) {
-		const int ox = b[1] - b[5], oy = b[4] - b[6], w = b[3] - b[1];
-		wimp::Fill(b[7], b[8], b[9], b[10], theme.col[C_PANEL]);
+		const int ox = b[1] - b[5] + PAL_EDGE, oy = b[4] - b[6] - PAL_EDGE - INPUT_H, w = b[3] - b[1] - 2 * PAL_EDGE;
+		wimp::Fill(b[7], b[8], b[9], b[10], theme.col[C_SCROLLBAR]);
+		wimp::Fill(b[1] + PAL_EDGE, b[2] + PAL_EDGE, b[3] - PAL_EDGE, b[4] - PAL_EDGE, theme.col[C_PANEL]);
 		for (int row = 0; row < PAL_ROWS && palTop + row < static_cast<int>(palItems.size()); row++) {
 			const PalItem &it = palItems[static_cast<size_t>(palTop + row)];
 			const bool sel = palTop + row == palSel;
-			const uint32_t bg = sel ? theme.col[C_ACCENT] : theme.col[C_PANEL];
-			const uint32_t fg = sel ? theme.col[C_BACK] : theme.col[C_PANELTEXT];
+			const uint32_t bg = sel ? ChosenBack() : theme.col[C_PANEL];
+			const uint32_t fg = sel ? ChosenInk() : theme.col[C_PANELTEXT];
 			const int y1 = oy - row * ROW_H, y0 = y1 - ROW_H;
 			if (sel)
 				wimp::Fill(ox, y0, ox + w, y1, bg);
@@ -3039,8 +3061,10 @@ void EachView(const std::function<void(View &)> &fn) {
 		if (in->view) fn(*in->view);
 }
 
+void BarColour(int32_t window, uint32_t *track, uint32_t *thumb);
 void Start() {
 	LoadTheme();
+	wimp::BarColours(BarColour);
 	frameWin = wimp::Create(wimp::WF_NEW | wimp::WF_MOVEABLE | wimp::WF_BACK | wimp::WF_CLOSE | wimp::WF_TITLE |
 					wimp::WF_TOGGLE | wimp::WF_SIZE,
 				3, 8192, 8192, 255);
@@ -3050,6 +3074,7 @@ void Start() {
 	for (int i = 0; i < 2; i++) {
 		Pane &p = panes[i];
 		p.win = MakeViewWindow(true);
+		wimp::BarDetach(p.win);
 		p.mapWin = MakeViewWindow(false);
 		p.view = std::make_unique<View>(p.win);
 		p.map = std::make_unique<View>(p.mapWin);
@@ -3300,6 +3325,7 @@ void ApplySettings() {
 		Layout();
 	if (sideWin != 0)
 		wimp::ForceRedraw(sideWin, 0, -1000000, 4096, 0);
+	wimp::BarsRedraw();
 }
 
 /* What the pointer is resting on, for the tip: a button of the frame's
@@ -3441,10 +3467,12 @@ bool WantsIdle() {
 		want = want || (s.open && s.panel->idle != nullptr);
 	for (const NullHook &h : nullHooks)
 		want = want || h.wants();
-	return want;
+	return want || wimp::BarDragging();
 }
 
 void Idle() {
+	if (wimp::BarDragging())
+		wimp::BarDrag();
 	int32_t ptr[5] = {};
 	const bool have = _swix(Wimp_GetPointerInfo, _IN(1), ptr) == nullptr;
 	EachView([&](View &v) {
@@ -3574,6 +3602,51 @@ void Settle() {
 		RedrawPlace(rTool);
 	}
 	EachView([](View &v) { v.Flush(); });
+	wimp::BarsSync();
+}
+
+/* The colours of a pane's scroll bar: the track is what the pane is
+ * painted on, so the bar is part of it. */
+void BarColour(int32_t window, uint32_t *track, uint32_t *thumb) {
+	/* the folder list's, and the lists inside a part's tab (the
+	 * Designer's), are the side's colour; a panel's the panel's; a
+	 * view's and a part's whole tab (a diff) the page's */
+	Col back = C_SIDEBAR;
+	if (TargetOf(window).view != nullptr)
+		back = C_BACK;
+	for (const PanelSlot &p : panels)
+		if (p.win == window)
+			back = C_PANEL;
+	for (auto &d : docs)
+		if (d->kind != nullptr && d->kindWindow == window)
+			back = C_BACK;
+	*track = theme.col[back];
+	*thumb = theme.col[C_SCROLLBAR];
+}
+
+/* A turn of the wheel over a pane with a bar of ours, or over the bar:
+ * an extended Scroll_Request (WindowScroll: four a notch, positive up
+ * and right), or a plain one (a line, a page). */
+bool WheelEvent(int32_t *b) {
+	const int32_t over = wimp::BarTarget(b[0]) != 0 ? wimp::BarTarget(b[0]) : b[0];
+	if (!wimp::OwnScroll(over))
+		return false;
+	const int dx = b[8], dy = b[9];
+	const Target t = TargetOf(over);
+	if (t.view != nullptr) {
+		if ((dx % 4) == 0 && (dy % 4) == 0)
+			t.view->Send(SCI_LINESCROLL, static_cast<uptr_t>(dx), -(dy / 4) * 3);
+		else {
+			b[0] = over;
+			t.view->ScrollRequest(b);
+		}
+		dirtyMap = true;
+	} else {
+		wimp::State s {};
+		const int page = wimp::GetState(over, s) ? std::max(s.y1 - s.y0 - ROW_H, ROW_H) : ROW_H;
+		wimp::ScrollBy(over, (dy % 4) == 0 ? (dy / 4) * 3 * ROW_H : (dy == 2 || dy == -2) ? (dy / 2) * page : dy * ROW_H);
+	}
+	return true;
 }
 
 bool Event(int reason, int32_t *b) {
@@ -3582,6 +3655,24 @@ bool Event(int reason, int32_t *b) {
 	if (reason != 0 && reason != 6 && reason != 7)
 		EachView([](View &v) { if (!v.Dragging()) v.EndClick(); });
 	if (PopupEvent(reason, b)) {
+		After();
+		return true;
+	}
+	/* the panes' scroll bars (wimp.h) */
+	if (reason == 1 && wimp::BarTarget(b[0]) != 0) {
+		wimp::BarDraw(b);
+		return true;
+	}
+	if (reason == 2 && wimp::BarTarget(b[0]) != 0) {
+		(void)_swix(Wimp_OpenWindow, _IN(1), b);
+		return true;
+	}
+	if (reason == 6 && wimp::BarTarget(b[3]) != 0) {
+		wimp::BarClick(b);
+		After();
+		return true;
+	}
+	if (reason == 10 && WheelEvent(b)) {
 		After();
 		return true;
 	}
@@ -3661,8 +3752,9 @@ bool Event(int reason, int32_t *b) {
 		else if (win == palListWin) {
 			wimp::State s {};
 			if (wimp::GetState(palListWin, s)) {
-				const int row = palTop + (s.y1 - b[1]) / ROW_H;
-				if (row >= 0 && row < static_cast<int>(palItems.size())) {
+				const int down = s.y1 - b[1] - PAL_EDGE - INPUT_H;
+				const int row = palTop + down / ROW_H;
+				if (down >= 0 && row >= 0 && row < static_cast<int>(palItems.size())) {
 					palSel = row;
 					PaletteAccept();
 				}
@@ -4012,6 +4104,7 @@ int32_t WindowNamed(const std::string &name) {
 	if (name == "palettelist") return palListWin;
 	if (name == "find") return findIn.win;
 	if (name == "findbar") return findWin;
+	if (name == "panel") return panelOpen && panelFront >= 0 && panelFront < static_cast<int>(panels.size()) ? panels[static_cast<size_t>(panelFront)].win : 0;
 	if (name == "replace") return replIn.win;
 	if (name == "save") return shell::saveWin;
 	if (name == "tab") return Act().doc != nullptr && Act().doc->kind != nullptr ? Act().doc->kindWindow : Act().win;
@@ -4085,7 +4178,12 @@ std::string Describe() {
 	out += "panes: " + std::to_string(nPanes) + ", panel: " + (panelOpen && panelFront >= 0 ? panels[static_cast<size_t>(panelFront)].panel->name : "none") +
 	       ", find: " + (findOpen ? "open" : "closed") + ", palette: " + std::to_string(static_cast<int>(palMode)) + "\n";
 	out += "status: " + statusText + " | " + statusRight + "\n";
+	if (Act().doc != nullptr && Act().doc->kind == nullptr)
+		out += "top line: " + std::to_string(Act().view->Send(SCI_GETFIRSTVISIBLELINE) + 1) + "\n";
 	out += "tip: " + toolbar::TipText() + "\n";
+	/* runs of text painted again because another task had changed the
+	 * Font Manager's colours under them (PlatRISCOS.cxx, Paint) */
+	out += "font colour clashes: " + std::to_string(Scintilla::Internal::RiscOS::Count().colourClashes) + "\n";
 	out += "block: " + contextText + (contextLine >= 0 ? " @" + std::to_string(contextLine + 1) : std::string()) + "\n";
 	return out;
 }
