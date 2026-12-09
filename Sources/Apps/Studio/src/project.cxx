@@ -679,6 +679,10 @@ std::string SdkDir() {
 	return Var("RiscOS64SDK$Dir");
 }
 
+void Forget() {
+	knownValid = false;
+}
+
 bool IsProject() {
 	const std::string folder = frame::Folder();
 	if (folder.empty())

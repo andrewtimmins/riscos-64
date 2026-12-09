@@ -56,6 +56,7 @@ extern std::string sdkDirForTest;
 /* The SDK's commands can be run (its !SDKSetup has been seen, or is
  * beside !Studio and has now been run). */
 bool SdkReady();
+void Forget();                                  /* the Makefile may have changed: look again */
 bool IsProject();                               /* the open folder's Makefile is one of the SDK's kinds */
 /* What Build runs: make in the folder, with the profile if it is a
  * project, and the target if there is one. */

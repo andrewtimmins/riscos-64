@@ -31,10 +31,10 @@ INC      := $(WORK)/inc
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC) -I$(WORK)
 
-.PHONY: all expected clean headers reject swigen resgen asmport
+.PHONY: all expected clean headers reject swigen resgen asmport portcheck dde
 .SECONDARY:
 
-all: $(WORK)/TestMod.dump reject swigen resgen asmport
+all: $(WORK)/TestMod.dump reject swigen resgen asmport portcheck dde
 	diff -u expected $<
 	@echo "cmhg and modlink: TestMod as expected"
 
@@ -77,6 +77,19 @@ resgen: $(BIN)/resgen
 # (asmport/run), and the same C compiled for AArch64 with the SDK.
 asmport: $(BIN)/asmport $(SDK_LIBS)
 	@CC='$(CC)' SDK_CFLAGS='$(SDK_CFLAGS)' SDK_DIR='$(SDK_DIR)' sh asmport/run $(BIN)/asmport $(WORK)/asmport
+
+# portcheck: each hazard in portcheck/old.c and old.s is found, on its line and
+# of its kind, and nothing else (comments and strings are not code).
+portcheck: $(BIN)/portcheck
+	@mkdir -p $(WORK)/portcheck
+	@cd portcheck && $(abspath $(BIN))/portcheck -swis swis.h -q old.c old.s | cut -c1-30 > $(abspath $(WORK))/portcheck/got; true
+	@diff portcheck/expected $(WORK)/portcheck/got && echo "portcheck: every hazard found, no false alarm"
+
+# dde: the DDE-style commands (ddecc, ddelink, amu, ddeproject) translate as
+# expected (dde/run).
+dde: $(BIN)/dde
+	@mkdir -p $(WORK)/dde
+	@sh dde/run $(BIN)/dde $(abspath $(WORK))/dde
 
 # modlink must refuse a relocation in read-only data.
 reject: $(WORK)/BadRO.elf $(BIN)/modlink

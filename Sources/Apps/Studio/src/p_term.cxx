@@ -438,6 +438,7 @@ void BuildFinished(void *, unsigned errors, unsigned warnings) {
 	snprintf(text, sizeof text, "Build finished: %u error%s, %u warning%s", errors, errors == 1 ? "" : "s", warnings,
 		 warnings == 1 ? "" : "s");
 	studio_status(text);
+	project::Forget();                       /* a command may have made the folder a project (Import DDE project) */
 	if (errors > 0)
 		studio_panel_show(&problemsPanel);
 }
@@ -483,7 +484,7 @@ std::vector<term_session_t *> Terminals() {
 	return out;
 }
 
-void StartBuild(const char *target) {
+void StartBuild(const char *target, const char *only = nullptr) {
 	const std::string folder = studio_folder();
 	if (folder.empty()) {
 		studio_status("Open a folder first: Build runs make in it");
@@ -493,7 +494,7 @@ void StartBuild(const char *target) {
 		studio_status("A build is running: stop it first");
 		return;
 	}
-	if (settings.buildCommand.empty() && project::IsProject() && !project::SdkReady()) {
+	if (((settings.buildCommand.empty() && project::IsProject()) || only != nullptr) && !project::SdkReady()) {
 		/* said here, not left to make ("No rule to make target
 		 * '/Makefiles/CApp'", as the board showed) */
 		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder (RiscOS64SDK) in a directory display, or double-click its !SDKSetup, and build again");
@@ -510,7 +511,7 @@ void StartBuild(const char *target) {
 			made += '%';
 	}
 	o.folder = folder.c_str();
-	o.command = settings.buildCommand.empty() ? made.c_str() : settings.buildCommand.c_str();
+	o.command = only != nullptr ? only : settings.buildCommand.empty() ? made.c_str() : settings.buildCommand.c_str();
 	o.target = target;
 	if (!term_build_start(build, &o)) {
 		studio_status("The build could not be started");
@@ -698,6 +699,14 @@ extern "C" void studio_part_term_init(void) {
 	studio_command_register("build.run", "Run: make run in the folder",
 				[] { StartBuild(settings.runTarget.empty() ? "run" : settings.runTarget.c_str()); }, 0x1B5);
 	studio_command_register("build.clean", "Clean: remove what the build made (make clean)", [] { StartBuild("clean"); }, 0);
+	/* The SDK's portcheck over the folder: GCC-form lines, so what it finds is listed in
+	 * Problems like a compiler's (Doc.SDK 16-PortingOldApps) */
+	studio_command_register("build.portcheck", "Check for 64-bit hazards: portcheck over the folder, results in Problems",
+				[] { StartBuild(nullptr, "portcheck -fix ."); }, 0);
+	/* A DDE-style Makefile (AMU's) made into one of the SDK's, which is what makes a folder
+	 * a project (Doc.SDK 17-FromTheDDE); the old one is kept as Makefile.dde */
+	studio_command_register("project.importdde", "Import a DDE project: ddeproject turns the folder's Makefile into the SDK's form",
+				[] { StartBuild(nullptr, "ddeproject ."); }, 0);
 	studio_command_register("build.stop", "Stop the build", [] { if (build != nullptr) term_build_stop(build); }, 0);
 	studio_command_register("problem.next", "Next problem", [] { ProblemStep(1); }, 0x1A9);
 	studio_command_register("problem.previous", "Previous problem", [] { ProblemStep(-1); }, 0x1B9);
