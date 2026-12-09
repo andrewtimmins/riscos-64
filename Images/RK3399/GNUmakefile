@@ -316,7 +316,7 @@ card: $(IMAGE) boot
 	python3 -I $(TOOLS)/pi/mkimage --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
 	  --stage-only $(WORK)/harddisc
 	python3 -I $(TOOLS)/rk3399/mkcard --image $(IMAGE) --script boot.cmd --txt riscos.txt \
-	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/harddisc' --out $(CARD)
+	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/harddisc/2' --out $(CARD)
 	python3 -I $(TOOLS)/cardcheck $(CARD) --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
 	  || [ $$? = 2 -a -n "$(CARD_ALLOW_PENDING)" ]
 
