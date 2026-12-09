@@ -504,7 +504,7 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		if (a & 4095) return -EINVAL;
 		/* Application space (below OS_VM's range, Kernel h.vm VM_BASE,
 		 * 4 GB) has no protection of its own to change: succeed and
-		 * change nothing, as LinuxSubsystem's helper does, so the
+		 * change nothing but a program's own segments (below), as LinuxSubsystem's helper does, so the
 		 * loader's RELRO for a PIE program the kernel put there (a
 		 * Debian program's) is not refused.  OS_VM would say it is
 		 * not its range. */
@@ -518,7 +518,16 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 			 * before. */
 			long q[10];
 			if ((unsigned long)a < APP_UPPER_BASE ||
-			    vm(VM_QUERY, a, 0, 0, 0, 0, 0, q) < 0 || q[0] == 0) return 0;
+			    vm(VM_QUERY, a, 0, 0, 0, 0, 0, q) < 0 || q[0] == 0) {
+				/* The pages of the program's own segments take
+				 * the protection (Kernel c.progimage,
+				 * progimage_protect): .NET's runtime makes a
+				 * page of its image writable and stores to it.
+				 * A kernel without that says it is not OS_VM's
+				 * range, and the call succeeds as before. */
+				(void)vm(VM_PROTECT, a, b, c & PROTECTIONS, 0, 0, 0, NULL);
+				return 0;
+			}
 		}
 		return protect_range((unsigned long)a, (unsigned long)b, c);
 	case SYS_msync:
