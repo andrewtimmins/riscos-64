@@ -144,8 +144,22 @@ wimp_w w;
 os_error *e = xwimp_create_window(&block, &w);
 ```
 
-These are generated, not OSLib itself; only the `x` (error-returning)
-form is made. A module not in `OSLIB_SWIS` is called through `_swix`.
+These are generated, not OSLib itself (OSLib is GPL: `Doc/Licences/
+OldLibraries.md`). Both of OSLib's forms are made: `xwimp_poll()` returns the
+error, and `wimp_poll()` returns the result and raises an error. The set now
+includes the kernel and filing-system headers (`os`, `osfile`, `osfind`,
+`osgbpb`, `osargs`, `osfscontrol`, `osbyte`, `osword`, `osmodule`, `osheap`,
+`osreadsysinfo`, `fileswitch`, `territory`), made from `Sources/Lib/OSLib/
+swis`, and the Wimp's blocks and constants. A module not in `OSLIB_SWIS` is
+called through `_swix`. Chapter 16 of the SDK guide says how to use them,
+and what differs on 64 bits (Wimp blocks keep their 32-bit words).
+
+### RISC_OSLib
+
+`Sources/Lib/RISC_OSLib` is Acorn's desktop C library (wimp, wimpt, win, event,
+menu, dbox, template, baricon, flex and the rest), ported to AArch64 from
+RISC OS Open's Apache-2.0 source. The SDK carries it as `Include/RISC_OSLib`
+and `Lib/libriscoslib.a`; `Makefiles/CRISCOSLib` builds a program on it.
 
 ### C++
 

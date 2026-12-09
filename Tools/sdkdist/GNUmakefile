@@ -35,6 +35,7 @@ prerequisites:
 	$(MAKE) -C $(TREE)/Tools
 	$(MAKE) -C $(TREE)/Sources/Lib/CLib sdk cxx ports
 	$(MAKE) -C $(TREE)/Sources/Lib/KernelLib
+	$(MAKE) -C $(TREE)/Sources/Lib/RISC_OSLib
 
 resources:
 	python3 -I mkres $(TREE)
