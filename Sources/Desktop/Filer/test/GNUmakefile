@@ -21,9 +21,10 @@
 WORK := work
 
 .PHONY: all clean
-all: $(WORK)/thumbtest
+all: $(WORK)/thumbtest $(WORK)/bintest
 	python3 mkgifs $(WORK)
 	$(WORK)/thumbtest $(WORK)
+	$(WORK)/bintest
 
 $(WORK)/inc/thumbname.h: ../h/thumbname
 	@mkdir -p $(WORK)/inc
@@ -35,6 +36,11 @@ $(WORK)/inc/gif.h: ../h/gif
 $(WORK)/thumbtest: c/thumbtest ../c/thumbname ../c/gif $(WORK)/inc/thumbname.h $(WORK)/inc/gif.h
 	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -DTHUMBNAME_HOST -I$(WORK)/inc \
 	    -o $@ -x c c/thumbtest -x c ../c/thumbname -x c ../c/gif
+
+# The Bin's path logic and migration plan (h.binpath).
+$(WORK)/bintest: c/bintest ../h/binpath
+	@mkdir -p $(WORK)
+	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ -x c c/bintest
 
 clean:
 	rm -rf $(WORK)
