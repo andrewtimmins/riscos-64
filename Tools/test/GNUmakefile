@@ -23,6 +23,7 @@
 #   gmake expected     rewrite expected (then check it by hand!)
 
 include ../mk/aarch64.mk
+include ../mk/sdk.mk
 
 BIN      := ../work/bin
 WORK     := ../work/test
@@ -30,10 +31,10 @@ INC      := $(WORK)/inc
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC) -I$(WORK)
 
-.PHONY: all expected clean headers reject swigen resgen
+.PHONY: all expected clean headers reject swigen resgen asmport
 .SECONDARY:
 
-all: $(WORK)/TestMod.dump reject swigen resgen
+all: $(WORK)/TestMod.dump reject swigen resgen asmport
 	diff -u expected $<
 	@echo "cmhg and modlink: TestMod as expected"
 
@@ -71,6 +72,11 @@ resgen: $(BIN)/resgen
 	  2> $(WORK)/resgen/Bad.err; then echo "resgen accepted a name with \$$."; exit 1; fi
 	@grep -q "is not a ResourceFS name" $(WORK)/resgen/Bad.err
 	@echo "resgen: refuses a name given with \$$."
+
+# asmport: assembler fragments converted, compiled for this machine and run
+# (asmport/run), and the same C compiled for AArch64 with the SDK.
+asmport: $(BIN)/asmport $(SDK_LIBS)
+	@CC='$(CC)' SDK_CFLAGS='$(SDK_CFLAGS)' SDK_DIR='$(SDK_DIR)' sh asmport/run $(BIN)/asmport $(WORK)/asmport
 
 # modlink must refuse a relocation in read-only data.
 reject: $(WORK)/BadRO.elf $(BIN)/modlink
