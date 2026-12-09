@@ -188,7 +188,8 @@ bool SaveAs(const std::string &path);          /* the active editor tab */
 std::vector<std::pair<std::string, long>> OpenPaths(std::string *front);   /* and where the caret is */
 const std::vector<std::string> &FolderFiles(); /* names from the folder */
 std::string Folder();
-std::string ActivePath(int *filetype);
+std::string ActivePath(int *filetype);         /* the tab in front's file, "" for Untitled or a part's tab */
+std::string ActiveLanguage();                  /* its language's name, "" if none */
 std::string ActiveTitle();                     /* the tab's name */
 long ActiveSize(bool *modified);               /* the document's length */
 bool SelectionText(std::string &text);         /* false if nothing is selected in an editor tab */
@@ -224,6 +225,7 @@ void Reload(const std::string &path);          /* a tab's file has been written 
 void StatusChanged();                          /* the status bar's items are to be worked out again */
 std::vector<std::string> RecentFolders();      /* the folders open lately, the latest first */
 }
+bool studio_build_running();                   /* a build (make, portcheck) is going now */
 extern int32_t barIconHandle;
 extern int32_t infoWindow;                     /* the program information box */
 
@@ -252,7 +254,9 @@ extern bool testNoCaret;
 extern int boxAtX, boxAtY;                     /* where the script has boxes open, if not 0, 0 */
 extern char *saveName;                         /* the save box's writable icon, 256 long */
 }
-constexpr int M_STUDIO_CHOICES = 0x831C1;      /* Doc.Plans.Allocations */
+constexpr int M_STUDIO_CHOICES = 0x831C1;
+constexpr int M_STUDIO_HERE = 0x831C2;      /* "is a Studio running?", with what to open (broadcast) */
+constexpr int M_STUDIO_THERE = 0x831C3;     /* "yes": the answer, to the sender */      /* Doc.Plans.Allocations */
 
 /* --- toolbars (toolbar.cxx) ------------------------------------------------------ */
 

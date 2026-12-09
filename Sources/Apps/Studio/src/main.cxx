@@ -183,6 +183,17 @@ void UserMessage(int reason, int32_t *b) {
 			return;
 		}
 		break;
+	case M_STUDIO_HERE: {
+		/* another Studio was started: this one is the one, so it comes to the front and
+		 * opens what the other was given (the RISC OS way for an application with one window) */
+		const char *what = reinterpret_cast<const char *>(b + 5);
+		int32_t answer[8] = { 20, 0, 0, b[2], M_STUDIO_THERE };
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, answer, static_cast<long>(b[1]));
+		if (*what != 0)
+			frame::OpenFile(what);
+		frame::Show();
+		return;
+	}
 	case 0x503:                                    /* the answer to the script's own help request */
 		if (script::Running())
 			script::Say(std::string("help: ") + reinterpret_cast<const char *>(b + 5));
@@ -205,8 +216,10 @@ int main(int argc, char *argv[]) {
 	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, 0x400C0, M_MODECHANGE, 0x400C3, 0x502, 0x503,
 					    0x808C0, 0x808C1, 0x808C2, 0x808C3, 0x808C4, 0x808C5, 0x808C6, 0x808C7,
 					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x831C0,
-					    M_STUDIO_CHOICES, 0 };
+					    M_STUDIO_CHOICES, M_STUDIO_HERE, M_STUDIO_THERE, 0 };
 	std::string speedFile, scriptFile;
+	bool newInstance = false;
+	std::string folderGiven;
 	std::vector<std::string> files;
 	studioDir = Var("Studio$Dir");
 	if (studioDir.empty())
@@ -222,8 +235,11 @@ int main(int argc, char *argv[]) {
 			speed::Log(argv[++i]);
 		else if (strcmp(argv[i], "-choices") == 0 && i + 1 < argc)
 			i++;
-		else if (strcmp(argv[i], "-folder") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "-folder") == 0 && i + 1 < argc) {
 			settings.folder = argv[++i];
+			folderGiven = settings.folder;
+		} else if (strcmp(argv[i], "-new") == 0)
+			newInstance = true;
 		else if (strcmp(argv[i], "-script") == 0 && i + 1 < argc)
 			scriptFile = argv[++i];
 		else if (strcmp(argv[i], "-sdk") == 0 && i + 1 < argc)
@@ -239,6 +255,34 @@ int main(int argc, char *argv[]) {
 		return 1;
 	}
 	taskHandle = static_cast<int32_t>(handle);
+	/* one Studio at a time: ask the others; one that is there answers, comes to the front,
+	 * opens what we were given, and we go (not for the tests: a script or a speed run) */
+	if (scriptFile.empty() && speedFile.empty() && !newInstance) {
+		static int32_t ask[64];
+		const std::string what = !files.empty() ? files[0] : folderGiven;
+		memset(ask, 0, sizeof ask);
+		snprintf(reinterpret_cast<char *>(ask + 5), 220, "%s", what.c_str());
+		ask[0] = static_cast<int32_t>(20 + 224);
+		ask[4] = M_STUDIO_HERE;
+		(void)_swix(Wimp_SendMessage, _INR(0, 2), 17L, ask, 0L);
+		long start = 0;
+		(void)_swix(OS_ReadMonotonicTime, _OUT(0), &start);
+		bool other = false;
+		for (long now = start; now - start < 60 && !other; (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now)) {
+			long reason = 0;
+			static int32_t reply[64 + 256];
+			if (_swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), 0L, reply, start + 60, 0L, &reason) != nullptr)
+				break;
+			if ((reason == 17 || reason == 18) && reply[4] == M_STUDIO_THERE)
+				other = true;
+			else if (reason == 17 && reply[4] == M_QUIT)
+				break;
+		}
+		if (other) {
+			(void)_swix(Wimp_CloseDown, _INR(0, 1), static_cast<long>(taskHandle), static_cast<long>(wimp::TASK));
+			return 0;
+		}
+	}
 	try {
 		Scintilla::Internal::RiscOS::ReadMode();
 		View::SetPollWord(&pollWord, 1);

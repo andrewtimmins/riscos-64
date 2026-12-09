@@ -32,6 +32,7 @@
 #include "studio.h"
 #include "wimp.h"
 #include "project.h"
+#include "buildplan.h"
 #include "../parts/panel.h"
 #include "../parts/tabkind.h"
 
@@ -179,6 +180,19 @@ constexpr int MAIN_TOOLS = static_cast<int>(sizeof mainTools / sizeof mainTools[
 
 std::string ToolHelp(int i) {
 	std::string help = mainTools[i].help;
+	/* Build and Run say what they will do here, or why they cannot (buildplan.cxx) */
+	if (strcmp(mainTools[i].command, "build.build") == 0) {
+		const buildplan::Plan &plan = buildplan::Current();
+		help = plan.build ? "Build. " + plan.summary + "; what goes wrong is listed in Problems" : "Build: " + plan.buildWhy;
+		if (!plan.build)
+			return help;
+	} else if (strcmp(mainTools[i].command, "build.run") == 0) {
+		const buildplan::Plan &plan = buildplan::Current();
+		if (!plan.run)
+			return "Run: " + plan.runWhy;
+		help = plan.runKind == buildplan::R_BASIC || plan.runKind == buildplan::R_OBEY ? "Run. Runs the file in a Terminal tab"
+		     : plan.build ? "Run. Builds, then runs what was made" : "Run. Runs it";
+	}
 	for (const Command &c : Commands())
 		if (strcmp(c.id, mainTools[i].command) == 0) {
 			const int key = settings.keymap == "Modern" ? c.modernKey : c.editKey;
@@ -1231,9 +1245,15 @@ void UpdateStatus() {
 	for (const StatusItem &i : statusItems)
 		if (!i.text.empty())
 			segs.push_back({ i.text, i.command, Rect() });
-	/* the profile the next build is for, when the folder is a project */
-	if (project::IsProject())
-		segs.push_back({ settings.profile == "debug" ? "Debug" : "Release", "status.profile", Rect() });
+	/* what is open and what Build will do with it (buildplan.cxx), then the profile
+	 * the next build is for, when it is a project */
+	{
+		const buildplan::Plan &plan = buildplan::Current();
+		if (!plan.badge.empty())
+			segs.push_back({ plan.badge, "status.plan", Rect() });
+		if (plan.kind == buildplan::K_PROJECT && plan.build && !plan.makefileKind.empty())
+			segs.push_back({ settings.profile == "debug" ? "Debug" : "Release", "status.profile", Rect() });
+	}
 	const size_t leftCount = segs.size();
 	if (p.doc != nullptr && p.doc->kind == nullptr) {
 		View &v = *p.view;
@@ -1306,8 +1326,10 @@ int ToolState(int i) {
 		return (editor ? p.view->Send(SCI_CANREDO) != 0 : kindCan("can.redo")) ? toolbar::NORMAL : toolbar::OFF;
 	if (id == "find.open")
 		return editor ? toolbar::NORMAL : toolbar::OFF;
-	if (id == "build.build" || id == "build.run")
-		return folder.empty() ? toolbar::OFF : toolbar::NORMAL;
+	if (id == "build.build")
+		return buildplan::Current().build ? toolbar::NORMAL : toolbar::OFF;
+	if (id == "build.run")
+		return buildplan::Current().run ? toolbar::NORMAL : toolbar::OFF;
 	if (id == "view.sidebar")
 		return settings.sidebar ? toolbar::ON : toolbar::NORMAL;
 	if (id == "view.terminal")
@@ -2573,6 +2595,7 @@ void BuildMenu() {
 	/* building, in the order it is done: the project, its profile, build,
 	 * run, the problems (Doc.Plans.DevTools 14.10) */
 	const bool isProject = project::IsProject();
+	const buildplan::Plan &plan = buildplan::Current();
 	top.push_back(Sub("Tools", {
 		Line(Item("Commands...", "palette.commands")),
 		Item("New project...", "project.new"),
@@ -2580,11 +2603,11 @@ void BuildMenu() {
 		Item("Import DDE project", "project.importdde", folder.empty() || isProject),
 		Line(Sub("Profile", { Item("Release", "profile.release", !isProject, isProject && settings.profile != "debug"),
 				      Item("Debug", "profile.debug", !isProject, isProject && settings.profile == "debug") })),
-		Item("Build", "build.build", folder.empty()),
-		Item("Run", "build.run", folder.empty()),
-		Item("Clean", "build.clean", folder.empty()),
-		Item("Stop", "build.stop", folder.empty()),
-		Item("Check 64-bit port", "build.portcheck", folder.empty()),
+		Item("Build", "build.build", !plan.build),
+		Item("Run", "build.run", !plan.run),
+		Item("Clean", "build.clean", !plan.clean),
+		Item("Stop", "build.stop", !studio_build_running()),
+		Item("Check 64-bit port", "build.portcheck", !plan.check),
 		Line(Item("Next problem", "problem.next")),
 		Item("Terminal", "view.terminal", false, panelOpen),
 	}));
@@ -2663,7 +2686,9 @@ void FrameClick(int x, int y, int buttons) {
 	if (settings.toolbar && rTool.Has(x, y)) {
 		const int i = toolbar::Hit(mainTools, MAIN_TOOLS, x, y);
 		toolbar::TipClose();
-		if (i >= 0 && ToolState(i) != toolbar::OFF)
+		/* Build, Run and Next problem are the parts' commands (RunCommand),
+		 * not the frame's (Do): the menu has always asked RunCommand first */
+		if (i >= 0 && ToolState(i) != toolbar::OFF && !RunCommand(mainTools[i].command))
 			frame::Do(mainTools[i].command);
 		return;
 	}
@@ -3554,6 +3579,11 @@ std::string ActivePath(int *filetype) {
 	return d != nullptr ? d->path : std::string();
 }
 
+std::string ActiveLanguage() {
+	const Doc *d = Act().doc;
+	return d != nullptr && d->kind == nullptr && d->lang != nullptr && !d->path.empty() ? d->lang->name : std::string();
+}
+
 bool SaveAs(const std::string &q) {
 	Pane &p = Act();
 	if (q.empty() || p.doc == nullptr)
@@ -3923,6 +3953,7 @@ void Do(const char *what) {
 		/* a directory display: an example is copied out of it to be built */
 		(void)_swix(OS_CLI, _IN(0), ("Filer_OpenDir " + project::SdkDir() + (w == "help.examples" ? ".Examples" : ".Skeletons")).c_str());
 	}
+	else if (w == "status.plan") { Status(buildplan::Current().summary); }
 	else if (w == "project.options") { project::Options(); }
 	else if (w == "project.new") { project::New(); }
 	else if (w == "profile.release" || w == "profile.debug") { project::SetProfile(w.substr(8)); }

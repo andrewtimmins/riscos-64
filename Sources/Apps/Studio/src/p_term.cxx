@@ -31,6 +31,7 @@
 #include "studio.h"
 #include "mono.h"
 #include "project.h"
+#include "buildplan.h"
 #include "../parts/panel.h"
 
 extern "C" {
@@ -433,14 +434,60 @@ void BuildStarted(void *, term_session_t *s) {
 	studio_status("Building...");
 }
 
+/* What is being run, for what the status bar says when it ends. */
+std::string lastLabel = "Build";
+bool runAfter = false;                          /* Run: the build is for running what it makes */
+buildplan::Plan runPlan;
+
+void PerformRun(const buildplan::Plan &p);
+
+/* Why a build that stopped did, in plain words (make's own line is in the Build panel). */
+std::string WhyFailed(unsigned errors) {
+	const std::string line = term_build_why(build);
+	const size_t at = line.find("No rule to make target");
+	if (at != std::string::npos) {
+		const size_t a = line.find('\'', at), b = a == std::string::npos ? a : line.find('\'', a + 1);
+		const std::string what = b != std::string::npos ? line.substr(a, b - a + 1) : "a file";
+		return "make could not find " + what + ": a source file is missing, or the Makefile names it wrongly";
+	}
+	if (line.find("not found") != std::string::npos || line.find("Bad command") != std::string::npos ||
+	    line.find("Unknown command") != std::string::npos)
+		return "a tool the build needs was not found: the SDK is not set up in this session (double-click !SDKSetup in the SDK's folder)";
+	if (errors > 0)
+		return std::to_string(errors) + (errors == 1 ? " error" : " errors") + ": see Problems, and click one to go to its line";
+	if (!line.empty())
+		return "make stopped: " + line;
+	return "see the Build panel";
+}
+
 void BuildFinished(void *, unsigned errors, unsigned warnings) {
-	char text[120];
-	snprintf(text, sizeof text, "Build finished: %u error%s, %u warning%s", errors, errors == 1 ? "" : "s", warnings,
-		 warnings == 1 ? "" : "s");
+	char text[200];
+	const bool failed = term_build_failed(build) || errors > 0;
+	const bool check = lastLabel == "Check 64-bit port";
+	if (check) {
+		const unsigned n = errors + warnings;
+		snprintf(text, sizeof text, n == 0 ? "Check finished: nothing found that 64-bit RISC OS will trip over"
+						   : "Check finished: %u thing%s to look at, listed in Problems", n, n == 1 ? "" : "s");
+	} else if (failed)
+		snprintf(text, sizeof text, "%s failed: %s", lastLabel.c_str(), WhyFailed(errors).c_str());
+	else
+		snprintf(text, sizeof text, "%s finished: %u error%s, %u warning%s", lastLabel.c_str(), errors, errors == 1 ? "" : "s",
+			 warnings, warnings == 1 ? "" : "s");
 	studio_status(text);
 	project::Forget();                       /* a command may have made the folder a project (Import DDE project) */
-	if (errors > 0)
+	buildplan::Invalidate();
+	if (errors > 0 || (check && errors + warnings > 0) || (failed && !check))
 		studio_panel_show(&problemsPanel);
+	if (runAfter) {
+		runAfter = false;
+		if (!failed) {
+			static buildplan::Plan *later = nullptr;
+			delete later;
+			later = new buildplan::Plan(runPlan);
+			studio_wake([](void *p) { PerformRun(*static_cast<buildplan::Plan *>(p)); }, later);
+		} else
+			studio_status((std::string("Not run: ") + text).c_str());
+	}
 }
 
 const term_build_events_t buildEvents = { BuildStarted, BuildFinished };
@@ -484,41 +531,160 @@ std::vector<term_session_t *> Terminals() {
 	return out;
 }
 
-void StartBuild(const char *target, const char *only = nullptr) {
-	const std::string folder = studio_folder();
-	if (folder.empty()) {
-		studio_status("Open a folder first: Build runs make in it");
-		return;
-	}
+/* Start a command in the Build panel: saved first, the SDK known, the output read for GCC's lines. */
+bool Launch(const std::string &command, const std::string &where, const char *label, bool needsSdk = true) {
 	if (term_build_running(build)) {
-		studio_status("A build is running: stop it first");
-		return;
+		studio_status("A build is running: stop it first (Tools > Stop)");
+		return false;
 	}
-	if (((settings.buildCommand.empty() && project::IsProject()) || only != nullptr) && !project::SdkReady()) {
+	if (needsSdk && !buildplan::SdkReady()) {
 		/* said here, not left to make ("No rule to make target
 		 * '/Makefiles/CApp'", as the board showed) */
-		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder (RiscOS64SDK) in a directory display, or double-click its !SDKSetup, and build again");
-		return;
+		wimp::Report("The RiscOS-64 SDK has not been set up since the computer started: open its folder (RiscOS64SDK) in a directory display, or double-click its !SDKSetup, and try again");
+		return false;
 	}
 	(void)RunCommand("file.saveall");
 	term_build_options_t o = {};
-	/* make in the folder, with the profile if it is one of the SDK's
-	 * projects; or the person's own command (the choice "buildcommand") */
 	std::string made;
-	for (const char c : project::Command(folder, target)) {
+	for (const char c : command) {
 		made += c;
 		if (c == '%')
 			made += '%';
 	}
-	o.folder = folder.c_str();
-	o.command = only != nullptr ? only : settings.buildCommand.empty() ? made.c_str() : settings.buildCommand.c_str();
-	o.target = target;
+	o.folder = where.c_str();
+	o.command = made.c_str();
+	lastLabel = label;
 	if (!term_build_start(build, &o)) {
-		studio_status("The build could not be started");
-		return;
+		studio_status("The build could not be started (is the TaskWindow module loaded?)");
+		return false;
 	}
+	studio_status((std::string(label) + " running: " + command).c_str());
 	buildView.Show(term_build_session(build));
 	studio_panel_show(&buildPanel);
+	return true;
+}
+
+/* A program, a module or a file in a Terminal tab of its own: its output is seen, and keys reach it. */
+void RunInTerminal(const std::string &name, const std::string &command) {
+	term_options_t o = {};
+	o.columns = 100;
+	o.rows = 30;
+	o.command = command.c_str();
+	o.name = name.c_str();
+	o.quit = false;
+	term_session_t *s = term_session_open(manager, &o);
+	if (s == nullptr) {
+		studio_status("The program could not be started (is the TaskWindow module loaded?)");
+		return;
+	}
+	current = s;
+	termView.Show(s);
+	studio_panel_show(&terminalPanel);
+	studio_status(("Running " + name).c_str());
+}
+
+void PerformRun(const buildplan::Plan &p) {
+	int type = 0;
+	switch (p.runKind) {
+	case buildplan::R_APP:
+		if (!FileInfo(p.runPath, &type, nullptr, nullptr) || type != 2) {
+			studio_status(("The build did not make " + p.runPath + ": see the Build panel").c_str());
+			return;
+		}
+		(void)_swix(Wimp_StartTask, _IN(0), ("Filer_Run " + p.runPath).c_str());
+		studio_status(("Started " + Leaf(p.runPath)).c_str());
+		break;
+	case buildplan::R_PROGRAM:
+		if (!FileInfo(p.runPath, &type, nullptr, nullptr) || type != 1) {
+			studio_status(("The build did not make " + p.runPath + ": see the Build panel").c_str());
+			return;
+		}
+		RunInTerminal(Leaf(p.runPath), "Run " + p.runPath);
+		break;
+	case buildplan::R_MODULE:
+		if (!FileInfo(p.runPath, &type, nullptr, nullptr) || type != 1) {
+			studio_status(("The build did not make " + p.runPath + ": see the Build panel").c_str());
+			return;
+		}
+		RunInTerminal("Load " + Leaf(p.runPath), "RMLoad " + p.runPath);
+		break;
+	case buildplan::R_BASIC:
+		RunInTerminal(Leaf(p.runPath), "Run " + p.runPath);
+		break;
+	case buildplan::R_OBEY:
+		RunInTerminal(Leaf(p.runPath), "Obey " + p.runPath);
+		break;
+	default:
+		break;
+	}
+}
+
+/* the SDK is needed for its makefiles and its compiler; a Makefile of the person's own is make's business */
+bool NeedsSdk(const buildplan::Plan &p) { return !p.makefileKind.empty() || p.buildKind == buildplan::B_LONE; }
+
+const char *Profile() { return settings.profile == "debug" ? "debug" : "release"; }
+
+void DoBuild() {
+	const buildplan::Plan &p = buildplan::Current();
+	if (!p.build) {
+		studio_status(p.buildWhy.c_str());
+		return;
+	}
+	const std::string command = settings.buildCommand.empty() || p.buildKind != buildplan::B_MAKE
+					    ? buildplan::BuildCommand(p, Profile()) : settings.buildCommand;
+	runAfter = false;
+	(void)Launch(command, p.root, "Build", NeedsSdk(p));
+}
+
+void DoRun() {
+	const buildplan::Plan p = buildplan::Current();
+	if (!p.run) {
+		studio_status(p.runWhy.c_str());
+		return;
+	}
+	if (p.runKind == buildplan::R_BASIC || p.runKind == buildplan::R_OBEY || !p.build) {
+		(void)RunCommand("file.saveall");
+		PerformRun(p);
+		return;
+	}
+	if (p.runKind == buildplan::R_MAKE) {
+		runAfter = false;
+		(void)Launch(buildplan::BuildCommand(p, Profile()) + " " + (settings.runTarget.empty() ? "run" : settings.runTarget), p.root, "Run", NeedsSdk(p));
+		return;
+	}
+	runPlan = p;
+	runAfter = Launch(buildplan::BuildCommand(p, Profile()), p.root, "Build", NeedsSdk(p));
+}
+
+void DoClean() {
+	const buildplan::Plan &p = buildplan::Current();
+	if (!p.clean) {
+		studio_status(p.cleanWhy.c_str());
+		return;
+	}
+	runAfter = false;
+	(void)Launch(buildplan::CleanCommand(p), p.root, "Clean", NeedsSdk(p));
+}
+
+void DoCheck() {
+	const buildplan::Plan &p = buildplan::Current();
+	if (!p.check) {
+		studio_status(p.checkWhy.c_str());
+		return;
+	}
+	runAfter = false;
+	(void)Launch(buildplan::CheckCommand(p), p.root.empty() ? studio_folder() : p.root, "Check 64-bit port");
+}
+
+/* Import DDE project: ddeproject over the folder. */
+void DoImport() {
+	const std::string folder = studio_folder();
+	if (folder.empty()) {
+		studio_status("Open the DDE project's folder first");
+		return;
+	}
+	runAfter = false;
+	(void)Launch("ddeproject " + project::PosixName(folder), folder, "Import");
 }
 
 void TermMenu(void *, int item) {
@@ -695,18 +861,17 @@ extern "C" void studio_part_term_init(void) {
 	studio_panel_register(&problemsPanel);
 	/* Ctrl-F5 and Shift-Ctrl-F5, Ctrl-F9 and Shift-Ctrl-F9, Ctrl-F10:
 	 * keys Edit leaves alone (commands.cxx) */
-	studio_command_register("build.build", "Build: make in the folder", [] { StartBuild(nullptr); }, 0x1A5);
-	studio_command_register("build.run", "Run: make run in the folder",
-				[] { StartBuild(settings.runTarget.empty() ? "run" : settings.runTarget.c_str()); }, 0x1B5);
-	studio_command_register("build.clean", "Clean: remove what the build made (make clean)", [] { StartBuild("clean"); }, 0);
+	studio_command_register("build.build", "Build: make in the project's folder (or compile a lone C file)", DoBuild, 0x1A5);
+	studio_command_register("build.run", "Run: build, then run what was made; a BASIC or Obey file is run as it is", DoRun, 0x1B5);
+	studio_command_register("build.clean", "Clean: remove what the build made (make clean)", DoClean, 0);
 	/* The SDK's portcheck over the folder: GCC-form lines, so what it finds is listed in
 	 * Problems like a compiler's (Doc.SDK 16-PortingOldApps) */
-	studio_command_register("build.portcheck", "Check for 64-bit hazards: portcheck over the folder, results in Problems",
-				[] { StartBuild(nullptr, "portcheck -fix ."); }, 0);
+	studio_command_register("build.portcheck", "Check 64-bit port: portcheck over the project's C and assembler sources, results in Problems",
+				DoCheck, 0);
 	/* A DDE-style Makefile (AMU's) made into one of the SDK's, which is what makes a folder
 	 * a project (Doc.SDK 17-FromTheDDE); the old one is kept as Makefile.dde */
 	studio_command_register("project.importdde", "Import a DDE project: ddeproject turns the folder's Makefile into the SDK's form",
-				[] { StartBuild(nullptr, "ddeproject ."); }, 0);
+				DoImport, 0);
 	studio_command_register("build.stop", "Stop the build", [] { if (build != nullptr) term_build_stop(build); }, 0);
 	studio_command_register("problem.next", "Next problem", [] { ProblemStep(1); }, 0x1A9);
 	studio_command_register("problem.previous", "Previous problem", [] { ProblemStep(-1); }, 0x1B9);
@@ -725,3 +890,5 @@ extern "C" void studio_part_term_init(void) {
 extern "C" problems_t *studio_term_problems(void) { return probs; }
 extern "C" term_manager_t *studio_term_manager(void) { return manager; }
 extern "C" term_build_t *studio_term_build(void) { return build; }
+
+bool studio_build_running() { return build != nullptr && term_build_running(build); }
