@@ -48,7 +48,11 @@ QEMU     ?= qemu-system-aarch64
 # QEMU builds the same shape as soon as a second device is asked for.
 # Without them the USB driver would find an empty port and the boot log
 # would never show enumeration working.
-QEMUARGS := -M raspi3b -display none -device usb-kbd -device usb-mouse
+# The console is the mini UART on GPIO 14 and 15 (HAL c.uart), which QEMU
+# makes its second serial port; "-serial null" takes the first (the PL011,
+# which the board gives to Bluetooth), so that the -serial the tests and
+# "gmake run" add after this is the console.  Without it the boot is silent.
+QEMUARGS := -M raspi3b -display none -serial null -device usb-kbd -device usb-mouse
 
 # The tests: the normal boot (test/boot.expected), and a test build for each
 # fault (test/<name>.pattern), which pairs a HAL or kernel built with
