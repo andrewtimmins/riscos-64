@@ -16,7 +16,7 @@
 #include "riscos.h"
 
 enum { T_EXIT = 1, T_SELF = 4, T_YIELD = 5, T_SETSCHED = 9, T_READSCHED = 10, T_SETNAME = 11,
-       T_NICE = 14, T_BARRIER = 15 };
+       T_TASKSCHED = 13, T_NICE = 14, T_BARRIER = 15 };
 enum { F_WAIT = 0, F_WAKE = 1, F_REQUEUE = 2, F_LOCKPI = 3, F_UNLOCKPI = 4, F_ROBUST = 5,
        F_SHARED = 0x100 };
 enum { F_WOKEN = 0, F_NOT_EQUAL = 1, F_TIMED_OUT = 2 };
@@ -49,6 +49,27 @@ static long thread(long reason, long r1, long r2, long r3, long r4, long out[10]
 	if ((e = __riscos_call(OS_Thread, r)) < 0) return e;
 	if (out) for (int i = 0; i < 10; i++) out[i] = r[i];
 	return 0;
+}
+
+/* A thread's scheduling (OS_Thread 10), the thread named as Linux names
+ * it.  Linux's process id is the id of the process's first thread, so
+ * sched_getaffinity(getpid(), ...) and the like mean that thread; here a
+ * task's id is no thread's, and OS_Thread answered NoThread (ESRCH).
+ * .NET's runtime makes exactly that call as each thread it creates
+ * starts, and gave up starting (0x8007054F) when it failed.  So an id
+ * that is no thread of this task but is the task's own is its oldest
+ * thread (OS_Thread 13, which says which), and *tid becomes that. */
+static long read_sched(long *tid, long out[10])
+{
+	long e = thread(T_READSCHED, *tid, 0, 0, 0, out), r[10];
+
+	if (e == 0 || *tid <= 0) return e;
+	__riscos_regs(r);
+	r[0] = T_TASKSCHED; r[1] = *tid; r[2] = -1; r[3] = -1;  /* only read */
+	if (__riscos_call(OS_Thread, r) < 0) return e;        /* no task's either */
+	/* Another task's oldest thread is not ours to read: NoThread again. */
+	if ((e = thread(T_READSCHED, r[1], 0, 0, 0, out)) == 0) *tid = r[1];
+	return e;
 }
 
 hidden long __riscos_tid(void)
@@ -214,7 +235,8 @@ static long set_scheduler(long tid, long policy, const struct sched_param *param
 		return -EINVAL;
 	}
 	{
-		long r[10];
+		long r[10], e;
+		if ((e = read_sched(&tid, r)) < 0) return e;
 		__riscos_regs(r);
 		r[0] = T_SETSCHED; r[1] = tid; r[2] = policy; r[3] = priority; r[4] = -2;
 		return __riscos_call(OS_Thread, r);
@@ -251,7 +273,7 @@ static long affinity(long tid, size_t size, unsigned long *set)
 
 	if (size < sizeof(unsigned long)) return -EINVAL;
 	if ((e = cpus_online(&mask)) < 0) return e;
-	if ((e = thread(T_READSCHED, tid, 0, 0, 0, out)) < 0) return e;
+	if ((e = read_sched(&tid, out)) < 0) return e;
 	if ((int)out[4] >= 0 && (int)out[4] < 64) mask &= 1ul << (int)out[4];
 	memset(set, 0, size);
 	set[0] = mask;
@@ -272,7 +294,7 @@ static long set_affinity(long tid, size_t size, const unsigned long *set)
 		if (want & (want - 1)) return -EINVAL;
 		cpu = __builtin_ctzl(want);
 	}
-	if ((e = thread(T_READSCHED, tid, 0, 0, 0, out)) < 0) return e;
+	if ((e = read_sched(&tid, out)) < 0) return e;
 	{
 		long r[10];
 		__riscos_regs(r);
@@ -331,7 +353,7 @@ static long get_attr(long tid, struct sched_attr_ *attr, unsigned long size, lon
 	long out[10], e, r[10];
 
 	if (flags != 0 || attr == NULL || size < SCHED_ATTR_SIZE_VER0 || size > 4096) return -EINVAL;
-	if ((e = thread(T_READSCHED, tid, 0, 0, 0, out)) < 0) return e;
+	if ((e = read_sched(&tid, out)) < 0) return e;
 	memset(&got, 0, sizeof got);
 	got.size = sizeof got;
 	got.sched_policy = (uint32_t)out[2];
@@ -440,13 +462,13 @@ hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, 
 	case SYS_sched_setscheduler:
 		return set_scheduler(a, b, (const struct sched_param *)c);
 	case SYS_sched_setparam:
-		if ((err = thread(T_READSCHED, a, 0, 0, 0, out)) < 0) return err;
+		if ((err = read_sched(&a, out)) < 0) return err;
 		return set_scheduler(a, out[2], (const struct sched_param *)b);
 	case SYS_sched_getscheduler:
-		if ((err = thread(T_READSCHED, a, 0, 0, 0, out)) < 0) return err;
+		if ((err = read_sched(&a, out)) < 0) return err;
 		return out[2];
 	case SYS_sched_getparam:
-		if ((err = thread(T_READSCHED, a, 0, 0, 0, out)) < 0) return err;
+		if ((err = read_sched(&a, out)) < 0) return err;
 		((struct sched_param *)b)->sched_priority = out[2] == SCHED_OTHER ? 0 : (int)out[3];
 		return 0;
 	case SYS_sched_get_priority_max:
