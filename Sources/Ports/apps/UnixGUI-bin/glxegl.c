@@ -18,9 +18,9 @@
  * The GL entry points themselves are libGL.so.1's, which follow whatever
  * context is current.
  *
- * Preloaded by an application's Launch in its X branch (mkdebapp), so its
- * glX* come before libGL.so.1's stubs; to be folded into recipes/mesa's
- * libGL in place of the stubs.  It names no header of X, EGL or GBM and
+ * In !UnixGUI.lib (mkappsunix), preloaded by the launcher for every program
+ * it starts on X, so its glX* come before libGL.so.1's stubs; to be folded
+ * into recipes/mesa's libGL in place of the stubs when Mesa is next built.  It names no header of X, EGL or GBM and
  * links none of their libraries: the few declarations it needs are below,
  * and the functions are found in the running program (which has libX11
  * loaded, being an X program) or by dlopen.  If the GPU cannot be had,
