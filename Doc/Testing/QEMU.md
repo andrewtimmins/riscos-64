@@ -52,9 +52,11 @@ QEMU proves a 3B's code paths are not entered; it does not prove them.
 
 ```
 rq build                       # base disc from Images/BCM2837/work (gmake first)
-rq start 1 --wait              # boot instance 1 and wait for RemoteDebug
+rq start 1 --wait              # boot instance 1, wait for RemoteDebug and the desktop
+rq start 1 --wait --selftest   # the same with the kernel's boot-time self-tests
 rq rd 1 cmd 'Echo hello'       # Tools/pi/rd against its forwarded port
-rq shot 1 /tmp/shot.png        # the screen
+rq shot 1 /tmp/shot.png        # the screen as PNG, by the monitor's screendump (about 1 s)
+rq shot 1 /tmp/shot.png --rd   # the same through rd shot (about 40 s)
 rq log 1                       # the serial log
 rq stop 1 ; rq reset 1
 ```
@@ -62,6 +64,20 @@ rq stop 1 ; rq reset 1
 The console is the mini UART, which is QEMU's second serial port: `-serial
 null` goes first, then the console `-serial` (rq and `Images/BCM2837`'s
 QEMUARGS both do it).
+
+Boot self-tests: `rq start` passes `selftest=off` on QEMU's kernel command
+line (cmdline.txt on a card). The kernel (`bootscreen_selftests_skipped`,
+Kernel c.bootscreen) then skips the boot-time pass of `BOOT_TEST` calls in
+c.start and says so in one log line; `*SelfTest` still runs every test from the
+* prompt, and without the option (every board) nothing changes. `--selftest`
+keeps them, for runs that check the boot log or `gmake test`.
+
+Speed (09/12/2026, same kernel, back to back, host load about 15): boot to
+RemoteDebug 254 s with the self-tests, 93 s without; to the desktop 271 s and
+117 s; `rq shot` about 40 s by rd, 0.7 to 1 s by the monitor. Nothing else in
+the boot is slow only in QEMU: the guest's time is the wall time, no
+timeouts on missing hardware appear in the log, and what remains is the boot
+itself (each PreDesk task about 4 s under load).
 
 ## Results
 
