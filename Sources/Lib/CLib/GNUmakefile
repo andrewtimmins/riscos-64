@@ -239,7 +239,9 @@ OSLIB_SWIS := osspriteop:$(OS_SWIS) wimp:../../Desktop/Wimp/SWIs \
               draw:../../Video/Render/Draw/SWIs hourglass:../../Video/Render/Hourglass/SWIs \
               messagetrans:../../Internat/MsgTrans/SWIs \
               soundstream:../../HWSupport/Sound/SoundStream/SWIs \
-              acornssl:../../Networking/AcornSSL/SWIs
+              acornssl:../../Networking/AcornSSL/SWIs \
+              $(foreach o,os osbyte osword osmodule osheap osreadsysinfo territory osfile \
+                osfind osgbpb osargs osfscontrol fileswitch,$(o):../OSLib/swis/$(o))
 
 $(SDK)/.oslib: $(SDK)/.headers riscos64/h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,$(subst :, ,$(o)))) $(SWIGEN)
 	mkdir -p $(SDKDIR)/include/oslib

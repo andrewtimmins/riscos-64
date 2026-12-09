@@ -52,27 +52,27 @@ typedef struct test_block test_block;
 /* TestModule_Enter */
 static inline os_error *xtest_module_enter(test_h h, char const *name, int *result)
 {
-  long r0_out = 0;
-  os_error *e = (os_error *)_swix(TestModule_Enter, 0 | _IN(0) | _IN(1) | _OUT(0),
+  long swi_r0 = 0;
+  os_error *swi_err = (os_error *)_swix(TestModule_Enter, 0 | _IN(0) | _IN(1) | _OUT(0),
       (long)(h),
       (long)(name),
-      &r0_out);
-  if (e == NULL && result != NULL)
-    *result = (int)r0_out;
-  return e;
+      &swi_r0);
+  if (swi_err == NULL && result != NULL)
+    *result = (int)swi_r0;
+  return swi_err;
 }
 
 /* TestModule_Reasoned Two */
 static inline os_error *xtest_module_two(bits flags, long value, test_block **block)
 {
-  long r3_out = 0;
-  os_error *e = (os_error *)_swix(TestModule_Reasoned, 0 | _IN(0) | _IN(2) | _OUT(3),
+  long swi_r3 = 0;
+  os_error *swi_err = (os_error *)_swix(TestModule_Reasoned, 0 | _IN(0) | _IN(2) | _OUT(3),
       (long)(flags) | 0x2u,
       (long)(value),
-      &r3_out);
-  if (e == NULL && block != NULL)
-    *block = (test_block *)r3_out;
-  return e;
+      &swi_r3);
+  if (swi_err == NULL && block != NULL)
+    *block = (test_block *)swi_r3;
+  return swi_err;
 }
 
 #endif
