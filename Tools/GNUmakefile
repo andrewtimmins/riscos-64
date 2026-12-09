@@ -28,7 +28,7 @@ CFLAGS   := -std=c99 -pedantic -Wall -Wextra -Werror -Wshadow \
 WORK     := work
 BIN      := $(WORK)/bin
 INC      := $(WORK)/inc
-TOOLS    := cmhg swigen resgen modlink romlink asmport
+TOOLS    := cmhg swigen resgen modlink romlink asmport portcheck dde
 
 # What the tools that read ELF share (shared/): files and failure, byte
 # order, ELF.  cmhg reads only text and needs none of it.
@@ -54,6 +54,12 @@ $(BIN)/resgen: resgen/c/resgen | $(BIN)
 	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
 
 $(BIN)/asmport: asmport/c/asmport | $(BIN)
+	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
+
+$(BIN)/portcheck: portcheck/c/portcheck | $(BIN)
+	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
+
+$(BIN)/dde: dde/c/dde | $(BIN)
 	$(HOSTCC) $(CFLAGS) -x c -o $@ $<
 
 .SECONDEXPANSION:

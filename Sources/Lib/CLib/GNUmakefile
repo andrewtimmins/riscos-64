@@ -230,13 +230,16 @@ $(SDK)/riscos64-dynamic.specs: riscos64/riscos64-dynamic.specs $(SDK)/.headers
 	cp $< $@
 
 # OSLib-style headers (Doc.Plans.SDK, 8): include/oslib/<name>.h, typed
-# veneers made by Tools.swigen -o from each module's SWI definitions, and
+# veneers made by Tools.swigen -o from each module's SWI definitions (the
+# SDK's examples use SoundStream's and AcornSSL's, Doc.SDK), and
 # oslib/types.h, what they share.  The kernel's give OS_SpriteOp's.
 OSLIB_SWIS := osspriteop:$(OS_SWIS) wimp:../../Desktop/Wimp/SWIs \
               colourtrans:../../Video/Render/Colours/SWIs \
               font:../../Video/Render/Fonts/FontManager/SWIs \
               draw:../../Video/Render/Draw/SWIs hourglass:../../Video/Render/Hourglass/SWIs \
-              messagetrans:../../Internat/MsgTrans/SWIs
+              messagetrans:../../Internat/MsgTrans/SWIs \
+              soundstream:../../HWSupport/Sound/SoundStream/SWIs \
+              acornssl:../../Networking/AcornSSL/SWIs
 
 $(SDK)/.oslib: $(SDK)/.headers riscos64/h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,$(subst :, ,$(o)))) $(SWIGEN)
 	mkdir -p $(SDKDIR)/include/oslib

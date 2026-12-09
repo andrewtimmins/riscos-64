@@ -136,10 +136,15 @@ def templates(path, entries):
     index = bytearray(); data = bytearray()
     for (name, body) in entries:
         index += struct.pack("<3I", data_at + len(data), len(body), 1)
-        index += name + bytes(12 - len(name))
+        # the name ends at a Return, as 5.30's own files' do, unless it
+        # fills the twelve
+        index += (name + b"\r" + bytes(12))[:12]
         data += body
     index += struct.pack("<3I", 0, 0, 0) + bytes(12)
-    open(path, "wb").write(struct.pack("<4I", 0, 0, 0, 0) + index + data)
+    # the header's first word is where the font table is, -1 for none
+    # (0 was written here until 08/12/2026: this Wimp took it, but !WinEd
+    # would not load the file)
+    open(path, "wb").write(struct.pack("<4I", 0xFFFFFFFF, 0, 0, 0) + index + data)
 
 # ------------------------------------------------------------------ the grid
 # 5.30's own Configure plug-ins' layout, measured from their Res files
