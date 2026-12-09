@@ -1,0 +1,591 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The journal (jbd2): ext3's and ext4's record of changes about to be
+ * made, kept in a file of its own whose inode is the superblock's
+ * s_journal_inum (h.ext).
+ *
+ * Replay: a volume whose journal holds committed transactions (it was
+ * not shut down) has them written to the places they belong, in order,
+ * before it is used.  Three passes over the log, as the format needs:
+ * find where it ends, collect the blocks later revoked, write the rest.
+ *
+ * Writing: an operation's changed metadata blocks are written to the
+ * journal as one transaction (a descriptor block, the blocks, a commit
+ * block), forced to the disc, written to their places, forced again, and
+ * the journal then marked empty.  So the journal holds a transaction only
+ * while its blocks are being put in place, and a crash at any moment
+ * leaves either nothing or a whole committed transaction for the next
+ * mount to replay.  File data is written before the transaction (ordered
+ * mode).  Everything in a journal is big-endian.
+ *
+ * Journals with the version 2 checksum, and fast commit areas that are
+ * in use, are not written or replayed; with them the volume is mounted
+ * read only if its journal is empty and refused if it is not. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "ext.h"
+
+#define JMAGIC          0xC03B3998u
+#define J_DESCRIPTOR    1u
+#define J_COMMIT        2u
+#define J_SB_V1         3u
+#define J_SB_V2         4u
+#define J_REVOKE        5u
+
+#define JI_REVOKE       0x1u
+#define JI_64BIT        0x2u
+#define JI_ASYNC        0x4u
+#define JI_CSUM_V2      0x8u
+#define JI_CSUM_V3      0x10u
+#define JI_FAST_COMMIT  0x20u
+
+#define TAG_ESCAPE      1u
+#define TAG_SAME_UUID   2u
+#define TAG_LAST        8u
+
+struct ext_journal {
+  ext_inode_t inode;
+  uint32_t    maxlen, first, last, sequence, start;
+  uint32_t    incompat;
+  bool        csum3, is64;
+  uint32_t    seed;
+  uint8_t     uuid[16];
+  unsigned    tag_bytes;
+  uint8_t    *sb;                 /* journal block 0 */
+  uint8_t    *buf;                /* a block of room */
+  uint8_t    *buf2;
+};
+
+static uint32_t sb_csum(const uint8_t *sb)
+{
+  uint8_t copy[1024];
+
+  memcpy(copy, sb, 1024);
+  memset(copy + 252, 0, 4);
+  return ext_crc32c(0xFFFFFFFFu, copy, 1024);
+}
+
+static _kernel_oserror *jmap(ext_volume_t *v, ext_journal_t *j, uint32_t lblk, uint64_t *pblk)
+{
+  ext_run_t        run;
+  _kernel_oserror *e = ext_map(v, &j->inode, lblk, 1, &run);
+
+  if (e != NULL)
+    return e;
+  if (run.pblk == 0 || run.unwritten)
+    return &ext_err_journal;
+  *pblk = run.pblk;
+  return NULL;
+}
+
+static _kernel_oserror *jread(ext_volume_t *v, ext_journal_t *j, uint32_t lblk, uint8_t *to)
+{
+  uint64_t         p;
+  _kernel_oserror *e = jmap(v, j, lblk, &p);
+
+  return e != NULL ? e : ext_read_blocks(v, p, 1, to);
+}
+
+static _kernel_oserror *jwrite(ext_volume_t *v, ext_journal_t *j, uint32_t lblk, const uint8_t *from)
+{
+  uint64_t         p;
+  _kernel_oserror *e = jmap(v, j, lblk, &p);
+
+  return e != NULL ? e : ext_write_raw(v, p, from);
+}
+
+static void sb_seal(ext_journal_t *j)
+{
+  if (j->csum3)
+    ext_putbe32(j->sb + 252, sb_csum(j->sb));
+}
+
+void ext_journal_free(ext_volume_t *v)
+{
+  ext_journal_t *j = v->journal;
+
+  if (j != NULL) {
+    free(j->sb);
+    free(j->buf);
+    free(j->buf2);
+    free(j);
+  }
+  v->journal = NULL;
+}
+
+_kernel_oserror *ext_journal_load(ext_volume_t *v, bool *needs_replay)
+{
+  ext_journal_t   *j;
+  _kernel_oserror *e;
+  uint32_t         inum = ext_le32(v->sb + 224), blocks;
+  uint32_t         incompat, ro, blocktype, num_fc;
+
+  *needs_replay = false;
+  if (inum == 0 || ext_le32(v->sb + 228) != 0 || (v->incompat & EXT_INCOMPAT_JOURNAL_DEV) != 0)
+    return &ext_err_journal;
+  if ((j = calloc(1, sizeof *j)) == NULL)
+    return &ext_err_memory;
+  v->journal = j;
+  if ((j->sb = malloc(v->block_size)) == NULL || (j->buf = malloc(v->block_size)) == NULL ||
+      (j->buf2 = malloc(v->block_size)) == NULL) {
+    e = &ext_err_memory;
+    goto fail;
+  }
+  if ((e = ext_inode_get(v, inum, &j->inode)) != NULL)
+    goto fail;
+  if ((ext_i_mode(&j->inode) & EXT_S_IFMT) != EXT_S_IFREG ||
+      (ext_i_flags(&j->inode) & (EXT_FL_INLINE_DATA | EXT_FL_ENCRYPT)) != 0) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  blocks = (uint32_t)(ext_i_size(&j->inode) >> v->block_shift);
+  if (blocks < 64) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  if ((e = jread(v, j, 0, j->sb)) != NULL)
+    goto fail;
+  blocktype = ext_be32(j->sb + 4);
+  if (ext_be32(j->sb) != JMAGIC || (blocktype != J_SB_V1 && blocktype != J_SB_V2) ||
+      ext_be32(j->sb + 12) != v->block_size) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  j->maxlen = ext_be32(j->sb + 16);
+  j->first = ext_be32(j->sb + 20);
+  j->sequence = ext_be32(j->sb + 24);
+  j->start = ext_be32(j->sb + 28);
+  incompat = blocktype == J_SB_V2 ? ext_be32(j->sb + 40) : 0;
+  ro = blocktype == J_SB_V2 ? ext_be32(j->sb + 44) : 0;
+  j->incompat = incompat;
+  if (j->maxlen > blocks || j->maxlen < 64 || j->first < 1 || j->first >= j->maxlen ||
+      (j->start != 0 && (j->start < j->first || j->start >= j->maxlen))) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  if ((incompat & ~(JI_REVOKE | JI_64BIT | JI_ASYNC | JI_CSUM_V2 | JI_CSUM_V3 | JI_FAST_COMMIT)) != 0 ||
+      ro != 0 || (blocktype == J_SB_V2 && ext_be32(j->sb + 64) > 1) ||
+      (incompat & JI_CSUM_V2) != 0 || ((incompat & JI_CSUM_V2) && (incompat & JI_CSUM_V3))) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  j->csum3 = (incompat & JI_CSUM_V3) != 0;
+  j->is64 = (incompat & JI_64BIT) != 0;
+  memcpy(j->uuid, j->sb + 48, 16);
+  j->seed = ext_crc32c(0xFFFFFFFFu, j->uuid, 16);
+  if (j->csum3 && (j->sb[80] != 4 || ext_be32(j->sb + 252) != sb_csum(j->sb))) {
+    e = &ext_err_journal;
+    goto fail;
+  }
+  j->tag_bytes = j->csum3 ? 16u : (j->is64 ? 12u : 8u);
+  j->last = j->maxlen;
+  num_fc = ext_be32(j->sb + 84);
+  if ((incompat & JI_FAST_COMMIT) != 0) {
+    if (num_fc == 0)
+      num_fc = 256;
+    if (num_fc >= j->maxlen - j->first) {
+      e = &ext_err_journal;
+      goto fail;
+    }
+    j->last = j->maxlen - num_fc;
+  }
+  if (v->blocks_count > 0xFFFFFFFFull && !j->is64) {
+    e = &ext_err_journal;                  /* block numbers that do not fit its tags */
+    goto fail;
+  }
+  *needs_replay = j->start != 0;
+  return NULL;
+
+fail:
+  ext_journal_free(v);
+  return e;
+}
+
+_kernel_oserror *ext_journal_close(ext_volume_t *v)
+{
+  (void)v;
+  return NULL;
+}
+
+/* --- replay ------------------------------------------------------------------- */
+
+typedef struct {
+  uint64_t blk;
+  uint32_t seq;
+} revoke_t;
+
+typedef struct {
+  revoke_t *r;
+  unsigned  n, room;
+} revokes_t;
+
+static _kernel_oserror *revoke_add(revokes_t *t, uint64_t blk, uint32_t seq)
+{
+  for (unsigned i = 0; i < t->n; i++)
+    if (t->r[i].blk == blk) {
+      if ((int32_t)(seq - t->r[i].seq) > 0)
+        t->r[i].seq = seq;
+      return NULL;
+    }
+  if (t->n == t->room) {
+    unsigned  room = t->room == 0 ? 64u : t->room * 2u;
+    revoke_t *n = realloc(t->r, room * sizeof *n);
+
+    if (n == NULL)
+      return &ext_err_memory;
+    t->r = n;
+    t->room = room;
+  }
+  t->r[t->n].blk = blk;
+  t->r[t->n].seq = seq;
+  t->n++;
+  return NULL;
+}
+
+static bool revoked(const revokes_t *t, uint64_t blk, uint32_t seq)
+{
+  for (unsigned i = 0; i < t->n; i++)
+    if (t->r[i].blk == blk)
+      return (int32_t)(t->r[i].seq - seq) >= 0;
+  return false;
+}
+
+static uint32_t wrap(const ext_journal_t *j, uint32_t blk)
+{
+  return blk >= j->last ? blk - (j->last - j->first) : blk;
+}
+
+/* A block's checksum, in a descriptor, revoke or commit block, is in its
+ * tail or its own field; set to zero for the sum. */
+static bool tail_ok(const ext_journal_t *j, ext_volume_t *v, const uint8_t *blk)
+{
+  uint8_t  *copy;
+  uint32_t  stored = ext_be32(blk + v->block_size - 4u), c;
+
+  if (!j->csum3)
+    return true;
+  if ((copy = malloc(v->block_size)) == NULL)
+    return false;
+  memcpy(copy, blk, v->block_size);
+  memset(copy + v->block_size - 4u, 0, 4);
+  c = ext_crc32c(j->seed, copy, v->block_size);
+  free(copy);
+  return c == stored;
+}
+
+static bool commit_ok(const ext_journal_t *j, ext_volume_t *v, const uint8_t *blk)
+{
+  uint8_t *copy;
+  uint32_t c;
+
+  if (!j->csum3)
+    return true;
+  if ((copy = malloc(v->block_size)) == NULL)
+    return false;
+  memcpy(copy, blk, v->block_size);
+  memset(copy + 16, 0, 4);
+  c = ext_crc32c(j->seed, copy, v->block_size);
+  free(copy);
+  return c == ext_be32(blk + 16);
+}
+
+typedef struct {
+  uint64_t blk;
+  uint32_t flags;
+  uint32_t csum;
+} tag_t;
+
+/* The tags of a descriptor block, up to max. */
+static unsigned tags_of(const ext_journal_t *j, ext_volume_t *v, const uint8_t *d, tag_t *out,
+                        unsigned max)
+{
+  unsigned off = 12, n = 0, end = v->block_size - (j->csum3 ? 4u : 0u);
+
+  while (off + j->tag_bytes <= end && n < max) {
+    const uint8_t *t = d + off;
+    tag_t          g;
+
+    if (j->csum3) {
+      g.blk = ext_be32(t);
+      g.flags = ext_be32(t + 4);
+      if (j->is64)
+        g.blk |= (uint64_t)ext_be32(t + 8) << 32;
+      g.csum = ext_be32(t + 12);
+    } else {
+      g.blk = ext_be32(t);
+      g.csum = ext_be16(t + 4);
+      g.flags = ext_be16(t + 6);
+      if (j->is64)
+        g.blk |= (uint64_t)ext_be32(t + 8) << 32;
+    }
+    off += j->tag_bytes;
+    if ((g.flags & TAG_SAME_UUID) == 0)
+      off += 16;
+    out[n++] = g;
+    if ((g.flags & TAG_LAST) != 0)
+      break;
+  }
+  return n;
+}
+
+#define PASS_SCAN   0
+#define PASS_REVOKE 1
+#define PASS_REPLAY 2
+
+static _kernel_oserror *one_pass(ext_volume_t *v, ext_journal_t *j, int pass, uint32_t *end_tid,
+                                 revokes_t *revokes)
+{
+  uint32_t         tid = j->sequence, at = j->start;
+  uint8_t         *buf = j->buf, *data = j->buf2;
+  tag_t           *tags = malloc(sizeof(tag_t) * (v->block_size / 8u));
+  _kernel_oserror *e = NULL;
+  uint32_t         guard = 0;
+
+  if (tags == NULL)
+    return &ext_err_memory;
+  for (;;) {
+    uint32_t type;
+
+    if (pass != PASS_SCAN && (int32_t)(tid - *end_tid) >= 0)
+      break;
+    if (++guard > j->maxlen * 2u + 8u)
+      break;
+    if ((e = jread(v, j, at, buf)) != NULL)
+      break;
+    if (ext_be32(buf) != JMAGIC || ext_be32(buf + 8) != tid)
+      break;
+    type = ext_be32(buf + 4);
+    at = wrap(j, at + 1u);
+    if (type == J_DESCRIPTOR) {
+      unsigned n;
+
+      if (!tail_ok(j, v, buf))
+        break;
+      n = tags_of(j, v, buf, tags, v->block_size / 8u);
+      for (unsigned i = 0; i < n; i++) {
+        if (pass == PASS_REPLAY && !revoked(revokes, tags[i].blk, tid)) {
+          uint8_t seqbe[4];
+
+          if ((e = jread(v, j, at, data)) != NULL)
+            goto out;
+          if (j->csum3) {
+            uint32_t c;
+
+            ext_putbe32(seqbe, tid);
+            c = ext_crc32c(j->seed, seqbe, 4);
+            c = ext_crc32c(c, data, v->block_size);
+            if (c != tags[i].csum) {
+              e = &ext_err_journal;
+              goto out;
+            }
+          }
+          if ((tags[i].flags & TAG_ESCAPE) != 0)
+            ext_putbe32(data, JMAGIC);
+          if (tags[i].blk >= v->blocks_count) {
+            e = &ext_err_journal;
+            goto out;
+          }
+          if ((e = ext_write_raw(v, tags[i].blk, data)) != NULL)
+            goto out;
+        }
+        at = wrap(j, at + 1u);
+      }
+    } else if (type == J_COMMIT) {
+      if (!commit_ok(j, v, buf))
+        break;
+      tid++;
+    } else if (type == J_REVOKE) {
+      if (!tail_ok(j, v, buf))
+        break;
+      if (pass == PASS_REVOKE) {
+        unsigned used = ext_be32(buf + 12), size = j->is64 ? 8u : 4u;
+        unsigned limit = v->block_size - (j->csum3 ? 4u : 0u);
+
+        if (used > limit)
+          used = limit;
+        for (unsigned off = 16; off + size <= used; off += size) {
+          uint64_t b = j->is64 ? ext_be64(buf + off) : ext_be32(buf + off);
+
+          if ((e = revoke_add(revokes, b, tid)) != NULL)
+            goto out;
+        }
+      }
+    } else {
+      break;
+    }
+  }
+  if (pass == PASS_SCAN)
+    *end_tid = tid;
+out:
+  free(tags);
+  return e;
+}
+
+_kernel_oserror *ext_journal_replay(ext_volume_t *v)
+{
+  ext_journal_t   *j = v->journal;
+  revokes_t        revokes = { NULL, 0, 0 };
+  uint32_t         end = 0;
+  _kernel_oserror *e;
+
+  if (j == NULL)
+    return &ext_err_journal;
+  if (j->start == 0)
+    return NULL;
+  if ((e = one_pass(v, j, PASS_SCAN, &end, &revokes)) != NULL ||
+      (e = one_pass(v, j, PASS_REVOKE, &end, &revokes)) != NULL ||
+      (e = one_pass(v, j, PASS_REPLAY, &end, &revokes)) == NULL) {
+    /* nothing */
+  }
+  free(revokes.r);
+  if (e != NULL)
+    return e;
+  (void)ext_block_flush(v->device);
+  /* The log is empty now. */
+  j->sequence = end + 1u;
+  j->start = 0;
+  ext_putbe32(j->sb + 24, j->sequence);
+  ext_putbe32(j->sb + 28, 0);
+  sb_seal(j);
+  if ((e = jwrite(v, j, 0, j->sb)) != NULL)
+    return e;
+  return ext_block_flush(v->device);
+}
+
+/* --- writing a transaction -------------------------------------------------------- */
+
+_kernel_oserror *ext_journal_commit(ext_volume_t *v, ext_staged_t *blocks, unsigned count)
+{
+  ext_journal_t   *j = v->journal;
+  uint32_t         tid = j->sequence, pos = j->first;
+  unsigned         per_desc, i = 0, descriptors;
+  uint8_t         *d = j->buf;
+  uint8_t         *copy = j->buf2;
+  _kernel_oserror *e;
+  int64_t          now = ext_now_ns();
+
+  /* tags in a descriptor: the first is followed by the journal's UUID */
+  per_desc = (v->block_size - 12u - (j->csum3 ? 4u : 0u) - 16u) / j->tag_bytes;
+  descriptors = (count + per_desc - 1u) / per_desc;
+  if ((uint64_t)descriptors + count + 1u + 1u > (uint64_t)(j->last - j->first))
+    return &ext_err_journal;
+
+  /* the log is marked as holding a transaction first */
+  ext_putbe32(j->sb + 24, tid);
+  ext_putbe32(j->sb + 28, j->first);
+  j->start = j->first;
+  sb_seal(j);
+  if ((e = jwrite(v, j, 0, j->sb)) != NULL)
+    return e;
+
+  while (i < count) {
+    unsigned n = count - i > per_desc ? per_desc : count - i;
+    unsigned off = 12;
+    uint32_t desc_at = pos;
+
+    memset(d, 0, v->block_size);
+    ext_putbe32(d, JMAGIC);
+    ext_putbe32(d + 4, J_DESCRIPTOR);
+    ext_putbe32(d + 8, tid);
+    pos = wrap(j, pos + 1u);
+    for (unsigned k = 0; k < n; k++) {
+      const ext_staged_t *s = &blocks[i + k];
+      uint32_t            flags = (k == 0 ? 0u : TAG_SAME_UUID) | (k == n - 1u ? TAG_LAST : 0u);
+      uint8_t            *t = d + off;
+
+      memcpy(copy, s->data, v->block_size);
+      if (ext_be32(copy) == JMAGIC) {
+        memset(copy, 0, 4);
+        flags |= TAG_ESCAPE;
+      }
+      if (j->csum3) {
+        uint8_t  seqbe[4];
+        uint32_t c;
+
+        ext_putbe32(seqbe, tid);
+        c = ext_crc32c(j->seed, seqbe, 4);
+        c = ext_crc32c(c, copy, v->block_size);
+        ext_putbe32(t, (uint32_t)s->blk);
+        ext_putbe32(t + 4, flags);
+        ext_putbe32(t + 8, (uint32_t)(s->blk >> 32));
+        ext_putbe32(t + 12, c);
+      } else {
+        ext_putbe32(t, (uint32_t)s->blk);
+        ext_putbe16(t + 4, 0);
+        ext_putbe16(t + 6, flags);
+        if (j->is64)
+          ext_putbe32(t + 8, (uint32_t)(s->blk >> 32));
+      }
+      off += j->tag_bytes;
+      if (k == 0) {
+        memcpy(d + off, j->uuid, 16);
+        off += 16;
+      }
+      /* the block itself follows the descriptor, in the log */
+      if ((e = jwrite(v, j, wrap(j, desc_at + 1u + k), copy)) != NULL)
+        return e;
+    }
+    if (j->csum3) {
+      ext_putbe32(d + v->block_size - 4u, 0);
+      ext_putbe32(d + v->block_size - 4u, ext_crc32c(j->seed, d, v->block_size));
+    }
+    if ((e = jwrite(v, j, desc_at, d)) != NULL)
+      return e;
+    pos = wrap(j, pos + n);
+    i += n;
+  }
+  if ((e = ext_block_flush(v->device)) != NULL)
+    return e;
+
+  memset(d, 0, v->block_size);
+  ext_putbe32(d, JMAGIC);
+  ext_putbe32(d + 4, J_COMMIT);
+  ext_putbe32(d + 8, tid);
+  {
+    int64_t sec = now / 1000000000;
+
+    ext_putbe32(d + 48, (uint32_t)((uint64_t)sec >> 32));
+    ext_putbe32(d + 52, (uint32_t)sec);
+    ext_putbe32(d + 56, (uint32_t)(now % 1000000000));
+  }
+  if (j->csum3)
+    ext_putbe32(d + 16, ext_crc32c(j->seed, d, v->block_size));
+  if ((e = jwrite(v, j, pos, d)) != NULL)
+    return e;
+  if ((e = ext_block_flush(v->device)) != NULL)
+    return e;
+  if (v->crash_after_commit != 0)
+    return &ext_err_disc;                  /* a test: the machine stops here */
+
+  for (i = 0; i < count; i++)
+    if ((e = ext_write_raw(v, blocks[i].blk, blocks[i].data)) != NULL)
+      return e;
+  if ((e = ext_block_flush(v->device)) != NULL)
+    return e;
+
+  j->sequence = tid + 1u;
+  j->start = 0;
+  ext_putbe32(j->sb + 24, j->sequence);
+  ext_putbe32(j->sb + 28, 0);
+  sb_seal(j);
+  return jwrite(v, j, 0, j->sb);
+}

@@ -1,0 +1,477 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Blocks and inodes: the bitmaps that say which are in use, and the
+ * counts in the group descriptors and the superblock that say how many
+ * are free.  All of it changes inside a transaction (c.volume). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "ext.h"
+
+/* The checksum a bitmap is kept with, in the group descriptor: 16 bits at
+ * bg_block_bitmap_csum_lo (24) or bg_inode_bitmap_csum_lo (26), and 16
+ * more at 56 or 58 in a 64-byte descriptor. */
+static uint32_t bitmap_csum_get(const ext_volume_t *v, uint32_t g, bool inode)
+{
+  const uint8_t *d = v->gdt + (size_t)g * v->desc_size;
+  uint32_t       c = ext_le16(d + (inode ? 26 : 24));
+
+  if (v->desc_size >= 64)
+    c |= (uint32_t)ext_le16(d + (inode ? 58 : 56)) << 16;
+  return c;
+}
+
+static void bitmap_csum_set(ext_volume_t *v, uint32_t g, bool inode, uint32_t csum)
+{
+  uint8_t *d = v->gdt + (size_t)g * v->desc_size;
+
+  ext_put16(d + (inode ? 26 : 24), csum);
+  if (v->desc_size >= 64)
+    ext_put16(d + (inode ? 58 : 56), csum >> 16);
+}
+
+static uint32_t bitmap_csum(const ext_volume_t *v, const uint8_t *bm, bool inode)
+{
+  return ext_crc32c(v->csum_seed, bm, (inode ? v->inodes_per_group : v->blocks_per_group) / 8u);
+}
+
+static bool bit(const uint8_t *bm, uint32_t n)
+{
+  return (bm[n >> 3] >> (n & 7u) & 1u) != 0;
+}
+
+static void set_bit(uint8_t *bm, uint32_t n)
+{
+  bm[n >> 3] |= (uint8_t)(1u << (n & 7u));
+}
+
+static void clear_bit(uint8_t *bm, uint32_t n)
+{
+  bm[n >> 3] &= (uint8_t) ~(1u << (n & 7u));
+}
+
+/* Blocks the group has to keep for itself, as a bitmap would show them
+ * were the group never used. */
+static void mark_range(ext_volume_t *v, uint8_t *bm, uint32_t g, uint64_t from, uint64_t count)
+{
+  uint64_t start = ext_group_first_block(v, g);
+  uint64_t end = start + v->blocks_per_group;
+
+  for (uint64_t b = from; b < from + count; b++)
+    if (b >= start && b < end)
+      set_bit(bm, (uint32_t)(b - start));
+}
+
+static void synth_block_bitmap(ext_volume_t *v, uint8_t *bm, uint32_t g)
+{
+  uint64_t start = ext_group_first_block(v, g);
+  uint32_t itb = v->inodes_per_group * v->inode_size / v->block_size;
+
+  memset(bm, 0, v->block_size);
+  if (ext_group_has_super(v, g)) {
+    uint32_t gdt_blocks = (v->groups + v->desc_per_block - 1u) / v->desc_per_block;
+
+    if ((v->incompat & EXT_INCOMPAT_META_BG) != 0)
+      mark_range(v, bm, g, start, 2);     /* the superblock and a descriptor block, at most */
+    else
+      mark_range(v, bm, g, start, 1u + gdt_blocks + v->reserved_gdt);
+    if (v->first_data_block == 1 && g == 0)
+      mark_range(v, bm, g, 0, 1);
+  }
+  /* Every group's bitmaps and inode table that happen to be here. */
+  for (uint32_t h = 0; h < v->groups; h++) {
+    ext_group_t gr;
+
+    if (ext_group_get(v, h, &gr) != NULL)
+      continue;
+    mark_range(v, bm, g, gr.block_bitmap, 1);
+    mark_range(v, bm, g, gr.inode_bitmap, 1);
+    mark_range(v, bm, g, gr.inode_table, itb);
+  }
+  /* Blocks that are not there, at the end of the last group, count as used. */
+  {
+    uint64_t in_group = v->blocks_count - start;
+
+    if (in_group < v->blocks_per_group)
+      for (uint32_t b = (uint32_t)in_group; b < v->blocks_per_group; b++)
+        set_bit(bm, b);
+  }
+  memset(bm + v->blocks_per_group / 8u, 0xFF, v->block_size - v->blocks_per_group / 8u);
+}
+
+/* A group's block bitmap as it is, into out (a block).  A group never
+ * used has none on the disc. */
+static _kernel_oserror *load_block_bitmap(ext_volume_t *v, uint32_t g, const ext_group_t *gr,
+                                          uint8_t *out)
+{
+  _kernel_oserror *e;
+
+  if ((gr->flags & EXT_BG_BLOCK_UNINIT) != 0) {
+    synth_block_bitmap(v, out, g);
+    return NULL;
+  }
+  if ((e = ext_read_block(v, gr->block_bitmap, out)) != NULL)
+    return e;
+  if (v->metadata_csum && bitmap_csum_get(v, g, false) != (bitmap_csum(v, out, false) &
+          (v->desc_size >= 64 ? 0xFFFFFFFFu : 0xFFFFu)))
+    return &ext_err_checksum;
+  return NULL;
+}
+
+static _kernel_oserror *load_inode_bitmap(ext_volume_t *v, uint32_t g, const ext_group_t *gr,
+                                          uint8_t *out)
+{
+  _kernel_oserror *e;
+
+  if ((gr->flags & EXT_BG_INODE_UNINIT) != 0) {
+    memset(out, 0, v->block_size);
+    memset(out + v->inodes_per_group / 8u, 0xFF, v->block_size - v->inodes_per_group / 8u);
+    return NULL;
+  }
+  if ((e = ext_read_block(v, gr->inode_bitmap, out)) != NULL)
+    return e;
+  if (v->metadata_csum && bitmap_csum_get(v, g, true) != (bitmap_csum(v, out, true) &
+          (v->desc_size >= 64 ? 0xFFFFFFFFu : 0xFFFFu)))
+    return &ext_err_checksum;
+  return NULL;
+}
+
+/* The bitmap into the transaction, ready to be changed. */
+static _kernel_oserror *stage_bitmap(ext_volume_t *v, uint32_t g, const ext_group_t *gr,
+                                     bool inode, uint8_t **bm)
+{
+  _kernel_oserror *e;
+  uint32_t         uninit = inode ? EXT_BG_INODE_UNINIT : EXT_BG_BLOCK_UNINIT;
+  uint8_t         *tmp;
+
+  if ((gr->flags & uninit) == 0) {
+    if ((e = ext_stage(v, inode ? gr->inode_bitmap : gr->block_bitmap, bm)) != NULL)
+      return e;
+    return NULL;
+  }
+  if ((e = ext_stage_zero(v, inode ? gr->inode_bitmap : gr->block_bitmap, bm)) != NULL)
+    return e;
+  tmp = *bm;
+  if (inode) {
+    memset(tmp + v->inodes_per_group / 8u, 0xFF, v->block_size - v->inodes_per_group / 8u);
+  } else {
+    synth_block_bitmap(v, tmp, g);
+  }
+  return NULL;
+}
+
+static bool is_own_metadata(ext_volume_t *v, uint32_t g, const ext_group_t *gr, uint64_t b)
+{
+  uint32_t itb = v->inodes_per_group * v->inode_size / v->block_size;
+  uint64_t start = ext_group_first_block(v, g);
+
+  (void)start;
+  return b == gr->block_bitmap || b == gr->inode_bitmap ||
+         (b >= gr->inode_table && b < gr->inode_table + itb);
+}
+
+_kernel_oserror *ext_balloc(ext_volume_t *v, uint64_t goal, uint32_t want, uint64_t *start,
+                            uint32_t *got)
+{
+  uint32_t         g0 = 0, off0 = 0;
+  uint8_t         *tmp;
+  _kernel_oserror *e;
+
+  *start = 0;
+  *got = 0;
+  if (want == 0)
+    want = 1;
+  if (v->free_blocks == 0 || v->free_blocks <= v->r_blocks)
+    return &ext_err_full;
+  if (goal >= v->first_data_block && goal < v->blocks_count) {
+    g0 = (uint32_t)((goal - v->first_data_block) / v->blocks_per_group);
+    off0 = (uint32_t)((goal - v->first_data_block) % v->blocks_per_group);
+  }
+  if ((tmp = malloc(v->block_size)) == NULL)
+    return &ext_err_memory;
+  for (uint32_t i = 0; i <= v->groups; i++) {
+    uint32_t    g = (g0 + i) % v->groups;
+    ext_group_t gr;
+    uint32_t    from = (i == 0) ? off0 : 0, bpg = v->blocks_per_group;
+    uint32_t    found = ~0u;
+
+    if (i == v->groups)
+      from = 0;                           /* the goal's own group once more, from its start */
+    if ((e = ext_group_get(v, g, &gr)) != NULL)
+      break;
+    if (gr.free_blocks == 0)
+      continue;
+    if ((e = load_block_bitmap(v, g, &gr, tmp)) != NULL)
+      break;
+    for (uint32_t b = from; b < bpg; b++) {
+      if ((b & 7u) == 0 && b + 8u <= bpg && tmp[b >> 3] == 0xFF) {
+        b += 7;
+        continue;
+      }
+      if (!bit(tmp, b)) {
+        found = b;
+        break;
+      }
+    }
+    if (found == ~0u)
+      continue;
+    {
+      uint32_t n = 1;
+      uint8_t *bm;
+
+      while (n < want && found + n < bpg && !bit(tmp, found + n))
+        n++;
+      /* The bitmap must not say a place is free that the group needs. */
+      for (uint32_t k = 0; k < n; k++)
+        if (is_own_metadata(v, g, &gr, ext_group_first_block(v, g) + found + k)) {
+          e = &ext_err_corrupt;
+          goto out;
+        }
+      if (ext_group_first_block(v, g) + found + n > v->blocks_count) {
+        e = &ext_err_corrupt;
+        goto out;
+      }
+      if ((e = stage_bitmap(v, g, &gr, false, &bm)) != NULL)
+        goto out;
+      for (uint32_t k = 0; k < n; k++)
+        set_bit(bm, found + k);
+      gr.flags &= ~EXT_BG_BLOCK_UNINIT;
+      gr.free_blocks -= n;
+      bitmap_csum_set(v, g, false, bitmap_csum(v, bm, false));
+      if ((e = ext_group_put(v, g, &gr)) != NULL)
+        goto out;
+      v->free_blocks -= n;
+      *start = ext_group_first_block(v, g) + found;
+      *got = n;
+      e = NULL;
+      goto out;
+    }
+  }
+  if (e == NULL)
+    e = &ext_err_full;
+out:
+  free(tmp);
+  return e;
+}
+
+_kernel_oserror *ext_bfree(ext_volume_t *v, uint64_t start, uint64_t count)
+{
+  uint8_t         *tmp;
+  _kernel_oserror *e = NULL;
+
+  if (count == 0)
+    return NULL;
+  if (start < v->first_data_block || start + count > v->blocks_count)
+    return &ext_err_corrupt;
+  if ((tmp = malloc(v->block_size)) == NULL)
+    return &ext_err_memory;
+  ext_unstage(v, start, count);
+  while (count != 0 && e == NULL) {
+    uint32_t    g = (uint32_t)((start - v->first_data_block) / v->blocks_per_group);
+    uint32_t    off = (uint32_t)((start - v->first_data_block) % v->blocks_per_group);
+    uint32_t    n = v->blocks_per_group - off;
+    ext_group_t gr;
+    uint8_t    *bm;
+
+    if (n > count)
+      n = (uint32_t)count;
+    if ((e = ext_group_get(v, g, &gr)) != NULL)
+      break;
+    if ((gr.flags & EXT_BG_BLOCK_UNINIT) != 0) {
+      e = &ext_err_corrupt;               /* nothing in a group never used can be freed */
+      break;
+    }
+    for (uint32_t k = 0; k < n; k++)
+      if (is_own_metadata(v, g, &gr, start + k)) {
+        e = &ext_err_corrupt;
+        break;
+      }
+    if (e != NULL)
+      break;
+    if ((e = load_block_bitmap(v, g, &gr, tmp)) != NULL)
+      break;
+    for (uint32_t k = 0; k < n; k++)
+      if (!bit(tmp, off + k)) {
+        e = &ext_err_corrupt;             /* freeing what is free */
+        break;
+      }
+    if (e != NULL)
+      break;
+    if ((e = stage_bitmap(v, g, &gr, false, &bm)) != NULL)
+      break;
+    for (uint32_t k = 0; k < n; k++)
+      clear_bit(bm, off + k);
+    gr.free_blocks += n;
+    bitmap_csum_set(v, g, false, bitmap_csum(v, bm, false));
+    if ((e = ext_group_put(v, g, &gr)) != NULL)
+      break;
+    v->free_blocks += n;
+    start += n;
+    count -= n;
+  }
+  free(tmp);
+  return e;
+}
+
+/* --- inodes ----------------------------------------------------------------- */
+
+static _kernel_oserror *itable_zero(ext_volume_t *v, uint32_t g, const ext_group_t *gr,
+                                    uint32_t from_index, uint32_t to_index)
+{
+  /* The inodes from from_index to to_index of the table were never written;
+   * the ones this one now uses the room of must not hold what was on the
+   * disc before.  (c.alloc: a new group's table is not zeroed when the
+   * volume uses lazy table initialisation.) */
+  uint64_t byte_from = (uint64_t)from_index * v->inode_size;
+  uint64_t byte_to = ((uint64_t)to_index + 1u) * v->inode_size;
+
+  (void)g;
+  for (uint64_t blk = byte_from / v->block_size; blk <= (byte_to - 1u) / v->block_size; blk++) {
+    uint8_t *b;
+    _kernel_oserror *e;
+    uint64_t from = blk * v->block_size;
+    uint64_t lo = byte_from > from ? byte_from - from : 0;
+
+    if ((e = ext_stage(v, gr->inode_table + blk, &b)) != NULL)
+      return e;
+    memset(b + lo, 0, v->block_size - lo);
+  }
+  return NULL;
+}
+
+_kernel_oserror *ext_ialloc(ext_volume_t *v, uint32_t parent, bool is_dir, uint32_t *ino);
+
+_kernel_oserror *ext_ialloc(ext_volume_t *v, uint32_t parent, bool is_dir, uint32_t *ino)
+{
+  uint32_t         pg = parent >= 1 ? (parent - 1u) / v->inodes_per_group : 0;
+  uint32_t         chosen = ~0u;
+  uint8_t         *tmp;
+  _kernel_oserror *e = NULL;
+
+  *ino = 0;
+  if (v->free_inodes == 0)
+    return &ext_err_no_inodes;
+  if (pg >= v->groups)
+    pg = 0;
+  if (is_dir) {
+    /* The group with the most room (and some inodes) that has one. */
+    uint32_t best = 0;
+
+    for (uint32_t i = 0; i < v->groups; i++) {
+      uint32_t    g = (pg + i) % v->groups;
+      ext_group_t gr;
+
+      if (ext_group_get(v, g, &gr) != NULL || gr.free_inodes == 0 || gr.free_blocks < 2)
+        continue;
+      if (chosen == ~0u || gr.free_blocks > best) {
+        chosen = g;
+        best = gr.free_blocks;
+      }
+    }
+  }
+  if ((tmp = malloc(v->block_size)) == NULL)
+    return &ext_err_memory;
+  for (uint32_t i = 0; i < v->groups; i++) {
+    uint32_t    g = chosen != ~0u && i == 0 ? chosen : (pg + i) % v->groups;
+    ext_group_t gr;
+    uint32_t    first, idx = ~0u;
+
+    if ((e = ext_group_get(v, g, &gr)) != NULL)
+      break;
+    if (gr.free_inodes == 0)
+      continue;
+    if ((e = load_inode_bitmap(v, g, &gr, tmp)) != NULL)
+      break;
+    first = g == 0 ? v->first_ino - 1u : 0;
+    for (uint32_t b = first; b < v->inodes_per_group; b++)
+      if (!bit(tmp, b)) {
+        idx = b;
+        break;
+      }
+    if (idx == ~0u)
+      continue;
+    {
+      uint8_t *bm;
+      bool     track = v->gdt_csum || v->metadata_csum;
+      uint32_t unused_from = v->inodes_per_group - gr.itable_unused;
+
+      if ((e = stage_bitmap(v, g, &gr, true, &bm)) != NULL)
+        break;
+      set_bit(bm, idx);
+      gr.free_inodes--;
+      if (is_dir)
+        gr.used_dirs++;
+      if (track && (gr.flags & EXT_BG_INODE_UNINIT) != 0)
+        unused_from = 0;                  /* a group never used: all of it is unused */
+      if (track && idx >= unused_from) {
+        if ((gr.flags & EXT_BG_INODE_ZEROED) == 0 &&
+            (e = itable_zero(v, g, &gr, unused_from, idx)) != NULL)
+          break;
+        gr.itable_unused = v->inodes_per_group - (idx + 1u);
+      }
+      gr.flags &= ~EXT_BG_INODE_UNINIT;
+      bitmap_csum_set(v, g, true, bitmap_csum(v, bm, true));
+      if ((e = ext_group_put(v, g, &gr)) != NULL)
+        break;
+      v->free_inodes--;
+      *ino = g * v->inodes_per_group + idx + 1u;
+      free(tmp);
+      return NULL;
+    }
+  }
+  free(tmp);
+  return e != NULL ? e : &ext_err_no_inodes;
+}
+
+_kernel_oserror *ext_ifree(ext_volume_t *v, uint32_t ino, bool was_dir);
+
+_kernel_oserror *ext_ifree(ext_volume_t *v, uint32_t ino, bool was_dir)
+{
+  uint32_t         g, idx;
+  ext_group_t      gr;
+  uint8_t         *tmp, *bm;
+  _kernel_oserror *e;
+
+  if (ino < v->first_ino || ino > v->inodes_count)
+    return &ext_err_corrupt;
+  g = (ino - 1u) / v->inodes_per_group;
+  idx = (ino - 1u) % v->inodes_per_group;
+  if ((e = ext_group_get(v, g, &gr)) != NULL)
+    return e;
+  if ((tmp = malloc(v->block_size)) == NULL)
+    return &ext_err_memory;
+  if ((e = load_inode_bitmap(v, g, &gr, tmp)) == NULL && !bit(tmp, idx))
+    e = &ext_err_corrupt;
+  free(tmp);
+  if (e != NULL)
+    return e;
+  if ((e = stage_bitmap(v, g, &gr, true, &bm)) != NULL)
+    return e;
+  clear_bit(bm, idx);
+  gr.free_inodes++;
+  if (was_dir && gr.used_dirs > 0)
+    gr.used_dirs--;
+  bitmap_csum_set(v, g, true, bitmap_csum(v, bm, true));
+  if ((e = ext_group_put(v, g, &gr)) != NULL)
+    return e;
+  v->free_inodes++;
+  return NULL;
+}
