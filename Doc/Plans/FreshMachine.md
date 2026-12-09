@@ -3,7 +3,7 @@
 Andy: "we need to make sure we setup new machines perfectly". This is the
 inventory; it is based on reading the card builders at main c7252af09, not on
 a live board (the boards are away). "Today" is what a card built from main
-holds. Status: DRAFT, the builders are not yet changed (see "Open").
+holds. Status: builders changed (see "What changed").
 
 ## The three builders that have drifted
 
@@ -38,7 +38,7 @@ card from main; should it be there.
 | AppsWin | @dir | yes | NO | yes (group wheel 0775 on ADFS G) |
 | Public, Scratch | @dir | yes | NO | yes |
 | Home | made by Users for each account | - | - | not on the card |
-| Developer.RiscOS64SDK (with Apps.!Studio) | Tools/sdkdist mkdist (board zip), tsdk branch | NO | NO | yes (Andy 09/12: SDK on both cards) |
+| Developer (the SDK itself: Apps.!Studio, Bin, Docs, Examples, Include, Lib, Tools, !SDKSetup; no SDK subfolder) | Tools/sdkdist mkdist board, via Tools/card/mkparts | NO | NO | yes (Andy 09/12: SDK on both cards, in $.Developer) |
 | Licensing, Licences | Licensing, Doc/Licences | yes | NO | yes |
 | Fonts | SystemRes/DesktopBoot/Fonts into !Boot.Resources.!Fonts | yes | yes | yes |
 | Themes (Modern, ModernDark, ...) | DesktopBoot/Themes into !ThemeDefs | yes | yes | yes |
@@ -57,16 +57,36 @@ Bin folders, DDE (commercial).
   invisible with nothing to run on it, both are small, and everything else is
   an App Store install (VLC, Chromium, LibreOffice are user choices and
   hundreds of MB). An empty folder would tell a new person nothing.
-* The SDK ships on the card at $.Developer.RiscOS64SDK (Andy, 09/12/2026),
-  taken from Tools/sdkdist's board zip, not an App Store item.
+* The SDK ships on the card as $.Developer itself (Andy, 09/12/2026: no SDK
+  subfolder; RiscOS64SDK$Dir is $.Developer), from Tools/sdkdist mkdist
+  board, not an App Store item. Studio, !SDKSetup and the guides were changed to match.
+* Cards are laid out for 8 GB (7200 MiB image), the smallest supported card.
 * First-run one-time setup is already automatic once PreDesktop runs
   RO800Hook's !Unix section: !Unix.!Boot copies RO800Hook.Unix (etc, var, root,
   local) into Choices on the first boot. The "no /etc" fault was the stale
   card PreDesktop (fixed in main c7252af09).
 
-## Open (blocked, see the report)
+## What changed
 
-* tsdk, tlibs and t3bqemu are not in main; the SDK and rq cannot be used by
-  tfresh without merging them in.
-* A full ports build for !UnixGUI and @base is many hours; none of the GUI
-  packages exist in any worktree today (main's Sources/Ports/work has 15).
+* Tools/card/common.list is the one list for the HardDisc, used by the Pi
+  card (Tools/pi/mkimage.list includes it), the Pinebook card (Tools/rk3399/
+  card.list, staged by `mkimage --stage-only` for mkcard), mkvendor and rq.
+  List syntax gained include, `{work}`, `?` (optional, PENDING if the build
+  has not run), `need` and `need?`.
+* Tools/cardcheck reads the finished image and the list and reports MISSING
+  (exit 1), PENDING (exit 2) and PERSONAL names. Both `gmake image` and
+  `gmake card` (and mkvendor) run it; PENDING fails the build unless
+  CARD_ALLOW_PENDING=1.
+* Tools/card/mkparts builds the App Store, !UnixGUI with AppsUnix, and the
+  SDK from the tree into Tools/card/work and Tools/sdkdist/work.
+* The Makefiles use the ports' root (Sources/Ports/work/root) as !Unix (@base)
+  when it exists.
+
+## Open
+
+* The ports' long build (gmake ports) is not run: !UnixGUI, AppsUnix
+  (!Mousepad, !Foot), the full !Unix (@base) and the SDK's native
+  gcc/binutils/make are PENDING on every card until it has.
+* The Bin (!Boot.Resources.!Bin) is branch tbinloc, not merged.
+* Growing the card's HardDisc to a bigger card is not done by the tools
+  (FAT, and ADFS G's grow is Andy's undecided option 2).
