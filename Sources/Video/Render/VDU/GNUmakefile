@@ -89,6 +89,7 @@ KERNEL_H   := ../../../Kernel/h
 HOST       := $(WORK)/host
 SPLASH_FONTS   := $(FONTMGR)/Resources/UK/Fonts
 SPLASH_ART_SCALE   := 384
+SPLASH_INTER       := ../../../SystemRes/DesktopBoot/Fonts
 SPLASH_LOGO        := mksplash/Resources/RISCOSCog.png
 SPLASH_LOGO_HEIGHT := 112
 MKSPLASH_SRC   := mksplash/c/mksplash mksplash/c/riscos $(FONTMGR)/c/outlines \
@@ -106,8 +107,8 @@ $(HOST)/inc/.made: $(HOST_HEADERS)
 $(HOST)/mksplash: $(MKSPLASH_SRC) $(HOST)/inc/.made
 	$(HOSTCC) $(HOSTCFLAGS) -I$(HOST)/inc $(foreach f,$(MKSPLASH_SRC),-x c $(f)) -o $@
 
-$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) GNUmakefile
-	$(HOST)/mksplash $(SPLASH_FONTS) $@ $(SPLASH_ART_SCALE)
+$(WORK)/splashart.c: $(HOST)/mksplash $(wildcard $(SPLASH_FONTS)/Trinity/*/*) $(wildcard $(SPLASH_INTER)/Inter/*/*) GNUmakefile
+	$(HOST)/mksplash $(SPLASH_FONTS) $@ $(SPLASH_ART_SCALE) $(SPLASH_INTER)
 
 $(WORK)/splashlogo.c: mksplash/mklogo $(SPLASH_LOGO) GNUmakefile
 	@mkdir -p $(WORK)
