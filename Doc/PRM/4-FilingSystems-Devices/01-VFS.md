@@ -87,6 +87,8 @@ created with, as RISC OS does.
 | `VFS_DRIVER_DISC_OPS` | 32 | Has `dismount` and `name_disc` (OS_VFS 52, 53). |
 | `VFS_DRIVER_FORMAT_OPS` | 64 | Has `check` and `format` (OS_VFS 54, 55). |
 | `VFS_DRIVER_NAME_CACHE` | 128 | The kernel may cache lookups (`Kernel/h/namecache`). Only for drivers whose names change through the VFS alone. |
+| `VFS_DRIVER_FLUSH` | 256 | Has `flush(disc, ino, how)` after the format operations (so the disc, xattr and format members must be present, NULL where their flag is clear). Called under the object's data lock with `VFS_FLUSH_SYNC` (0, from OS_VFS 45 Sync) before the device's cache is written, or `VFS_FLUSH_CLOSE` (1) when a file opened for writing is closed. ADFS keeps a written length in memory until then. |
+| `VFS_DRIVER_KEEPS_REMOVED` | 512 | The format keeps an object that has lost its last name usable by its ino until `forget`, and finishes it itself, also after a power cut (ExtFS's orphan list). The kernel then leaves an open file where it is instead of moving it to a directory of its own to be removed at the last close. |
 
 ### Object kinds
 
@@ -151,6 +153,10 @@ optional operations are:
 - `identify` (version 2): used by the Discs page's Info window.
 - `flush` (version 3): asks the device to write out its own cache.
 - `discard` (version 3): TRIM.
+
+The flags a driver may set are `BLOCK_READ_ONLY` 1, `BLOCK_REMOVABLE` 2 and `BLOCK_UNCACHED` 4 (the driver is itself a client of the block layer, so the sector cache is not put in front of it: RAID). The kernel sets `BLOCK_SLICE` 8 on a slice of a BSD, Sun or Apple label. See [Writing a block driver](13-Writing-a-Block-Driver.md).
+
+Block-layer errors in `Sources/Kernel/c/block`: &449 BlockDriver ("Not a block driver this kernel knows", "Not a block device", "Not a partition", "Not a whole device"), &44B BlockRange, &44C BlockReadOnly, &44D TooManyBlocks, and &4D5 (Disc not present) for a device that has gone. Several of these numbers are also used by the link errors in `Sources/Kernel/SWIs` (&449 NoLinks and NoOwners, &44B LinkDirectory, &44C TooManyLinks, &44D IsLink); the clash is recorded in the volume 4 README.
 
 When a device is added (`OS_VFS 32`), the kernel reads its partition
 table (MBR or GPT, `Kernel/c/parttable`) and adds one device per

@@ -278,9 +278,13 @@ OS's dot becomes `/` and the file-type suffix convention applies as in the RISC
 OS name ([chapter 3](03-POSIX-Files.md)). Where a format has no dot-free
 names (FatFS, ExtFS, UFS), the driver shows a name's extension after a slash and
 a `,xxx` suffix as a file type ([chapter 9](09-Writing-a-Filing-System.md)).
-Disc names are 1 to 31 characters with none of space, `.`, `:`, `$`, `/`, `&`, `@`,
-`^`, `%`, `\`, `#`, `*` (`c/vfscore`, `bad_disc_char`); a filing system name is at
-most 15.
+Disc names given to OS_VFS 53 (NameDisc) are 1 to 31 characters with no control
+character and none of space, `.`, `:`, `$`, `/`, `&`, `@`, `^`, `%`, `\`, `#`, `*`,
+`"`, `|` (`c/vfscore`, `bad_disc_char`; the comment above it omits `|`). Mount does
+not apply that test: each driver cleans the label it found by its own shorter rule
+(ADFS, FatFS and NTFS replace only space, `.`, `:`, `$`, `/`; ExtFS and UFS also `#`
+and `*`), so a disc can mount with a name that NameDisc would refuse to set. A filing
+system name is at most 15.
 
 ### Concurrency
 
