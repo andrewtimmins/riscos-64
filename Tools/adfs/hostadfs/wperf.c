@@ -221,6 +221,61 @@ int main(int argc, char *argv[])
   }
   (void)reads;
 
+  /* Space taken ahead in a disc whose free space is in hundreds of small
+   * pieces, given back at the close (c.newmap, trim_walk, which walks a
+   * zone again after 128 fragments: 26/11/2026, a second walk gave back
+   * the file's own data); then every byte read back. */
+  {
+    uint64_t dir = make(ROOT_INO, "Holes", true, NULL), file = make(ROOT_INO, "Holey", false, NULL);
+    char     name[16];
+    bool     same = true;
+    static uint8_t one[2048];
+
+    /* Its first 64 KB before the holes, so that it grows into them. */
+    for (unsigned i = 0; i < sizeof piece; i++)
+      piece[i] = pattern(i);
+    if (l_write(&disc, file, NULL, 0, piece, sizeof piece) != NULL)
+      failures++;
+
+    for (int i = 0; i < 1200; i++) {
+      vfs_attr_t attr;
+      uint64_t   f2 = 0;
+
+      snprintf(name, sizeof name, "H%04d", i);
+      memset(&attr, 0, sizeof attr);
+      attr.kind = VFS_FILE;
+      attr.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+      attr.load = 0xFFFFFF00u;
+      if (l_create(&disc, dir, name, &attr, &f2) != NULL ||
+          l_write(&disc, f2, NULL, 0, one, sizeof one) != NULL)
+        failures++;
+    }
+    for (int i = 0; i < 1200; i += 2) {
+      snprintf(name, sizeof name, "H%04d", i);
+      (void)l_remove(&disc, dir, name, find(dir, name));
+    }
+    lengths_written(&disc);              /* the removals' space given back */
+    for (at = sizeof piece; at < 2u * 1024u * 1024u + 100000u; at += sizeof piece) {
+      for (unsigned i = 0; i < sizeof piece; i++)
+        piece[i] = pattern(at + i);
+      if (l_write(&disc, file, NULL, at, piece, sizeof piece) != NULL)
+        failures++;
+    }
+    closed(file, true);
+    for (at = 0; at < 2u * 1024u * 1024u + 100000u && same; at += sizeof back) {
+      uint64_t done = 0;
+
+      if (adfs_read(&disc, file, NULL, at, back, sizeof back, &done) != NULL ||
+          done != sizeof back)
+        same = false;
+      for (unsigned i = 0; i < sizeof back && same; i++)
+        if (back[i] != pattern(at + i))
+          same = false;
+    }
+    want(same, "a file grown ahead into a disc of small holes reads back whole after its "
+               "close");
+  }
+
   /* What the worker writes a second later, then everything read again
    * from the disc as a fresh mount finds it: every length on the disc. */
   lengths_written(&disc);
