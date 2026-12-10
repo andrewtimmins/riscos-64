@@ -796,8 +796,13 @@ What was built, and how it differs from 3 to 5 above:
   as well as the guest's, eagerly (no `CPTR_EL2.TFP` laziness yet); the
   host's `X18` to `X30`, `SP_EL0/EL1`, the EL1 system registers listed in
   3.3, and `CNTV_CTL/CVAL` are saved in the CPU's area.  The guest runs with
-  `HCR_EL2` = `RW | VM | FMO | IMO | AMO | DC | TWI | TSC` plus `VI`/`VF` from
-  its interrupt lines; `MDCR_EL2` traps its debug and PMU registers; on a CPU
+  `HCR_EL2` = `RW | VM | SWIO | FMO | IMO | AMO | TWI | TSC` plus `VI`/`VF` from
+  its interrupt lines (**not `DC`**: while `HCR_EL2.DC` is 1 the PE behaves as if
+  `SCTLR_EL1.M` were 0, so a guest that turns its MMU on gets no stage 1; found
+  when the Phase 1 image, run as a guest, jumped to its virtual addresses.  A guest
+  with its MMU off gets Device memory, as on a real machine, and the host
+  cleans what it writes to the guest and invalidates what it reads;
+  `SWIO` makes DC ISW act as DC CISW); `MDCR_EL2` traps its debug and PMU registers; on a CPU
   with the GICv3 system registers `ICH_HCR_EL2` `TALL0 | TALL1 | TC` traps its
   use of `ICC_*` (otherwise a guest could acknowledge the host's interrupts);
   `CNTHCTL_EL2` gives it the counter but not the physical timer (4.2 as
