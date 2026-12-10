@@ -913,6 +913,13 @@ Branch `tvms` (from `thyp2`); `Sources/Apps/VMs` and `Doc/Interface/VMs` describ
 * **Configure, Virtual machines** (`VMSetup`, `c.vmsetup`, `c.vmcfglayout`): General, Resources (the
   memory and CPU caps `!VMs`/`vmrun` enforce when they start a machine), Networking, Old machines,
   Linux VM (the last three shown as later) and Status (running machines, each stoppable).
+* **Configure's Stop**: with a machine running from !VMs, Configure's Status section listed it and
+  its Stop ended it (the manager showed Stopped and the display window closed).  Screenshots are in
+  /projects/riscos-64/Backups/hyp-vms-shots.
+* **Slow in nested TCG:** the guest's display shows in !VMs' window but a frame can take a minute under
+  TCG (a full 1024 x 768 read is 55 ms; the rest is the sprite conversion and the Wimp's scaled plot, not
+  profiled); the frame rate is throttled to a fifth of the program's time.  Real hardware is expected to be
+  far faster; it is not measured.
 * **Not done, or not proved:** the boards (nothing was run on the Pi or the Pinebook; the guest's GICv3
   needs the RK3399's GIC or, on the Pi, the software back end with a GICv2 HAL_Virt); the Modern theme
   (the QEMU host image boots Classic and `*WimpTheme Modern` did not change it, so only Classic was
