@@ -31,23 +31,42 @@ def main():
     undefined_file = os.path.join(rs, 'UNDEFINED')
     missing = {n: v for n, v in ours.items() if n not in have and n not in mine}
     key = lambda n: '%s_%s' % ours[n]
+    notes = {}
+    if os.path.exists(undefined_file):
+        for l in open(undefined_file):
+            if l.strip() and not l.startswith('#'):
+                p = l.split(None, 2)
+                notes[int(p[1], 16)] = p[2].strip() if len(p) > 2 else ''
     if '--write' in sys.argv:
         with open(undefined_file, 'w') as o:
             o.write('# SWIs RiscOS-64 provides that have no OSLib definition yet: \'Prefix_Name  number\'.\n'
                     '# check.py fails a SWI that is in neither OSLib 7.00, riscos64/swi, mkswi.py\'s output\n'
                     '# nor this list, and a name here that has been defined or has gone.  To take one off:\n'
-                    '# write its definition (riscos64/swi/<Module>.swi) from the module\'s SWI handler.\n')
+                    '# write its definition (riscos64/swi/<Module>.swi) from the module\'s SWI handler.\n'
+                    '# A third column is why it stays: the code does nothing with it, or its registers are unclear.\n')
             for n in sorted(missing):
-                o.write('%s %#x\n' % (key(n), n))
+                o.write(('%s %#x %s\n' % (key(n), n, notes.get(n, ''))).rstrip() + '\n')
         print('check: wrote %d names' % len(missing))
         return 0
     exempt = {}
     if os.path.exists(undefined_file):
         for l in open(undefined_file):
             if l.strip() and not l.startswith('#'):
-                a, b = l.split()
+                a, b = l.split()[:2]
                 exempt[int(b, 16)] = a
     bad = []
+    # a definition's name must be its SWI's (a reason's: the SWI's name then the reason's)
+    for n, names in sorted(mine.items()):
+        if n not in ours:
+            bad.append('%#x is defined (%s) but no module has that SWI' % (n, names[0]))
+            continue
+        pre, nm = ours[n]
+        for d in names:
+            want = (pre + nm).lower()
+            if pre == 'OS':
+                want = 'os' + nm.lower()
+            if not d.lower().replace('_', '').startswith(want):
+                bad.append('%#x is %s_%s in the tree but %s in the definitions' % (n, pre, nm, d))
     for n in sorted(missing):
         if n not in exempt:
             bad.append('%s (%#x) has no OSLib definition: add riscos64/swi/%s.swi or a SWIs file for swigen' % (key(n), n, ours[n][0]))
