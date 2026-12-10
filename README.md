@@ -213,7 +213,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
   - **FatFS**: FAT12, FAT16, FAT32 and exFAT.
   - **NTFS** (MultiFS-derived, Apache 2.0; no `ntfs-3g` code).
   - **ExtFS**: ext2, ext3 and ext4 read and write, with journal (jbd2) support.
-  - **UFSFS**: UFS1 and UFS2. Reads the main variants (FreeBSD, NetBSD, OpenBSD, 4.4BSD, Solaris on SPARC and x86, NeXTSTEP, Apple UFS) and writes FreeBSD and NetBSD UFS1 and UFS2; understands BSD disklabels, GPT and Sun labels; the Discs page can format a disc as UFS2. <!-- UFS: confirm finished before the repository goes public -->
+  - **UFS**: UFS1 and UFS2. Reads the main variants (FreeBSD, NetBSD, OpenBSD, 4.4BSD, Solaris on SPARC and x86, NeXTSTEP, Apple UFS) and writes FreeBSD and NetBSD UFS1 and UFS2; understands BSD disklabels, GPT and Sun labels; the Discs page can format a disc as UFS2. <!-- UFS: confirm finished before the repository goes public -->
   - **ArchiveFS**: archives as folders. **RAMFS**: RAM discs. **ResourceFS**: modules carry their own files. **ProcFS**, **PipeFS** and **MTPFS** (phone storage).
   - **FileIndex** for search.
 - **Software RAID** (`Sources/HWSupport/RAID`): levels 0, 1, 5 and 10, md v1.2 superblocks and write-intent bitmaps, assembly of arrays made by Linux `mdadm` and the reverse, spares, rebuild and scrub, with a `!RAIDSetup` page under Configure.
