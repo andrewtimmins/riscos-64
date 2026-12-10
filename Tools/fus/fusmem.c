@@ -33,6 +33,29 @@ int main(int argc, char *argv[])
       return 1;
     return _swix(0x42682 /* TaskManager_Shutdown */, _IN(0), 9L) != NULL ? 2 : 0;
   }
+  /* Phase 3: -create <name> (an account with no password, not an
+   * administrator: Users_Create), -delete <name> (Users_Delete), -switch
+   * <name> (Users_SwitchSession, no password), -sessions <file> (Users_
+   * Enumerate with R0 bit 30). */
+  if (argc > 2 && strcmp(argv[1], "-create") == 0)
+    return _swix(0x81E05, _INR(0, 3), argv[2], argv[2], 0L, 0L) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-delete") == 0)
+    return _swix(0x81E06, _INR(0, 1), argv[2], 1L) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-switch") == 0)
+    return _swix(0x81E15, _INR(0, 2), 0L, argv[2], 0L) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-sessions") == 0) {
+    FILE *o = fopen(argv[2], "w");
+    long n = 1L << 30;
+    uint8_t b[56];
+    if (o == NULL) return 1;
+    while (_swix(0x81E08, _INR(0, 2) | _OUT(0), n, b, (long)sizeof b, &n) == NULL && n != -1) {
+      uint32_t w[4]; char nm[34];
+      memcpy(w, b, 12); memcpy(nm, b + 12, 33); nm[33] = 0; memcpy(&w[3], b + 52, 4);
+      fprintf(o, "session %u uid %u flags %u name %s tasks %u\n", w[0], w[1], w[2], nm, w[3]);
+    }
+    fclose(o);
+    return 0;
+  }
   uint64_t t[12];
   long size = 0;
   FILE *f = argc > 1 ? fopen(argv[1], "w") : stdout;

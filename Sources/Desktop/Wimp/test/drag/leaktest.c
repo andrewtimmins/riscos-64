@@ -258,6 +258,9 @@ int main(void)
         "drags between programs (Message_DragClaim) stay within a session");
   check(!reaches(a, Message_TaskInitialise, b) && !reaches(b, Message_TaskCloseDown, a),
         "a session's TaskInitialise and TaskCloseDown never reach the other's task manager");
+  check(!reaches(a, Message_PreQuit, mach) && !reaches(a, Message_Quit, mach) &&
+          reaches(a, Message_PreQuit, a2) && !reaches(a, Message_Quit, b),
+        "one person's log-off (PreQuit, Quit) with another signed in leaves the machine's tasks");
   check(!reaches(a, Message_ModeChange, b),
         "a session task's ModeChange is not the machine's: it stays in A");
   as(mach);

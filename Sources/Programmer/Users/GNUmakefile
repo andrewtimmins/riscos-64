@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module accounts session environ worker selftest runas sudoers adminfile
+SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile
 OBJECTS  := $(OBJ)/UsersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -151,8 +151,17 @@ all: $(RES_SOURCES)
 
 # The sudoers parser on the host (test/sudoers): gmake test-host.
 HOSTCC ?= cc
-test-host: $(WORK)/host/sudoers
+test-host: $(WORK)/host/sudoers $(WORK)/host/sesstable
 	$(WORK)/host/sudoers
+	$(WORK)/host/sesstable
+
+# The login sessions' table (test/sesstable; Doc.Plans.FastUserSwitching).
+$(WORK)/host/sesstable: c/sesstable h/sesstable h/account test/sesstable
+	@mkdir -p $(WORK)/host/inc
+	@ln -sf ../../../h/sesstable $(WORK)/host/inc/sesstable.h
+	@ln -sf ../../../h/account $(WORK)/host/inc/account.h
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          -x c c/sesstable -x c test/sesstable -o $@
 
 $(WORK)/host/sudoers: c/sudoers h/sudoers test/sudoers
 	@mkdir -p $(WORK)/host/inc
