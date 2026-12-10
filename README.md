@@ -15,6 +15,7 @@ RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd,
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
 - [Search](#search)
+- [Notifications and quick settings](#notifications-and-quick-settings)
 - [Platforms](#platforms)
 - [Improvements over RISC OS 5](#improvements-over-risc-os-5)
 - [Architecture](#architecture) and [Classic RISC OS compatibility](#classic-risc-os-compatibility)
@@ -107,6 +108,19 @@ Two things find files and settings: the **desktop search panel**, reached from a
 - **An index per account.** An Indexer program runs with the person's own user and group ids, so it can only read what that person can read; other accounts' private files are never listed. It reads names, types, sizes and dates, and the distinct words of the first 256 KB of text-like files (this can be turned off). It starts from a saved copy, keeps up to date from the changes FileSwitch reports every few seconds, walks everything again each hour, runs at the lowest priority and pauses on battery.
 - **Scope** is the disc your home is on by default, or your home alone ("Scope home"); you can add folders and leave folders out. Settings are on the Configure **Files** page and in `Choices:FileIndex`.
 - **From the command line:** `*Find [-names] [-max <n>] <words>`, `*FileIndex` (state of your index), `*FileIndexRebuild`, and a `locate` program for Linux shells. The same search is available to programs as `FileIndex_Search` (SWI chunk `&82700`).
+
+---
+
+## Notifications and quick settings
+
+RISC OS 5.30 has no notification service; RiscOS-64 adds one (`Sources/Desktop/Notify`, reference in [`Doc/PRM/3-Desktop/05-Notifications.md`](Doc/PRM/3-Desktop/05-Notifications.md), design in [`Doc/Plans/Notifications`](Doc/Plans/Notifications)).
+
+- **Pop-ups** appear at the top right (or bottom right or top left, your choice): the program's icon, its name and the time, a bold title, the message, and up to three action buttons such as Reply, Open or Show in Filer. Up to three show at once, newest on top; ordinary ones fade after about six seconds and critical ones stay until you deal with them.
+- **The notification list** opens from the clock on the icon bar: the last twelve as cards, each with a close cross, **Clear all**, and **Do not disturb**. An accent dot beside the clock shows that something is unread.
+- **Quick settings** open from their own symbol in the status area: tiles for Wi-Fi (showing the network joined), Bluetooth (showing the connected device), dark mode, Do not disturb and battery saver, sliders for volume and, on the Pinebook Pro, brightness, the battery level and a button to Configure.
+- **A volume and brightness display** shows for a moment when the media or brightness keys or any slider change the level.
+- **Per-program control.** The Configure Desktops page turns pop-ups on or off, chooses where they appear and lists every program that has sent one, each with an on/off switch.
+- **Who uses it:** battery low and charged, USB discs added or removed, recordings saved, Bluetooth connections, Wi-Fi joined or lost, finished scheduled jobs and phone messages (with Reply and Dismiss). Any program can send one with the `Notify_Send` SWI (26-bit and 32-bit programs through the translator as well) or `*Notify` from a script; Linux programs use `libnotify` and `notify-send`, which show up as the desktop's own. Classic has plain-window versions in its own colours. (The D-Bus notification service that some Linux programs use directly is not there yet.)
 
 ---
 
