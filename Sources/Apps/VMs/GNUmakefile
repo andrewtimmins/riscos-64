@@ -32,18 +32,18 @@ CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -
 .PHONY: all clean headers
 .SECONDARY:
 
-APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
+APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
 UI_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/vmpage.h $(WORK)/inc/vmkeys.h
 
 all: $(WORK)/vmrun,e1f $(APP)/!RunImage,e1f $(APP)/vmrun,e1f $(APP)/Templates,fec $(APP)/Messages,fff \
-     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9
+     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9 $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 $(APP)/Catalogue,fff $(APP)/Guests/UEFI
 
 headers:
 	$(call link_headers,$(WORK)/inc)
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -x c -c -o $@ $<
 
@@ -70,9 +70,18 @@ $(APP)/vmrun,e1f: $(WORK)/vmrun,e1f
 $(APP)/Templates,fec: mkres ../../../Tools/mk/wimpgrid.py
 	@mkdir -p $(APP)
 	python3 -I mkres $@
-$(APP)/!Sprites,ff9: mksprite
+$(APP)/!Sprites,ff9: mksprite $(CFG)/mkicons
 	@mkdir -p $(APP)
 	python3 mksprite $@
+$(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 &: mkglyphs
+	@mkdir -p $(APP)
+	python3 -I mkglyphs $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9
+$(APP)/Guests/UEFI: Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source
+	@mkdir -p $(APP)/Guests
+	cp Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source $(APP)/Guests/
+$(APP)/Catalogue,fff: Resources/Catalogue
+	@mkdir -p $(APP)
+	cp $< $@
 $(APP)/Messages,fff: Messages
 	@mkdir -p $(APP)
 	cp $< $@
