@@ -362,8 +362,10 @@ device is a module that compiles it in, in this order: **VirtioBlk** (block
 device `VirtIO0`: FatFS and ADFS mount it), **VirtioNet** (a DCI driver for the
 Internet stack, like the other network drivers), **VirtioConsole**, a display
 (**VirtioGPU** or ramfb, through GraphicsV), **VirtioInput** (through the path
-USB HID uses), **VirtioRNG** (feeds the kernel's pool).  Section 12.1 says what
-works.
+USB HID uses), **VirtioRNG** (feeds the kernel's pool).  Section 14 says what
+works: the display is ramfb in the HAL (RKVideo, the GraphicsV driver the RK3399
+uses, sits on it unchanged), the random generator is in the HAL (`HAL_Random`
+is needed before any module), and VirtioConsole and VirtioGPU are not built.
 
 ## 8 The SWI interface
 
@@ -760,7 +762,7 @@ Pinebook is Andy's: scheduled with him).
 
 ### 12.2 Phase 1: status (10/12/2026)
 
-See section 14 (the log of what was built and measured).
+Built and working on QEMU; see section 14 for each driver and the boot times.
 
 ## 13 Open points
 
@@ -777,3 +779,58 @@ See section 14 (the log of what was built and measured).
    as the VM owner), not in the kernel, which is why only the vGIC's hot
    paths and the timers are in the module.  A fuzzing pass over the MMIO exit
    path is part of Phase 3's exit.
+
+## 14 Phase 1 status and measurements (10/12/2026, branch thyp)
+
+All on QEMU 11.1.2, `-M virt,gic-version=3`, `-cpu cortex-a72`, no real board
+touched.  `Tools/qemu/rqv` starts and drives instances (`--machine-opts
+virtualization=on` gives EL2; `--display` adds ramfb and virtio-keyboard and
+-mouse; `--disc FILE` virtio-blk; `--smp`, `-m`).
+
+| Part | State | Evidence |
+|---|---|---|
+| HAL_Virt boot, device tree, GICv3, timers, PL011, PSCI SMP, `HAL_Reset`/`HAL_PowerOff` | done | `*` prompt at 0.6 to 1.7 s of guest time on 1, 4 and 8 CPUs, 512 MB to 4 GB; `*CPUs` shows ticks, switches and IPIs on every CPU; typed input echoes |
+| Entry at EL2 (`virtualization=on`) | done | HAL logs "entered at EL2, running at EL1"; PSCI by SMC then, HVC at EL1, both from the tree |
+| `*SelfTest` | done | boot-time and `*` prompt self-tests, 0 failed, at 54 s under TCG with the tests on |
+| virtio-blk (VirtioBlk) | done | `*Devices` shows `VirtIO0`; `FatFS::VIRTDISK.$` catalogued and a file read; legacy transport (QEMU's default); the modern transport is coded and not exercised |
+| virtio-net (VirtioNet) | done | DCI driver `vn0`; IPv6 router advertisement and addresses by SLAAC; `Ping 10.0.2.2` 4/4 at 0 ms; interrupt driven (device 79 counts) |
+| virtio-console | **not built** | PL011 is the console; needed for guests without one (the hypervisor's device model, Phase 3) |
+| display | done as **ramfb** in the HAL (`HAL_VideoInfo`/`SetMode`, fw_cfg DMA); virtio-gpu not built | desktop on screen: Pinboard icons, icon bar, Filer window opened by a click (screendumps, 640 x 480 default mode) |
+| virtio-input (VirtioInput) | mouse done; keyboard attached, **typed characters not yet confirmed**, no key repeat | pointer moves and clicks drive the desktop; the keyboard driver reuses USB's `keymap` and `inputmerge`; check with a real keystroke test next |
+| virtio-rng | done in the HAL (`HAL_Random` falls back to it when the CPU has no `RNDR`) | "Random: virtio-rng ... is the hardware generator" in the boot log |
+| GICv2 | **not built** | needed by Phase 3's Pi back end and for QEMU's default `gic-version` |
+| `Images/Virt`, `Tools/qemu/rqv` | done | `gmake -C Images/Virt` makes `work/Image` (13 MB with the desktop); `rqv start 1 --display --wait` |
+
+Kernel changes: the identity map covers devices below RAM, and no longer
+underflows when RAM reaches past 4 GB (`c.mmu`); `h.halapi` gains entry 147
+(`HAL_VirtDevice`), and the Pi and RK3399 HALs' tables grew by one stub entry.
+
+Boot times (host load about 5 to 15 from other agents; QEMU TCG, 4 to 8 host
+threads busy; wall clock from QEMU start; screendump polled each second):
+
+| Machine | To the `*` prompt | To the icon bar on screen |
+|---|---|---|
+| raspi3b (`rq`, 09/12/2026, Doc.Testing.QEMU) | 93 s | 117 s |
+| virt, 1 CPU, 512 MB | 2.2 s wall (0.7 s guest) | 2.5 s |
+| virt, 4 CPUs, 2 GB | 3.3 s wall (1.7 s guest) | 5 to 7 s |
+| virt, 8 CPUs, 4 GB | 1.6 s wall (1.0 s guest) | 4.8 s |
+
+About 20 times faster than raspi3b: no SD card or USB bus to enumerate, no
+firmware mailbox, and virtio completes at once.  More CPUs did **not** help
+under TCG on this loaded host (each vCPU is a host thread competing with the
+other agents' QEMUs); on KVM they would.  The numbers are for comparing
+machines, not a promise (QEMU's timing is not the board's).
+
+### 14.1 What the next agents need to know
+
+* HAL_Virt supports GICv3 only: start QEMU with `gic-version=3` (rqv's
+  default).  Add GICv2 before Phase 3's Pi back end.
+* Stub installation (Phase 2) goes in `Sources/HAL/HAL_Virt/s/start`
+  `drop_to_el1` (and the board HALs'), after the point it reads
+  `CurrentEL`; today it enters EL1 and abandons EL2.
+* Virtio modules compile `Sources/HWSupport/Virtio/c/virtio` in; queue memory
+  is `PCI_RAMAlloc` (the PCI module is in `Images/Virt`).
+* After claiming a device vector a driver must enable it with `OS_Hardware`
+  entry 1 (`HAL_IRQEnable`): the kernel's `OS_ClaimDeviceVector` does not.
+* `rqv type` sends a character at a time: the kernel's console loses bytes
+  in a burst longer than the PL011's FIFO when it is busy.
