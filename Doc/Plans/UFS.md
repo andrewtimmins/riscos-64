@@ -1,12 +1,12 @@
-# UFSFS: UFS1 and UFS2
+# UFS: UFS1 and UFS2
 
 Andy, 10/12/2026: "can we add UFS to our filing system support please?
-UFSFS - can we support all versions of UFS... !configures disc will need to
+UFS - can we support all versions of UFS... !configures disc will need to
 be updated too... oh and make sure its been updated for ext as well please."
 
 A format driver module on the VFS core, beside ExtFS, FatFS and NTFS
-(`Sources/FileSys/UFSFS`), modelled on ExtFS (Doc.Plans.ExtFS).  Filing
-system name UFSFS, number 164 (Doc.Plans.Allocations 8), errors &1A4xx.
+(`Sources/FileSys/UFS`), modelled on ExtFS (Doc.Plans.ExtFS).  Filing
+system name UFS, number 164 (Doc.Plans.Allocations 8), errors &1A4xx.
 
 ## Licence
 
@@ -33,7 +33,7 @@ are not to be used.
 | c.riscos | the vfs_driver_t operations; names, types (the `,xxx` suffix) |
 | c.mkfs, c.check | Format as UFS2; Check (read only) |
 | c.module, c.free, cmhg | the module, mounting, the Free module's entry |
-| test | host build (c.host), makefs images, ufschk, ufsfstest |
+| test | host build (c.host), makefs images, ufschk, ufstest |
 
 The core has no RISC OS in it: it reads and writes through
 `ufs_block_read`, `ufs_block_write` and `ufs_block_flush`, as ExtFS does.
@@ -128,7 +128,7 @@ see:
   read the same way.
 * GPT FreeBSD-UFS (516E7CB6-6ECF-11D6-8FF8-00022D09712B), NetBSD-FFS
   (49F48D5A-B10E-11DC-B99B-0019D1879648) and Apple UFS partitions are
-  already devices; UFSFS finds the superblock in them, and the Discs page
+  already devices; UFS finds the superblock in them, and the Discs page
   names them.
 * The Sun SMI label (sector 0 of a SPARC Solaris or SunOS disc, 8 slices,
   checksummed), and the Solaris x86 VTOC (sector 1 of an MBR partition of
@@ -141,10 +141,10 @@ containers; slice letters past what a label holds.
 
 ## The Discs page (c.discmgr)
 
-* UFSFS volumes have a colour (12, cream), a key entry "UFS", and the format
-  column says "UFSFS (UFS2)"; the state says "FreeBSD/NetBSD, little-endian"
+* UFS volumes have a colour (12, cream), a key entry "UFS", and the format
+  column says "UFS (UFS2)"; the state says "FreeBSD/NetBSD, little-endian"
   and why a volume is read only.  The variant comes from a system variable
-  the module sets, `Disc$Variant$UFSFS$<disc>`, and clears when the disc goes.
+  the module sets, `Disc$Variant$UFS$<disc>`, and clears when the disc goes.
 * ExtFS volumes say "ExtFS (ext4)" (ext2, ext3 or ext4, from the features),
   set the same way by ExtFS (`Disc$Variant$ExtFS$<disc>`).
 * Unmounted partitions say what their type is (Linux, FreeBSD, OpenBSD,
@@ -157,7 +157,7 @@ containers; slice letters past what a label holds.
   for the boot device) and the same administrator check, which the kernel
   makes (OS_VFS 55).  The drivers' `format` operations make the volume and
   mount it.
-* Check: UFSFS reports the volume's state and checks every group's counts
+* Check: UFS reports the volume's state and checks every group's counts
   against its maps (read only; it repairs nothing); ExtFS says it has no
   checker (run e2fsck elsewhere).
 
@@ -171,20 +171,20 @@ empty, 1024 to 8192 blocks); **no** checksums (no metadata_csum, no
 uninit_bg), no flex_bg, no resize inode, no 64bit (so 16 TB at most).
 `e2fsck -fn` accepts it, ExtFS mounts and writes it, and Linux mounts it.
 
-### Format as UFS2 (UFSFS c.mkfs)
+### Format as UFS2 (UFS c.mkfs)
 
 Block and fragment sizes grow with the volume as FreeBSD's newfs's do (8 KB
 and 1 KB under 128 MB, 16 KB and 2 KB under 1 GB, 32 KB and 4 KB above), the
 superblock at 64 KB with a copy in each group, one inode for every 4
 fragments' worth of data, the sums by the driver's own commit.  ufschk
-accepts it and UFSFS writes it; it has not been through FreeBSD's fsck_ffs
+accepts it and UFS writes it; it has not been through FreeBSD's fsck_ffs
 or mounted by a BSD, which the host does not have.  Fragments before a
 group's superblock copy are marked used rather than free as newfs leaves
 them: harmless, and fsck_ffs may say so.
 
 ## Tests
 
-`gmake -C Sources/FileSys/UFSFS/test test` (needs `makefs`: `apt-get
+`gmake -C Sources/FileSys/UFS/test test` (needs `makefs`: `apt-get
 download makefs`, unpack, set `UFS_MAKEFS`).  The oracle is NetBSD's makefs
 for images (UFS1 and UFS2, both byte orders, block sizes 4 to 32 KB, up to 24
 groups, populated from a tree), and **ufschk**, a checker written for the

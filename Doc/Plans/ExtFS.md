@@ -167,7 +167,7 @@ discs4, discs9).
 
 ExtFS gained `c.mkfs` (`ext_mkfs`), the driver's `format` operation and a
 `check` operation that says there is no checker; the Discs page offers
-"ext4" beside FAT32, exFAT and ADFS G.  What it makes: see Doc.Plans.UFSFS,
+"ext4" beside FAT32, exFAT and ADFS G.  What it makes: see Doc.Plans.UFS,
 "Format as ext4".  Tested on the host: `gmake -C Sources/FileSys/ExtFS/test
 test` runs `extfstest work mkfs`, which makes volumes of 16, 300 and 700 MB
 (1 KiB and 4 KiB blocks) with the driver's own mkfs, checks them with

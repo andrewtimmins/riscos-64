@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# UFSFS, the ext2/3/4 format driver: a module, built as any module is (cmhg,
+# UFS, the ext2/3/4 format driver: a module, built as any module is (cmhg,
 # the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
-#   gmake          build work/UFSFS
+#   gmake          build work/UFS
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -26,7 +26,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module crc volume alloc inode map file dir xattr riscos mkfs check free
-OBJECTS  := $(OBJ)/UFSFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/UFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -37,7 +37,7 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 .PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
 
-all: $(WORK)/UFSFS
+all: $(WORK)/UFS
 
 headers:
 	$(call link_headers,$(WORK)/inc)
@@ -52,21 +52,21 @@ tools:
 
 FORCE:
 
-$(OBJ)/UFSFSHdr.s $(OBJ)/UFSFSHdr.h &: cmhg/UFSFSHdr VersionNum | tools libraries
+$(OBJ)/UFSHdr.s $(OBJ)/UFSHdr.h &: cmhg/UFSHdr VersionNum | tools libraries
 	@mkdir -p $(OBJ)
-	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/UFSFSHdr.s -d $(OBJ)/UFSFSHdr.h cmhg/UFSFSHdr
+	$(BIN)/cmhg -I $(KERNELLIB)/$(WORK)/inc -o $(OBJ)/UFSHdr.s -d $(OBJ)/UFSHdr.h cmhg/UFSHdr
 
-$(OBJ)/UFSFSHdr.o: $(OBJ)/UFSFSHdr.s
+$(OBJ)/UFSHdr.o: $(OBJ)/UFSHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/UFSFSHdr.h | libraries headers
+$(OBJ)/%.o: c/% $(OBJ)/UFSHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(WORK)/UFSFS.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+$(WORK)/UFS.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(OBJECTS) $(LIBRARIES) \
 	      $(LIBGCC)
 
-$(WORK)/UFSFS: $(WORK)/UFSFS.elf | tools
+$(WORK)/UFS: $(WORK)/UFS.elf | tools
 	$(BIN)/modlink -o $@ $<
 
 -include $(wildcard $(OBJ)/*.d)
