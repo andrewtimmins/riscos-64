@@ -49,7 +49,7 @@ sleep 240
 hung=0
 rdc 30 "CDir $D.Scratch.mstorm"
 for i in $(seq 1 "$ROUNDS"); do
-  rdc 3 "Copy $D.!Boot.Resources $D.Scratch.mstorm.c$i RF~CV~Q" &
+  rdc 3 "Copy $D.!Boot.Resources $D.Scratch.mstorm.c$i ~C~V RF" &
   rdc 4 "Filer_OpenDir $D.!Boot.Resources" &
   rdc 2 "Cat $D.!Boot.Resources.!System" &
   rdc 3 "Count $D.!Boot" &
@@ -62,7 +62,7 @@ for i in $(seq 1 "$ROUNDS"); do
   if ! alive; then say "round $i: rd does not answer"; hung=1; break; fi
   if ! rdc 40 "Filer_CloseDir $D.Nothing"; then say "round $i: the Filer command did not come back in 40 s"; hung=1; break; fi
 done
-rdc 60 "Wipe $D.Scratch.mstorm R~CV~Q"
+rdc 60 "Wipe $D.Scratch.mstorm ~C~V RF"
 timeout 120 "$T" "$H" get "$D.!Boot.Loader.BOOTLOG/TXT" "$O/bootlog.txt" 2>&1 | tail -1
 timeout 120 "$T" "$H" shot "$O/after.png" 2>&1 | tail -1
 if [ -f "$O/bootlog.txt" ]; then
