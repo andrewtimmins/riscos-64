@@ -633,3 +633,48 @@ check that the default is pixel-identical when the toolbar is off.
 Also: the theme's subtle focus title (light #F8F5E6, dark #3A382F); Permissions
 per filing system as the table in 4.2 says; branch includes tcream2 (merged).
 Test in QEMU only (Tools/qemu/rq, own RQ_HOME and instance), never the boards.
+
+
+## 9. What was built (tfprop, 10/12/2026)
+
+### 9.1 The command and the task
+- `*FilerProperties [-tab general|permissions|sharing|details] <object> [<object>...]`, a
+  command of the Users module (c.module CMD_FILER_PROPERTIES, beside `*Desktop_RunAs`, so that
+  it exists on every machine whatever its Choices say: an Alias in PreDesktop would reach only
+  new Choices).  It starts `BootResources:!Properties.!Run` as a new task.  Names with spaces
+  need quotes; the command line is at most 1000 characters.
+- The task is !Properties (Sources/SystemRes/DesktopBoot/Configure, c.propsetup, c.proplayout,
+  h.proppage, Properties/Messages; Templates "Properties", "Toolbar" and "Edit" by mkres),
+  built to work/Properties/!Properties, which Tools.mkboot puts in !Boot.RO800Hook.Res.  It
+  uses the Configure pages' uikit and uipage, so it matches them in both themes.
+- One task and one window.  Asked again, a second copy writes its objects to the scrap file
+  `<Wimp$ScrapDir>.PropReq`, sends Message_PropOpen (&5AF40) to the first and ends; the window
+  shows the new objects and comes to the front.  (A window for each set of objects is not done.)
+- What the Filer must call (for tfbar): `OS_CLI "FilerProperties [-tab <tab>] \"<full RISC OS
+  name>\" ..."` with the selection's full names: for the File > Properties... item, the
+  toolbar's Properties button and Alt+Return / Ctrl-F3; `-tab sharing` for the Share button.
+  For the viewer's own folder (nothing selected) pass its directory name.
+
+### 9.2 Users_AdminFileOp (&81E14)
+Reason 0 runs and waits, 1 starts a background job, 2 gives its progress, 3 stops it, 4 forgets it
+(c.module has the register list).  The caller must be root or in wheel and gives their own
+password; the module checks both (a wrong one is &806508 after 2 s, a non-administrator &46D) and
+logs every attempt.  It does chown (R3 and R4, -2 meaning the caller's own), chmod (R5 mode, R6
+mask) and Locked (R7), or a reset (flag bit 3: 0644 files, 0755 folders and programs, Locked and
+set-ID bits cleared), recursively with a folders or files filter.  The self-test (Users_SelfTest,
+c.selftest admin_authority) checks: a non-administrator refused, a wrong password refused, no
+password refused, the right one accepted, and the walk on a RAM disc tree (every object, files
+only, not recursive, Locked set and cleared, reset, owner given, a missing path refused).
+
+### 9.3 What the window knows about a disc
+OS_Path 1's +108 word carries what the disc really holds (STAT_HAVE_MODE, _OWNER, _LINKS, _TIMES)
+and the mount's nosuid and read-only flags (Kernel h.ospath), so the Permissions tab is shaded
+from the kernel's own answer, never from a filing system's name alone (c.proplayout pr_caps; the
+host test is `gmake proptest`).  From vfscore and the drivers:
+- A format with no mode (FatFS, NTFS, ADFS E/F): mode made from the RISC OS access bits.  One
+  public read and one public write serve group and others together, so the Group row mirrors
+  Others; Run follows the file type (&E1F) so its column is shaded; no owner, set-ID or sticky.
+- ExtFS: exact mode and owner; Locked is made of the write bits, so its tick is shaded.
+- ADFS G, RAMFS: exact, independent of Locked.
+- ArchiveFS, ISO, ResourceFS and read-only mounts: everything shaded.  Network clients: the
+  server's say (note shown).
