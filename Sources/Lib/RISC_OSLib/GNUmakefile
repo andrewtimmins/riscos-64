@@ -42,7 +42,10 @@ CFLAGS   := -B$(CLIB_SDK)/ -specs=riscos64.specs -std=gnu89 -O2 -g -fPIC -ffixed
             -Drealloc=appspace_realloc -Dfree=appspace_free \
             -Wall -Wno-unused -Wno-comment -Wno-parentheses -Wno-pointer-sign -Wno-switch \
             -Wno-unknown-pragmas -Wno-misleading-indentation -Wno-format-overflow \
-            -I$(INC) -I$(INC)/VerIntern -I$(INC)/DrawIntern
+            -I$(INC) -I$(INC)/VerIntern -I$(INC)/DrawIntern -I$(INC)/EditIntern
+
+# The text editor's files (txt*) take the flags RISC OS Open's makefile gives them (DFLAGS).
+TXTFLAGS := -funsigned-char -DFIELDNUM -DBIG_WINDOWS -DSETOPTIONS -DALLOW_OLD_PATTERNS -DSET_MISC_OPTIONS
 
 NAMES    := $(notdir $(wildcard c/*))
 OBJS     := $(addprefix $(OBJ)/,$(addsuffix .o,$(NAMES)))
@@ -51,16 +54,17 @@ HEADERS  := $(filter-out README,$(notdir $(wildcard h/*)))
 .PHONY: all test clean
 all: $(WORK)/libriscoslib.a
 
-$(INC)/.stamp: $(wildcard h/*) $(wildcard VerIntern/h/*) $(wildcard DrawIntern/h/*)
+$(INC)/.stamp: $(wildcard h/*) $(wildcard VerIntern/h/*) $(wildcard DrawIntern/h/*) $(wildcard EditIntern/h/*)
 	$(call link_headers,$(INC))
 	$(call link_headers,$(INC)/VerIntern,VerIntern)
 	$(call link_headers,$(INC)/DrawIntern,DrawIntern)
+	$(call link_headers,$(INC)/EditIntern,EditIntern)
 	rm -f $(INC)/README.h
 	touch $@
 
 $(OBJ)/%.o: c/% $(INC)/.stamp
 	@mkdir -p $(OBJ)
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) $(if $(filter txt% bastxt,$(notdir $<)),$(TXTFLAGS)) -x c -c -o $@ $<
 
 $(WORK)/libriscoslib.a: $(OBJS)
 	rm -f $@
