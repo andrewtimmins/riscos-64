@@ -38,9 +38,12 @@ $(OBJ)/%.o: c/% $(WORK)/inc/common.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
+# setchoices also does what c.retireapps says.
+EXTRA_setchoices := $(OBJ)/retireapps.o
+
 define program
-$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/common.o $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/common.o
+$(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/common.o $(EXTRA_$(2)) $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $$@ $(OBJ)/$(2).o $(OBJ)/common.o $(EXTRA_$(2))
 
 $(WORK)/Utils/$(1),e1f: $(WORK)/$(1).elf
 	@mkdir -p $(WORK)/Utils

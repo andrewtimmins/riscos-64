@@ -33,6 +33,11 @@ ROL      := ../../Lib/RISC_OSLib
 COMMON   := ../Common
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 HDRS     := $(wildcard h/*)
+# Files an application may or may not have (Edit has no Sprites, but !Sprites22).
+SPR      := Sprites,ff9
+SPR22    := !Sprites22,ff9
+OPT_FILES := $(if $(wildcard Resources/$(LOCALE)/$(SPR) Resources/$(SPR)),$(APP)/$(SPR)) \
+             $(if $(wildcard Resources/$(SPR22)),$(APP)/$(SPR22))
 
 # RISC_OSLib's own dialect (its ReadMe: gnu89, the old style's warnings off),
 # its allocator (what the Wimp reads through a 32-bit word lies below 4 GB).
@@ -49,7 +54,7 @@ RCFLAGS  := -B$(SDK_DIR)/ -specs=riscos64.specs -MMD -MP -std=$(STD) -O2 -g -fno
 .SECONDARY:
 
 all app: $(APP)/!RunImage,e1f $(APP)/Templates,fec $(APP)/Messages,fff $(APP)/!Help,fff \
-         $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Sprites,ff9 $(APP)/Sprites,ff9 $(EXTRA_FILES)
+         $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Sprites,ff9 $(OPT_FILES) $(EXTRA_FILES)
 
 $(ROL)/work/libriscoslib.a: | $(SDK_LIBS)
 	$(MAKE) -s -C $(ROL)
@@ -83,6 +88,8 @@ $(APP)/!Run,feb: Resources/$(LOCALE)/!Run,feb
 $(APP)/!Boot,feb: Resources/!Boot,feb
 	@mkdir -p $(APP); cp $< $@
 $(APP)/!Sprites,ff9: $(firstword $(wildcard Resources/!Sprites,ff9 Resources/$(LOCALE)/!Sprites,ff9))
+	@mkdir -p $(APP); cp $< $@
+$(APP)/!Sprites22,ff9: Resources/!Sprites22,ff9
 	@mkdir -p $(APP); cp $< $@
 $(APP)/Sprites,ff9: $(firstword $(wildcard Resources/$(LOCALE)/Sprites,ff9 Resources/Sprites,ff9))
 	@mkdir -p $(APP); cp $< $@
