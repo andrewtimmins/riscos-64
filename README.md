@@ -16,6 +16,7 @@ RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd,
 - [Screenshots](#screenshots)
 - [Platforms](#platforms)
 - [Improvements over RISC OS 5](#improvements-over-risc-os-5)
+- [Architecture](#architecture) and [Classic RISC OS compatibility](#classic-risc-os-compatibility)
 - [Features](#features): [core](#core-system), [desktop](#desktop), [storage](#storage), [networking](#networking-and-devices), [phones](#phones), [displays](#displays-and-graphics), [audio](#audio)
 - [Subsystems: Linux and Windows programs](#subsystems-linux-and-windows-programs)
 - [Developer SDK](#developer-sdk)
@@ -52,6 +53,18 @@ RiscOS-64 is not a port of the 32-bit kernel; it is a new kernel that keeps the 
 - **No FileCore limits.** Storage follows a Linux-style design: a VFS core in the kernel, block drivers as modules, filing systems as modules (see [Storage](#storage)). ADFS G has long names, large discs, owners, permissions and creation dates, and sits beside the classic E and F formats.
 - **Modules carry their own resources:** each module registers its own ResourceFS files and Messages; there is no central messages module.
 - **Your own boot, in the open.** The boot sequence is RISC OS 5.30's universal `!Boot` with our additions; every boot step is logged over serial, and nothing starts silently. `TryBoot` lets a test kernel run once and fall back on reset.
+
+---
+
+## Classic RISC OS compatibility
+
+Your existing RISC OS software is not left behind. RiscOS-64 runs it, native 64-bit programs, and Linux programs side by side on one desktop.
+
+- **26-bit and 32-bit programs run unchanged.** A translator (`Sources/Programmer/Translator`) runs RISC OS applications, command-line tools and **modules**, written for RISC OS 3 and 4 (26-bit) or RISC OS 5 (32-bit), on every machine: copy the `!Application` across and double-click it. No recompiling, and no AArch32 code ever runs on the CPU. Translated desktop programs stay co-operative, exactly as on RISC OS 5; native programs are pre-emptive.
+- **Alongside native 64-bit programs.** Native applications use the C interfaces, threads and all the cores; translated ones keep the single-threaded behaviour they were written for, inside the compatibility domain. Both share the Wimp, the Filer, the clipboard and the file system, and drag and drop between them.
+- **Alongside Linux programs.** Linux applications appear in the same desktop through the LinuxSubsystem. Programs shown running in the project's testing include Firefox, LibreOffice, GIMP, Inkscape, mpv, Audacity and Mousepad (LibreOffice, Mousepad and GIMP on the Pi as well as the Pinebook Pro), and Chromium, VS Code, VLC and KiCad on the Pinebook Pro (see [Subsystems](#subsystems-linux-and-windows-programs)).
+- **Your developer workflow carries over.** Programs built with the 32-bit toolchains run on RiscOS-64 through the translator: the Desktop Development Environment (DDE), a separate commercial product that is not included or redistributed here, runs under the translator, so existing developer workflows keep working; GCCSDK output runs the same way. The SDK's own tools use the familiar habits (`c`, `h`, `s` and `o` folders, throwback, desktop front ends for compile, link and make) and the porting tools take you from there to native 64-bit.
+- **The same interfaces.** Because SWIs, services, Wimp messages and file formats keep their RISC OS 5.30 meanings, the programmer's guides you already know still apply.
 
 ---
 
@@ -129,7 +142,9 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **Filer.** Universal Filer with a Bin that remembers where things came from, with undo; sprite and image previews and thumbnails; a toolbar with a Properties window (general, permissions, sharing and details) and an optional path bar (in preview); file sharing.
 - **!Configure.** Native pages for: file sharing, firewall, network, online accounts, SSH server, VNC server, Filer, fonts, help, Pinboard, theme, windows, desktops, Bluetooth, board, camera, controllers, discs, RAM discs, keyboard, microphone, mouse, screen, screen recording, casting, sound, phone, boot, loader, processor, scheduled jobs, spelling, system, time and date, users, accounts, printers, task window, Unix, Wayland and Wine. A search box finds a page.
 - **Notifications and quick settings.** A Notify module and `!Notify`, notification actions and replies, quick settings and volume display on the icon bar, and `libnotify`/`notify-send` for Linux programs.
-- **Accounts and security.** Multi-user accounts with administrator and standard roles, a lock screen, a first-run wizard, a boot splash, password prompts for privileged actions and a keyring. Fast user switching (several people signed in at once) is designed and in development.
+- **Accounts and security.** Multi-user accounts with administrator and standard roles, a lock screen, a first-run wizard, a boot splash, password prompts for privileged actions and a keyring. 
+- **Log-in and log-off.** A log-in screen, log-off, and a lock screen that locks without logging off; a first-run wizard creates the first account on a new card; `*RunAs` and the Run as dialogue start a program as another user.
+- **Fast user switching (in development).** The design is approved and the first stages are being built; it is not usable yet. When complete, a second person will be able to log in while the first stays signed in, with one Wimp and a session per person, the other session's programs running at low priority and its audio muted, a password asked for on return, the screen locked on leave, a limit of sessions suited to the board's memory, and a `*SwitchUser` command.
 - **Search and indexing.** A file index with a search panel, spelling and dictionaries.
 - **Pinboard and widgets.** Clock, weather, battery, system and network panels on the desktop.
 - **Printing.** Printer drivers and print spooler with CUPS-compatible backends for Linux programs, network printers, ink-level reporting, scanners (SANE) and the 5.30 PDumpers for older printers.
@@ -237,7 +252,7 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 ### Virtual machines (in preview)
 
 - A **hypervisor** (`OS_Hypervisor`) runs guests at EL2 on the boards, with virtio block, network, input, random and display devices. A **`!VMs`** application and a Virtual Machines Configure page create, start, pause and stop machines.
-- Guests proven so far: a RiscOS-64 guest (to its desktop in a few seconds on the Pinebook Pro) and an arm64 Debian guest booting to its installer. A RISC OS 5 or older-machine guest through emulation is planned. These are in the `thyp`, `thyp2` and `tvms` branches, not in `main`.
+- Guests proven so far: a RiscOS-64 guest (to its desktop in a few seconds on the Pinebook Pro) and an arm64 Debian guest booting to its installer. A **Linux VM compatibility mode** is planned beside the native LinuxSubsystem (which stays the default): whole distributions, such as Debian, in a virtual machine for programs that need a full Linux kernel, started and marked as such from `!AppStore` and `!VMs`. A RISC OS 5 or older-machine guest through emulation is planned. These are in the `thyp`, `thyp2` and `tvms` branches, not in `main`.
 
 ---
 
