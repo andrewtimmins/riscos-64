@@ -39,6 +39,7 @@
 #include "memcheck.h"
 #include "log.h"
 #include "vm.h"
+#include "swap.h"
 #include "output.h"
 #include "memmap.h"
 #include "mmu.h"
@@ -65,6 +66,7 @@
 #include "stdio.h"
 #include "string.h"
 #include "swi.h"
+#include "hypervisor.h"
 #include "thread.h"
 #include "vectors.h"
 
@@ -165,6 +167,27 @@ bool process_has_ended(unsigned id)
     }
   spinlock_release(&ids, state);
   return ended;
+}
+
+process_t *process_pin_next(unsigned after)
+{
+  uint64_t   state = spinlock_acquire(&ids);
+  process_t *p = NULL;
+
+  /* The list is in the order of ids (process_create adds at the end). */
+  for (process_t *q = all; q != NULL; q = q->next_all)
+    if (q->id > after && q->successor == NULL && !q->ended) {
+      p = q;
+      p->pins++;
+      break;
+    }
+  spinlock_release(&ids, state);
+  return p;
+}
+
+bool process_is_running(const process_t *p)
+{
+  return !__atomic_load_n(&p->ended, __ATOMIC_RELAXED);
 }
 
 void process_unpin(process_t *p)
@@ -351,10 +374,25 @@ bool process_page_in(process_t *p, uint64_t far)
   if (p == NULL || !APP_SPACE(p, page))
     return false;
   pa = pages_alloc(1);
-  if (pa == 0)
+  if (pa == 0) {
+    thread_self()->fault_nomem = true;   /* said as such (process_fault) */
     return false;
+  }
   page_zero(phys_to_virt(pa));
-  r = mmu_space_map(&p->space, page, pa, MMU_USER_DATA);
+  /* Under the map lock, so that a page compressed memory took meanwhile
+   * is put back, not replaced by this zeroed one (h.swap). */
+  {
+    uint64_t state = spinlock_acquire(&p->vm.lock);
+    int      s = p->swap != NULL ? swap_restore_locked(p, page, &pa, -1) : 0;
+    if (s != 0) {
+      spinlock_release(&p->vm.lock, state);
+      if (pa != 0)
+        pages_free(pa, 1);
+      return s > 0;
+    }
+    r = mmu_space_map(&p->space, page, pa, MMU_USER_DATA);
+    spinlock_release(&p->vm.lock, state);
+  }
   if (r != 0)
     pages_free(pa, 1);               /* another thread's, or no table */
   else
@@ -410,6 +448,24 @@ bool process_cow(process_t *p, uint64_t far)
 
 bool process_touch(process_t *p, uint64_t far, bool write, bool execute)
 {
+  if (thread_self() != NULL)
+    thread_self()->fault_nomem = false;  /* set again below if this one finds no page */
+  /* A page whose access flag compressed memory cleared, to learn whether
+   * it is used (h.swap, mmu_space_age): it is, so the flag goes back on
+   * and the access is tried again.  Not asked until a flag was cleared. */
+  if (p != NULL && __atomic_load_n(&swap_aging, __ATOMIC_RELAXED) &&
+      mmu_space_young(&p->space, far))
+    return true;
+  /* A page of application space held compressed: put back before the
+   * program's image is asked, which would give the file's page instead
+   * of the task's own copy of it.  The private range's are vm_fault's. */
+  if (p != NULL && p->swap != NULL && far < VM_BASE && APP_SPACE(p, far) &&
+      !vm_in_low_window(p, far & ~(uint64_t)(PAGE_SIZE - 1),
+                        (far & ~(uint64_t)(PAGE_SIZE - 1)) + PAGE_SIZE)) {
+    int s = swap_fault(p, far);
+    if (s != 0)
+      return s > 0;
+  }
   /* Application space is paged in as it is touched; the private range is
    * whatever the task asked for there (h.vm).  Anything else is not the
    * task's, and the fault is a fault. */
@@ -531,6 +587,9 @@ void process_end(process_t *p, int64_t code, const os_error_t *e)
   uint64_t state;
   bool     first;
 
+  /* Nothing held that this thread will never let go of (h.spinlock). */
+  sched_check_no_locks("ended a task", (uint64_t)(uintptr_t)__builtin_return_address(0));
+
   /* This thread is out of every SWI it was in, for the thread that sends
    * Service_ProcessEnded (wait_for_others_to_leave). */
   __atomic_store_n(&thread_self()->leaving, true, __ATOMIC_RELEASE);
@@ -569,6 +628,9 @@ void process_end(process_t *p, int64_t code, const os_error_t *e)
    * the exit handler it puts into the task (s.Wimp02).  Not for a task
    * that has handed its id to a successor (OS_Process chaining): the id
    * is still there. */
+  /* Its virtual machines go with it (c.hypervisor). */
+  if (first && p->successor == NULL)
+    hyp_process_ended(p->id);
   /* A command line's redirection, if it ended inside one (*Kill of a
    * task waiting in "<command> { > <file> }"): closed, as the command
    * line would have closed it on its way out (c.cli, redirection_end;
@@ -955,7 +1017,8 @@ const os_error_t *process_copy_memory(process_t *from, uint64_t at,
     uint64_t to_page = into & ~(uint64_t)(PAGE_SIZE - 1);
     uint64_t from_off = at - from_page, to_off = into - to_page;
     uint64_t n = PAGE_SIZE - (from_off > to_off ? from_off : to_off);
-    bool     writable = false;
+    bool     writable = false, held_from = false, held_to = false;
+    uint64_t pa_from = 0, pa_to = 0;
     const char *source;
     char       *target;
 
@@ -967,20 +1030,26 @@ const os_error_t *process_copy_memory(process_t *from, uint64_t at,
     if (from == NULL)
       source = (const char *)(uintptr_t)at;
     else {
-      uint64_t pa = mmu_space_page(process_space(from), from_page, &writable);
+      uint64_t pa = mmu_space_page_hold(process_space(from), from_page, &writable, &held_from);
 
+      /* Held compressed (h.swap): put back first. */
+      if (pa == 0 && swap_fault(from, from_page) > 0)
+        pa = mmu_space_page_hold(process_space(from), from_page, &writable, &held_from);
       if (pa == 0 && file_page(from, from_page, false))
-        pa = mmu_space_page(process_space(from), from_page, &writable);
+        pa = mmu_space_page_hold(process_space(from), from_page, &writable, &held_from);
       if (pa == 0)
         return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
                             "address");
       source = (const char *)phys_to_virt(pa) + from_off;
+      pa_from = pa;
     }
     if (to == NULL)
       target = (char *)(uintptr_t)into;
     else {
       uint64_t pa = mmu_space_page(process_space(to), to_page, &writable);
 
+      if (pa == 0 && swap_fault(to, to_page) > 0)
+        pa = mmu_space_page(process_space(to), to_page, &writable);
       if (pa == 0 && file_page(to, to_page, true))
         pa = mmu_space_page(process_space(to), to_page, &writable);
       /* Written into, so the task's own and writable: a page a Fork
@@ -989,16 +1058,40 @@ const os_error_t *process_copy_memory(process_t *from, uint64_t at,
        * by the page cache to every run of it, is never written. */
       if (pa != 0 && !writable &&
           (!process_touch(to, to_page, true, false) ||
-           (pa = mmu_space_page(process_space(to), to_page, &writable)) == 0 || !writable))
+           (pa = mmu_space_page(process_space(to), to_page, &writable)) == 0 || !writable)) {
+        if (held_from)
+          pages_free(pa_from, 1);
         return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
                             "address");
+      }
 
-      if (pa == 0)
+      if (pa == 0) {
+        if (held_from)
+          pages_free(pa_from, 1);
         return kernel_error(0x4E1, "VMBadRange:&%0 is not in this task's private range",
                             "address");
+      }
+      /* Held for the copy, so that compressed memory cannot take it while
+       * it is written through the linear map (h.swap). */
+      {
+        uint64_t again = mmu_space_page_hold(process_space(to), to_page, &writable, &held_to);
+        if (again != pa) {
+          if (held_to)
+            pages_free(again, 1);
+          held_to = false;
+          if (held_from)
+            pages_free(pa_from, 1);
+          continue;                      /* changed meanwhile: this page again */
+        }
+        pa_to = pa;
+      }
       target = (char *)phys_to_virt(pa) + to_off;
     }
     memcpy(target, source, (size_t)n);
+    if (held_from)
+      pages_free(pa_from, 1);
+    if (held_to)
+      pages_free(pa_to, 1);
     at += n;
     into += n;
     bytes -= n;
@@ -1049,6 +1142,7 @@ void process_free(process_t *p)
   system_heap_free(p->env);
   system_heap_free(p->argv_copy);
   system_heap_free(p->exe);
+  swap_task_free(p);                    /* what compressed memory held of it (h.swap) */
   mmu_space_destroy(&p->space);
   /* Its program's image after its address space, which borrowed the
    * image's pages (h.progimage). */

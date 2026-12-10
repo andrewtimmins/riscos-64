@@ -73,7 +73,10 @@ it opens the Bin's window, and its `!Help` says not to edit it by hand.
   Bin$Off: a delete there deletes, after a warning (`bin_kind`: `BIN_OK`,
   `BIN_NETWORK`, `BIN_NONE`, `BIN_OFF`).
 - The kernel's RemovedInUse directory (what a delete of an open file leaves
-  until it is closed) is a different thing and is never touched.
+  until it is closed) is a different thing and is never touched.  On the boot
+  disc it is kept in `!Boot.Resources.!Scrap.ScrapDirs`; on other discs at the
+  root, where the Filer hides it unless `*Filer_Visibility -ShowSystem` is
+  given (Configure's Filer page: "Show system folders").
 - **It is Filer_Action that decides.** A 26- or 32-bit program that deletes
   through Filer_Action uses the Bin too; a program calling OS_File 6 or
   *Wipe itself deletes as it always did.
@@ -254,7 +257,7 @@ passed on as in RISC OS 5.30.
 |---|---|---|
 | *Filer_OpenDir, *Filer_CloseDir, *Filer_Run, *Filer_Boot, *Filer_Truncation, *Filer_Options, *Filer_Layout, *Desktop_Filer | Unchanged | see RISC OS 5.30 PRM; `Bin:` is accepted by *Filer_OpenDir |
 | *Filer_DClickHold | Unchanged | |
-| *Filer_Visibility | Unchanged | |
+| *Filer_Visibility | Adds `-ShowSystem` and `-HideSystem` (`Filer$ShowSystem`): whether `RemovedInUse` at a disc's root is listed; hidden by default | |
 | *Filer_Thumbnails | New | `*Filer_Thumbnails [-On\|-Off] [-Limit <MB>] [-Video\|-NoVideo]`: large-icon displays show pictures of images and videos (Filer$Thumbnails) |
 | *Find | New | `*Find [-names] [-max <n>] <words>`: search the index from the command line |
 | *FileIndex | New | describe the index and the Indexer's state |

@@ -1,0 +1,1452 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Virtual machines on the EL2 stub (h.hypervisor; Doc.Plans.Hypervisor;
+ * Sources.Arch.AArch64 s.hyp is the stub).
+ *
+ * The kernel stays at EL1.  A vCPU is run by a call into the stub (HVC
+ * HYP_FN_VM_ENTER) from the thread that calls hyp_vcpu_run; the stub
+ * switches the EL1 world, the guest runs, and the stub switches back on
+ * any exit and returns here with the syndrome in the vCPU's block.  What
+ * the kernel can finish itself, it does in the loop below (physical
+ * interrupts, PSCI, WFI with an interrupt pending); the rest goes to the
+ * caller as an exit block.
+ *
+ * Locking: one spinlock (hyp_lock) guards the table of VMs and the state of
+ * each VM and vCPU; a VM's memory map has a mutex of its own.  A vCPU is run
+ * by one thread at a time (state HYP_VCPU_RUNNING); a VM is not freed while
+ * any call is in it (busy).  The stub's per-CPU state is set up lazily on
+ * each CPU that runs a guest (cpu_prepare), with interrupts masked so the
+ * thread is on that CPU while it does.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cache.h"
+#include "cpu.h"
+#include "cred.h"
+#include "hal.h"
+#include "hyp.h"
+#include "hypervisor.h"
+#include "ipi.h"
+#include "kernel.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memmap.h"
+#include "mutex.h"
+#include "pages.h"
+#include "process.h"
+#include "ram.h"
+#include "spinlock.h"
+#include "stage2.h"
+#include "string.h"
+#include "swis.h"
+#include "thread.h"
+#include "timer.h"
+
+#define HYP_MAX_REGIONS  16u
+
+typedef struct hvm hvm_t;
+
+typedef struct {
+  hvm_t         *vm;
+  unsigned       index;
+  uint64_t       mpidr;
+  uint64_t       pa;             /* the register block, for the stub */
+  hyp_vcpu_t    *regs;
+  volatile unsigned state;
+  volatile uint32_t virq, vfiq;  /* the virtual interrupt lines */
+  volatile int   on_cpu;         /* where it runs, while it does (for the kick) */
+  bool           read_pending;   /* a load's data comes with the next run */
+  unsigned       read_reg, read_size;
+  bool           read_sext, read_reg64;
+} hvcpu_t;
+
+struct hvm {
+  bool        used;
+  bool        dying;
+  unsigned    handle;
+  unsigned    vmid;
+  unsigned    owner;
+  unsigned    state;
+  unsigned    cause;
+  unsigned    ipa_bits;
+  uint64_t    cntvoff;
+  s2_t        s2;
+  mutex_t     mem;
+  struct {
+    uint64_t ipa, size, pa;
+    bool     owned;
+  } region[HYP_MAX_REGIONS];
+  unsigned    nregions;
+  hvcpu_t     cpu[HYP_MAX_VCPUS];
+  unsigned    ncpu;
+  unsigned    busy;              /* calls inside it */
+  volatile bool stop;
+  bool        irq_returns;       /* Run returns on each physical interrupt that left the guest */
+};
+
+static hvm_t      vms[HYP_MAX_VMS];
+static spinlock_t hyp_lock = SPINLOCK_INIT;
+static unsigned   next_handle = 1;
+static uint8_t    vmid_used[256 / 8];
+static uint64_t   irq_exits;          /* guest exits that were physical interrupts (all VMs) */
+
+/* The pages the hypervisor holds (tables, guest RAM, vCPU blocks, the EL2
+ * map's and areas too), counted, for the self-test's leak check. */
+static unsigned long pages_held;
+
+static uint64_t held_alloc(unsigned n)
+{
+  uint64_t pa = pages_alloc(n);
+
+  if (pa != 0)
+    __atomic_fetch_add(&pages_held, n, __ATOMIC_RELAXED);
+  return pa;
+}
+
+static void held_free(uint64_t pa, unsigned n)
+{
+  pages_free(pa, n);
+  __atomic_fetch_sub(&pages_held, n, __ATOMIC_RELAXED);
+}
+
+unsigned long hyp_pages_held(void)
+{
+  return __atomic_load_n(&pages_held, __ATOMIC_RELAXED);
+}
+
+/* --- the stub ---------------------------------------------------------- */
+
+static bool       stub_present;      /* hal_hypervisor() said so, at boot */
+static unsigned   stub_version;
+static bool       have_gicv3;
+
+static mutex_t    init_lock = MUTEX_INIT;
+static bool       el2_built;
+static s2_t       el2_map;
+static uint64_t   el2_ttbr;
+static uint64_t   percpu_pa[CPU_MAX];
+static volatile uint8_t cpu_ready[CPU_MAX];
+
+static inline uint64_t hvc(uint64_t fn, uint64_t a1, uint64_t a2)
+{
+  register uint64_t x0 __asm__("x0") = fn;
+  register uint64_t x1 __asm__("x1") = a1;
+  register uint64_t x2 __asm__("x2") = a2;
+
+  __asm__ volatile("hvc #0"
+                   : "+r"(x0), "+r"(x1), "+r"(x2)
+                   :
+                   : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+                     "x15", "x16", "x17", "memory");
+  return x0;
+}
+
+static void *table_alloc(void *ctx, uint64_t *pa)
+{
+  uint64_t p = held_alloc(1);
+  void    *v;
+
+  (void)ctx;
+  if (p == 0)
+    return NULL;
+  v = phys_to_virt(p);
+  memset(v, 0, PAGE_SIZE);
+  *pa = p;
+  return v;
+}
+
+static void *table_at(void *ctx, uint64_t pa)
+{
+  (void)ctx;
+  return phys_to_virt(pa);
+}
+
+static void table_release(void *ctx, uint64_t pa)
+{
+  (void)ctx;
+  held_free(pa, 1);
+}
+
+static const s2_ops_t table_ops = { NULL, table_alloc, table_at, table_release };
+
+/* The EL2 stub's translation table and the CPUs' areas, once.  Not on a
+ * machine without the stub. */
+static const os_error_t *el2_setup(void)
+{
+  const os_error_t *e = NULL;
+
+  mutex_lock(&init_lock);
+  if (el2_built)
+    goto out;
+  if (!s2_init(&el2_map, &table_ops, 39, true)) {
+    e = kernel_error(HYP_E_NO_MEMORY, "HypNoMemory:Not enough memory for the hypervisor");
+    goto out;
+  }
+  for (unsigned i = 0; i < ram_count(); i++) {
+    uint64_t start, end;
+    int      r;
+
+    ram_block(i, &start, &end);
+    start &= ~(S2_PAGE - 1);
+    end = (end + S2_PAGE - 1) & ~(S2_PAGE - 1);
+    if (end <= start)
+      continue;
+    r = s2_map(&el2_map, start, start, end - start, S2_R | S2_W | S2_X);
+    if (r != 0 && r != -2) {
+      e = kernel_error(HYP_E_NO_MEMORY, "HypNoMemory:Not enough memory for the hypervisor");
+      goto out;
+    }
+  }
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    uint64_t pa = held_alloc(HYP_PERCPU_SIZE / PAGE_SIZE);
+
+    if (pa == 0) {
+      e = kernel_error(HYP_E_NO_MEMORY, "HypNoMemory:Not enough memory for the hypervisor");
+      goto out;
+    }
+    memset(phys_to_virt(pa), 0, HYP_PERCPU_SIZE);
+    cache_clean((uintptr_t)phys_to_virt(pa), (uintptr_t)phys_to_virt(pa) + HYP_PERCPU_SIZE);
+    percpu_pa[n] = pa;
+  }
+  el2_ttbr = el2_map.root_pa;
+  __asm__ volatile("dsb sy" : : : "memory");
+  el2_built = true;
+out:
+  mutex_unlock(&init_lock);
+  return e;
+}
+
+/* This CPU's stub is ready (HYP_FN_INIT), with interrupts masked while it is
+ * made so, so that the CPU is this one throughout. */
+static void cpu_prepare(void)
+{
+  uint64_t daif;
+  unsigned n;
+
+  __asm__ volatile("mrs %0, daif; msr daifset, #2" : "=r"(daif) : : "memory");
+  n = cpu_self()->number;
+  if (!cpu_ready[n]) {
+    uint64_t r = hvc(HYP_FN_INIT, el2_ttbr, percpu_pa[n]);
+
+    if (r == 0)
+      cpu_ready[n] = 1;
+    else
+      klog("hypervisor: CPU %u: HYP_FN_INIT answered %ld", n, (long)r);
+  }
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* A call to the stub that needs this CPU ready, repeated on the CPU the
+ * thread has moved to if it moved between the preparing and the call (or
+ * the stub was reset under us: hibernation). */
+static uint64_t hvc_ready(uint64_t fn, uint64_t a1, uint64_t a2)
+{
+  for (unsigned tries = 0; tries < 8; tries++) {
+    uint64_t r;
+
+    cpu_prepare();
+    r = hvc(fn, a1, a2);
+    if (r != (uint64_t)(int64_t)HYP_ERR_NOT_READY)
+      return r;
+    cpu_ready[cpu_self()->number] = 0;
+  }
+  return (uint64_t)(int64_t)HYP_ERR_NOT_READY;
+}
+
+/* --- boot, information ------------------------------------------------- */
+
+void hypervisor_describe(void)
+{
+  uint64_t pfr0;
+
+  __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+  have_gicv3 = ((pfr0 >> 24) & 0xFu) == 1u;
+  if (hal_hypervisor() != 2) {
+    stub_present = false;
+    klog("hypervisor: not available: the HAL was started at EL1, so there is no EL2 to run "
+         "virtual machines from (a KVM guest, or QEMU without virtualization=on)");
+    return;
+  }
+  stub_version = (unsigned)hvc(HYP_FN_VERSION, 0, 0);
+  stub_present = stub_version == HYP_VERSION;
+  if (stub_present)
+    klog("hypervisor: available: the HAL left its EL2 stub in place (version %u.%u), EL1 runs "
+         "the host and virtual machines run at EL1 under it; GICv3 system registers %s (a "
+         "guest's use of them is trapped)", stub_version >> 8, stub_version & 0xFFu,
+         have_gicv3 ? "present" : "absent");
+  else
+    klog("hypervisor: not available: HVC answered &%X where the stub's version was expected",
+         stub_version);
+}
+
+void hyp_info(hyp_info_t *out)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+
+  out->available = stub_present;
+  out->stub_version = stub_version;
+  out->max_vms = HYP_MAX_VMS;
+  out->vms = out->vcpus = 0;
+  out->gicv3 = have_gicv3;
+  for (unsigned i = 0; i < HYP_MAX_VMS; i++)
+    if (vms[i].used && !vms[i].dying) {
+      out->vms++;
+      out->vcpus += vms[i].ncpu;
+    }
+  spinlock_release(&hyp_lock, d);
+}
+
+bool hyp_may_run_vms(process_t *p)
+{
+  return cred_may_run_vms(p);
+}
+
+/* --- finding and holding a VM ------------------------------------------ */
+
+static const os_error_t *err(int number)
+{
+  switch (number) {
+  case HYP_E_NOT_AVAILABLE:
+    return kernel_error(number, "HypNotAvailable:Virtual machines are not available: this "
+                                "computer did not start the OS at EL2");
+  case HYP_E_NOT_PERMITTED:
+    return kernel_error(number, "HypNotPermitted:Only an administrator, or an account that may "
+                                "run virtual machines, may do that");
+  case HYP_E_BAD_VM:
+    return kernel_error(number, "HypBadVM:There is no such virtual machine");
+  case HYP_E_BAD_VCPU:
+    return kernel_error(number, "HypBadVCPU:There is no such virtual CPU");
+  case HYP_E_NO_MEMORY:
+    return kernel_error(number, "HypNoMemory:Not enough memory for the hypervisor");
+  case HYP_E_BAD_ARGS:
+    return kernel_error(number, "HypBadArgs:Bad argument to OS_Hypervisor");
+  case HYP_E_RANGE:
+    return kernel_error(number, "HypRange:That guest address range is not available");
+  case HYP_E_BUSY:
+    return kernel_error(number, "HypBusy:That virtual CPU is running already");
+  case HYP_E_NOT_RUNNABLE:
+    return kernel_error(number, "HypNotRunnable:That virtual CPU cannot run: it is not "
+                                "started, or the virtual machine has ended");
+  case HYP_E_BAD_REASON:
+    return kernel_error(number, "HypBadReason:Bad OS_Hypervisor call");
+  case HYP_E_TOO_MANY:
+    return kernel_error(number, "HypTooMany:Too many virtual machines or virtual CPUs");
+  default:
+    return kernel_error(HYP_E_PRIVILEGED, "HypPrivileged:That is for modules, not programs");
+  }
+}
+
+/* The VM with handle vm, held (busy), if the caller may use it. */
+static hvm_t *hv_hold(unsigned handle, unsigned caller, bool admin, const os_error_t **e)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+  hvm_t   *found = NULL;
+
+  for (unsigned i = 0; i < HYP_MAX_VMS; i++)
+    if (vms[i].used && vms[i].handle == handle && !vms[i].dying) {
+      found = &vms[i];
+      break;
+    }
+  if (found == NULL) {
+    *e = err(HYP_E_BAD_VM);
+  } else if (!admin && found->owner != caller) {
+    found = NULL;
+    *e = err(HYP_E_BAD_VM);               /* not yours: as if it were not there */
+  } else {
+    found->busy++;
+  }
+  spinlock_release(&hyp_lock, d);
+  return found;
+}
+
+static void hv_release(hvm_t *vm)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+
+  vm->busy--;
+  spinlock_release(&hyp_lock, d);
+}
+
+/* The caller of the SWI or the kernel's thread: who, and what it may. */
+static unsigned caller_id(void)
+{
+  process_t *p = process_self();
+
+  return p != NULL ? p->id : 0;
+}
+
+static bool caller_admin(void)
+{
+  process_t *p = process_self();
+
+  return p == NULL || cred_admin(p);
+}
+
+/* --- creating and destroying ------------------------------------------- */
+
+const os_error_t *hyp_vm_create(unsigned flags, unsigned ipa_bits, unsigned owner, unsigned *vm)
+{
+  const os_error_t *e;
+  hvm_t            *v = NULL;
+  uint64_t          d;
+  unsigned          vmid = 0;
+
+  if (!stub_present)
+    return err(HYP_E_NOT_AVAILABLE);
+  if (flags != 0 || ipa_bits < 31 || ipa_bits > 39)
+    return err(HYP_E_BAD_ARGS);
+  if ((e = el2_setup()) != NULL)
+    return e;
+  d = spinlock_acquire(&hyp_lock);
+  for (unsigned i = 0; i < HYP_MAX_VMS && v == NULL; i++)
+    if (!vms[i].used)
+      v = &vms[i];
+  for (unsigned id = 1; id < 256 && v != NULL && vmid == 0; id++)
+    if ((vmid_used[id / 8] & (1u << (id % 8))) == 0) {
+      vmid_used[id / 8] |= (uint8_t)(1u << (id % 8));
+      vmid = id;
+    }
+  if (v != NULL && vmid != 0) {
+    memset(v, 0, sizeof *v);
+    v->used = true;
+    v->dying = true;                       /* invisible until it is whole */
+    v->handle = next_handle++;
+    v->vmid = vmid;
+  }
+  spinlock_release(&hyp_lock, d);
+  if (v == NULL || vmid == 0)
+    return err(HYP_E_TOO_MANY);
+  v->owner = owner;
+  v->ipa_bits = ipa_bits;
+  v->state = HYP_VM_LIVE;
+  v->cntvoff = timer_count();
+  if (!s2_init(&v->s2, &table_ops, ipa_bits, false)) {
+    d = spinlock_acquire(&hyp_lock);
+    vmid_used[vmid / 8] &= (uint8_t)~(1u << (vmid % 8));
+    v->used = false;
+    spinlock_release(&hyp_lock, d);
+    return err(HYP_E_NO_MEMORY);
+  }
+  d = spinlock_acquire(&hyp_lock);
+  v->dying = false;
+  *vm = v->handle;
+  spinlock_release(&hyp_lock, d);
+  return NULL;
+}
+
+static void free_regions(hvm_t *v)
+{
+  for (unsigned i = 0; i < v->nregions; i++)
+    if (v->region[i].owned)
+      held_free(v->region[i].pa, (unsigned)(v->region[i].size / PAGE_SIZE));
+  v->nregions = 0;
+}
+
+/* The VM is invisible to new calls (dying), and no call is inside it:
+ * everything it holds goes back. */
+static void hv_free(hvm_t *v)
+{
+  uint64_t d;
+  unsigned vmid = v->vmid;
+
+  /* Its stage 2 entries may be in any CPU's TLB: out before the VMID is
+   * used again. */
+  if (el2_built)
+    (void)hvc_ready(HYP_FN_TLB_VMID, vmid, 0);
+  for (unsigned i = 0; i < v->ncpu; i++)
+    held_free(v->cpu[i].pa, 1);
+  v->ncpu = 0;
+  s2_destroy(&v->s2);
+  free_regions(v);
+  d = spinlock_acquire(&hyp_lock);
+  vmid_used[vmid / 8] &= (uint8_t)~(1u << (vmid % 8));
+  v->used = false;
+  spinlock_release(&hyp_lock, d);
+}
+
+static const os_error_t *hv_destroy(hvm_t *v)
+{
+  uint64_t d;
+
+  /* No new calls, the running ones asked to leave, and wait for them. */
+  d = spinlock_acquire(&hyp_lock);
+  v->dying = true;
+  v->stop = true;
+  spinlock_release(&hyp_lock, d);
+  for (unsigned waited = 0;; waited++) {
+    unsigned busy;
+
+    d = spinlock_acquire(&hyp_lock);
+    busy = v->busy;
+    for (unsigned i = 0; i < v->ncpu; i++)
+      if (v->cpu[i].state == HYP_VCPU_RUNNING && v->cpu[i].on_cpu >= 0 && ipi_available())
+        ipi_send((unsigned)v->cpu[i].on_cpu);
+    spinlock_release(&hyp_lock, d);
+    if (busy == 0)
+      break;
+    thread_yield();
+    if (waited > 50000000u) {
+      klog("hypervisor: VM %u would not stop (%u calls inside)", v->handle, busy);
+      return err(HYP_E_BUSY);
+    }
+  }
+  hv_free(v);
+  return NULL;
+}
+
+const os_error_t *hyp_vm_destroy(unsigned handle, unsigned caller, bool admin)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller, admin, &e);
+
+  if (v == NULL)
+    return e;
+  hv_release(v);                           /* destroying waits for every call but this */
+  return hv_destroy(v);
+}
+
+void hyp_process_ended(unsigned owner)
+{
+  if (owner == 0)
+    return;
+  for (unsigned i = 0; i < HYP_MAX_VMS; i++) {
+    uint64_t d = spinlock_acquire(&hyp_lock);
+    bool     mine = vms[i].used && !vms[i].dying && vms[i].owner == owner;
+
+    spinlock_release(&hyp_lock, d);
+    if (mine) {
+      klog("hypervisor: task %u has ended: its virtual machine %u goes", owner, vms[i].handle);
+      (void)hv_destroy(&vms[i]);
+    }
+  }
+}
+
+/* --- memory ------------------------------------------------------------ */
+
+/* [ipa, ipa + size) is page aligned, inside the VM's address space, and
+ * does not overlap what is mapped. */
+static const os_error_t *check_range(hvm_t *v, uint64_t ipa, uint64_t size)
+{
+  if (size == 0 || ((ipa | size) & (PAGE_SIZE - 1)) != 0 || ipa + size < ipa ||
+      ipa + size > (1ull << v->ipa_bits))
+    return err(HYP_E_RANGE);
+  return NULL;
+}
+
+static const os_error_t *add_region(hvm_t *v, uint64_t ipa, uint64_t size, uint64_t pa, bool owned)
+{
+  if (v->nregions >= HYP_MAX_REGIONS)
+    return err(HYP_E_TOO_MANY);
+  v->region[v->nregions].ipa = ipa;
+  v->region[v->nregions].size = size;
+  v->region[v->nregions].pa = pa;
+  v->region[v->nregions].owned = owned;
+  v->nregions++;
+  return NULL;
+}
+
+static unsigned s2_flags_ok(unsigned flags)
+{
+  return (flags & ~(S2_R | S2_W | S2_X | S2_DEVICE)) == 0 && (flags & S2_R) != 0;
+}
+
+const os_error_t *hyp_vm_alloc(unsigned handle, uint64_t ipa, uint64_t size, unsigned flags)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  uint64_t          pa;
+  int               r;
+
+  if (v == NULL)
+    return e;
+  if (!s2_flags_ok(flags) || (flags & S2_DEVICE) != 0)
+    e = err(HYP_E_BAD_ARGS);
+  else
+    e = check_range(v, ipa, size);
+  if (e != NULL)
+    goto out;
+  /* The pages are physically contiguous and zeroed: the guest finds zeros,
+   * and the VMM's writes are through the kernel's own map. */
+  pa = held_alloc((unsigned)(size / PAGE_SIZE));
+  if (pa == 0) {
+    e = err(HYP_E_NO_MEMORY);
+    goto out;
+  }
+  memset(phys_to_virt(pa), 0, size);
+  cache_clean((uintptr_t)phys_to_virt(pa), (uintptr_t)phys_to_virt(pa) + size);
+  mutex_lock(&v->mem);
+  r = s2_map(&v->s2, ipa, pa, size, flags);
+  if (r == 0)
+    e = add_region(v, ipa, size, pa, true);
+  if (r != 0 || e != NULL) {
+    if (r == 0)
+      (void)s2_unmap(&v->s2, ipa, size);
+    held_free(pa, (unsigned)(size / PAGE_SIZE));
+    if (e == NULL)
+      e = err(r == -3 ? HYP_E_NO_MEMORY : HYP_E_RANGE);
+  }
+  mutex_unlock(&v->mem);
+out:
+  hv_release(v);
+  return e;
+}
+
+const os_error_t *hyp_vm_map_physical(unsigned handle, uint64_t ipa, uint64_t pa, uint64_t size,
+                                      unsigned flags)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  int               r;
+
+  if (v == NULL)
+    return e;
+  if (!s2_flags_ok(flags) || (pa & (PAGE_SIZE - 1)) != 0)
+    e = err(HYP_E_BAD_ARGS);
+  else
+    e = check_range(v, ipa, size);
+  if (e != NULL)
+    goto out;
+  mutex_lock(&v->mem);
+  r = s2_map(&v->s2, ipa, pa, size, flags);
+  if (r == 0)
+    e = add_region(v, ipa, size, pa, false);
+  if (r != 0 || e != NULL) {
+    if (r == 0)
+      (void)s2_unmap(&v->s2, ipa, size);
+    if (e == NULL)
+      e = err(r == -3 ? HYP_E_NO_MEMORY : HYP_E_RANGE);
+  }
+  mutex_unlock(&v->mem);
+out:
+  hv_release(v);
+  return e;
+}
+
+const os_error_t *hyp_vm_unmap(unsigned handle, uint64_t ipa, uint64_t size)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  int               r;
+
+  if (v == NULL)
+    return e;
+  if ((e = check_range(v, ipa, size)) != NULL)
+    goto out;
+  mutex_lock(&v->mem);
+  r = s2_unmap(&v->s2, ipa, size);
+  /* A region whose range is wholly inside is dropped (and its RAM freed);
+   * one only partly inside stays, its pages unreachable but held until the
+   * VM goes (never reachable again by the guest). */
+  for (unsigned i = 0; i < v->nregions;) {
+    if (v->region[i].ipa >= ipa && v->region[i].ipa + v->region[i].size <= ipa + size) {
+      if (v->region[i].owned)
+        held_free(v->region[i].pa, (unsigned)(v->region[i].size / PAGE_SIZE));
+      v->region[i] = v->region[--v->nregions];
+    } else {
+      i++;
+    }
+  }
+  mutex_unlock(&v->mem);
+  if (r == 0 && el2_built)
+    (void)hvc_ready(HYP_FN_TLB_VMID, v->vmid, 0);
+  if (r != 0)
+    e = err(HYP_E_NO_MEMORY);
+out:
+  hv_release(v);
+  return e;
+}
+
+/* Copy to or from the guest's memory through its map, page by page. */
+static const os_error_t *guest_copy(hvm_t *v, uint64_t ipa, void *buf, uint64_t size, bool to_guest)
+{
+  const os_error_t *e = NULL;
+  uint8_t          *p = buf;
+
+  if (size == 0)
+    return NULL;
+  if (ipa + size < ipa || ipa + size > (1ull << v->ipa_bits))
+    return err(HYP_E_RANGE);
+  mutex_lock(&v->mem);
+  while (size > 0) {
+    uint64_t pa;
+    unsigned fl;
+    uint64_t n = PAGE_SIZE - (ipa & (PAGE_SIZE - 1));
+    uint8_t *host;
+
+    if (n > size)
+      n = size;
+    if (!s2_translate(&v->s2, ipa, &pa, &fl) || (to_guest && (fl & S2_W) == 0) ||
+        (fl & S2_DEVICE) != 0) {
+      e = err(HYP_E_RANGE);
+      break;
+    }
+    host = phys_to_virt(pa);
+    if (to_guest) {
+      memcpy(host, p, (size_t)n);
+      /* The guest may fetch or read with its caches off: out to memory. */
+      cache_clean((uintptr_t)host, (uintptr_t)host + n);
+      __asm__ volatile("ic ialluis; dsb ish; isb" : : : "memory");
+    } else {
+      for (uintptr_t a = (uintptr_t)host & ~(uintptr_t)(cache_dline() - 1); a < (uintptr_t)host + n;
+           a += cache_dline())
+        __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+      __asm__ volatile("dsb sy" : : : "memory");
+      memcpy(p, host, (size_t)n);
+    }
+    ipa += n;
+    p += n;
+    size -= n;
+  }
+  mutex_unlock(&v->mem);
+  return e;
+}
+
+const os_error_t *hyp_vm_write(unsigned handle, uint64_t ipa, const void *src, uint64_t size)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  e = guest_copy(v, ipa, (void *)(uintptr_t)src, size, true);
+  hv_release(v);
+  return e;
+}
+
+const os_error_t *hyp_vm_read(unsigned handle, uint64_t ipa, void *dst, uint64_t size)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  e = guest_copy(v, ipa, dst, size, false);
+  hv_release(v);
+  return e;
+}
+
+/* --- vCPUs ------------------------------------------------------------- */
+
+/* A vCPU as the guest finds it at reset: EL1h, interrupts masked, the MMU
+ * and caches off, the FP unit allowed, nothing else set. */
+static void vcpu_reset(hvcpu_t *c)
+{
+  hvm_t      *v = c->vm;
+  hyp_vcpu_t *r = c->regs;
+
+  memset(r, 0, sizeof *r);
+  r->pstate = 0x3C5;                         /* EL1h, DAIF masked */
+  r->sctlr_el1 = 0x30D00800;                 /* its RES1 bits, MMU and caches off */
+  r->cpacr_el1 = 3ull << 20;
+  r->vmpidr = c->mpidr | (1ull << 31);
+  r->vttbr = s2_vttbr(&v->s2, v->vmid);
+  r->vtcr = s2_vtcr(v->ipa_bits);
+  r->cntvoff = v->cntvoff;
+  r->mdcr = HYP_MDCR_GUEST;
+  r->ich_hcr = have_gicv3 ? HYP_ICH_HCR_GUEST : 0;
+  /* Not HCR_EL2.DC: with it set the guest's stage 1 never comes on, whatever it writes to
+   * SCTLR_EL1.M (the PE behaves as if M were 0); KVM clears it when it sees the guest turn the
+   * MMU on, by trapping the registers.  A guest with its MMU off gets Device memory, as on any
+   * machine, and the host cleans what it writes and invalidates what it reads. */
+  r->hcr = HYP_HCR_RW | HYP_HCR_VM | HYP_HCR_SWIO | HYP_HCR_FMO | HYP_HCR_IMO | HYP_HCR_AMO |
+           HYP_HCR_TWI | HYP_HCR_TSC;
+  c->virq = c->vfiq = 0;
+  c->read_pending = false;
+}
+
+const os_error_t *hyp_vcpu_add(unsigned handle, uint64_t mpidr, unsigned *vcpu)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+  uint64_t          d, pa;
+
+  if (v == NULL)
+    return e;
+  pa = held_alloc(1);
+  if (pa == 0) {
+    e = err(HYP_E_NO_MEMORY);
+    goto out;
+  }
+  memset(phys_to_virt(pa), 0, PAGE_SIZE);
+  d = spinlock_acquire(&hyp_lock);
+  if (v->ncpu >= HYP_MAX_VCPUS) {
+    spinlock_release(&hyp_lock, d);
+    held_free(pa, 1);
+    e = err(HYP_E_TOO_MANY);
+    goto out;
+  }
+  c = &v->cpu[v->ncpu];
+  memset(c, 0, sizeof *c);
+  c->vm = v;
+  c->index = v->ncpu;
+  c->mpidr = mpidr != 0 ? mpidr : v->ncpu;
+  c->pa = pa;
+  c->regs = phys_to_virt(pa);
+  c->on_cpu = -1;
+  c->state = HYP_VCPU_OFF;
+  vcpu_reset(c);
+  *vcpu = v->ncpu;
+  v->ncpu++;                                 /* visible now */
+  spinlock_release(&hyp_lock, d);
+out:
+  hv_release(v);
+  return e;
+}
+
+static hvcpu_t *vcpu_of(hvm_t *v, unsigned n)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+  hvcpu_t *c = n < v->ncpu ? &v->cpu[n] : NULL;
+
+  spinlock_release(&hyp_lock, d);
+  return c;
+}
+
+const os_error_t *hyp_vcpu_start(unsigned handle, unsigned vcpu, uint64_t entry, uint64_t arg)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+  uint64_t          d;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else {
+    d = spinlock_acquire(&hyp_lock);
+    if (c->state == HYP_VCPU_RUNNING) {
+      e = err(HYP_E_BUSY);
+    } else {
+      vcpu_reset(c);
+      c->regs->pc = entry;
+      c->regs->x[0] = arg;
+      c->state = HYP_VCPU_READY;
+    }
+    spinlock_release(&hyp_lock, d);
+  }
+  hv_release(v);
+  return e;
+}
+
+/* The registers in the order of the block hyp_vcpu_get and _set use. */
+#define SYS_FIELDS(X) \
+  X(sctlr_el1) X(ttbr0_el1) X(ttbr1_el1) X(tcr_el1) X(mair_el1) X(amair_el1) X(vbar_el1) \
+  X(contextidr_el1) X(cpacr_el1) X(tpidr_el0) X(tpidr_el1) X(tpidrro_el0) X(esr_el1) \
+  X(far_el1) X(par_el1) X(afsr0_el1) X(afsr1_el1) X(csselr_el1) X(spsr_el1) X(elr_el1) \
+  X(sp_el0) X(cntkctl_el1) X(cntv_ctl) X(cntv_cval)
+
+static const os_error_t *regs_access(unsigned handle, unsigned vcpu, unsigned which, uint64_t *buf,
+                                     unsigned words, bool set)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+  hyp_vcpu_t       *r;
+  uint64_t          d;
+  unsigned          want = which == HYP_REGS_CORE ? HYP_WORDS_CORE :
+                           which == HYP_REGS_SYS ? HYP_WORDS_SYS : HYP_WORDS_FP;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+    goto out;
+  }
+  if (which > HYP_REGS_FP || words < want) {
+    e = err(HYP_E_BAD_ARGS);
+    goto out;
+  }
+  d = spinlock_acquire(&hyp_lock);
+  if (c->state == HYP_VCPU_RUNNING)
+    e = err(HYP_E_BUSY);
+  spinlock_release(&hyp_lock, d);
+  if (e != NULL)
+    goto out;
+  r = c->regs;
+  switch (which) {
+  case HYP_REGS_CORE:
+    for (unsigned i = 0; i < 31; i++) {
+      if (set)
+        r->x[i] = buf[i];
+      else
+        buf[i] = r->x[i];
+    }
+    if (set) {
+      r->sp_el1 = buf[31];
+      r->pc = buf[32];
+      r->pstate = buf[33];
+    } else {
+      buf[31] = r->sp_el1;
+      buf[32] = r->pc;
+      buf[33] = r->pstate;
+    }
+    break;
+  case HYP_REGS_SYS: {
+    uint64_t *f[] = {
+#define ADDR(n) &r->n,
+      SYS_FIELDS(ADDR)
+#undef ADDR
+    };
+
+    for (unsigned i = 0; i < HYP_WORDS_SYS; i++) {
+      if (set)
+        *f[i] = buf[i];
+      else
+        buf[i] = *f[i];
+    }
+    break;
+  }
+  default:
+    if (set) {
+      r->fpcr = buf[0];
+      r->fpsr = buf[1];
+      memcpy(r->v, &buf[2], sizeof r->v);
+    } else {
+      buf[0] = r->fpcr;
+      buf[1] = r->fpsr;
+      memcpy(&buf[2], r->v, sizeof r->v);
+    }
+    break;
+  }
+out:
+  hv_release(v);
+  return e;
+}
+
+const os_error_t *hyp_vcpu_get(unsigned vm, unsigned vcpu, unsigned which, uint64_t *out,
+                               unsigned words)
+{
+  return regs_access(vm, vcpu, which, out, words, false);
+}
+
+const os_error_t *hyp_vcpu_set(unsigned vm, unsigned vcpu, unsigned which, const uint64_t *in,
+                               unsigned words)
+{
+  return regs_access(vm, vcpu, which, (uint64_t *)(uintptr_t)in, words, true);
+}
+
+const os_error_t *hyp_vcpu_interrupt(unsigned handle, unsigned vcpu, unsigned type, bool level)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else if (type > 1) {
+    e = err(HYP_E_BAD_ARGS);
+  } else {
+    if (type == 0)
+      c->virq = level;
+    else
+      c->vfiq = level;
+    /* In the guest on another CPU: out, so that the line is looked at. */
+    if (c->state == HYP_VCPU_RUNNING && c->on_cpu >= 0 && (unsigned)c->on_cpu != cpu_self()->number &&
+        ipi_available())
+      ipi_send((unsigned)c->on_cpu);
+  }
+  hv_release(v);
+  return e;
+}
+
+const os_error_t *hyp_vm_stop(unsigned handle, bool stop)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  v->stop = stop;
+  for (unsigned i = 0; stop && i < v->ncpu; i++)
+    if (v->cpu[i].state == HYP_VCPU_RUNNING && v->cpu[i].on_cpu >= 0 &&
+        (unsigned)v->cpu[i].on_cpu != cpu_self()->number && ipi_available())
+      ipi_send((unsigned)v->cpu[i].on_cpu);
+  hv_release(v);
+  return e;
+}
+
+/* --- PSCI --------------------------------------------------------------- */
+
+#define PSCI_VERSION          0x84000000u
+#define PSCI_CPU_OFF          0x84000002u
+#define PSCI_CPU_ON           0x84000003u
+#define PSCI_AFFINITY_INFO    0x84000004u
+#define PSCI_MIGRATE_INFO     0x84000006u
+#define PSCI_SYSTEM_OFF       0x84000008u
+#define PSCI_SYSTEM_RESET     0x84000009u
+#define PSCI_FEATURES         0x8400000Au
+#define PSCI_SUCCESS          0
+#define PSCI_NOT_SUPPORTED    (-1)
+#define PSCI_INVALID_PARAMS   (-2)
+#define PSCI_ALREADY_ON       (-4)
+
+/* A function id in PSCI's range, 32 or 64 bit. */
+static bool is_psci(uint64_t fid)
+{
+  uint64_t f = fid & ~0x40000000ull;
+
+  return (fid >> 32) == 0 && f >= 0x84000000u && f <= 0x8400001Fu;
+}
+
+/* What the guest asked of PSCI (X0 the function, X1 to X3 its arguments).
+ * Sets X0 for the guest; returns true if the vCPU or VM stopped, with the
+ * kind in *shutdown. */
+static bool psci(hvcpu_t *c, unsigned *shutdown)
+{
+  hyp_vcpu_t *r = c->regs;
+  hvm_t      *v = c->vm;
+  uint32_t    f = (uint32_t)r->x[0] & ~0x40000000u;
+  int64_t     res = PSCI_NOT_SUPPORTED;
+
+  switch (f) {
+  case PSCI_VERSION:
+    res = 0x00010000;                        /* 1.0 */
+    break;
+  case PSCI_FEATURES: {
+    uint32_t g = (uint32_t)r->x[1] & ~0x40000000u;
+
+    res = (g == PSCI_VERSION || g == PSCI_CPU_OFF || g == PSCI_CPU_ON || g == PSCI_AFFINITY_INFO ||
+           g == PSCI_MIGRATE_INFO || g == PSCI_SYSTEM_OFF || g == PSCI_SYSTEM_RESET ||
+           g == PSCI_FEATURES) ? PSCI_SUCCESS : PSCI_NOT_SUPPORTED;
+    break;
+  }
+  case PSCI_MIGRATE_INFO:
+    res = 2;                                 /* no Trusted OS to migrate */
+    break;
+  case PSCI_CPU_ON: {
+    uint64_t target = r->x[1] & 0xFFFFFFull;
+    hvcpu_t *t = NULL;
+    uint64_t d = spinlock_acquire(&hyp_lock);
+
+    for (unsigned i = 0; i < v->ncpu; i++)
+      if ((v->cpu[i].mpidr & 0xFFFFFFull) == target)
+        t = &v->cpu[i];
+    if (t == NULL) {
+      res = PSCI_INVALID_PARAMS;
+    } else if (t->state != HYP_VCPU_OFF) {
+      res = PSCI_ALREADY_ON;
+    } else {
+      vcpu_reset(t);
+      t->regs->pc = r->x[2];
+      t->regs->x[0] = r->x[3];
+      t->state = HYP_VCPU_READY;
+      res = PSCI_SUCCESS;
+    }
+    spinlock_release(&hyp_lock, d);
+    break;
+  }
+  case PSCI_AFFINITY_INFO: {
+    uint64_t target = r->x[1] & 0xFFFFFFull;
+
+    res = PSCI_INVALID_PARAMS;
+    for (unsigned i = 0; i < v->ncpu; i++)
+      if ((v->cpu[i].mpidr & 0xFFFFFFull) == target)
+        res = v->cpu[i].state == HYP_VCPU_OFF ? 1 : 0;
+    break;
+  }
+  case PSCI_CPU_OFF:
+    *shutdown = HYP_SHUT_CPU_OFF;
+    return true;
+  case PSCI_SYSTEM_OFF:
+    *shutdown = HYP_SHUT_OFF;
+    return true;
+  case PSCI_SYSTEM_RESET:
+    *shutdown = HYP_SHUT_RESET;
+    return true;
+  default:
+    break;
+  }
+  r->x[0] = (uint64_t)res;
+  return false;
+}
+
+/* --- running ------------------------------------------------------------ */
+
+static void fill_run(hyp_run_t *run, const hyp_exit_info_t *x, const hyp_vcpu_t *r)
+{
+  memset(run, 0, sizeof *run);
+  run->reason = x->reason;
+  run->cause = x->cause;
+  run->ipa = x->ipa;
+  run->size = x->size;
+  run->is_write = x->is_write;
+  run->reg = x->reg;
+  run->imm = x->imm;
+  run->sysreg = x->sysreg;
+  run->esr = r->esr_el2;
+  run->far = r->far_el2;
+  for (unsigned i = 0; i < 6; i++)
+    run->args[i] = r->x[i];
+}
+
+/* A guest register's value as a store or MSR gives it (XZR is 31). */
+static uint64_t reg_value(const hyp_vcpu_t *r, unsigned n, unsigned size)
+{
+  uint64_t x = n >= 31 ? 0 : r->x[n];
+
+  if (size < 8)
+    x &= (1ull << (size * 8)) - 1;
+  return x;
+}
+
+/* A load's data into its register as the instruction would put it there. */
+static void complete_read(hvcpu_t *c, uint64_t data)
+{
+  hyp_vcpu_t *r = c->regs;
+  unsigned    size = c->read_size;
+
+  if (c->read_reg >= 31)
+    return;                                  /* XZR */
+  if (size < 8) {
+    uint64_t mask = (1ull << (size * 8)) - 1;
+
+    data &= mask;
+    if (c->read_sext && (data & (1ull << (size * 8 - 1))) != 0)
+      data |= ~mask;
+    if (!c->read_reg64)
+      data &= 0xFFFFFFFFull;
+  }
+  r->x[c->read_reg] = data;
+}
+
+static void vcpu_stopped(hvcpu_t *c, unsigned state)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+
+  c->state = state;
+  c->on_cpu = -1;
+  spinlock_release(&hyp_lock, d);
+}
+
+static void hv_ended(hvm_t *v, unsigned state, unsigned cause)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+
+  if (v->state == HYP_VM_LIVE) {
+    v->state = state;
+    v->cause = cause;
+  }
+  spinlock_release(&hyp_lock, d);
+}
+
+const os_error_t *hyp_vcpu_run(unsigned handle, unsigned vcpu, hyp_run_t *run)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+  hyp_vcpu_t       *r;
+  uint64_t          d;
+  bool              done = false;
+  unsigned          irqs = 0;
+
+  if (v == NULL)
+    return e;
+  if (!stub_present) {
+    e = err(HYP_E_NOT_AVAILABLE);
+    goto out;
+  }
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+    goto out;
+  }
+  d = spinlock_acquire(&hyp_lock);
+  if (c->state == HYP_VCPU_RUNNING)
+    e = err(HYP_E_BUSY);
+  else if (c->state != HYP_VCPU_READY || v->state != HYP_VM_LIVE)
+    e = err(HYP_E_NOT_RUNNABLE);
+  else
+    c->state = HYP_VCPU_RUNNING;
+  spinlock_release(&hyp_lock, d);
+  if (e != NULL)
+    goto out;
+  r = c->regs;
+  if (c->read_pending) {
+    complete_read(c, run->data);
+    c->read_pending = false;
+  }
+  if ((e = el2_setup()) != NULL) {
+    vcpu_stopped(c, HYP_VCPU_READY);
+    goto out;
+  }
+  while (!done) {
+    hyp_exit_info_t x;
+    uint64_t        kind;
+    unsigned        shutdown = 0;
+
+    if (v->stop || v->dying) {
+      memset(run, 0, sizeof *run);
+      run->reason = HYP_EXIT_IRQ;
+      break;
+    }
+    r->hcr = (r->hcr & ~(HYP_HCR_VI | HYP_HCR_VF)) | (c->virq ? HYP_HCR_VI : 0) |
+             (c->vfiq ? HYP_HCR_VF : 0);
+    cpu_prepare();
+    c->on_cpu = (int)cpu_self()->number;
+    __asm__ volatile("msr daifclr, #2; isb" : : : "memory");
+    kind = hvc(HYP_FN_VM_ENTER, c->pa, 0);
+    c->on_cpu = -1;
+    if (kind == (uint64_t)(int64_t)HYP_ERR_NOT_READY) {
+      cpu_ready[cpu_self()->number] = 0;     /* moved CPU, or the stub was reset */
+      continue;
+    }
+    if (kind > HYP_KIND_SERROR) {
+      klog("hypervisor: HYP_FN_VM_ENTER answered %ld", (long)kind);
+      memset(run, 0, sizeof *run);
+      run->reason = HYP_EXIT_FAIL;
+      run->cause = HYP_FAIL_UNKNOWN;
+      vcpu_stopped(c, HYP_VCPU_DEAD);
+      hv_ended(v, HYP_VM_FAILED, HYP_FAIL_UNKNOWN);
+      done = true;
+      break;
+    }
+    hyp_decode((unsigned)kind, r->esr_el2, r->far_el2, r->hpfar_el2, &x);
+    switch (x.reason) {
+    case HYP_EXIT_IRQ:
+      /* The host takes it as soon as interrupts are on, which they are.  A
+       * thread that has used its slice is switched away there. */
+      irqs++;
+      __atomic_fetch_add(&irq_exits, 1, __ATOMIC_RELAXED);
+      if (v->irq_returns) {
+        fill_run(run, &x, r);
+        done = true;
+      }
+      break;
+    case HYP_EXIT_HVC:
+    case HYP_EXIT_SMC:
+      if (x.imm == 0 && is_psci(r->x[0])) {
+        if (x.reason == HYP_EXIT_SMC)
+          r->pc += 4;
+        if (psci(c, &shutdown)) {
+          fill_run(run, &x, r);
+          run->reason = HYP_EXIT_SHUTDOWN;
+          run->shutdown = shutdown;
+          if (shutdown == HYP_SHUT_CPU_OFF) {
+            vcpu_stopped(c, HYP_VCPU_OFF);
+          } else {
+            vcpu_stopped(c, HYP_VCPU_DEAD);
+            hv_ended(v, HYP_VM_SHUTDOWN, shutdown);
+          }
+          done = true;
+        }
+        break;
+      }
+      if (x.reason == HYP_EXIT_SMC)
+        r->pc += 4;
+      fill_run(run, &x, r);
+      done = true;
+      break;
+    case HYP_EXIT_WFI:
+      r->pc += 4;
+      if (c->virq || c->vfiq)
+        break;                               /* something to take: no need to wait */
+      fill_run(run, &x, r);
+      done = true;
+      break;
+    case HYP_EXIT_MMIO:
+      r->pc += 4;
+      fill_run(run, &x, r);
+      if (x.is_write) {
+        run->data = reg_value(r, x.reg, x.size);
+      } else {
+        c->read_pending = true;
+        c->read_reg = x.reg;
+        c->read_size = x.size;
+        c->read_sext = x.sign_extend != 0;
+        c->read_reg64 = x.reg64 != 0;
+      }
+      done = true;
+      break;
+    case HYP_EXIT_SYSREG:
+      r->pc += 4;
+      fill_run(run, &x, r);
+      if (x.is_write) {
+        run->data = reg_value(r, x.reg, 8);
+      } else {
+        c->read_pending = true;
+        c->read_reg = x.reg;
+        c->read_size = 8;
+        c->read_sext = false;
+        c->read_reg64 = true;
+      }
+      done = true;
+      break;
+    default:                                 /* HYP_EXIT_FAIL */
+      fill_run(run, &x, r);
+      klog("hypervisor: VM %u vCPU %u ended: cause %u, ESR &%lX, FAR &%lX, PC &%lX", v->handle,
+           c->index, x.cause, (unsigned long)r->esr_el2, (unsigned long)r->far_el2,
+           (unsigned long)r->pc);
+      vcpu_stopped(c, HYP_VCPU_DEAD);
+      hv_ended(v, HYP_VM_FAILED, x.cause);
+      done = true;
+      break;
+    }
+  }
+  (void)irqs;
+  if (c->state == HYP_VCPU_RUNNING)
+    vcpu_stopped(c, HYP_VCPU_READY);
+out:
+  hv_release(v);
+  return e;
+}
+
+
+/* A VM's state, and a vCPU's, for OS_Hypervisor State. */
+const os_error_t *hyp_vm_state(unsigned handle, unsigned vcpu, unsigned *state, unsigned *cause,
+                               unsigned *ncpu, unsigned *vcpu_state)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  uint64_t          d;
+
+  if (v == NULL)
+    return e;
+  d = spinlock_acquire(&hyp_lock);
+  *state = v->state;
+  *cause = v->cause;
+  *ncpu = v->ncpu;
+  *vcpu_state = vcpu < v->ncpu ? v->cpu[vcpu].state : HYP_VCPU_DEAD;
+  spinlock_release(&hyp_lock, d);
+  hv_release(v);
+  return NULL;
+}
+
+uint64_t hyp_irq_exits(void)
+{
+  return __atomic_load_n(&irq_exits, __ATOMIC_RELAXED);
+}
+
+/* CNTVOFF_EL2 of the VM: its guest's virtual count is the physical count less this. */
+const os_error_t *hyp_vm_counter_offset(unsigned handle, uint64_t *offset)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  *offset = v->cntvoff;
+  hv_release(v);
+  return NULL;
+}
+
+/* Options: 0 Run returns (reason 5) after each physical interrupt that took the vCPU out of
+ * the guest, so that a VMM can look at its timers once a host tick. */
+const os_error_t *hyp_vm_option(unsigned handle, unsigned option, uint64_t value)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  if (option == 0)
+    v->irq_returns = value != 0;
+  else
+    e = err(HYP_E_BAD_ARGS);
+  hv_release(v);
+  return e;
+}
+
+/* Load a file into the VM's memory at ipa, which must be inside one allocated region
+ * (the file is read straight into the guest's RAM); *length its size. */
+const os_error_t *hyp_vm_load_file(unsigned handle, uint64_t ipa, const char *file, uint64_t *length)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  _kernel_oserror  *k;
+  long              type = 0, size = 0;
+  uint64_t          pa;
+  unsigned          fl;
+
+  if (v == NULL)
+    return e;
+  mutex_lock(&v->mem);
+  k = _swix(OS_File, _IN(0) | _IN(1) | _OUT(0) | _OUT(4), 17, file, &type, &size);
+  if (k != NULL || type != 1) {
+    e = k != NULL ? kernel_error(HYP_E_BAD_ARGS, "HypBadArgs:Bad argument to OS_Hypervisor")
+                  : err(HYP_E_BAD_ARGS);
+  } else if (!s2_translate(&v->s2, ipa, &pa, &fl) || (fl & S2_DEVICE) != 0) {
+    e = err(HYP_E_RANGE);
+  } else {
+    unsigned i;
+
+    for (i = 0; i < v->nregions; i++)
+      if (v->region[i].owned && ipa >= v->region[i].ipa &&
+          ipa + (uint64_t)size <= v->region[i].ipa + v->region[i].size)
+        break;
+    if (i == v->nregions) {
+      e = err(HYP_E_RANGE);
+    } else {
+      k = _swix(OS_File, _INR(0, 3), 255, file, (long)(uintptr_t)phys_to_virt(pa), 0L);
+      if (k != NULL) {
+        e = kernel_error(HYP_E_BAD_ARGS, "HypBadArgs:Bad argument to OS_Hypervisor");
+      } else {
+        cache_clean((uintptr_t)phys_to_virt(pa), (uintptr_t)phys_to_virt(pa) + (uint64_t)size);
+        __asm__ volatile("ic ialluis; dsb ish; isb" : : : "memory");
+        *length = (uint64_t)size;
+      }
+    }
+  }
+  mutex_unlock(&v->mem);
+  hv_release(v);
+  return e;
+}
+
+/* Change the access of what is mapped in [ipa, ipa + size): R, W, X and device as the call that
+ * mapped it (mprotect).  Every page in the range must be mapped. */
+const os_error_t *hyp_vm_protect(unsigned handle, uint64_t ipa, uint64_t size, unsigned flags)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+
+  if (v == NULL)
+    return e;
+  if (!s2_flags_ok(flags)) {
+    e = err(HYP_E_BAD_ARGS);
+    goto out;
+  }
+  if ((e = check_range(v, ipa, size)) != NULL)
+    goto out;
+  mutex_lock(&v->mem);
+  for (uint64_t a = ipa; a < ipa + size && e == NULL; a += PAGE_SIZE) {
+    uint64_t pa;
+    unsigned fl;
+
+    if (!s2_translate(&v->s2, a, &pa, &fl)) {
+      e = err(HYP_E_RANGE);
+    } else if (fl != flags) {
+      pa &= ~(PAGE_SIZE - 1);
+      if (s2_unmap(&v->s2, a, PAGE_SIZE) != 0 || s2_map(&v->s2, a, pa, PAGE_SIZE, flags) != 0)
+        e = err(HYP_E_NO_MEMORY);
+    }
+  }
+  mutex_unlock(&v->mem);
+  if (el2_built)
+    (void)hvc_ready(HYP_FN_TLB_VMID, v->vmid, 0);
+out:
+  hv_release(v);
+  return e;
+}

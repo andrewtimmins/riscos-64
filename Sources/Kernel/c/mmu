@@ -323,9 +323,26 @@ void mmu_build(const mmu_component_t *hal, const mmu_component_t *kernel)
 
   map("the identity map of the image, for turning the MMU on", ttbr0, image_pa, image_pa,
       round_up(kernel->end, PAGE_SIZE) - image_pa, ATTR_CODE, 1);
-  map("the identity map above RAM, for the HAL's devices until HAL_Init", ttbr0,
-      round_up(ram_top, PT_BLOCK_2MB), round_up(ram_top, PT_BLOCK_2MB),
-      IDENTITY_END - round_up(ram_top, PT_BLOCK_2MB), ATTR_DEVICE, 1);
+  if (round_up(ram_top, PT_BLOCK_2MB) < IDENTITY_END)       /* RAM may reach past 4 GB (QEMU virt, 4 GB and up) */
+    map("the identity map above RAM, for the HAL's devices until HAL_Init", ttbr0,
+        round_up(ram_top, PT_BLOCK_2MB), round_up(ram_top, PT_BLOCK_2MB),
+        IDENTITY_END - round_up(ram_top, PT_BLOCK_2MB), ATTR_DEVICE, 1);
+  /* A machine whose devices lie below its RAM (QEMU's virt: the GIC, the
+   * UART and the virtio transports from &8000000, RAM from &40000000) has
+   * them mapped too, from 0 to where RAM starts.  A machine whose RAM starts
+   * at 0 (the Pi's, the RK3399's) maps nothing here. */
+  {
+    uint64_t low = ~(uint64_t)0, s0, e0;
+    for (unsigned i = 0; i < ram_count(); i++) {
+      ram_block(i, &s0, &e0);
+      if (s0 < low)
+        low = s0;
+    }
+    low &= ~(uint64_t)(PT_BLOCK_2MB - 1);
+    if (low != 0 && low != ~(uint64_t)0)
+      map("the identity map below RAM, for the HAL's devices until HAL_Init", ttbr0, 0, 0, low,
+          ATTR_DEVICE, 1);
+  }
 
   tcr = TCR_T0SZ(16) | TCR_IRGN0_WB | TCR_ORGN0_WB | TCR_SH0_INNER | TCR_TG0_4K |
         TCR_T1SZ(16) | TCR_IRGN1_WB | TCR_ORGN1_WB | TCR_SH1_INNER | TCR_TG1_4K |
@@ -1224,4 +1241,155 @@ const os_error_t *swi_mmu_control(swi_t *s)
   if ((s->r[0] & (1ull << 30)) != 0)
     cache_invalidate_tlbs();
   return NULL;
+}
+
+/* --- Compressed memory's side (h.swap; Doc.Plans.Swap 2.2) ----------------- */
+
+/* A leaf of a task's that compressed memory may take: its own page
+ * (PT_OWNED), not shared by a Fork (PT_COW), never executable (UXN), and
+ * a page EL0 may reach (AP[1]): never the kernel's, never a page lent by
+ * the page cache. */
+static bool swappable(uint64_t entry)
+{
+  return (entry & 3) == PT_PAGE && (entry & PT_OWNED) && !(entry & PT_COW) &&
+         (entry & PT_UXN) && (entry & PT_AP_ALL_RW);
+}
+
+unsigned mmu_space_age(mmu_space_t *s, uint64_t *va, uint64_t end, uint64_t *cold,
+                       unsigned most, unsigned tables, unsigned *aged)
+{
+  unsigned found = 0;
+  uint64_t a = *va & ~(uint64_t)(PAGE_SIZE - 1);
+
+  *aged = 0;
+  while (a < end && tables != 0 && found < most) {
+    uint64_t  state = spinlock_acquire(&map_lock);
+    uint64_t *table = phys_to_virt(s->root);
+    unsigned  level;
+
+    if (a >= SHARED_HIGH_BASE && a < SHARED_HIGH_END) {
+      spinlock_release(&map_lock, state);
+      a = SHARED_HIGH_END;
+      continue;
+    }
+    for (level = 0; level < 3; level++) {
+      uint64_t e = table[PT_INDEX(a, level)];
+      if ((e & 3) != PT_TABLE)
+        break;
+      table = phys_to_virt(PT_ADDRESS(e));
+    }
+    if (level < 3) {
+      uint64_t span = 1ull << (39 - 9 * level);
+      spinlock_release(&map_lock, state);
+      a = (a & ~(span - 1)) + span;
+      continue;
+    }
+    /* One leaf table, under one hold of the lock. */
+    for (unsigned i = (unsigned)PT_INDEX(a, 3); i < PT_ENTRIES && a < end && found < most;
+         i++, a += PAGE_SIZE) {
+      uint64_t e = table[i];
+      if (!swappable(e))
+        continue;
+      if (e & PT_AF) {
+        table[i] = e & ~PT_AF;           /* seen: kept, and asked again next time */
+        (*aged)++;
+      } else
+        cold[found++] = a;               /* untouched since the last pass */
+    }
+    spinlock_release(&map_lock, state);
+    tables--;
+  }
+  /* The cleared flags take effect: one invalidation of the space's ASID. */
+  if (*aged != 0)
+    mmu_space_flush(s);
+  *va = a;
+  return found;
+}
+
+uint64_t mmu_space_evict(mmu_space_t *s, uint64_t va, uint64_t *attrs)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va), entry, pa;
+
+  if (e == NULL || !swappable(entry = *e) || (entry & PT_AF) ||
+      pages_holders(pa = PT_ADDRESS(entry)) != 1) {
+    spinlock_release(&map_lock, state);
+    return 0;
+  }
+  *attrs = entry & ~(0x0000FFFFFFFFF000ull | 3ull);
+  *e = 0;
+  /* Gone from every CPU before the page is read: nothing can write it
+   * through this space after the barrier (h.swap). */
+  __asm__ volatile("dsb ishst\n\ttlbi vaae1is, %0\n\tdsb ish\n\tisb"
+                   : : "r"((va >> 12) & 0xFFFFFFFFFFFull) : "memory");
+  spinlock_release(&map_lock, state);
+  return pa;
+}
+
+bool mmu_space_young(mmu_space_t *s, uint64_t va)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va & ~(uint64_t)(PAGE_SIZE - 1));
+  bool      done = false;
+
+  if (e != NULL && !(*e & PT_AF)) {
+    *e |= PT_AF;
+    __asm__ volatile("dsb ishst\n\tisb" : : : "memory");
+    done = true;
+  }
+  spinlock_release(&map_lock, state);
+  return done;
+}
+
+int mmu_space_map_attrs(mmu_space_t *s, uint64_t va, uint64_t pa, uint64_t attrs)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *table = phys_to_virt(s->root);
+  int       result = 0;
+
+  if (va >= SHARED_HIGH_BASE && va < SHARED_HIGH_END) {
+    spinlock_release(&map_lock, state);
+    return -1;
+  }
+  for (unsigned level = 0; level < 3; level++) {
+    uint64_t *e = &table[PT_INDEX(va, level)];
+    if (!(*e & PT_VALID)) {
+      uint64_t t = pages_alloc(1);
+      if (t == 0) {
+        spinlock_release(&map_lock, state);
+        return -1;
+      }
+      memset(phys_to_virt(t), 0, PAGE_SIZE);
+      *e = t | PT_TABLE;
+    }
+    table = phys_to_virt(PT_ADDRESS(*e));
+  }
+  if (table[PT_INDEX(va, 3)] & PT_VALID)
+    result = 1;
+  else
+    table[PT_INDEX(va, 3)] = pa | (attrs & ~PT_COW) | PT_AF | PT_PAGE;
+  __asm__ volatile("dsb ishst" : : : "memory");
+  spinlock_release(&map_lock, state);
+  return result;
+}
+
+uint64_t mmu_space_page_hold(mmu_space_t *s, uint64_t va, bool *writable, bool *held)
+{
+  uint64_t  state = spinlock_acquire(&map_lock);
+  uint64_t *e = leaf_locked(s, va & ~(uint64_t)(PAGE_SIZE - 1));
+  uint64_t  pa = 0;
+
+  *held = false;
+  if (e != NULL) {
+    pa = PT_ADDRESS(*e);
+    if (writable != NULL)
+      *writable = (*e & (3ull << 6)) == PT_AP_ALL_RW;
+    *e |= PT_AF;                         /* used: not to be taken next */
+    if (*e & PT_OWNED) {
+      pages_hold(pa);
+      *held = true;
+    }
+  }
+  spinlock_release(&map_lock, state);
+  return pa;
 }

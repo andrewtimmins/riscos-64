@@ -20,15 +20,18 @@
 #   crashtest   c.crashwalk: the crash report's backtrace and its lines
 #   heaptest    c.heap and c.slab as the system heap: classes, churn, timings
 #   nametest    c.namecache: the VFS core's name cache, and a model of a disc
+#   ticktest    c.tick: the idle tick against a model of the timer and switches
 #   daspacetest c.daspace: where dynamic areas go, the 24/11 boot replayed,
 #               and the 25/11 one with native areas above 4 GB
 #   hibtest     c.hiblz: the hibernation image's page compressor
+#   lz4test     c.lz4: compressed memory's compressor, round trips of pages
+#   hyptest     c.hypdecode and c.stage2: the hypervisor's syndrome decoding and its tables
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -44,6 +47,9 @@ work/inc:
 	@ln -sf $(KH)/dynamicarea work/inc/dynamicarea.h
 	@ln -sf $(KH)/memmap work/inc/memmap.h
 	@ln -sf $(KH)/hiblz work/inc/hiblz.h
+	@ln -sf $(KH)/lz4 work/inc/lz4.h
+	@ln -sf $(KH)/hypdecode work/inc/hypdecode.h
+	@ln -sf $(KH)/stage2 work/inc/stage2.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -61,6 +67,18 @@ work/daspacetest: daspacetest.c ../c/daspace ../h/daspace ../h/dynamicarea ../h/
 
 work/hibtest: hibtest.c ../c/hiblz ../h/hiblz | work/inc
 	$(CC) $(CFLAGS) -O2 -o $@ hibtest.c -x c ../c/hiblz -x none
+
+work/lz4test: lz4test.c ../c/lz4 ../h/lz4 | work/inc
+	@ln -sf $(KH)/lz4 work/inc/lz4.h
+	$(CC) $(CFLAGS) -O2 -o $@ lz4test.c -x c ../c/lz4 -x none
+
+# c.tick with stand-ins for the kernel calls (ticks/), and the real h.tick.
+work/ticktest: ticktest.c ../c/tick ../h/tick $(wildcard ticks/*.h) | work/inc
+	@ln -sf $(KH)/tick work/inc/tick.h
+	$(CC) $(CFLAGS) -iquote ticks -o $@ ticktest.c -x c ../c/tick -x none
+
+work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 | work/inc
+	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ hyptest.c -x c ../c/hypdecode ../c/stage2 -x none
 
 clean:
 	rm -rf work

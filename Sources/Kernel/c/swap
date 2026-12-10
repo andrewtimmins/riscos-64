@@ -1,0 +1,1170 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* swap.c: compressed memory (h.swap; Doc.Plans.Swap).
+ *
+ * Three parts:
+ *
+ *   - the store: compressed pages in size classes of 64 bytes, each class
+ *     in spans of 1 to 4 contiguous pages reached through the linear map,
+ *     each object counted (a Fork's child shares its parent's);
+ *   - each task's table (struct swap_table, under its vm.lock): which of
+ *     its pages are held, and how (PENDING, being compressed and still
+ *     the page itself; STORED, an object of the store; ZERO, one 64-bit
+ *     value repeated, kept as the value alone);
+ *   - the reclaimer's side: a walk over each task's pages in turn that
+ *     clears access flags and takes the pages whose flags are still clear
+ *     from the walk before (mmu_space_age, mmu_space_evict).
+ *
+ * Lock order: a task's vm.lock, then the MMU's map lock or the store's
+ * lock or the futex lock; the store's lock is never held while taking
+ * either of the others. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "cache.h"
+#include "cred.h"
+#include "futex.h"
+#include "kmessages.h"
+#include "log.h"
+#include "lz4.h"
+#include "memcheck.h"
+#include "memmap.h"
+#include "mmu.h"
+#include "output.h"
+#include "page.h"
+#include "pages.h"
+#include "process.h"
+#include "ram.h"
+#include "reclaim.h"
+#include "spinlock.h"
+#include "string.h"
+#include "swap.h"
+#include "thread.h"
+#include "vm.h"
+
+/* --- The store ----------------------------------------------------------- */
+
+#define STEP        64u                       /* class granularity */
+#define LARGEST     3264u                     /* past this a page stays as it is */
+#define CLASSES     (LARGEST / STEP)          /* 51: 64 to 3264 */
+#define SPAN_PAGES  4u
+#define SPAN_SLOTS  256u
+
+typedef struct zspan {
+  struct zspan *next, *prev;                  /* in its class's list of spans with room */
+  uint64_t      pa;                           /* the first of pages contiguous pages */
+  uint16_t      size, slots, used;
+  uint8_t       pages, cls;
+  bool          listed;
+  uint64_t      free_bits[SPAN_SLOTS / 64];   /* 1: free */
+  uint16_t      refs[];                       /* each object's holders */
+} zspan_t;
+
+static struct {
+  zspan_t *room;                              /* spans with a free slot */
+  uint8_t  pages;
+  uint16_t slots;
+} cls[CLASSES];
+
+static spinlock_t store_lock = SPINLOCK_INIT;
+static uint64_t   store_pages;                /* pages the spans take */
+
+static void class_shapes(void)
+{
+  for (unsigned c = 0; c < CLASSES; c++) {
+    unsigned size = (c + 1) * STEP, best = 1, best_slots = 0;
+    uint64_t best_waste = ~(uint64_t)0;
+    for (unsigned np = 1; np <= SPAN_PAGES; np++) {
+      unsigned slots = np * PAGE_SIZE / size;
+      uint64_t waste;
+      if (slots > SPAN_SLOTS)
+        slots = SPAN_SLOTS;
+      /* Waste as a share of the span, in 1/1024ths; fewer pages on a tie. */
+      waste = ((uint64_t)(np * PAGE_SIZE - slots * size) * 1024u) / (np * PAGE_SIZE);
+      if (slots != 0 && waste < best_waste) {
+        best_waste = waste;
+        best = np;
+        best_slots = slots;
+      }
+    }
+    cls[c].pages = (uint8_t)best;
+    cls[c].slots = (uint16_t)best_slots;
+  }
+}
+
+static void *object_at(const zspan_t *z, unsigned slot)
+{
+  return (uint8_t *)phys_to_virt(z->pa) + (size_t)slot * z->size;
+}
+
+static void unlist(unsigned c, zspan_t *z)
+{
+  if (!z->listed)
+    return;
+  if (z->prev != NULL)
+    z->prev->next = z->next;
+  else
+    cls[c].room = z->next;
+  if (z->next != NULL)
+    z->next->prev = z->prev;
+  z->next = z->prev = NULL;
+  z->listed = false;
+}
+
+static void list(unsigned c, zspan_t *z)
+{
+  if (z->listed)
+    return;
+  z->prev = NULL;
+  z->next = cls[c].room;
+  if (z->next != NULL)
+    z->next->prev = z;
+  cls[c].room = z;
+  z->listed = true;
+}
+
+/* A slot of span z, which has room; under store_lock. */
+static unsigned take_slot(zspan_t *z)
+{
+  for (unsigned w = 0; w < SPAN_SLOTS / 64; w++)
+    if (z->free_bits[w] != 0) {
+      unsigned bit = (unsigned)__builtin_ctzll(z->free_bits[w]);
+      z->free_bits[w] &= ~(1ull << bit);
+      z->used++;
+      z->refs[w * 64 + bit] = 1;
+      if (z->used == z->slots)
+        unlist(z->cls, z);
+      return w * 64 + bit;
+    }
+  return 0;                                   /* not reached: z had room */
+}
+
+/* A reserve for the store, as Linux lets reclaim dip below its min mark:
+ * when memory is gone the store still needs pages to put what it takes
+ * in, and without them nothing could be taken at all (both boards, 04/12/
+ * 2026 06:14: a program writing faster than the reclaimer ran memory to
+ * nothing, and direct reclaim then found no page for the store).  Chunks
+ * of SPAN_PAGES contiguous pages, taken when pages_alloc finds none and
+ * filled again by the reclaimer as memory is given back. */
+#define RESERVE_CHUNKS 64u                    /* 1 MB of 4-page chunks */
+static uint64_t   reserve[RESERVE_CHUNKS];
+static unsigned   reserved;
+static spinlock_t reserve_lock = SPINLOCK_INIT;
+
+static uint64_t reserve_take(unsigned pages)
+{
+  uint64_t pa = 0, state = spinlock_acquire(&reserve_lock);
+  if (reserved != 0)
+    pa = reserve[--reserved];
+  spinlock_release(&reserve_lock, state);
+  if (pa != 0 && pages < SPAN_PAGES)
+    pages_free(pa + (uint64_t)pages * PAGE_SIZE, SPAN_PAGES - pages);   /* the rest back */
+  return pa;
+}
+
+static void reserve_fill(void)
+{
+  for (;;) {
+    uint64_t pa, state;
+    if (__atomic_load_n(&reserved, __ATOMIC_RELAXED) >= RESERVE_CHUNKS ||
+        pages_free_count() < 4096u || (pa = pages_alloc(SPAN_PAGES)) == 0)
+      return;
+    state = spinlock_acquire(&reserve_lock);
+    if (reserved < RESERVE_CHUNKS) {
+      reserve[reserved++] = pa;
+      pa = 0;
+    }
+    spinlock_release(&reserve_lock, state);
+    if (pa != 0) {
+      pages_free(pa, SPAN_PAGES);
+      return;
+    }
+  }
+}
+
+/* Room for len bytes, copied from data: the span and slot, or false if
+ * there is no memory for a new span.  No lock held on entry. */
+static bool store_put(const void *data, unsigned len, zspan_t **out, uint16_t *slot)
+{
+  unsigned c = (len - 1) / STEP;
+  uint64_t state = spinlock_acquire(&store_lock);
+  zspan_t *z = cls[c].room;
+
+  if (z == NULL) {
+    uint64_t pa;
+    spinlock_release(&store_lock, state);
+    /* A new span, outside the lock: its pages and its record. */
+    if ((pa = pages_alloc(cls[c].pages)) == 0 && (pa = reserve_take(cls[c].pages)) == 0)
+      return false;
+    z = system_heap_claim(sizeof *z + cls[c].slots * sizeof(uint16_t));
+    if (z == NULL) {
+      pages_free(pa, cls[c].pages);
+      return false;
+    }
+    memset(z, 0, sizeof *z);
+    z->pa = pa;
+    z->size = (uint16_t)((c + 1) * STEP);
+    z->slots = cls[c].slots;
+    z->pages = cls[c].pages;
+    z->cls = (uint8_t)c;
+    for (unsigned i = 0; i < z->slots; i++)
+      z->free_bits[i / 64] |= 1ull << (i % 64);
+    state = spinlock_acquire(&store_lock);
+    store_pages += z->pages;
+    list(c, z);
+  }
+  *slot = (uint16_t)take_slot(z);
+  *out = z;
+  /* Copied under the lock: the slot is ours, but a span's last object
+   * going on another CPU frees the span, and this one is not counted yet
+   * until the lock is let go.  A copy of at most 3264 bytes. */
+  memcpy(object_at(z, *slot), data, len);
+  spinlock_release(&store_lock, state);
+  return true;
+}
+
+/* One more holder of an object (a Fork's child). */
+static void store_hold(zspan_t *z, uint16_t slot)
+{
+  uint64_t state = spinlock_acquire(&store_lock);
+  z->refs[slot]++;
+  spinlock_release(&store_lock, state);
+}
+
+/* One fewer; the object goes with its last, and the span with its last
+ * object. */
+static void store_drop(zspan_t *z, uint16_t slot)
+{
+  uint64_t state = spinlock_acquire(&store_lock);
+  bool     free_span = false;
+
+  if (--z->refs[slot] == 0) {
+    z->free_bits[slot / 64] |= 1ull << (slot % 64);
+    z->used--;
+    if (z->used == 0) {
+      unlist(z->cls, z);
+      store_pages -= z->pages;
+      free_span = true;
+    } else
+      list(z->cls, z);
+  }
+  spinlock_release(&store_lock, state);
+  if (free_span) {
+    pages_free(z->pa, z->pages);
+    system_heap_free(z);
+  }
+}
+
+/* --- Each task's table ----------------------------------------------------- */
+
+enum { PENDING = 1, STORED = 2, ZERO = 3 };
+
+typedef struct swap_entry {
+  struct swap_entry *next;
+  uint64_t           va;
+  uint64_t           gen;          /* which eviction made it (the evictor's check) */
+  uint64_t           attrs;        /* the page's entry, as mmu_space_evict gave it */
+  uint8_t            state;
+  uint16_t           slot, len;
+  zspan_t           *span;         /* STORED */
+  uint64_t           value;        /* PENDING: the page; ZERO: the value repeated */
+} swap_entry_t;
+
+typedef struct swap_table {
+  swap_entry_t **buckets;
+  unsigned       nbuckets;          /* a power of two */
+  uint64_t       count;             /* entries, PENDING among them */
+  unsigned       busy;              /* evictions between their two steps */
+  bool           forking;
+} swap_table_t;
+
+#define FIRST_BUCKETS 256u
+
+static unsigned bucket(const swap_table_t *t, uint64_t va)
+{
+  uint64_t h = (va >> 12) * 0x9E3779B97F4A7C15ull;
+  return (unsigned)(h >> 32) & (t->nbuckets - 1);
+}
+
+static swap_entry_t *find(const swap_table_t *t, uint64_t va)
+{
+  if (t == NULL || t->count == 0)
+    return NULL;
+  for (swap_entry_t *e = t->buckets[bucket(t, va)]; e != NULL; e = e->next)
+    if (e->va == va)
+      return e;
+  return NULL;
+}
+
+static void unlink_entry(swap_table_t *t, swap_entry_t *x)
+{
+  for (swap_entry_t **e = &t->buckets[bucket(t, x->va)]; *e != NULL; e = &(*e)->next)
+    if (*e == x) {
+      *e = x->next;
+      t->count--;
+      return;
+    }
+}
+
+static void link_entry(swap_table_t *t, swap_entry_t *x)
+{
+  unsigned b = bucket(t, x->va);
+  x->next = t->buckets[b];
+  t->buckets[b] = x;
+  t->count++;
+}
+
+/* --- Settings and counts --------------------------------------------------- */
+
+bool            swap_aging;
+static bool     enabled;
+static uint64_t ceiling_pages;
+static uint64_t held_pages;                    /* STORED and ZERO, over every task */
+static uint64_t n_compressed, n_restored, n_refused, n_zero;
+static uint64_t next_gen = 1;
+static uint64_t why[8];                        /* evict's refusals, by reason (*Swap) */
+
+static bool in_private_range(uint64_t va)
+{
+  return va >= VM_BASE;
+}
+
+/* What the page counts toward while it is mapped: the task's application
+ * space or its private range (h.process, p->pages; h.vm, mapped). */
+static void count_mapped(process_t *p, uint64_t va, int by)
+{
+  if (in_private_range(va) || vm_in_low_window(p, va, va + PAGE_SIZE))
+    __atomic_add_fetch(&p->vm.mapped, (uint64_t)((int64_t)by * PAGE_SIZE), __ATOMIC_RELAXED);
+  else
+    __atomic_add_fetch(&p->pages, (uint64_t)(int64_t)by, __ATOMIC_RELAXED);
+}
+
+/* --- Putting a page back --------------------------------------------------- */
+
+static void fill(uint64_t pa, const swap_entry_t *e)
+{
+  uint64_t *w = phys_to_virt(pa);
+  if (e->state == ZERO) {
+    for (unsigned i = 0; i < PAGE_SIZE / 8; i++)
+      w[i] = e->value;
+  } else {
+    /* The store's own data: a failure is the kernel's bug, never the
+     * task's; the page is left zeroed rather than half filled. */
+    if (lz4_decompress(object_at(e->span, e->slot), e->len, (uint8_t *)w, PAGE_SIZE) != 0) {
+      klog("swap: a stored page at &%lX did not decompress", (unsigned long)e->va);
+      page_zero(w);
+    }
+  }
+}
+
+bool swap_held_locked(process_t *p, uint64_t page)
+{
+  return find(p->swap, page) != NULL;
+}
+
+int swap_restore_locked(process_t *p, uint64_t page, uint64_t *spare, int kind)
+{
+  swap_table_t *t = p->swap;
+  swap_entry_t *e = find(t, page);
+  uint64_t      pa;
+  int           r;
+
+  if (e == NULL)
+    return 0;
+  if (e->state == PENDING) {
+    /* Still being compressed: the page itself goes straight back, and
+     * the evictor, finding its entry gone, drops its copy. */
+    pa = e->value;
+    r = kind >= 0 ? mmu_space_map(&p->space, page, pa, (mmu_user_t)kind)
+                  : mmu_space_map_attrs(&p->space, page, pa, e->attrs);
+    if (r < 0)
+      return -1;
+    if (r > 0)
+      pages_free(pa, 1);                 /* something else there: ours is not wanted */
+    unlink_entry(t, e);
+    system_heap_free(e);
+    count_mapped(p, page, 1);
+    return 1;
+  }
+  pa = spare != NULL ? *spare : 0;
+  if (pa == 0 && (pa = pages_alloc(1)) == 0)
+    return -1;
+  fill(pa, e);
+  if (kind == MMU_USER_CODE || kind == MMU_USER_CODE_RW)
+    cache_sync_instructions((uintptr_t)phys_to_virt(pa), (uintptr_t)phys_to_virt(pa) + PAGE_SIZE);
+  r = kind >= 0 ? mmu_space_map(&p->space, page, pa, (mmu_user_t)kind)
+                : mmu_space_map_attrs(&p->space, page, pa, e->attrs);
+  if (r < 0) {
+    if (spare == NULL || *spare != pa)
+      pages_free(pa, 1);
+    return -1;
+  }
+  if (r > 0) {
+    /* Mapped already by something that did not ask: what is there wins. */
+    if (spare == NULL || *spare != pa)
+      pages_free(pa, 1);
+  } else {
+    if (spare != NULL && *spare == pa)
+      *spare = 0;                        /* the caller's page is the task's now */
+    count_mapped(p, page, 1);
+  }
+  unlink_entry(t, e);
+  if (e->state == STORED)
+    store_drop(e->span, e->slot);
+  system_heap_free(e);
+  __atomic_sub_fetch(&held_pages, 1, __ATOMIC_RELAXED);
+  __atomic_sub_fetch(&p->swapped, 1, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&n_restored, 1, __ATOMIC_RELAXED);
+  return 1;
+}
+
+/* The protection to put a page of p's private range back with: its run's,
+ * as a first touch would; -1 (the page's own) elsewhere.  Under the map
+ * lock, from vm_swap_kind_locked (c.vm). */
+static int kind_for(process_t *p, uint64_t page)
+{
+  if (in_private_range(page) || vm_in_low_window(p, page, page + PAGE_SIZE))
+    return vm_swap_kind_locked(p, page);
+  return -1;
+}
+
+int swap_fault(process_t *p, uint64_t page)
+{
+  uint64_t      state, spare = 0;
+  swap_entry_t *e;
+  int           r;
+
+  page &= ~(uint64_t)(PAGE_SIZE - 1);
+  if (p == NULL || p->swap == NULL || __atomic_load_n(&p->swap->count, __ATOMIC_RELAXED) == 0)
+    return 0;
+  state = spinlock_acquire(&p->vm.lock);
+  e = find(p->swap, page);
+  if (e == NULL) {
+    spinlock_release(&p->vm.lock, state);
+    return 0;
+  }
+  if (e->state != PENDING) {
+    /* A page to fill: allocated with the lock let go, so that it may be
+     * reclaimed for, and the entry looked for again. */
+    spinlock_release(&p->vm.lock, state);
+    if ((spare = pages_alloc(1)) == 0) {
+      if (thread_self() != NULL)
+        thread_self()->fault_nomem = true;
+      return -1;
+    }
+    state = spinlock_acquire(&p->vm.lock);
+  }
+  r = swap_restore_locked(p, page, &spare, kind_for(p, page));
+  spinlock_release(&p->vm.lock, state);
+  if (spare != 0)
+    pages_free(spare, 1);
+  /* Gone meanwhile (another thread put it back): try the access again. */
+  return r == 0 ? 1 : r;
+}
+
+/* --- Unmapping, forking, ending ------------------------------------------- */
+
+void swap_drop_range(process_t *p, uint64_t base, uint64_t end)
+{
+  swap_table_t *t = p->swap;
+  swap_entry_t *gone = NULL;
+  uint64_t      state, pages_back = 0;
+
+  if (t == NULL || __atomic_load_n(&t->count, __ATOMIC_RELAXED) == 0)
+    return;
+  state = spinlock_acquire(&p->vm.lock);
+  if ((end - base) / PAGE_SIZE <= 64) {
+    for (uint64_t a = base; a < end; a += PAGE_SIZE) {
+      swap_entry_t *e = find(t, a);
+      if (e != NULL) {
+        unlink_entry(t, e);
+        e->next = gone;
+        gone = e;
+      }
+    }
+  } else {
+    for (unsigned b = 0; b < t->nbuckets && t->count != 0; b++)
+      for (swap_entry_t **e = &t->buckets[b]; *e != NULL;) {
+        swap_entry_t *x = *e;
+        if (x->va >= base && x->va < end) {
+          *e = x->next;
+          t->count--;
+          x->next = gone;
+          gone = x;
+        } else
+          e = &x->next;
+      }
+  }
+  spinlock_release(&p->vm.lock, state);
+  while (gone != NULL) {
+    swap_entry_t *x = gone;
+    gone = x->next;
+    if (x->state == PENDING)
+      pages_free(x->value, 1);           /* the evictor finds it gone and drops its copy */
+    else {
+      if (x->state == STORED)
+        store_drop(x->span, x->slot);
+      pages_back++;
+    }
+    system_heap_free(x);
+  }
+  if (pages_back != 0) {
+    __atomic_sub_fetch(&held_pages, pages_back, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&p->swapped, pages_back, __ATOMIC_RELAXED);
+  }
+}
+
+void swap_task_free(process_t *p)
+{
+  if (p->swap == NULL)
+    return;
+  swap_drop_range(p, 0, ~(uint64_t)0);
+  system_heap_free(p->swap->buckets);
+  system_heap_free(p->swap);
+  p->swap = NULL;
+}
+
+static swap_table_t *new_table(unsigned nbuckets);
+static bool table_ready(process_t *p);
+
+void swap_fork_begin(process_t *parent)
+{
+  /* The table first, so that its forking flag is there to see: an
+   * eviction that made the table after this looked would not know of the
+   * fork.  Without memory for one, the parent's pages stay for good. */
+  if (!table_ready(parent)) {
+    parent->no_swap = true;
+    return;
+  }
+  for (;;) {
+    uint64_t state = spinlock_acquire(&parent->vm.lock);
+    bool     idle;
+    parent->swap->forking = true;
+    idle = parent->swap->busy == 0;
+    spinlock_release(&parent->vm.lock, state);
+    if (idle)
+      return;
+    thread_yield();                      /* an eviction between its two steps */
+  }
+}
+
+static swap_table_t *new_table(unsigned nbuckets)
+{
+  swap_table_t *t = system_heap_claim(sizeof *t);
+  if (t == NULL)
+    return NULL;
+  memset(t, 0, sizeof *t);
+  if ((t->buckets = system_heap_claim(nbuckets * sizeof t->buckets[0])) == NULL) {
+    system_heap_free(t);
+    return NULL;
+  }
+  memset(t->buckets, 0, nbuckets * sizeof t->buckets[0]);
+  t->nbuckets = nbuckets;
+  return t;
+}
+
+bool swap_fork_end(process_t *parent, process_t *child, bool copy)
+{
+  swap_table_t  *t = parent->swap, *ct;
+  swap_entry_t **spares = NULL;
+  uint64_t       want, state, n = 0, used = 0;
+  bool           ok = true;
+
+  if (t == NULL)
+    return true;
+  if (!copy || __atomic_load_n(&t->count, __ATOMIC_RELAXED) == 0)
+    goto done;
+  /* Records for the child's entries first, with no lock held: the count
+   * cannot grow while forking is set (nothing more is taken), only fall
+   * (the parent's threads touching pages). */
+  want = t->count;
+  if ((ct = new_table(t->nbuckets)) == NULL ||
+      (spares = system_heap_claim(want * sizeof spares[0])) == NULL) {
+    if (ct != NULL) {
+      system_heap_free(ct->buckets);
+      system_heap_free(ct);
+    }
+    ok = false;
+    goto done;
+  }
+  for (n = 0; n < want; n++)
+    if ((spares[n] = system_heap_claim(sizeof(swap_entry_t))) == NULL) {
+      ok = false;
+      break;
+    }
+  if (ok) {
+    state = spinlock_acquire(&parent->vm.lock);
+    for (unsigned b = 0; b < t->nbuckets; b++)
+      for (swap_entry_t *e = t->buckets[b]; e != NULL; e = e->next) {
+        swap_entry_t *c;
+        if (e->state == PENDING || used == n)
+          continue;                      /* none while forking; and never past the records */
+        c = spares[used++];
+        *c = *e;
+        if (c->state == STORED)
+          store_hold(c->span, c->slot);
+        link_entry(ct, c);
+      }
+    spinlock_release(&parent->vm.lock, state);
+    child->swap = ct;
+    child->swapped = used;
+    __atomic_add_fetch(&held_pages, used, __ATOMIC_RELAXED);
+  } else {
+    system_heap_free(ct->buckets);
+    system_heap_free(ct);
+  }
+  for (uint64_t i = used; i < n; i++)
+    system_heap_free(spares[i]);
+  system_heap_free(spares);
+done:
+  state = spinlock_acquire(&parent->vm.lock);
+  t->forking = false;
+  spinlock_release(&parent->vm.lock, state);
+  return ok;
+}
+
+/* --- Taking pages ------------------------------------------------------------ */
+
+/* Scratch for the compressor: a few, each taken by whoever is compressing
+ * (the reclaimer, or direct reclaim on any CPU); none free, nothing is
+ * compressed this time. */
+#define SCRATCHES 4u
+static struct {
+  uint8_t  out[PAGE_SIZE];
+  uint16_t table[LZ4_TABLE];
+  int      taken;
+} scratch[SCRATCHES];
+
+static int scratch_take(void)
+{
+  for (unsigned i = 0; i < SCRATCHES; i++) {
+    int expect = 0;
+    if (__atomic_compare_exchange_n(&scratch[i].taken, &expect, 1, false, __ATOMIC_ACQUIRE,
+                                    __ATOMIC_RELAXED))
+      return (int)i;
+  }
+  return -1;
+}
+
+static void scratch_give(int i)
+{
+  __atomic_store_n(&scratch[i].taken, 0, __ATOMIC_RELEASE);
+}
+
+/* The table to put entries in, made on first need and grown when it holds
+ * twice as many as it has buckets; with no lock held. */
+static bool table_ready(process_t *p)
+{
+  uint64_t      state;
+  swap_table_t *t = p->swap;
+
+  if (t == NULL) {
+    swap_table_t *made = new_table(FIRST_BUCKETS);
+    if (made == NULL)
+      return false;
+    state = spinlock_acquire(&p->vm.lock);
+    if (p->swap == NULL) {
+      p->swap = made;
+      made = NULL;
+    }
+    spinlock_release(&p->vm.lock, state);
+    if (made != NULL) {
+      system_heap_free(made->buckets);
+      system_heap_free(made);
+    }
+    return true;
+  }
+  if (t->count > 2ull * t->nbuckets && t->nbuckets < (1u << 20)) {
+    unsigned       n = t->nbuckets * 4u;
+    swap_entry_t **b = system_heap_claim(n * sizeof b[0]), **old;
+    if (b == NULL)
+      return true;                       /* longer chains, that is all */
+    memset(b, 0, n * sizeof b[0]);
+    state = spinlock_acquire(&p->vm.lock);
+    old = t->buckets;
+    {
+      unsigned oldn = t->nbuckets;
+      t->buckets = b;
+      t->nbuckets = n;
+      for (unsigned i = 0; i < oldn; i++)
+        while (old[i] != NULL) {
+          swap_entry_t *x = old[i];
+          old[i] = x->next;
+          x->next = b[bucket(t, x->va)];
+          b[bucket(t, x->va)] = x;
+        }
+    }
+    spinlock_release(&p->vm.lock, state);
+    system_heap_free(old);
+  }
+  return true;
+}
+
+/* Is the page one value repeated (a zeroed page touched, a filled
+ * buffer)?  Its value in *v. */
+static bool same_filled(const uint64_t *w, uint64_t *v)
+{
+  for (unsigned i = 1; i < PAGE_SIZE / 8; i++)
+    if (w[i] != w[0])
+      return false;
+  *v = w[0];
+  return true;
+}
+
+/* Take the page at va from p, if it still may go; aged false takes it
+ * whatever its access flag (the self-test).  1 if it went into the store,
+ * 0 if not, -1 if there is no room or scratch to take any more now. */
+static int evict(process_t *p, uint64_t va)
+{
+  swap_entry_t *e;
+  swap_table_t *t;
+  uint64_t      state, pa, attrs = 0, gen, value = 0;
+  int           sc, result = 0;
+  size_t        len = 0;
+  zspan_t      *span = NULL;
+  uint16_t      slot = 0;
+  uint8_t       kind;
+
+  if (__atomic_load_n(&held_pages, __ATOMIC_RELAXED) >= ceiling_pages) {
+    why[0]++;
+    return -1;
+  }
+  if (!table_ready(p) || (e = system_heap_claim(sizeof *e)) == NULL) {
+    why[1]++;
+    return -1;
+  }
+  if ((sc = scratch_take()) < 0) {
+    why[2]++;
+    system_heap_free(e);
+    return -1;
+  }
+
+  /* Step one, under the task's map lock: the page out of its space and a
+   * PENDING entry in, together. */
+  state = spinlock_acquire(&p->vm.lock);
+  t = p->swap;
+  if (t->forking || p->no_swap || find(t, va) != NULL ||
+      (pa = mmu_space_evict(&p->space, va, &attrs)) == 0) {
+    why[3]++;
+    spinlock_release(&p->vm.lock, state);
+    system_heap_free(e);
+    scratch_give(sc);
+    return 0;
+  }
+  memset(e, 0, sizeof *e);
+  e->va = va;
+  e->gen = gen = next_gen++;
+  e->attrs = attrs;
+  e->state = PENDING;
+  e->value = pa;
+  link_entry(t, e);
+  t->busy++;
+  count_mapped(p, va, -1);
+  spinlock_release(&p->vm.lock, state);
+
+  /* Step two, with no lock: the page, which nothing can write now (its
+   * entry is gone from every CPU's TLB, and it is held by this space
+   * alone), compressed.  Unless a thread waits on a shared futex keyed by
+   * its physical address (h.futex), which a page put back elsewhere would
+   * lose: then it stays.  Asked here, with the map lock let go, and again
+   * below: the futex lock is taken by a waiter that then reads the word,
+   * which may fault and want this task's map lock, so the two are never
+   * held together the other way about. */
+  {
+    const uint64_t *w = phys_to_virt(pa);
+    if (futex_page_waited(pa))
+      kind = 0;
+    else if (same_filled(w, &value))
+      kind = ZERO;
+    else {
+      len = lz4_compress((const uint8_t *)w, PAGE_SIZE, scratch[sc].out, LARGEST,
+                         scratch[sc].table);
+      kind = len == 0 ? 0 : STORED;
+      if (kind == STORED && !store_put(scratch[sc].out, (unsigned)len, &span, &slot)) {
+        kind = 0;
+        why[4]++;
+        result = -1;                     /* no memory for the store: stop for now */
+      }
+    }
+  }
+  scratch_give(sc);
+  if (kind != 0 && futex_page_waited(pa)) {
+    if (span != NULL)
+      store_drop(span, slot);
+    span = NULL;
+    kind = 0;
+  }
+
+  /* Step three: the entry made STORED, if it is still the one put in. */
+  state = spinlock_acquire(&p->vm.lock);
+  t = p->swap;
+  e = find(t, va);
+  if (e != NULL && e->gen == gen && e->state == PENDING) {
+    if (kind == 0) {
+      /* Did not compress, or no room: back where it was. */
+      unlink_entry(t, e);
+      (void)mmu_space_map_attrs(&p->space, va, pa, attrs);
+      count_mapped(p, va, 1);
+      t->busy--;
+      spinlock_release(&p->vm.lock, state);
+      system_heap_free(e);
+      if (result == 0)
+        __atomic_add_fetch(&n_refused, 1, __ATOMIC_RELAXED);
+      return result;
+    }
+    e->state = kind;
+    e->value = value;
+    e->span = span;
+    e->slot = slot;
+    e->len = (uint16_t)len;
+    t->busy--;
+    __atomic_add_fetch(&p->swapped, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&held_pages, 1, __ATOMIC_RELAXED);
+    spinlock_release(&p->vm.lock, state);
+    pages_free(pa, 1);
+    __atomic_add_fetch(&n_compressed, 1, __ATOMIC_RELAXED);
+    if (kind == ZERO)
+      __atomic_add_fetch(&n_zero, 1, __ATOMIC_RELAXED);
+    return 1;
+  }
+  /* Put back or let go meanwhile: whoever did that has the page. */
+  t->busy--;
+  spinlock_release(&p->vm.lock, state);
+  if (span != NULL)
+    store_drop(span, slot);
+  return 0;
+}
+
+/* The ranges walked in a task: application space and its upper range,
+ * then the private range.  The shared space between is everyone's. */
+static uint64_t next_range(uint64_t a)
+{
+  if (a < APP_BASE)
+    return APP_BASE;
+  if (a >= SHARED_BASE && a < VM_BASE)
+    return VM_BASE;
+  return a;
+}
+
+#define COLD_BATCH 64u
+
+/* Walk p from its cursor for up to tables leaf tables, taking cold pages;
+ * pages given back into *given.  True if the walk came round to the start
+ * of p's space (a whole pass done). */
+static bool walk_task(process_t *p, unsigned tables, uint64_t want, uint64_t *given, bool *stop)
+{
+  uint64_t cold[COLD_BATCH];
+  uint64_t a = next_range(p->swap_cursor);
+  bool     wrapped = false;
+
+  while (tables != 0 && *given < want && !*stop) {
+    uint64_t end = a < SHARED_BASE ? SHARED_BASE : VM_END;
+    unsigned aged, n, before = tables;
+    if (a >= VM_END) {
+      a = APP_BASE;
+      wrapped = true;
+      break;
+    }
+    n = mmu_space_age(&p->space, &a, end, cold, COLD_BATCH, 8, &aged);
+    why[6] += n;
+    if (aged != 0)
+      __atomic_store_n(&swap_aging, true, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < n && *given < want; i++) {
+      int r = evict(p, cold[i]);
+      if (r > 0)
+        (*given)++;
+      else if (r < 0) {
+        *stop = true;
+        break;
+      }
+    }
+    if (a >= end)
+      a = next_range(end);
+    tables = before > 8 ? before - 8 : 0;
+  }
+  p->swap_cursor = a;
+  return wrapped;
+}
+
+static unsigned cursor_id;
+
+static uint64_t scan(uint64_t want, bool direct)
+{
+  uint64_t given = 0;
+  bool     stop = false;
+
+  /* More than one may walk at once (the reclaimer, and direct reclaim on
+   * any CPU that found no page): every step is under the task's locks. */
+  if (!enabled || want == 0)
+    return 0;
+  if (!direct)
+    reserve_fill();
+  why[5]++;
+  /* Round the tasks, at most three times: the first round may only clear
+   * flags (every page was touched since it was mapped), the second finds
+   * what was not touched since. */
+  for (unsigned round = 0; round < 3 && given < want && !stop; round++) {
+    unsigned first = cursor_id, seen = 0;
+    for (;;) {
+      process_t *p = process_pin_next(cursor_id);
+      if (p == NULL) {
+        cursor_id = 0;                   /* round again from the lowest id */
+        break;
+      }
+      cursor_id = p->id;
+      seen++;
+      if (!p->no_swap && process_is_running(p)) {
+        /* The same window twice: the first walk clears the flags, the
+         * second takes what was not touched between.  Walked once each,
+         * a task with more tables than the budget (a program with
+         * gigabytes) never had a window seen twice, and nothing of it
+         * was ever taken (Pinebook, 04/12/2026 06:05). */
+        uint64_t from = p->swap_cursor, before = given;
+        why[7]++;
+        (void)walk_task(p, direct ? 64u : 512u, want, &given, &stop);
+        if (given < want && !stop) {
+          p->swap_cursor = from;
+          (void)walk_task(p, direct ? 64u : 512u, want, &given, &stop);
+        }
+        (void)before;
+      }
+      process_unpin(p);
+      if (given >= want || stop)
+        break;
+      (void)first;
+    }
+    (void)seen;
+  }
+  if (!direct)
+    reserve_fill();
+  return given;
+}
+
+static uint64_t count_none(void)
+{
+  return 0;                              /* nothing promised to OS_ChangeDynamicArea */
+}
+
+static reclaim_shrinker_t shrinker = { "compressed memory", scan, count_none, NULL };
+
+uint64_t swap_out_task(process_t *p)
+{
+  uint64_t given = 0;
+
+  /* Every page that may go, two walks so the flags are cleared, then
+   * taken whatever was touched between. */
+  for (unsigned pass = 0; pass < 2; pass++) {
+    bool stop = false;
+    p->swap_cursor = APP_BASE;
+    while (!walk_task(p, 1u << 20, ~(uint64_t)0, &given, &stop) && !stop)
+      ;
+  }
+  return given;
+}
+
+/* --- Settings ---------------------------------------------------------------- */
+
+static uint64_t ram_pages(void)
+{
+  uint64_t total = 0;
+
+  for (unsigned i = 0; i < ram_count(); i++) {
+    uint64_t start, end;
+    ram_block(i, &start, &end);
+    total += (end - start) / PAGE_SIZE;
+  }
+  return total;
+}
+
+void swap_start(void)
+{
+  class_shapes();
+  ceiling_pages = ram_pages() / 2;
+  enabled = true;
+  reserve_fill();
+  reclaim_set_last(&shrinker);
+  klog("swap: compressed memory on, up to %lu MB of pages held (half the RAM); LZ4, "
+       "%u size classes of %u bytes", (unsigned long)(ceiling_pages * PAGE_SIZE >> 20),
+       CLASSES, STEP);
+}
+
+void swap_read(swap_stats_t *out)
+{
+  memset(out, 0, sizeof *out);
+  out->flags = enabled ? SWAP_ON : 0;
+  out->ceiling = ceiling_pages * PAGE_SIZE;
+  out->held = __atomic_load_n(&held_pages, __ATOMIC_RELAXED) * PAGE_SIZE;
+  out->store = __atomic_load_n(&store_pages, __ATOMIC_RELAXED) * PAGE_SIZE;
+  out->compressed = n_compressed;
+  out->restored = n_restored;
+  out->refused = n_refused;
+}
+
+/* Turned off: everything held is put back, task by task, as far as memory
+ * allows. */
+static uint64_t bring_all_back(void)
+{
+  unsigned id = 0;
+  uint64_t back = 0;
+
+  for (;;) {
+    process_t *p = process_pin_next(id);
+    if (p == NULL)
+      break;
+    id = p->id;
+    while (p->swap != NULL && __atomic_load_n(&p->swap->count, __ATOMIC_RELAXED) != 0) {
+      uint64_t      state = spinlock_acquire(&p->vm.lock), va = 0;
+      swap_table_t *t = p->swap;
+      for (unsigned b = 0; b < t->nbuckets && va == 0; b++)
+        if (t->buckets[b] != NULL)
+          va = t->buckets[b]->va;
+      spinlock_release(&p->vm.lock, state);
+      if (va == 0 || swap_fault(p, va) < 0)
+        break;
+      back++;
+    }
+    process_unpin(p);
+  }
+  return back;
+}
+
+static const os_error_t *set(uint64_t flags, uint64_t ceiling)
+{
+  if (!cred_admin(process_self()))
+    return kernel_error(0x4A0, "SwapNotAdmin:Only an administrator may change compressed memory");
+  if (ceiling != 0) {
+    uint64_t pages = ceiling / PAGE_SIZE;
+    if (pages > ram_pages() * 2)
+      pages = ram_pages() * 2;
+    ceiling_pages = pages;
+  }
+  if (!(flags & SWAP_ON) && enabled) {
+    enabled = false;
+    klog("swap: compressed memory off; %lu pages put back", (unsigned long)bring_all_back());
+  } else if ((flags & SWAP_ON) && !enabled) {
+    enabled = true;
+    klog("swap: compressed memory on, up to %lu MB", (unsigned long)(ceiling_pages * PAGE_SIZE >> 20));
+  }
+  return NULL;
+}
+
+const os_error_t *swap_swi(swi_t *s)
+{
+  switch (s->r[1]) {
+    case 0: {
+      swap_stats_t st;
+      uint64_t     size = s->r[3];
+      if (size > sizeof st)
+        size = sizeof st;
+      if (size != 0 && !memcheck(s, s->r[2], size, true))
+        return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+      swap_read(&st);
+      if (size != 0)
+        memcpy((void *)(uintptr_t)s->r[2], &st, size);
+      s->r[0] = sizeof st;
+      return NULL;
+    }
+    case 1:
+      return set(s->r[2], s->r[3]);
+    default:
+      return kernel_error(0x1EA, "BadParameters:Bad parameters");
+  }
+}
+
+static bool word(const char **p, const char *w)
+{
+  const char *q = *p;
+  while (*q == ' ')
+    q++;
+  for (; *w != 0; w++, q++)
+    if ((*q | 0x20) != (*w | 0x20))
+      return false;
+  if (*q > ' ')
+    return false;
+  *p = q;
+  return true;
+}
+
+const os_error_t *swap_command(const char *tail, unsigned count)
+{
+  const char  *p = tail;
+  swap_stats_t st;
+
+  if (count != 0) {
+    if (word(&p, "On"))
+      return set(SWAP_ON, 0);
+    if (word(&p, "Off"))
+      return set(0, 0);
+    if (word(&p, "Size")) {
+      uint64_t mb = 0;
+      while (*p == ' ')
+        p++;
+      if (*p < '0' || *p > '9')
+        return kernel_error(0xDC, "SUTMSWP:Syntax: *Swap [On | Off | Size <MB>]");
+      while (*p >= '0' && *p <= '9')
+        mb = mb * 10u + (uint64_t)(*p++ - '0');
+      if (mb == 0)
+        return kernel_error(0xDC, "SUTMSWP:Syntax: *Swap [On | Off | Size <MB>]");
+      return set(enabled ? SWAP_ON : 0, mb << 20);
+    }
+    if (word(&p, "Out")) {
+      /* The calling task's own pages, all that may go (testing). */
+      process_t *me = process_self();
+      if (me == NULL)
+        return NULL;
+      output_printf("%lu pages compressed\n", (unsigned long)swap_out_task(me));
+      return NULL;
+    }
+    return kernel_error(0xDC, "SUTMSWP:Syntax: *Swap [On | Off | Size <MB>]");
+  }
+  swap_read(&st);
+  output_printf("Compressed memory: %s, up to %lu MB\n", enabled ? "on" : "off",
+                (unsigned long)(st.ceiling >> 20));
+  output_printf("Held: %lu KB of pages in %lu KB of memory", (unsigned long)(st.held >> 10),
+                (unsigned long)(st.store >> 10));
+  if (st.store != 0)
+    output_printf(" (%lu.%02lu to 1)", (unsigned long)(st.held / st.store),
+                  (unsigned long)((st.held * 100 / st.store) % 100));
+  output_printf("\nPages compressed %lu (one value repeated %lu), put back %lu, kept "
+                "(did not compress) %lu\n",
+                (unsigned long)st.compressed, (unsigned long)n_zero,
+                (unsigned long)st.restored, (unsigned long)st.refused);
+  output_printf("Free memory: %lu KB\n", (unsigned long)(pages_free_count() * PAGE_SIZE >> 10));
+  output_printf("Not taken: ceiling %lu, no record %lu, no scratch %lu, gone or touched %lu, "
+                "no store memory %lu; scans %lu, cold pages found %lu, tasks walked %lu\n",
+                (unsigned long)why[0], (unsigned long)why[1], (unsigned long)why[2],
+                (unsigned long)why[3], (unsigned long)why[4], (unsigned long)why[5],
+                (unsigned long)why[6], (unsigned long)why[7]);
+  /* Each task holding pages. */
+  {
+    unsigned id = 0;
+    for (;;) {
+      process_t *t = process_pin_next(id);
+      if (t == NULL)
+        break;
+      id = t->id;
+      if (t->swapped != 0)
+        output_printf("  %4u %-24s %8lu KB held\n", t->id, t->name,
+                      (unsigned long)(t->swapped * PAGE_SIZE >> 10));
+      process_unpin(t);
+    }
+  }
+  return NULL;
+}

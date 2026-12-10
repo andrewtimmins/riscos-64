@@ -247,6 +247,27 @@ static uint32_t          capture_allocated;
 
 static void *pw_saved;
 
+/* Stopped while silent (26/11/2026), as RKSound is: after IDLE_NS of
+ * buffers that are all zero the stream is stopped (STOP to the VideoCore,
+ * no more buffers sent), so an idle Pi takes no COMPLETE messages, no
+ * VCHIQ interrupts and no worker wakes for silence (one of each per
+ * buffer, about 190 a second at 48 kHz).  SoundDMA's interface goes on as
+ * before: a ticker every PROBE_CS wakes the worker, which calls SoundDMA
+ * for as many buffers as the time since the last look would have played,
+ * so the channels, the scheduler's beats and every SharedSound client keep
+ * real time; the first buffer that is not silence is the first sent when
+ * the stream starts again (START, then that buffer, then the rest of the
+ * priming count filled at once), so nothing of the sound's start is lost
+ * (it starts at most PROBE_CS late).  The jack's CONTROL is not sent
+ * again: the volume and destination are as they were. */
+#define IDLE_NS  3000000000u
+#define PROBE_CS 5L
+static volatile uint32_t suspended;       /* read by the VCHIQ callback */
+static bool              probe_ticking;
+static uint64_t          silent_since, probe_at;
+static volatile uint32_t want_suspend;
+static uint64_t          suspends, resumes, probes;
+
 /* --- helpers ------------------------------------------------------------------ */
 
 static uint64_t now_ns(void)
@@ -364,8 +385,9 @@ static void vchiq_callback(void *param, int reason, void *handle)
    * on the output" (s.Module:648-653). */
   if (m.data[0] & 0x40000000u)
     stats.starved++;
-  if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE))
-    return;
+  if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+    return;                               /* stopped for silence: what was queued, played */
   {
     /* MOV r0,r0,LSL #8; MOVS r2,r0,ASR #8: the count with its top byte
      * gone, sign extended from bit 23; a negative one counts as as many
@@ -461,17 +483,14 @@ static void do_set_rate(uint32_t index)
 
 /* AudioCustomDMAEnable's messages (s.Module): START, and the buffers to
  * send before anything comes back. */
-static void do_start(void)
+static uint32_t priming_count(void)
 {
-  vc_audio_msg_t m;
-  uint32_t       n = 0;
-  int32_t        r2 = (int32_t)sample_rate;
-  uint32_t       r1 = buff_size * 5;      /* SampleRate*0.05/(BuffSize/4) -> SampleRate/(BuffSize*5) */
+  uint32_t n = 0;
+  int32_t  r2 = (int32_t)sample_rate;
+  uint32_t r1 = buff_size * 5;            /* SampleRate*0.05/(BuffSize/4) -> SampleRate/(BuffSize*5) */
 
-  service_use();
-  memset(&m, 0, sizeof m);
-  m.type = VC_AUDIO_MSG_TYPE_START;
-  (void)msg_queue(&m);
+  if (r1 == 0)
+    return 2;
   /* "Hack - 8kHz seems to need extra?  16kHz also needs extra" */
   if (sample_rate == 8000 || sample_rate == 16000)
     n += 2;
@@ -483,6 +502,23 @@ static void do_start(void)
     n++;
   if (n < 2)
     n = 2;
+  return n;
+}
+
+static void probe_off(void);
+
+static void do_start(void)
+{
+  vc_audio_msg_t m;
+  uint32_t       n = priming_count();
+
+  probe_off();
+  silent_since = 0;
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_START;
+  (void)msg_queue(&m);
   buff_index = 0;
   sent_total = played_total = 0;
   stats.ahead_min = UINT32_MAX;
@@ -497,6 +533,10 @@ static void do_stop(void)
 {
   vc_audio_msg_t m;
 
+  if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
+    probe_off();                          /* STOP was sent as it went silent */
+    return;
+  }
   service_use();
   memset(&m, 0, sizeof m);
   m.type = VC_AUDIO_MSG_TYPE_STOP;
@@ -528,6 +568,16 @@ static void do_close(void)
   (void)_swix(VCHIQ_ServiceClose, _IN(0), service);
   (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
   connected = false;
+}
+
+static bool silent(const uint8_t *b)
+{
+  const uint64_t *w = (const uint64_t *)(const void *)b;
+  uint64_t        any = 0;
+
+  for (uint32_t k = 0; k < buff_size / 8u; k++)
+    any |= w[k];
+  return any == 0;
 }
 
 /* BufferCallback (s.Module), for each buffer the VideoCore has played:
@@ -570,6 +620,13 @@ static void send_buffers(void)
     if (t > stats.fill_ns_max)
       stats.fill_ns_max = t;
 
+    if (silent(buffers[idx])) {
+      if (silent_since == 0)
+        silent_since = now_ns();
+      else if (now_ns() - silent_since >= IDLE_NS)
+        __atomic_store_n(&want_suspend, 1u, __ATOMIC_RELEASE);
+    } else
+      silent_since = 0;
     slot = ring + (sent_total % RING_SLOTS) * RING_SLOT_SIZE;
     memcpy(slot, buffers[idx], buff_size);
     {
@@ -606,6 +663,125 @@ static void send_buffers(void)
     service_release();
 }
 
+/* The probe's ticker: only a wake for the worker (a ticker must not
+ * wait, Kernel s.TickEvents). */
+_kernel_oserror *bcmsound_probe(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *bcmsound_probe(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+    wake_worker();
+  return NULL;
+}
+
+static void probe_off(void)
+{
+  if (probe_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), bcmsound_probe_entry, pw_saved);
+  probe_ticking = false;
+  __atomic_store_n(&suspended, 0u, __ATOMIC_RELEASE);
+}
+
+/* After IDLE_NS of silence: STOP, and nothing more sent until a buffer
+ * that is not silence (probe). */
+static void do_suspend(void)
+{
+  vc_audio_msg_t m;
+
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&suspended, __ATOMIC_ACQUIRE))
+    return;
+  if (!probe_ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), PROBE_CS - 1L, bcmsound_probe_entry, pw_saved) != NULL)
+      return;                             /* no ticker: it keeps streaming */
+    probe_ticking = true;
+  }
+  __atomic_store_n(&suspended, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&idle_buffers, 0u, __ATOMIC_RELEASE);
+  idle_bytes = 0;
+  service_use();
+  memset(&m, 0, sizeof m);
+  m.type = VC_AUDIO_MSG_TYPE_STOP;
+  (void)msg_queue(&m);
+  service_release();
+  probe_at = now_ns();
+  suspends++;
+}
+
+/* While stopped: SoundDMA asked for the buffers the time since the last
+ * look would have played, and the stream started again on the first that
+ * is not silence, which is the first sent. */
+static void probe(void)
+{
+  uint64_t now = now_ns(), period;
+  uint32_t n;
+
+  if (sample_rate == 0 || buff_size < 4)
+    return;
+  period = (uint64_t)(buff_size / 4u) * 1000000000u / sample_rate;
+  if (period == 0)
+    period = 5000000u;
+  n = (uint32_t)((now - probe_at) / period);
+  if (n > 200u) {                         /* held up a long while: not all of it again */
+    probe_at = now - 200u * period;
+    n = 200u;
+  }
+  probes++;
+  bool loud = false;
+  while (n-- > 0) {
+    uint32_t idx;
+
+    probe_at += period;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      return;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    stats.fills++;
+    if (!silent(buffers[idx])) {
+      loud = true;
+      break;
+    }
+  }
+  if (!loud)
+    return;
+  /* The buffer just filled (buffers[buff_index ^ 1]) is not silence: START
+   * as do_start does, keeping SoundDMA's buffer order, that buffer sent
+   * first, and the rest of the priming count filled straight after. */
+  resumes++;
+  {
+    uint32_t keep = buff_index, count = priming_count();
+    uint8_t *slot;
+    vc_audio_msg_t m;
+
+    do_start();                           /* START; the counts from 0 */
+    buff_index = keep;
+    __atomic_store_n(&idle_buffers, 0u, __ATOMIC_RELEASE);
+    service_use();
+    slot = ring + (sent_total % RING_SLOTS) * RING_SLOT_SIZE;
+    memcpy(slot, buffers[keep ^ 1u], buff_size);
+    memset(&m, 0, sizeof m);
+    m.type = VC_AUDIO_MSG_TYPE_WRITE;
+    m.data[0] = buff_size;
+    if (msg_queue(&m) == NULL &&
+        _swix(VCHIQ_BulkQueueTransmit, _INR(0, 4), service, slot, (long)buff_size,
+              (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED, 0L) == NULL) {
+      sent_total++;
+      stats.buffers_sent++;
+      stats.bytes_sent += buff_size;
+    }
+    service_release();
+    __atomic_store_n(&idle_buffers, count - 1u, __ATOMIC_RELEASE);
+  }
+}
+
 _kernel_oserror *bcmsound_work(_kernel_swi_regs *r, void *pw);
 _kernel_oserror *bcmsound_work(_kernel_swi_regs *r, void *pw)
 {
@@ -640,8 +816,16 @@ _kernel_oserror *bcmsound_work(_kernel_swi_regs *r, void *pw)
     __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
   }
-  if (connected)
+  if (connected && __atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&running, __ATOMIC_ACQUIRE))
+      probe();
+  }
+  if (connected && !__atomic_load_n(&suspended, __ATOMIC_ACQUIRE)) {
     send_buffers();
+    if (__atomic_load_n(&want_suspend, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+      do_suspend();
+  }
   return NULL;
 }
 
@@ -875,6 +1059,9 @@ _kernel_oserror *bcmsound_final(int fatal, int podule, void *pw)
    * our caller may hold. */
   post(CMD_CLOSE, 0, 0);
   (void)futex_wait_while(&closed, 0u, 500);
+  if (probe_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), bcmsound_probe_entry, pw_saved);
+  probe_ticking = false;
   if (worker != 0)
     (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
   worker = 0;
@@ -921,6 +1108,9 @@ static void show_stats(void)
       (unsigned long long)s.fills, (unsigned long long)(s.fill_ns_max / 1000u),
       (unsigned long long)(s.fills != 0 ? s.fill_ns_total / s.fills / 1000u : 0),
       (unsigned long long)s.wakes, (unsigned long long)s.commands_lost);
+  say("  stopped for silence %llu times, started again %llu times, %llu looks while "
+      "stopped%s", (unsigned long long)suspends, (unsigned long long)resumes,
+      (unsigned long long)probes, suspended ? "; stopped now (silence)" : "");
   if (capture != NULL)
     say("  capture: %u of %u bytes", (unsigned)capture_used, (unsigned)capture_size);
 }

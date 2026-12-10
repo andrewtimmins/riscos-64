@@ -533,8 +533,16 @@ static void filer(void)
                      "Filer_Truncation -LargeIconDisplay 300 -SmallIconDisplay 400 -FullInfoDisplay 4096\n"
                      "Filer_Layout -SmallIcons -SortByDate -ReverseSort\n"
                      "Filer_DClickHold 30\n"
-                     "Filer_Visibility -ExcludeOS\n"
+                     "Filer_Visibility -ExcludeOS -HideSystem\n"
                      "Echo mine\n") == 0);
+  /* Show system folders (RemovedInUse at a disc's root): kept through a read and a write. */
+  CHECK(!s.show_system);
+  fl_read_filer("Filer_Visibility -IncludeOS -ShowSystem\n", &s);
+  CHECK(s.show_system && !s.hide_os);
+  fl_filer_commands(&s, text, sizeof text);
+  CHECK(strstr(text, "Filer_Visibility -IncludeOS -ShowSystem\n") != NULL);
+  fl_read_filer(old, &s);
+  CHECK(!s.show_system && s.hide_os);
   s.dclick = false;
   s.confirm = false;
   fl_filer_commands(&s, text, sizeof text);

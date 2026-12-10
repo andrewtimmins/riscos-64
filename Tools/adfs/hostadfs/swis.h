@@ -9,6 +9,7 @@
 #define _OUTR(i,j) (~0U >> (i) ^ ~0U >> ((j) + 1))
 enum { OS_WriteC = 0, OS_Write0 = 2, OS_NewLine = 3, OS_CLI = 5, OS_Word = 7, OS_Module = 0x1E, OS_ServiceCall = 0x30,
        OS_FSControl = 0x29, OS_VFS = 0x80, OS_Futex = 0x81,
-       OS_ReadMonotonicTime = 0x42, OS_Process = 0x81 };   /* answered with nothing: root, time 0 */
+       OS_ReadMonotonicTime = 0x42, OS_Clock = 0x71, OS_Process = 0x81,
+       OS_CallEvery = 0x3C, OS_RemoveTickerEvent = 0x3D, OS_Worker = 0x8D };   /* answered with nothing: root, time 0 */
 _kernel_oserror *_swix(int swi, unsigned mask, ...);
 #endif

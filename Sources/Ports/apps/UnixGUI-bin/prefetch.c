@@ -98,7 +98,7 @@ static int collect(long tag, int seconds, const char *path)
   return 0;
 }
 
-static int replay(const char *path)
+static int replay(const char *path, long reason)
 {
   FILE *f = fopen(path, "rb");
   long  size, out[4];
@@ -112,7 +112,7 @@ static int replay(const char *path)
     return 1;
   }
   fclose(f);
-  if (vm(2, (long)trace, size, 0, out) < 0)
+  if (vm(reason, (long)trace, size, 0, out) < 0)
     return 1;
   printf("prefetch: %s: %ld files read, %ld passed over, %ld KB from the disc, %ld KB in memory\n",
          path, out[0], out[1], out[2], out[3]);
@@ -126,7 +126,12 @@ int main(int argc, char **argv)
   if (argc == 5 && strcmp(argv[1], "collect") == 0)
     return collect(atol(argv[2]), atoi(argv[3]), argv[4]);
   if (argc == 3 && strcmp(argv[1], "replay") == 0)
-    return replay(argv[2]);
-  fprintf(stderr, "usage: prefetch record <seconds> | collect <tag> <seconds> <trace> | replay <trace>\n");
+    return replay(argv[2], 2);
+  /* The same, giving way to every other read (OS_VM 10 reason 3): the
+   * warming after a log-in (bin/warm). */
+  if (argc == 3 && strcmp(argv[1], "warm") == 0)
+    return replay(argv[2], 3);
+  fprintf(stderr, "usage: prefetch record <seconds> | collect <tag> <seconds> <trace> | "
+                  "replay <trace> | warm <trace>\n");
   return 2;
 }
