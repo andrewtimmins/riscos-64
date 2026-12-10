@@ -1,0 +1,410 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+
+/* adminfile.c: Users_AdminFileOp (&81E14), an administrator's chown, chmod
+ * and reset-to-defaults on a path, recursive or not, done as root
+ * (Doc.Plans.FilerToolbar 4.3, Andy 10/12/2026: "Take ownership and Reset
+ * permissions through a NEW narrow Users SWI, administrator only, the check
+ * done in the module, asking for the admin's own password (Run as pattern)").
+ *
+ * The Properties window and the Filer run as the person logged in, and
+ * chown is root's, so the work is the module's: the caller must be root or
+ * an administrator (group wheel) and must give their own password, which
+ * is checked here, with the log-in's 2 s delay after a wrong one, so a
+ * program that calls the SWI itself gains nothing.  Every attempt, refused
+ * or done, is said on the serial log.
+ *
+ * A job is the work on one path: a first walk counts the objects (so the
+ * progress has a total), a second does the work, each object chown'd,
+ * chmod'd and its Locked attribute set as asked, as root on the module's
+ * worker.  Reason 0 runs it and waits; reason 1 starts it in the
+ * background for a window that shows its progress (2) and may stop it (3). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "users.h"
+
+#define FAIL_DELAY_MS 2000u
+#define JOBS          8u
+#define KEEP          ((uint32_t)0xFFFFFFFFu)
+
+/* The strings in Messages the SWI uses are the existing ones: BadPass, NotPerm, NoOwnPass,
+ * BadCommand, NoMem. */
+
+typedef struct {
+  bool     used, finished;
+  uint32_t uid;                           /* who started it */
+  char     who[NAME_MAX_LEN + 1];
+  uint32_t flags;
+  char     path[512];
+  uint32_t new_uid, new_gid, mode, mask, locked;
+  volatile uint32_t state;                /* ADMIN_RUNNING ... */
+  volatile uint32_t total, done, failed;
+  volatile uint32_t cancel;
+  uint32_t order;                         /* for reusing the oldest */
+  bool     counting;
+} job_t;
+
+static job_t     jobs[JOBS];
+static mtx_t     jobs_lock;
+static once_flag jobs_once = ONCE_FLAG_INIT;
+static uint32_t  job_counter;
+
+static void jobs_init(void)
+{
+  mtx_init(&jobs_lock, mtx_plain);
+}
+
+/* --- the authority ------------------------------------------------------- */
+
+/* Whether caller (root, or the account) may do this, with password: NULL if so.
+ * Exposed so that the self-test checks it with accounts of its own. */
+const _kernel_oserror *adminfile_authorise(const account_t *caller, bool root,
+                                           const char *password)
+{
+  if (!root && !account_in_wheel(caller->name)) {
+    users_log("users: admin file op: refused for %s: not an administrator", caller->name);
+    return users_error(ERR_NOT_PERM, "NotPerm", NULL);
+  }
+  if (root)
+    return NULL;
+  if (password == NULL || !account_verify(caller->name, password, true)) {
+    users_sleep_ms(FAIL_DELAY_MS);
+    users_log("users: admin file op: %s gave a wrong password%s", caller->name,
+              account_has_password(caller->name) ? "" : " (the account has no password)");
+    if (!account_has_password(caller->name))
+      return users_error(ERR_NOT_PERM, "NoOwnPass", NULL);
+    return users_error(ERR_BAD_PASS, "BadPass", NULL);
+  }
+  return NULL;
+}
+
+/* --- the walk ------------------------------------------------------------- */
+
+typedef struct {
+  job_t *j;
+  bool   count;                           /* the counting walk, changing nothing */
+} walk_t;
+
+static void apply_one(job_t *j, const char *riscos, uint32_t type)
+{
+  char     posix[512];
+  uint8_t  block[128];
+  uint32_t mode, access, load, kind_dir = (type == 2 || type == 3) ? 1u : 0u;
+  uint32_t want_mode;
+  bool     reset = (j->flags & ADMIN_RESET) != 0;
+  bool     failed = false;
+  const _kernel_oserror *e;
+
+  if (!account_posix_name(riscos, posix, sizeof posix)) {
+    users_log("users: admin file op: %s has no POSIX name", riscos);
+    j->failed++;
+    return;
+  }
+  if (_swix(OS_Path, _INR(0, 2), 1L, posix, block) != NULL) {
+    j->failed++;
+    return;
+  }
+  memcpy(&mode, block, 4);
+  memcpy(&load, block + 16, 4);
+  memcpy(&access, block + 24, 4);
+  mode &= 07777u;
+  if (j->new_uid != KEEP || j->new_gid != KEEP) {
+    e = _swix(OS_Path, _INR(0, 3) | _INR(6, 7), 15L, posix, (long)j->new_uid, (long)j->new_gid, -1L,
+              0L);
+    /* A reset on a disc with nowhere to keep an owner (&449) is the mode alone. */
+    if (e != NULL && !(reset && e->errnum == 0x449)) {
+      users_log("users: admin file op: %s could not be given to %d:%d: %s", posix,
+                (int)j->new_uid, (int)j->new_gid, e->errmess);
+      failed = true;
+    }
+  }
+  if (reset) {
+    /* 0644 for a file, 0755 for a folder, and for a program (type &E1F), which
+     * keeps its run bits; the set-user-ID, set-group-ID and sticky bits go. */
+    bool program = !kind_dir && (load & 0xFFF00000u) == 0xFFF00000u && ((load >> 8) & 0xFFFu) == 0xE1Fu;
+    want_mode = kind_dir || program ? 0755u : 0644u;
+    e = _swix(OS_Path, _INR(0, 2) | _INR(6, 7), 14L, posix, (long)want_mode, -1L, 0L);
+    if (e != NULL) {
+      users_log("users: admin file op: %s could not be made %o: %s", posix, want_mode, e->errmess);
+      failed = true;
+    }
+    if ((access & 8u) != 0 &&
+        (e = _swix(OS_File, _INR(0, 1) | _IN(5), 4L, riscos, (long)(access & ~8u))) != NULL)
+      failed = true;
+  } else {
+    if (j->mask != 0) {
+      want_mode = (mode & ~j->mask) | (j->mode & j->mask);
+      if (want_mode != mode &&
+          (e = _swix(OS_Path, _INR(0, 2) | _INR(6, 7), 14L, posix, (long)want_mode, -1L, 0L)) != NULL) {
+        users_log("users: admin file op: %s could not be made %o: %s", posix, want_mode,
+                  e->errmess);
+        failed = true;
+      }
+    }
+    if (j->locked != 0) {
+      /* Read again: chmod may have changed the access it is derived from. */
+      if (_swix(OS_Path, _INR(0, 2), 1L, posix, block) == NULL)
+        memcpy(&access, block + 24, 4);
+      uint32_t now = j->locked == 1 ? (access | 8u) : (access & ~8u);
+      if (now != access && (e = _swix(OS_File, _INR(0, 1) | _IN(5), 4L, riscos, (long)now)) != NULL) {
+        users_log("users: admin file op: %s Locked could not be changed: %s", riscos, e->errmess);
+        failed = true;
+      }
+    }
+  }
+  if (failed)
+    j->failed++;
+}
+
+static bool wanted(const job_t *j, uint32_t type, bool top)
+{
+  bool dir = type == 2 || type == 3;
+
+  if (top)
+    return true;
+  switch ((j->flags >> ADMIN_FILTER_SHIFT) & 3u) {
+  case 1:  return dir;                    /* folders only */
+  case 2:  return !dir;                   /* files only */
+  default: return true;
+  }
+}
+
+static void walk(walk_t *w, const char *riscos, uint32_t type, bool top)
+{
+  job_t *j = w->j;
+  char  *child, *buffer;
+  long   next = 0, read = 0;
+
+  if (j->cancel)
+    return;
+  if (wanted(j, type, top)) {
+    if (w->count)
+      j->total++;
+    else {
+      apply_one(j, riscos, type);
+      j->done++;
+    }
+  }
+  if ((type != 2 && type != 3) || (j->flags & ADMIN_RECURSIVE) == 0)
+    return;
+  if ((child = malloc(1024)) == NULL)
+    return;
+  buffer = child + 512;
+  do {
+    read = 0;
+    if (j->cancel || _swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 10L, riscos, buffer, 1L, next, 512L,
+                           "*", &read, &next) != NULL)
+      break;
+    if (read > 0) {
+      uint32_t t = 0;
+
+      memcpy(&t, buffer + 16, 4);
+      snprintf(child, 512, "%s.%s", riscos, buffer + 20);
+      walk(w, child, t, false);
+    }
+  } while (next != -1);
+  free(child);
+}
+
+/* The job run, as root, on the worker (or at once, for root). */
+static const _kernel_oserror *job_run(void *arg)
+{
+  job_t *j = arg;
+  walk_t w;
+  long   type = 0;
+
+  w.j = j;
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, j->path, &type) != NULL || type == 0) {
+    j->failed = 1;
+    j->state = ADMIN_FAILED;
+    j->finished = true;
+    return users_error(ERR_NOT_PERM, "BadCommand", NULL);
+  }
+  j->counting = true;
+  w.count = true;
+  walk(&w, j->path, (uint32_t)type, true);
+  j->counting = false;
+  j->done = 0;
+  w.count = false;
+  walk(&w, j->path, (uint32_t)type, true);
+  users_log("users: admin file op: %s %s %s%s: %u done, %u failed%s", j->who,
+            (j->flags & ADMIN_RESET) != 0 ? "reset" : "changed", j->path,
+            (j->flags & ADMIN_RECURSIVE) != 0 ? " and everything in it" : "", (unsigned)j->done,
+            (unsigned)j->failed, j->cancel ? " (stopped)" : "");
+  j->state = j->cancel ? ADMIN_STOPPED : j->failed != 0 ? ADMIN_FAILED : ADMIN_DONE;
+  j->finished = true;
+  return NULL;
+}
+
+/* --- the SWI -------------------------------------------------------------- */
+
+static void fill_job(job_t *j, uint32_t flags, const char *path, const account_t *c,
+                     uint32_t uid, uint32_t gid, uint32_t mode, uint32_t mask, uint32_t locked)
+{
+  memset(j, 0, sizeof *j);
+  j->used = true;
+  j->uid = c->uid;
+  snprintf(j->who, sizeof j->who, "%s", c->name);
+  j->flags = flags;
+  snprintf(j->path, sizeof j->path, "%s", path);
+  j->new_uid = uid;
+  j->new_gid = gid;
+  j->mode = mode & 07777u;
+  j->mask = mask & 07777u;
+  j->locked = locked;
+  j->state = ADMIN_RUNNING;
+}
+
+/* A new job's slot, a free one or the oldest finished one; NULL if all are running. */
+static job_t *job_slot(void)
+{
+  job_t *best = NULL;
+
+  for (unsigned i = 0; i < JOBS; i++) {
+    if (!jobs[i].used)
+      return &jobs[i];
+    if (jobs[i].finished && (best == NULL || jobs[i].order < best->order))
+      best = &jobs[i];
+  }
+  return best;
+}
+
+static job_t *job_find(long id, const account_t *c, bool root)
+{
+  if (id < 1 || id > (long)JOBS || !jobs[id - 1].used)
+    return NULL;
+  if (!root && jobs[id - 1].uid != c->uid)
+    return NULL;
+  return &jobs[id - 1];
+}
+
+const _kernel_oserror *adminfile_swi(long *r)
+{
+  account_t c;
+  bool      root = false;
+  uint32_t  reason = (uint32_t)r[0] & 0xFFu, flags = (uint32_t)r[0] >> 8;
+  const _kernel_oserror *e;
+
+  call_once(&jobs_once, jobs_init);
+  if (!caller_account(&c, &root))
+    return users_error(ERR_NOT_PERM, "NotPerm", NULL);
+  if (reason == 2 || reason == 3 || reason == 4) {
+    job_t *j;
+
+    mtx_lock(&jobs_lock);
+    j = job_find(r[1], &c, root);
+    if (j == NULL) {
+      mtx_unlock(&jobs_lock);
+      r[0] = ADMIN_NO_JOB;
+      return NULL;
+    }
+    if (reason == 3)
+      j->cancel = 1;
+    if (reason == 4 && j->finished)
+      j->used = false;
+    r[0] = j->state;
+    r[1] = j->done;
+    r[2] = j->failed;
+    r[3] = j->total;
+    mtx_unlock(&jobs_lock);
+    return NULL;
+  }
+  if (reason > 1)
+    return users_error(ERR_NOT_PERM, "BadCommand", NULL);
+  /* 0 and 1: the work.  R1 path, R2 password, R3 uid, R4 gid, R5 mode, R6 mask, R7 locked. */
+  {
+    const char *path = (const char *)(uintptr_t)r[1], *password = (const char *)(uintptr_t)r[2];
+    uint32_t    uid = (uint32_t)r[3], gid = (uint32_t)r[4], locked = (uint32_t)r[7];
+    char        pw[132], where[512];
+    job_t      *j;
+
+    if (path == NULL || path[0] == '\0' || strlen(path) >= sizeof where)
+      return users_error(ERR_NOT_PERM, "BadCommand", NULL);
+    snprintf(where, sizeof where, "%s", path);
+    snprintf(pw, sizeof pw, "%s", password != NULL ? password : "");
+    e = adminfile_authorise(&c, root, password != NULL ? pw : NULL);
+    memset(pw, 0, sizeof pw);
+    if (e != NULL)
+      return e;
+    /* -2: the caller's own, so that a window need not look its ids up. */
+    if (uid == 0xFFFFFFFEu)
+      uid = c.uid;
+    if (gid == 0xFFFFFFFEu)
+      gid = c.gid;
+    if (locked > 2)
+      locked = 0;
+    mtx_lock(&jobs_lock);
+    if (reason == 1 && (j = job_slot()) == NULL) {
+      mtx_unlock(&jobs_lock);
+      return users_error(ERR_NOT_PERM, "NoMem", NULL);
+    }
+    if (reason == 0) {
+      job_t *o = malloc(sizeof *o);            /* never in the table: no one asks after it */
+
+      mtx_unlock(&jobs_lock);
+      if (o == NULL)
+        return users_error(ERR_NOT_PERM, "NoMem", NULL);
+      fill_job(o, flags, where, &c, uid, gid, (uint32_t)r[5], (uint32_t)r[6], locked);
+      users_log("users: admin file op: %s asked for %s on %s (flags &%x, owner %d:%d, mode %o/%o, locked %u)",
+                c.name, (flags & ADMIN_RESET) != 0 ? "a reset" : "a change", where, (unsigned)flags,
+                (int)uid, (int)gid, (unsigned)o->mode, (unsigned)o->mask, (unsigned)locked);
+      e = as_root(job_run, o);
+      r[0] = o->done;
+      r[1] = o->failed;
+      free(o);
+      return e;
+    }
+    fill_job(j, flags, where, &c, uid, gid, (uint32_t)r[5], (uint32_t)r[6], locked);
+    j->order = ++job_counter;
+    mtx_unlock(&jobs_lock);
+    users_log("users: admin file op: %s asked for %s on %s (flags &%x, owner %d:%d, mode %o/%o, locked %u), job %u",
+              c.name, (flags & ADMIN_RESET) != 0 ? "a reset" : "a change", where, (unsigned)flags,
+              (int)uid, (int)gid, (unsigned)j->mode, (unsigned)j->mask, (unsigned)locked,
+              (unsigned)(j - jobs + 1));
+    worker_post(job_run, j);
+    r[0] = (long)(j - jobs + 1);
+    return NULL;
+  }
+}
+
+/* The self-test's: the work run at once as the caller is (root, in the test). */
+const _kernel_oserror *adminfile_test_run(uint32_t flags, const char *path, uint32_t uid,
+                                          uint32_t gid, uint32_t mode, uint32_t mask,
+                                          uint32_t locked, unsigned *done, unsigned *failed)
+{
+  static job_t t;
+  account_t    nobody;
+  const _kernel_oserror *e;
+
+  memset(&nobody, 0, sizeof nobody);
+  strcpy(nobody.name, "selftest");
+  fill_job(&t, flags, path, &nobody, uid, gid, mode, mask, locked);
+  e = job_run(&t);
+  *done = t.done;
+  *failed = t.failed;
+  return e;
+}

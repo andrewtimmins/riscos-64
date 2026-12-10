@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!MemSetup/!RunImage,e1f $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(OUT)/!PhoneSetup/!RunImage,e1f $(OUT)/!CastSetup/!RunImage,e1f $(OUT)/!IconBarSetup/!RunImage,e1f $(OUT)/!RAIDSetup/!RunImage,e1f $(OUT)/!VMSetup/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
+     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(OUT)/!PhoneSetup/!RunImage,e1f $(OUT)/!CastSetup/!RunImage,e1f $(OUT)/!IconBarSetup/!RunImage,e1f $(OUT)/!RAIDSetup/!RunImage,e1f $(OUT)/!VMSetup/!RunImage,e1f $(WORK)/Properties/!Properties/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -80,7 +80,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 # The pages made in the Network page's manner (h.uipage: c.uikit, c.uipage)
 # and their own headers.
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/raidpage.h $(WORK)/inc/raid.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
-              $(WORK)/inc/filerpage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
+              $(WORK)/inc/filerpage.h $(WORK)/inc/proppage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
               $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
               $(WORK)/inc/binpage.h $(WORK)/inc/vmcfgpage.h $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/castpage.h $(WORK)/inc/barpage.h $(WORK)/inc/weather.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
@@ -135,6 +135,10 @@ $(OBJ)/bin.o: $(FILER)/c/bin $(WORK)/inc/bin.h $(SDK_LIBS)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/inc/themepage.h: h/themepage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/proppage.h: h/proppage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -266,7 +270,7 @@ $(WORK)/res/MemSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/PhoneSetup/Templates $(WORK)/res/CastSetup/Templates $(WORK)/res/IconBarSetup/Templates $(WORK)/res/RAIDSetup/Templates $(WORK)/res/VMSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/Properties/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/PhoneSetup/Templates $(WORK)/res/CastSetup/Templates $(WORK)/res/IconBarSetup/Templates $(WORK)/res/RAIDSetup/Templates $(WORK)/res/VMSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -450,6 +454,20 @@ $(eval $(call page,PrntSetup,prntsetup,PrntSetup))
 # since 04/12/2026 the Archives page (c.archfiles; Doc.Plans.Archives 2),
 # file search (Doc.Plans.FileSearch 5) and thumbnails (Doc.Plans.
 # Thumbnails 4) as its sections.  The Archives entry (!ArchSetup) went.
+# The Filer's Properties window (c.propsetup, c.proplayout; Doc.Plans.FilerToolbar 4),
+# built into work/Properties/!Properties, which Tools.mkboot puts in
+# !Boot.RO800Hook.Res.  It reads the shares list as the File sharing page does.
+EXTRA_Properties := $(OBJ)/proplayout.o $(OBJ)/shares.o $(UI_OBJS)
+$(WORK)/Properties.elf: $(OBJ)/propsetup.o $(OBJ)/plugin.o $(EXTRA_Properties) $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/propsetup.o $(OBJ)/plugin.o $(EXTRA_Properties)
+
+$(WORK)/Properties/!Properties/!RunImage,e1f: $(WORK)/Properties.elf $(WORK)/res/Properties/Templates Properties/!Run,feb Properties/Messages
+	@mkdir -p $(WORK)/Properties/!Properties
+	$(CROSS)strip -o $@ $<
+	cp Properties/!Run,feb Properties/Messages $(WORK)/res/Properties/Templates $(WORK)/Properties/!Properties/
+	mv $(WORK)/Properties/!Properties/Templates $(WORK)/Properties/!Properties/Templates,fec
+	mv $(WORK)/Properties/!Properties/Messages $(WORK)/Properties/!Properties/Messages,fff
+
 EXTRA_FilerSetup := $(OBJ)/filerlayout.o $(OBJ)/archfiles.o $(UI_OBJS)
 $(eval $(call page,FilerSetup,filersetup,FilrSetup))
 # Pinboard (c.pinsetup, c.pinlayout), published as !PinSetup in 5.30
@@ -610,3 +628,12 @@ $(WORK)/micicons: $(OUT)/!MicSetup/!RunImage,e1f MicSetup/rename
 
 clean:
 	rm -rf $(WORK)
+
+# The Properties window's plain C on the host (test.proptest): gmake proptest.
+.PHONY: proptest
+proptest: h/proppage h/uipage c/proplayout test/proptest.c
+	@mkdir -p $(WORK)/host/inc
+	@cp h/proppage $(WORK)/host/inc/proppage.h
+	@cp h/uipage $(WORK)/host/inc/uipage.h
+	$(or $(HOSTCC),cc) -std=gnu11 -Wall -Wextra -Werror -I$(WORK)/host/inc -o $(WORK)/host/proptest -x c test/proptest.c -x c c/proplayout
+	$(WORK)/host/proptest
