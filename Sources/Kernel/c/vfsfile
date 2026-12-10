@@ -23,12 +23,14 @@
 #include "area.h"
 #include "block.h"
 #include "memcheck.h"
+#include "memmap.h"
 #include "clock.h"
 #include "inotify.h"
 #include "pagecache.h"
 #include "pages.h"
 #include "prefetch.h"
 #include "progimage.h"
+#include "string.h"
 #include "vfscore.h"
 #include "vfserror.h"
 #include "vfsfile.h"
@@ -155,6 +157,14 @@ const os_error_t *vfs_close(vfs_file_t *f)
   if ((f->flags & VFS_OPEN_PATH) == 0)
     inotify_node_event(n, (f->flags & VFS_OPEN_WRITE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, -1,
                        true);
+  /* What the driver keeps of a file written through this to write later
+   * (VFS_DRIVER_FLUSH): told it is closed. */
+  if ((m->driver->flags & VFS_DRIVER_FLUSH) != 0 && m->driver->flush != NULL &&
+      (f->flags & VFS_OPEN_WRITE) != 0 && f->written) {
+    mutex_lock(&n->lock);
+    (void)m->driver->flush(m->disc, n->ino, VFS_FLUSH_CLOSE);
+    mutex_unlock(&n->lock);
+  }
   if (m->driver->close != NULL && (f->flags & VFS_OPEN_PATH) == 0) {
     mutex_lock(&n->lock);
     m->driver->close(m->disc, n->ino, f->data);
@@ -174,9 +184,25 @@ const os_error_t *vfs_close(vfs_file_t *f)
 
 const os_error_t *vfs_sync(vfs_file_t *f)
 {
-  vfs_mount_t *m = f->node->mount;
+  vfs_node_t       *n = f->node;
+  vfs_mount_t      *m = n->mount;
+  const os_error_t *e = NULL;
 
-  return m->device != NULL ? block_sync(m->device) : NULL;
+  /* What the driver keeps to write later first (VFS_DRIVER_FLUSH: ADFS's
+   * lengths, written after the data), then the device's cache, so that
+   * both are on the disc when this returns. */
+  if ((m->driver->flags & VFS_DRIVER_FLUSH) != 0 && m->driver->flush != NULL &&
+      !(m->flags & VFS_MOUNT_READ_ONLY)) {
+    mutex_lock(&n->lock);
+    e = VFS_CALL(m, flush, n->ino, VFS_FLUSH_SYNC);
+    mutex_unlock(&n->lock);
+  }
+  if (m->device != NULL) {
+    const os_error_t *s = block_sync(m->device);
+    if (e == NULL)
+      e = s;
+  }
+  return e;
 }
 
 const os_error_t *vfs_read(vfs_file_t *f, uint64_t offset, uint64_t buffer, uint64_t length,
@@ -200,6 +226,84 @@ const os_error_t *vfs_write(vfs_file_t *f, uint64_t offset, uint64_t buffer,
   return vfs_write_kernel(f, offset, (const void *)(uintptr_t)buffer, length);
 }
 
+/* Reads through the page cache (c.pagecache, "Reads through the cache";
+ * 26/11/2026, tfileio): on a disc on a block device whose driver says its
+ * objects change only through the VFS (VFS_DRIVER_NAME_CACHE), keeps no
+ * open-file data (no open) and holds no streams.  ADFS's is one; FatFS
+ * has open and keeps to the driver; RAMFS has no device (its reads are a
+ * copy already); a network disc changes under us.  Built out with
+ * TESTFLAGS=-DVFS_READ_CACHE=0 (h.vfsfile), for a board test of the rest. */
+
+static bool read_cached(const vfs_file_t *f)
+{
+  const vfs_mount_t *m = f->node->mount;
+
+  return VFS_READ_CACHE && m->device != NULL && f->data == NULL &&
+         (m->driver->flags & (VFS_DRIVER_NAME_CACHE | VFS_DRIVER_STREAMS)) ==
+             VFS_DRIVER_NAME_CACHE &&
+         m->driver->open == NULL;
+}
+
+/* How many pages a miss reads at once: what the read wants, at least 64 KB
+ * and at most what pagecache_get_ahead reads (128 KB). */
+#define READ_AHEAD_LEAST 16u
+
+static const os_error_t *read_through_cache(vfs_file_t *f, uint64_t offset, uint8_t *buffer,
+                                            uint64_t length, uint64_t *done)
+{
+  vfs_node_t       *n = f->node;
+  const os_error_t *e;
+  uint64_t          size;
+
+  if ((e = vfs_size(n, &size)) != NULL)     /* kept in the node (vfscore) */
+    return e;
+  if (offset >= size)
+    return NULL;
+  if (length > size - offset)
+    length = size - offset;
+  while (*done < length) {
+    uint64_t at = offset + *done, index = at / PAGE_SIZE, pa = 0;
+    uint64_t pages = (length - *done + (at % PAGE_SIZE) + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    *done += pagecache_copy(n, at, buffer + *done, length - *done);
+    if (*done >= length)
+      break;
+    at = offset + *done;
+    index = at / PAGE_SIZE;
+    if (!pagecache_read_room(n, index)) {
+      /* No memory to spare, or far into a large file: the rest from the
+       * driver, as before. */
+      uint64_t got = 0;
+
+      mutex_lock(&n->lock);
+      e = VFS_CALL(n->mount, read, n->ino, f->data, at, buffer + *done, length - *done, &got);
+      /* A page here that a mapping changed (dirty) is newer than the
+       * driver's copy: it wins, as a read through the cache would see it. */
+      if (e == NULL && n->cache != NULL)
+        for (uint64_t from = at; from < at + got;) {
+          uint64_t       within = from % PAGE_SIZE, chunk = PAGE_SIZE - within;
+          cached_page_t *c = pagecache_find(n->cache, from / PAGE_SIZE);
+
+          if (chunk > at + got - from)
+            chunk = at + got - from;
+          if (c != NULL && c->dirty)
+            memcpy(buffer + *done + (from - at), (const uint8_t *)phys_to_virt(c->pa) + within,
+                   chunk);
+          from += chunk;
+        }
+      mutex_unlock(&n->lock);
+      *done += got;
+      return e;
+    }
+    if (pages < READ_AHEAD_LEAST)
+      pages = READ_AHEAD_LEAST;
+    if ((e = pagecache_get_ahead(n, index, (unsigned)(pages > 32 ? 32 : pages), &pa)) != NULL)
+      return e;
+    pagecache_release(n, index);
+  }
+  return NULL;
+}
+
 const os_error_t *vfs_read_kernel(vfs_file_t *f, uint64_t offset, void *buffer,
                                   uint64_t length, uint64_t *done)
 {
@@ -212,6 +316,8 @@ const os_error_t *vfs_read_kernel(vfs_file_t *f, uint64_t offset, void *buffer,
   if (length != 0 && !(n->mount->driver->flags & VFS_DRIVER_STREAMS))
     prefetch_touch(n, offset / PAGE_SIZE,
                    (offset + length + PAGE_SIZE - 1) / PAGE_SIZE - offset / PAGE_SIZE);
+  if (length != 0 && read_cached(f))
+    return read_through_cache(f, offset, buffer, length, done);
   /* A file something has mapped is read through its pages, so that a
    * program cannot see one thing through a mapping and another through a
    * descriptor (h.pagecache). */
@@ -294,11 +400,15 @@ const os_error_t *vfs_write_kernel(vfs_file_t *f, uint64_t offset, const void *b
   vfs_size_changing(n);
   e = VFS_CALL(n->mount, write, n->ino, f->data, offset, buffer, length);
   vfs_size_changing(n);
-  if (e == NULL)
+  if (e == NULL) {
     f->written = true;
+    /* What a mapping and a read through the cache see, with the lock
+     * still held, so that no read finds the driver's new bytes and the
+     * page's old ones. */
+    pagecache_wrote_locked(n, offset, buffer, length);
+  }
   mutex_unlock(&n->lock);
   if (e == NULL) {
-    pagecache_wrote(n, offset, buffer, length);   /* what a mapping sees */
     inotify_change_made();
     inotify_node_event(n, IN_MODIFY, 0, true);
   }
@@ -326,11 +436,12 @@ const os_error_t *vfs_set_extent(vfs_file_t *f, uint64_t size)
   vfs_size_changing(n);
   e = VFS_CALL(n->mount, truncate, n->ino, size);
   vfs_size_changing(n);
-  if (e == NULL)
+  if (e == NULL) {
     f->written = true;
+    pagecache_truncated_locked(n, size);  /* what the cache has past it is gone too */
+  }
   mutex_unlock(&n->lock);
   if (e == NULL) {
-    pagecache_truncated(n, size);         /* what the cache has past it is gone too */
     inotify_change_made();
     inotify_node_event(n, IN_MODIFY, 0, true);
   }

@@ -142,6 +142,32 @@ int main(void)
   font_ctx_forget(555);                           /* one that has none */
   CHECK(font_ctx_count() == 43);
 
+  /* tasks (tport, from tfont's dbdc09ba8): a thread's task is noted once;
+   * a task's end gives back the state of every thread of it, and the lock
+   * a thread of it held is known as the task's */
+  {
+    unsigned before;
+
+    font_ctx_select(1001);
+    font_ctx_set_task(77);
+    font_ctx_select(1002);
+    font_ctx_set_task(77);
+    font_ctx_select(1003);
+    CHECK(font_ctx_task() == 0);
+    font_ctx_set_task(88);
+    CHECK(font_ctx_task() == 88);
+    CHECK(font_ctx_thread_of_task(1001, 77) && font_ctx_thread_of_task(1002, 77));
+    CHECK(!font_ctx_thread_of_task(1003, 77) && !font_ctx_thread_of_task(1001, 0));
+    CHECK(!font_ctx_thread_of_task(424242, 77));
+    before = font_ctx_count();
+    font_ctx_task_ended(77, 0);
+    CHECK(font_ctx_count() == before - 2);
+    CHECK(!font_ctx_thread_of_task(1001, 77) && font_ctx_thread_of_task(1003, 88));
+    font_ctx_task_ended(88, 1003);
+    CHECK(font_ctx_count() == before - 3);
+    font_ctx_select(200);
+  }
+
   /* more threads than states: the one used longest ago goes, the ones in
    * use stay.  200 is kept in use throughout. */
   for (uint64_t t = 5000; t < 5000 + 3 * FONT_CONTEXTS; t++) {

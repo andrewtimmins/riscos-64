@@ -178,6 +178,24 @@ static volatile uint32_t *dma;            /* the channel's registers */
 static long  worker;
 static void *pw_saved;
 
+/* Stopped while silent (26/11/2026), as RKSound and BCMSound are: after
+ * IDLE_NS of buffers that are all zero the DMA engine is stopped (the
+ * HAL's encoder set-up is left as it is), so an idle machine takes no
+ * period interrupts and the worker no wakes.  While stopped a ticker
+ * every PROBE_CS wakes the worker, which calls SoundDMA for as many
+ * buffers as the time would have played, keeping SoundDMA's clients in
+ * real time; the first buffer that is not silence is the first period
+ * played when the engine starts again, the rest of the ring silence
+ * (converted, so the subframes stay valid) that the fill replaces at
+ * once. */
+#define IDLE_NS  3000000000u
+#define PROBE_CS 5L
+static bool              suspended, probe_ticking;
+static uint64_t          silent_since, probe_at, period_ns_now;
+static volatile uint32_t want_suspend;
+static uint64_t          suspends, resumes, probes;
+static uint32_t          zeros[SRC_MAX / 4u];
+
 /* SoundDMA's buffers and callback, from CustomDMAEnable. */
 static uint8_t               *buffers[2];
 static uint32_t               buff_size;
@@ -457,6 +475,18 @@ int hdmiaudio_irq(_kernel_swi_regs *r, void *pw)
 
 /* --- the worker ------------------------------------------------------------------- */
 
+static bool silent(const uint8_t *b)
+{
+  const uint64_t *w = (const uint64_t *)(const void *)b;
+  uint64_t        any = 0;
+
+  for (uint32_t k = 0; k < buff_size / 8u; k++)
+    any |= w[k];
+  return any == 0;
+}
+
+static void probe_off(void);
+
 /* Fill the periods the engine has not reached, up to the ring's length
  * ahead: SoundDMA fills its next buffer (synchronous), and it is
  * converted into the period's slot. */
@@ -501,6 +531,13 @@ static void fill(void)
       }
     }
     convert((const uint32_t *)(const void *)buffers[idx], slot_of(p), buff_size / 4u);
+    if (silent(buffers[idx])) {
+      if (silent_since == 0)
+        silent_since = now_ns();
+      else if (now_ns() - silent_since >= IDLE_NS)
+        __atomic_store_n(&want_suspend, 1u, __ATOMIC_RELEASE);
+    } else
+      silent_since = 0;
     __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
     futex_wake(&in_callback);
     dsb();
@@ -516,6 +553,10 @@ static void fill(void)
  * by the trigger first, then shutdown). */
 static void do_stop(void)
 {
+  if (suspended) {                        /* stopped already, as for silence */
+    probe_off();
+    return;
+  }
   if (!streaming)
     return;
   dma_abort();
@@ -533,6 +574,8 @@ static void do_start(void)
   uint32_t frames = buff_size / 4u;
 
   do_stop();
+  silent_since = 0;
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
   if (frames == 0)
     return;
   if (hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_STARTUP, 0, 0, 0) != 1 ||
@@ -547,6 +590,7 @@ static void do_start(void)
     periods = 4u;
   if (periods > KMAX)
     periods = KMAX;
+  period_ns_now = period_ns;
   status_for(sample_rate);
   counter = 0;
   for (uint32_t i = 0; i < periods; i++)
@@ -564,11 +608,119 @@ static void do_start(void)
   streaming = true;
 }
 
+/* The probe's ticker: only a wake for the worker. */
+_kernel_oserror *hdmiaudio_probe(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *hdmiaudio_probe(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (suspended)
+    wake_worker();
+  return NULL;
+}
+
+static void probe_off(void)
+{
+  if (probe_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), hdmiaudio_probe_entry, pw_saved);
+  probe_ticking = false;
+  suspended = false;
+}
+
+/* After IDLE_NS of silence: stopped as do_stop stops it (the engine, then
+ * the encoder's audio shut down), so that starting again is do_start's
+ * own path, the one every SoundDMA start takes. */
+static void do_suspend(void)
+{
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  if (!streaming || suspended)
+    return;
+  if (!probe_ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), PROBE_CS - 1L, hdmiaudio_probe_entry, pw_saved) != NULL)
+      return;                             /* no ticker: it keeps streaming */
+    probe_ticking = true;
+  }
+  dma_abort();
+  (void)hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_SHUTDOWN, 0, 0, 0);
+  streaming = false;
+  suspended = true;
+  probe_at = now_ns();
+  suspends++;
+}
+
+/* Started again as do_start starts it, on first (a buffer of SoundDMA's
+ * that is not silence), the rest of the ring converted silence. */
+static void resume(const uint8_t *first)
+{
+  uint32_t frames = buff_size / 4u;
+
+  probe_off();
+  silent_since = 0;
+  if (hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_STARTUP, 0, 0, 0) != 1 ||
+      hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_PREPARE, (long)sample_rate, 2, 0) != 1) {
+    stats.refused++;
+    (void)hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_SHUTDOWN, 0, 0, 0);
+    return;
+  }
+  status_for(sample_rate);
+  counter = 0;
+  convert((const uint32_t *)(const void *)first, slot_of(0), frames);
+  for (uint32_t i = 1; i < periods; i++)
+    convert(zeros, slot_of(i), frames);
+  dma_prepare(frames * 8u);
+  __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&produced, 1u, __ATOMIC_RELEASE);
+  stats.ahead_min = UINT32_MAX;
+  stats.ahead_max = 0;
+  dma_start();
+  streaming = true;
+  resumes++;
+}
+
+/* While stopped: SoundDMA asked for the buffers the time since the last
+ * look would have played; the engine started on the first that is not
+ * silence. */
+static void probe(void)
+{
+  uint64_t now = now_ns(), period = period_ns_now != 0 ? period_ns_now : 5000000u;
+  uint32_t n = (uint32_t)((now - probe_at) / period);
+
+  if (n > 200u) {
+    probe_at = now - 200u * period;
+    n = 200u;
+  }
+  probes++;
+  while (n-- > 0) {
+    uint32_t idx;
+
+    probe_at += period;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      return;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    stats.fills++;
+    if (!silent(buffers[idx])) {
+      resume(buffers[idx]);
+      fill();
+      return;
+    }
+  }
+}
+
 /* A new rate while running: prepare again (the MAI's clock, N and CTS,
  * the infoframe) and the channel status. */
 static void do_set_rate(uint32_t rate)
 {
   sample_rate = rate;
+  if (suspended && rate != 0 && buff_size >= 4u)
+    period_ns_now = (uint64_t)(buff_size / 4u) * 1000000000u / rate;   /* prepared at the start */
   if (!streaming)
     return;
   if (hal(EntryNo_HAL_HDMIAudio, HAL_HDMI_AUDIO_PREPARE, (long)rate, 2, 0) != 1)
@@ -602,7 +754,11 @@ _kernel_oserror *hdmiaudio_work(_kernel_swi_regs *r, void *pw)
     stats.last_cs = dma_rd(DMA_CS);
     stats.last_debug = dma_rd(DMA_DEBUG);
     fill();
-  }
+    if (__atomic_load_n(&want_suspend, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+      do_suspend();
+  } else if (suspended && __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+    probe();
   return NULL;
 }
 
@@ -786,6 +942,7 @@ _kernel_oserror *hdmiaudio_final(int fatal, int podule, void *pw)
     (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
   worker = 0;
   do_stop();
+  probe_off();
   if (vector_claimed) {
     hal(EntryNo_HAL_IRQDisable, (long)hal_info.dma_device, 0, 0, 0);
     (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)hal_info.dma_device,
@@ -829,6 +986,9 @@ static void show_stats(void)
   say("  DMA channel %u: CS &%08X, DEBUG &%08X%s", (unsigned)hal_info.dma_channel,
       (unsigned)s.last_cs, (unsigned)s.last_debug,
       (s.last_cs & DMA_ERR) != 0 ? " (error)" : "");
+  say("  stopped for silence %llu times, started again %llu times, %llu looks while "
+      "stopped%s", (unsigned long long)suspends, (unsigned long long)resumes,
+      (unsigned long long)probes, suspended ? "; stopped now (silence)" : "");
   if (capture != NULL)
     say("  capture: %u of %u bytes", (unsigned)capture_used, (unsigned)capture_size);
 }
