@@ -31,7 +31,7 @@ CFLAGS   := -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined
 
 .PHONY: all test clean
 
-all: $(WORK)/ufsfs
+all: $(WORK)/ufsfs $(WORK)/partsub
 
 $(INC)/.made: ../h/ufs ../h/riscos h/kernel ../../../Lib/KernelLib/h/vfs
 	@mkdir -p $(INC)
@@ -44,7 +44,11 @@ $(INC)/.made: ../h/ufs ../h/riscos h/kernel ../../../Lib/KernelLib/h/vfs
 $(WORK)/ufsfs: $(SOURCES) ../h/ufs ../h/riscos $(INC)/.made
 	$(HOSTCC) $(CFLAGS) -x c $(SOURCES) -o $@
 
-test: $(WORK)/ufsfs
+$(WORK)/partsub: c/partsub_host ../../../Kernel/c/partsub ../../../Kernel/h/partsub $(INC)/.made
+	ln -sf ../../../../../Kernel/h/partsub $(INC)/partsub.h
+	$(HOSTCC) $(CFLAGS) -x c c/partsub_host ../../../Kernel/c/partsub -o $@
+
+test: $(WORK)/ufsfs $(WORK)/partsub
 	python3 -I ufsfstest $(WORK)
 
 clean:
