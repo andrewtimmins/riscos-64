@@ -1225,3 +1225,14 @@ Open issues for phase 3 and later:
 - Users still starts the Desktop in session 1 only (SESSION_CONSOLE);
   sessions 2 and up have no Filer, Pinboard or task manager until phase
   3 (Users_SwitchSession) and 4 (desktop programs per session).
+- Pinebook Pro (192.168.0.141), TryBoot of tfus1's RK3399 Image
+  (ADFS::HardDisc.$.Scratch.krel_fus2), never installed, 10/12 17:12-17:49
+  under boardlock: the desktop came up in login session 1 (16 tasks,
+  *WimpSession), the Filer, Configure, a Linux app (galculator), Classic
+  and back to Modern Light all as before (Backups/fus-phase2 pb2.png
+  Modern, pb3.png Classic, pb4.png Modern again). *SelfTest (from an Obey
+  file by *WimpTask, output to $.Scratch.st_fus2): 17 checks failed on the
+  TryBoot kernel, 16 on the installed kernel run the same way just after;
+  the board has no serial line here, so which check is the extra one is
+  not known (the TryBoot kernel also carries the tinst merge and phase 1).
+  The board was left on its installed kernel.
