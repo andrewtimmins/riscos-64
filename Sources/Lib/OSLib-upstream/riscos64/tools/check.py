@@ -43,7 +43,9 @@ def main():
                     '# check.py fails a SWI that is in neither OSLib 7.00, riscos64/swi, mkswi.py\'s output\n'
                     '# nor this list, and a name here that has been defined or has gone.  To take one off:\n'
                     '# write its definition (riscos64/swi/<Module>.swi) from the module\'s SWI handler.\n'
-                    '# A third column is why it stays: the code does nothing with it, or its registers are unclear.\n')
+                    '# A third column is why it stays: the code does nothing with it, or its registers are unclear.\n'
+                    '# TODO: OS_Hypervisor is on branch thyp2, not in this tree: add it (the kernel\'s SWIs file, mkswi does\n'
+                    '# the rest) when it merges; OS_VM\'s reasons come from the kernel file as they are added.\n')
             for n in sorted(missing):
                 o.write(('%s %#x %s\n' % (key(n), n, notes.get(n, ''))).rstrip() + '\n')
         print('check: wrote %d names' % len(missing))
