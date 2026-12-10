@@ -44,7 +44,8 @@ MODS := \
   FileSys/FileSwitch:FileSwitch FileSys/ResourceFS:ResourceFS Internat/MsgTrans:MessageTrans \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Programmer/Obey:Obey \
-  Programmer/BootCmds:BootCmds Utilities/Terminal:Terminal Programmer/Debugger:Debugger
+  Programmer/BootCmds:BootCmds Utilities/Terminal:Terminal Programmer/Debugger:Debugger \
+  HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk FileSys/FatFS:FatFS FileSys/ADFS:ADFS
 
 MODDIRS  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m))))
 MODULES  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))

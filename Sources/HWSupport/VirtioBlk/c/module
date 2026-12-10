@@ -1,0 +1,331 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VirtioBlk: virtio block devices as block devices (Doc.Plans.Hypervisor
+ * 7.5).  Each virtio-mmio transport with DeviceID 2 (HAL_VirtDevice) is
+ * mapped and set up with one request queue (c.virtio, shared), and added to
+ * the block layer (OS_VFS 32) as VirtIO0, VirtIO1, ...; the block layer
+ * reads its partition table and FatFS or ADFS mount what is on it.
+ *
+ * A request is three descriptors, as the specification's 5.2.6 gives them:
+ * the 16-byte header (type, sector), the data, and one status byte.  Data
+ * goes through a 64 KB bounce buffer in the PCI module's uncached pool, so
+ * the caller's buffer need not be contiguous, and requests are done one at a
+ * time under a lock, polled to completion (an interrupt-driven path is the
+ * next step; polling is correct and, under QEMU, quick).
+ */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "services.h"
+#include "swis.h"
+#include "vfs.h"
+
+#include "VirtioBlkHdr.h"
+#include "virtio.h"
+
+#define MAX_DEVICES   4
+#define BOUNCE_BYTES  (64u * 1024u)
+#define BOUNCE_SECT   (BOUNCE_BYTES / 512u)
+
+#define VBLK_F_RO      (1ull << 5)
+#define VBLK_F_BLK_SIZE (1ull << 6)
+#define VBLK_F_FLUSH   (1ull << 9)
+#define VBLK_T_IN      0u
+#define VBLK_T_OUT     1u
+#define VBLK_T_FLUSH   4u
+
+typedef struct {
+  vio_dev_t   dev;
+  vio_queue_t queue;
+  uint64_t    sectors;
+  uint32_t    sector_size;
+  bool        readonly, flush;
+  uint8_t    *bounce;                    /* header, status, then data */
+  uint64_t    bounce_phys;
+  volatile uint32_t lock_word;
+  void       *block;                     /* the block layer's device */
+  block_driver_t driver;
+  uint64_t    requests, errors;
+  char        name[16];
+} vblk_t;
+
+static vblk_t  disks[MAX_DEVICES];
+static unsigned ndisks;
+static _kernel_oserror err_io = { 0x81F310, "" };
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static void lock(vblk_t *d)
+{
+  uint32_t c = 0;
+
+  while (!__atomic_compare_exchange_n(&d->lock_word, &c, 1u, false, __ATOMIC_ACQUIRE,
+                                      __ATOMIC_RELAXED)) {
+    c = 0;
+    (void)_swix(OS_Thread, _IN(0), 4L);      /* yield */
+  }
+}
+
+static void unlock(vblk_t *d)
+{
+  __atomic_store_n(&d->lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static uint64_t now_us(void)
+{
+  uint64_t t, f;
+
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f == 0 ? 0 : (uint64_t)((__uint128_t)t * 1000000u / f);
+}
+
+/* One request: type, sector, count sectors, data in or out of the bounce
+ * buffer.  Returns an error text or NULL. */
+static const char *request(vblk_t *d, uint32_t type, uint64_t sector, uint32_t bytes)
+{
+  uint64_t phys[3];
+  uint32_t len[3];
+  bool     wr[3];
+  unsigned n = 0;
+  uint32_t *hdr = (uint32_t *)(void *)d->bounce;
+  volatile uint8_t *status = d->bounce + 16;
+  void    *cookie;
+  uint32_t written;
+  uint64_t start;
+
+  hdr[0] = type;
+  hdr[1] = 0;
+  hdr[2] = (uint32_t)sector;
+  hdr[3] = (uint32_t)(sector >> 32);
+  *status = 0xFF;
+  phys[n] = d->bounce_phys; len[n] = 16; wr[n] = false; n++;
+  if (bytes != 0) {
+    phys[n] = d->bounce_phys + 512; len[n] = bytes; wr[n] = type == VBLK_T_IN; n++;
+  }
+  phys[n] = d->bounce_phys + 16; len[n] = 1; wr[n] = true; n++;
+  if (!vio_add(&d->queue, phys, len, wr, n, d))
+    return "the virtio queue is full";
+  vio_kick(&d->queue);
+  start = now_us();
+  while (!vio_reap(&d->queue, &cookie, &written)) {
+    if (now_us() - start > 10000000u)
+      return "the virtio block device did not answer in 10 seconds";
+  }
+  d->requests++;
+  if (*status != 0) {
+    d->errors++;
+    return *status == 1 ? "the virtio block device reported an I/O error"
+                        : "the virtio block device does not support that request";
+  }
+  return NULL;
+}
+
+static const void *as_error(vblk_t *d, const char *why)
+{
+  (void)d;
+  if (why == NULL)
+    return NULL;
+  snprintf(err_io.errmess, sizeof err_io.errmess, "%s", why);
+  return &err_io;
+}
+
+static vblk_t *of(void *h)
+{
+  return (vblk_t *)h;
+}
+
+static const void *b_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  vblk_t     *d = of(h);
+  const char *e = NULL;
+
+  lock(d);
+  while (count > 0 && e == NULL) {
+    uint32_t n = count < BOUNCE_SECT - 1u ? count : BOUNCE_SECT - 1u;
+    e = request(d, VBLK_T_IN, sector, n * 512u);
+    if (e == NULL) {
+      memcpy(to, d->bounce + 512, n * 512u);
+      to = (uint8_t *)to + n * 512u;
+      sector += n;
+      count -= n;
+    }
+  }
+  unlock(d);
+  return as_error(d, e);
+}
+
+static const void *b_write(void *h, uint64_t sector, uint32_t count, const void *from)
+{
+  vblk_t     *d = of(h);
+  const char *e = NULL;
+
+  if (d->readonly)
+    return as_error(d, "the virtio block device is read-only");
+  lock(d);
+  while (count > 0 && e == NULL) {
+    uint32_t n = count < BOUNCE_SECT - 1u ? count : BOUNCE_SECT - 1u;
+    memcpy(d->bounce + 512, from, n * 512u);
+    e = request(d, VBLK_T_OUT, sector, n * 512u);
+    from = (const uint8_t *)from + n * 512u;
+    sector += n;
+    count -= n;
+  }
+  unlock(d);
+  return as_error(d, e);
+}
+
+static const void *b_flush(void *h)
+{
+  vblk_t     *d = of(h);
+  const char *e = NULL;
+
+  if (!d->flush)
+    return NULL;
+  lock(d);
+  e = request(d, VBLK_T_FLUSH, 0, 0);
+  unlock(d);
+  return as_error(d, e);
+}
+
+static bool b_identify(void *h, block_identity_t *to)
+{
+  vblk_t *d = of(h);
+
+  snprintf(to->maker, sizeof to->maker, "virtio");
+  snprintf(to->model, sizeof to->model, "virtio block device");
+  snprintf(to->revision, sizeof to->revision, "%s", d->dev.version >= 2 ? "modern" : "legacy");
+  snprintf(to->serial, sizeof to->serial, "slot %u", d->dev.slot);
+  snprintf(to->details, sizeof to->details,
+           "Bus\tvirtio-mmio, version %u, at &%llX\nSector size\t%u bytes\nRead-only\t%s\n"
+           "Flush\t%s\nQueue\t%u entries\n", (unsigned)d->dev.version,
+           (unsigned long long)d->dev.phys, (unsigned)d->sector_size, d->readonly ? "yes" : "no",
+           d->flush ? "yes" : "no", d->queue.size);
+  return true;
+}
+
+static void add_disk(unsigned nth)
+{
+  vblk_t     *d = &disks[ndisks];
+  const char *why;
+  _kernel_oserror *e;
+  long        dev = 0;
+
+  memset(d, 0, sizeof *d);
+  if (!vio_find(VIRTIO_ID_BLOCK, nth, &d->dev))
+    return;
+  why = vio_begin(&d->dev, VBLK_F_FLUSH | VBLK_F_BLK_SIZE | VBLK_F_RO);
+  if (why == NULL)
+    why = vio_queue(&d->dev, &d->queue, 0, 64);
+  if (why != NULL) {
+    say("VirtioBlk: slot %u: %s", d->dev.slot, why);
+    return;
+  }
+  d->bounce = vio_alloc(512u + BOUNCE_BYTES, 4096, &d->bounce_phys);
+  if (d->bounce == NULL) {
+    say("VirtioBlk: slot %u: no memory for the bounce buffer", d->dev.slot);
+    return;
+  }
+  vio_ready(&d->dev);
+  d->sectors = vio_cfg64(&d->dev, 0);
+  d->sector_size = (d->dev.features & VBLK_F_BLK_SIZE) ? vio_cfg32(&d->dev, 20) : 512u;
+  if (d->sector_size != 512u) {
+    /* The block layer's sectors are 512 bytes here; a larger logical block
+     * is still addressed in 512-byte units by virtio-blk. */
+    d->sector_size = 512u;
+  }
+  d->readonly = (d->dev.features & VBLK_F_RO) != 0;
+  d->flush = (d->dev.features & VBLK_F_FLUSH) != 0;
+  say("VirtioBlk: virtio-mmio slot %u at &%llX (%s): %llu sectors (%llu MB)%s%s",
+      d->dev.slot, (unsigned long long)d->dev.phys, d->dev.version >= 2 ? "modern" : "legacy",
+      (unsigned long long)d->sectors, (unsigned long long)(d->sectors / 2048u),
+      d->readonly ? ", read-only" : "", d->flush ? ", flush" : "");
+  d->driver = (block_driver_t){ BLOCK_DRIVER_VERSION, 0, "VirtIO", d, d->sectors, 512, 0,
+                                b_read, b_write, b_identify, b_flush, NULL };
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &d->driver, &dev)) != NULL) {
+    say("VirtioBlk: the block layer refused slot %u: %s", d->dev.slot, e->errmess);
+    return;
+  }
+  d->block = (void *)(uintptr_t)dev;
+  ndisks++;
+}
+
+_kernel_oserror *vblk_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *vblk_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  (void)arg; (void)argc; (void)cmd_no; (void)pw;
+  if (ndisks == 0) {
+    modlog_say("No virtio block devices");
+    return NULL;
+  }
+  for (unsigned i = 0; i < ndisks; i++) {
+    char line[200];
+    snprintf(line, sizeof line, "VirtIO%u: slot %u, %s, %llu sectors (%llu MB), %llu requests, "
+             "%llu failed", i, disks[i].dev.slot, disks[i].dev.version >= 2 ? "modern" : "legacy",
+             (unsigned long long)disks[i].sectors, (unsigned long long)(disks[i].sectors / 2048u),
+             (unsigned long long)disks[i].requests, (unsigned long long)disks[i].errors);
+    modlog_say(line);
+  }
+  return NULL;
+}
+
+_kernel_oserror *vblk_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vblk_init(const char *tail, int podule, void *pw)
+{
+  (void)tail; (void)podule; (void)pw;
+  for (unsigned n = 0; n < MAX_DEVICES; n++) {
+    unsigned before = ndisks;
+    add_disk(n);
+    if (ndisks == before)
+      break;
+  }
+  if (ndisks == 0)
+    say("VirtioBlk: no virtio block device on this machine");
+  return NULL;
+}
+
+_kernel_oserror *vblk_final(int fatal, int podule, void *pw);
+_kernel_oserror *vblk_final(int fatal, int podule, void *pw)
+{
+  (void)fatal; (void)podule; (void)pw;
+  for (unsigned i = 0; i < ndisks; i++) {
+    if (disks[i].block != NULL)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, disks[i].block);
+    vio_reset(&disks[i].dev);
+    vio_free(disks[i].bounce);
+    vio_free(disks[i].queue.mem);
+  }
+  ndisks = 0;
+  return NULL;
+}
