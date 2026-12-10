@@ -1,8 +1,9 @@
 # Fast user switching: several people signed in at one screen
 
 Status: design and mock-ups, 10/12/2026 (branch tfus, from main e4779d5f7).
-For Andy's approval; nothing here is built. Andy's brief: "fast user
-switching like windows/mac/etc".
+Approved by Andy 10/12/2026 with every recommendation in section 12.
+Phases 0 and 1 done on branch tfus1 (from tpbfb): results in section 14.
+Andy's brief: "fast user switching like windows/mac/etc".
 
 This extends Doc.Plans.UserSwitching (04/12/2026, ModernGaps E3, approved
 with the list), which fixed the people-facing shape but left three
@@ -296,8 +297,11 @@ New process field `login_session` (u16, 0 = the machine: root's boot
 tasks, modules, kernel threads):
 
 - set only by privileged code, by OS_Process Start attribute bit 10 with a
-  session id beside bits 8 and 9, and by OS_Process 24 (new, root only) for
-  an existing task; read by OS_Process 5's neighbour (new reason 25);
+  session id beside bits 8 and 9 (the word at +64), and by OS_Process 25
+  (LoginSession; R2 the session) for an existing task or the console (R1
+  -1); read by the same reason with R2 -1.  (This plan first said reasons
+  24 and 25; 24 was already Describe, so phase 1 built one reason, 25, for
+  both: see section 14.2.)
 - inherited by every child, fork and chain, and CANNOT be changed by the
   task itself or by setsid/setuid: the same idea as Linux's audit
   loginuid and sessionid, which PAM sets once and which survive su and
@@ -840,3 +844,291 @@ Each has a recommendation; none blocks phase 0.
 - Docs: Doc.Plans.Users2 (the model section), UserSwitching (marked
   superseded by this), LockScreen 4, Allocations (new SWI, Wimp_Extend
   reason, OS_Process reasons, Service_UserSessionSwitched).
+
+---------------------------------------------------------------------------
+
+## 14  Phase 0 and phase 1 results (10/12/2026, branch tfus1)
+
+Built on tfus1 = tpbfb 156697e3f (the Pinebook's tree as Andy tests it)
+with origin/tfus merged for this document. Tested in QEMU raspi3b (decision
+13, as approved: QEMU plus the boards), RQ_HOME /projects/riscos-64/
+qemu-fus, instances 23 (this branch) and 24 (the same image with tpbfb's
+kernel, as the baseline). No board was touched.
+
+Correction to section 0 and 8: zram is on the Pinebook (branch merge-zram,
+in the tpb* trees) but not in main or on the Pi. The limits stay as
+approved: 2 sessions on the Pi 3, 4 on the Pinebook Pro.
+
+### 14.1  Memory for one more session
+
+Measured with Tools/fus/fusmem (OS_ReadSysInfo 64 and every task's
+OS_Process 4, 20 and 25), run by *WimpTask over rd, in QEMU (1 GB, 1024 by
+768 at 32 bits a pixel; Pi card of tfus1 with !Unix but no ports build, so
+no Linux GUI apps), idle desktop of the default account.
+
+| What | Measured | Note |
+|---|---|---|
+| The person's desktop tasks (Free, Volume, Filer, Search, Task Manager, ResFiler, Pinboard, WindowScroll, Display, Notifications, Wi-Fi, Bluetooth, Printers, PhoneLink, Indexer: 15) | 4.2 MB application space at first start, 5.2 MB after a log-off and log-in (each task 0.2 to 0.6 MB) | *Tasks' figure, pages touched |
+| Their private ranges (OS_VM) | 6.3 to 6.8 MB for the whole machine | MemoryTotals +64 |
+| WaylandServer's server task | 0.5 MB | one per session in phase 5; Xwayland not started (no client) |
+| A TaskWindow (window task and its CLI) | 0.7 MB (436 KB + 252 KB) | |
+| Window buffers (shared 96 MB area) | Pinboard backdrop 1076 by 753 = 3.2 MB at 1024 by 768; 8.3 MB at 1920 by 1080; the icon bar and closed windows have none | *TaskInfo; every closed window holds no buffer |
+| The Wimp's own context (tasks, windows, icons) | well under 0.1 MB | records in the RMA |
+| RMA growth over a log-off and log-in | 25.6 to 27.6 MB (2 MB), and 34 MB once when a log-off raced the boot Desktop | not returned (heap) |
+
+So one more idle session costs about 12 to 15 MB at 1024 by 768 and 17 to
+20 MB at 1080p, nearly all of it the 15 desktop tasks and the Pinboard's
+backdrop. Free memory with one session up was 655 to 690 MB of 960 MB in
+QEMU. An idle second session is cheap on both boards; what fills memory
+is what each person runs (one Chromium is 300 MB and more, LibreOffice
+200 MB: app-starts-are-cache-bound), so the limits are about programs,
+not sessions:
+
+- Pi 3 (1 GB, no zram): 2 sessions, as approved. Two people each with a
+  browser will not fit; the refusal rule of section 8 (under 25 per cent
+  free after a 20 MB baseline) is the guard.
+- Pinebook Pro (4 GB, zram on in tpb*): 4 sessions, as approved.
+- The shared Window buffers cap (96 MB) is the first wall with 4 sessions
+  at 1080p: four backdrops are 33 MB before any window is open. Phase 2
+  should keep a background session's backdrop as the Pinboard's sprite
+  (not a second buffered copy) or raise AREA_MAX on 4 GB machines.
+
+Free-memory deltas (before and after a log-off) did not measure anything:
+the RMA and the page cache do not give memory back, so the log-in window
+shows less free memory than the desktop did. The figures above are per
+task and per buffer instead. Not measured: the boards (to do with the
+phase 1 board test, 14.6), a Linux client per session (no GUI ports on the
+QEMU card).
+
+### 14.2  Phase 1 as built: the kernel login session
+
+- `process_t.login_session` (u32, 0 to 65535 used; Kernel h.process), set
+  under the task's lock, read with an atomic load. Rules in one header with
+  no kernel calls, h.loginrule, so the host test runs the same code; the
+  kernel side in c.loginsession (h.loginsession).
+- Inheritance: every start goes through `launch` (c.process), which gives
+  the new task its starter's session, or the console's for a start with no
+  calling task (a module's callback, the * prompt, the boot file), as
+  cred_inherit gives the ids; a start with root's ids (attribute bit 7,
+  RemoteDebug's commands) and *SelfTest's run (starts_as_root) get the
+  machine's, 0. A chain is the same task and keeps its own (also set
+  explicitly where c.process copies a chain's group and POSIX session). A
+  fork's child takes its parent's (c.fork). There is no other way a task
+  is made (process_create's three callers all launch through `launch`).
+- Set: OS_Process Start attribute bit 10 (PROCESS_ATTR_LOGIN_SESSION, the
+  word at +64 of the 72-byte block, checked in c.osprocess beside bits 8
+  and 9), and OS_Process 25 (LoginSession): R1 the task, 0 the caller or
+  -1 the console; R2 -1 to read or the session to give -> R0 the one
+  before. Setting is privileged code only (the caller at EL1: a module or
+  the kernel), never a program, root or not: &46D. That is stricter than
+  OS_Process 23, on purpose: a program that became root by *Su or sudo in
+  Sam's session cannot move itself or anything it starts into Andy's.
+  Above 65535 is &453. Reading is anyone's (Linux's /proc/<pid>/sessionid
+  is world-readable too). Changes are logged ("processes: N, name: login
+  session X (was Y)", "the console's login session is X").
+- Not changed by: setsid (OS_Process 9), setpgid, setuid and friends
+  (OS_Process 21, 22), *Su and Users_SwitchUser (OS_Process 23 on the task
+  or the console), sudo. Each is a case in the self-test.
+- Reason 24 was already Describe, so the design's "24 set, 25 read" became
+  one reason, 25, for both (section 3.2 corrected).
+- *Tasks adds ", login session N" to a task's line when N is not 0, so
+  the boot's *Tasks (everything 0) prints as before.
+- Users (Programmer/Users): at log-in the console's login session becomes
+  1 (SESSION_CONSOLE, h.users; c.session `session_set_login_session`), at
+  log-off 0; Users_DesktopStart's `adopt_console` (c.module), which
+  already gives the Desktop task the person's ids, now gives it session 1
+  too. Since every desktop program is started from the Desktop's task
+  (14.4), the Filer, Pinboard, Task Manager, Notifications, the task
+  windows and everything the person starts are session 1; *SelfTest's own
+  runs and rd's commands stay 0, and so does WaylandServer's server,
+  which its module starts as root from a worker (phase 5 gives it the
+  session with bit 10). Nothing reads the session yet: no
+  behaviour changes. Users' self-test checks the console's session is 1
+  while someone is logged in, 0 otherwise.
+- Trap kept as it was: the credentials self-test sets the console's ids to
+  1000 for a moment, and the new one sets the console's session to 7 for a
+  moment; a module start in that window gets them. Both are put back.
+
+Tests:
+- Host: Kernel hosttest `lsesstest` (34 checks: start, chain, fork, root
+  start, bit 10, the range, who may set, and a thousand mixed starts,
+  forks and chains staying in one session). `gmake hosttest` in
+  Sources/Kernel runs it with the others.
+- Kernel self-test c.testlsess (`selftest_login_session`, at boot and from
+  *SelfTest), with TestProg "lsess" cases (Kernel test c.testprog): the
+  console's session set and read; a start with no calling task takes it;
+  root's ids and *SelfTest's run give 0; bit 10 gives 42; starts, forks, a
+  fork's background start and a chain keep it; setsid, *Su's OS_Process
+  23 and setresuid leave it alone and a non-root task still passes it on;
+  a root program sets none (own, console's, bit 10: &46D); 70000 is &453;
+  privileged code reads a running task's and moves a sleeper from 11 to
+  12; the console's put back; no task left over.
+
+### 14.3  The Wimp walkers audit
+
+Every list, singleton and piece of state the Wimp keeps, by file (all
+under Sources/Desktop/Wimp), read on tfus1 (tpbfb 156697e3f) on
+10/12/2026. "Session" means it moves into `wimp_session_t` (or is tagged
+with a session and filtered); "machine" means one for everybody, by
+decision or because it is the display; "active" means it belongs to
+whichever session is on the screen and is reset or handed over at a
+switch. The walks: the task list is walked in 10 places (c.wimp 9,
+c.message 1) and the window stack (`wimp_win_stack()`) in 53 across 15
+files (c.planes 11, c.wimp 8, c.redraw 7, c.desks 6, c.effects 6 ...);
+`wimp_caretdata` is touched in 75 places (c.caret 35, c.keys 11,
+c.desks 7, c.input 6 ...). Those numbers are the size of phase 2.
+
+| State | Where | Class | Note |
+|---|---|---|---|
+| Task list, count, slots, task numbers | c.task:49, 58, 68, 69 | session | handle space stays global (4.4); slots[] is 128 for the machine, so 2 to 4 sessions share 128 |
+| Wimp lock (ticket lock) | c.task:108 to 110 | machine | one lock, as now |
+| Input word, waiter, bumps | c.task:362 to 364 | machine | bumped at a switch |
+| Recorded messages (broadcast bookkeeping) | c.task:1054 | session | a recorded broadcast's recipients are one session's tasks |
+| Broadcast walk | c.message:205, c.task:967 `wimp_task_broadcast` | session | Message_ClaimEntity (the clipboard), DataSave, PreQuit, ModeChange go only to the caller's session; Wimp-originated ones (ModeChange, FontChanged, PaletteChange) to every session |
+| Message reference counter | c.message:64 | machine | numbers only |
+| Window stack and icon bar window | c.window:67, 68 | session | the stack is one list today (h.wimp:499) |
+| Window handles | c.window:75 | machine | handle space global, checked against the caller's session (4.4) |
+| Icon bar layout and state | c.window:2177, 2382, 2572 to 2587, 2812, 2873 to 2876; c.input:95, 1940, 1941, 2108; c.barconf:61 | session | each session has its own bar |
+| Modern bar's status area, clock | c.panel:140 to 168, 938, 1081 | session (layout), machine (clock text) | |
+| Caret | c.caret:50, 57; c.icontext:67; c.keys:74; c.menu:583, 584 | session | the 75 uses above |
+| Virtual desktops (*WimpDesktops) | c.desks:97 to 114 | session | desk_now and desk_caret per session; options (Snap, Keys) machine |
+| Menu tree, dialogue, chain, reading | c.menu:193, 559, 570, 571, 2169; c.effects:803 to 806 | active | cancelled at a switch, as screenlock's engage does |
+| Drags (window, icon, user, outline, autoscroll, snap) | c.input:84 to 245, 334, 335, 1128, 1129, 1534 to 1538 | active | cancelled at a switch |
+| Pointer: last window, buttons, hover, shape, pending click | c.input:52 to 66, 1732 to 1736; c.frame:287, 288, 489 to 492 | active | pointer shape restored per session on switch-in |
+| Keyboard claim, group, owner, Escape, waiting for room | c.keys:78, 92 to 102, 304, 593, 657 | active | keyboard_owner must be a task of the active session |
+| Wayland key focus, pointer focus, grab | c.surface:2464, 2466, 2534 | active | |
+| Surfaces and surface buffers | c.surface:224 to 254 | machine list, session tag | the Wimp's surface list is global; each surface needs its window's session for composition and frame callbacks |
+| Cooperative turn | c.wimp:851, 855, 882 | session | a translated task in B queues behind B's (4.4) |
+| Command window (VDU text in the desktop) | c.command:91 to 169, 860, 899 | session | owners[] are tasks; one window per session |
+| Error boxes | c.errorbox:132 to 195 | session | NEW: a background session's error box must not show; it waits for switch-in (the box is drawn on the screen and takes the keys) |
+| Screen lock | c.screenlock:59 to 63 | machine | generalised to "locked, holder" per 4.4; the lock screen is session 0 |
+| Alt-Tab switcher panel | c.switch:73 to 81 | active | lists only the active session's windows |
+| Overview, hot corner | c.motion:70, 71, 95 to 226 | active | |
+| Opening in progress | c.open:79, 80, 662 | machine | transient, under the Wimp lock |
+| Damage region, composite, blits | c.redraw:59 to 100, 268, 336, 677, 753 to 868 | machine (active composed) | background damage collapses (4.4) |
+| Planes, pages, vblank worker, GPU present | c.planes:214 to 2829; c.pages:79 to 721 | machine | display path; composes the active session only |
+| Effects (shadows, zoom, lens, translucency) | c.effects:71 to 2580 | machine | lens follows the active caret |
+| Window buffers (96 MB) and Wimp sprite pool (16 MB) | c.buffers:82, 83 | machine | shared cap; see 14.1 |
+| Sprite pools: ROM, *IconSprites, tool sprites, theme | c.sprites:196 to 888 | machine | *IconSprites from one person's !Boot is visible to all: harmless (names only) |
+| Theme, palette, 3D colours, tool colours | c.theme, c.paint:108 to 3581, c.tiling:59 to 117 | machine | SURPRISE: the theme (Modern or Classic, light or dark) is in each person's Choices but held once here; see 14.5 |
+| Screen mode, displays | c.wimp:85; c.displays:97 to 99 | machine | decision 9 |
+| System font, icon bar definition | c.tools:51, 240, 241, 327 to 337 | machine | |
+| Region pool | c.region:59 to 86 | machine | |
+| Filters (Wimp_RegisterFilter) | c.filter:57 | machine | filters are modules; they see every session's polls |
+| Text colours cache | c.textop:72 to 74 | machine | |
+| Watchdog (Alt-Break) | c.watchdog:105 to 118 | active | offers to kill only active-session tasks |
+| Counters, ended ring, rescue | c.wimp:570, 620, 636, 287 | machine | diagnostics |
+
+Kept by other modules (per session unless said):
+
+| Module | State | Where | Class |
+|---|---|---|---|
+| Kernel | console ids; console login session (new) | Kernel c.cred:56; c.loginsession | active (follows Users_SwitchSession in phase 3) |
+| Users | `now` (the console person), *Su stack | Programmer/Users c.session:57, 61 | session (table in phase 3) |
+| Users | log-off waits for the Wimp to have no tasks | c.module:537, 604, 729 (Wimp_ReadSysInfo 0) | SURPRISE: must become "this session has no tasks" |
+| KernelLib desktopoffer | one NONE/CLAIMED/STARTED state per module, reset when the Wimp has no tasks | Lib/KernelLib h.desktopoffer:55 to 90 | session: one change here covers all 16 modules that offer a desktop task (Filer, Pinboard, Switcher, Notify, FileIndex, Display, WiFi, Bluetooth, PhoneLink, PrintSpool, KBFlash, Portable, WindowScroll, SoundControl, Free, Desktop) |
+| Filer | request queue, offer | Desktop/Filer c.module:51, 123, 124 | session |
+| Pinboard | its whole workspace `ws` (backdrop, icons) | Desktop/Pinboard c.module:49 | session (the task runs in the module: one workspace per session) |
+| Switcher | offer, startup lines, shutdown state | Desktop/Switcher c.module:277, 278, 425, 426; c.shutdown:85 to 94 | session; Shutdown machine with the warning (6.6) |
+| Notify | store, pollword, offer, watcher task, worker | Desktop/Notify c.module:84 to 103 | session (decision: per person) |
+| WaylandServer | one server task, its uid, start count, keymap | Desktop/WaylandServer c.module:67 to 90; one selection c.server:3808 | session (table; no kill-restart) |
+| TaskWindow | window tasks, the tabbed host task | Desktop/TaskWindow c.module:72, 73 | session |
+| FileIndex | clipboard history (20 clips) | FileSys/FileIndex c.cliphist:77 to 86 | session: it lives in the search task, which is started per desktop, so it splits once the task does; until then it would keep one person's copies for the next |
+| SoundStream | stream table | HWSupport/Sound/SoundStream c.module:115 to 117 | machine table, session tag (mute in background, phase 5) |
+| Hourglass | one hourglass | Video/Render/Hourglass c.hourglass:186 to 204 | active: a background task's Hourglass_On must not show; now checkable by the caller's login session |
+| DDEUtils | the throwback receiver, the command line | Programmer/DDEUtils c.module:94 to 96 | session |
+| MessageTrans | open files | | machine (language is machine-wide) |
+| Keyring, RAM discs, files | | | already per uid |
+
+### 14.4  What the audit changes in the design
+
+- 2.2's trap is narrower than written. The modules start their desktop
+  programs from a `*Desktop_X` command, which the Desktop's own task runs
+  with Wimp_StartTask, so OS_Process Start is called from a task of that
+  desktop and the kernel already gives the new task that task's ids and
+  (now) login session. Starting a second session's Desktop task in that
+  session is enough for the Filer, Pinboard and the rest to land in it.
+  Attribute bit 10 is still wanted for starts from a callback or a worker
+  (WaylandServer's, Users' lock screen) and for robustness.
+- desktopoffer (KernelLib) is the single place that decides "this desktop
+  has had its Filer"; it must be keyed by session, or the second
+  session's Desktop gets none of the 16 tasks.
+- Users' log-off and desktopoffer both use "the Wimp has no tasks" to mean
+  "the desktop has ended": with sessions that must be the caller's
+  session's count (a Wimp_ReadSysInfo reason or a Wimp_Extend walk scoped
+  as 4.4 says).
+- Error boxes and the hourglass were not in 4.4's list: both draw on the
+  screen for whatever task calls them, so a background task would show
+  them on the active session's screen. They join the "active only" list.
+- Virtual desktops (*WimpDesktops, c.desks) are per session state.
+
+### 14.5  Surprises and questions for phase 2
+
+- The theme (Modern or Classic, light or dark, the tool sprites and the
+  palette that goes with them) is chosen in each person's Choices but held
+  once by the Wimp (c.theme, c.sprites, c.paint, c.tiling). With decision 9
+  (mode and palette machine-wide) the simplest rule is the same for the
+  theme: machine-wide in v1, so Andy's Light Modern is everyone's while
+  two people are signed in. Reloading it at every switch is possible but
+  slow (tool sprites, icon sprites, tiles). Recommend machine-wide in v1;
+  needs Andy's word since it was not in section 12.
+- Error boxes and the hourglass draw on the screen for whoever calls them
+  (14.4). Without phase 2 a background task's error box would take the
+  active person's screen and keys.
+- desktopoffer and Users' log-off both read "the Wimp has no tasks" as "the
+  desktop has gone" (14.4); both need a per-session count from the Wimp.
+- 128 Wimp task slots are for the machine; a desktop with 15 system tasks
+  per session leaves about 70 for programs with 4 sessions. Fine, but
+  worth a line in the limits.
+- Log-off while the boot's Desktop task is still running its boot file
+  (seen once in QEMU, instance 23's first log-off, 10/12): Users ends the
+  person's tasks by uid, which ends that Desktop, the kernel then reports
+  "the boot file could not be run: Stopped by *Kill" and runs a second
+  Desktop, and two log-in windows came up. Kills are by uid, not by
+  session, so phase 1 does not change it, but phase 3's session-scoped
+  log-off should end tasks by login session and leave the boot's own
+  Desktop to end itself.
+
+### 14.6  Board test plan for phase 1 (not run: boards in use)
+
+On each board in turn (Pi 3B+ 192.168.0.76, then the Pinebook Pro),
+under /projects/riscos-64/boardlock.sh, TryBoot only (agent rules 09/12):
+the coordinator merges tfus1 into the combined kernel, or an agent
+TryBoots tfus1's own image with the board's current Loader. Nothing is
+installed.
+
+1. Build: `gmake` in Images/BCM2837 and Images/RK3399 from tfus1 (or the
+   combined branch). Check the kernel contains `selftest_login_session`.
+2. TryBoot with the boot-time self-tests on (no `selftest=off` on a
+   board). Serial: the line "users: login sessions inherited by starts,
+   forks and chains, set only by privileged code, and kept through setsid
+   and *Su", and no "the login session self-test failed". BOOTLOG: 0
+   FAILED. Confirm the new boot by the serial "armed at entry" line
+   (rd-drop-kills-the-task).
+3. Log-in: serial (or rd's log) shows "users: the console's login session
+   is 1 (was 0)" after "the console has <name>'s ids", and "users: task N
+   takes the console's login session 1" at Users_DesktopStart.
+4. `rd cmd Tasks`: the Desktop, Filer, Pinboard, Task Manager, Notify,
+   WaylandServer's clients, TaskWindows and anything started from the
+   desktop end ", login session 1"; rd's own commands and the kernel's
+   tasks started before log-in have none. For the memory figures of
+   14.1 on the board, build Tools/fus/fusmem.c with the SDK, rd put it to
+   $.Scratch and run `*WimpTask $.Scratch.fusmem /<disc path>/Scratch/m`,
+   then rd get the file: every task's uid and session, and the totals.
+5. `*SelfTest` twice from a TaskWindow (self-tests-run-twice): the login
+   session checks pass both times, the total failures are those of the
+   same board's current installed kernel (record that baseline first:
+   *SelfTest on the installed kernel before the TryBoot).
+6. Run as: Filer menu, Run as, another account: the program runs (Users
+   log "runas"), *Tasks shows it with the other uid and still login
+   session 1. *Su in a TaskWindow, then start a program: session 1.
+7. Log off (Task Manager menu) and log in again: the console's session
+   goes 0 then 1 (serial lines), the new desktop's tasks are 1, and
+   nothing from the old one is left.
+8. Lock screen (Task Manager, Lock): unlock with the password; nothing
+   changes in *Tasks' sessions.
+9. Leave the board on its installed kernel (reboot without TryBoot) and
+   release the lock.
+
+Pass: every step as written on both boards. Phase 2 does not start on the
+boards until this passes on both (section 10).
