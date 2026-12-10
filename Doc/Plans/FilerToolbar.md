@@ -1,7 +1,6 @@
 # Filer toolbar, menu review and Properties window
 
-Status: DESIGN for Andy's approval (10/12/2026, branch tfiler). Nothing is
-built. Mock-ups: Doc/Plans/FilerToolbarMockups/ (copies in
+Status: APPROVED by Andy 10/12/2026 (answers in section 8); build not started. Mock-ups: Doc/Plans/FilerToolbarMockups/ (copies in
 /projects/riscos-64/Backups/filer-mockups/; `mkmockups.py` redraws them in
 the Paper theme with the subtle warm focused title, plus one Classic).
 
@@ -612,3 +611,25 @@ check that the default is pixel-identical when the toolbar is off.
   checked on the board), else Ctrl-F3?
 - Q11 Per-window toolbar choice remembered across sessions, or only the global
   default?
+
+
+## 8. Andy's answers (10/12/2026, via the coordinator) - these override sections 3 to 7
+1. Toolbar ON by default in Modern AND Classic. Classic gets a Classic-styled
+   toolbar, drawn from the real tool sprites (measure them first).
+2. Share button opens Properties at the Sharing tab; the quick Share... dialogue
+   stays in the menu.
+3. Menu changes in BOTH themes: Info folds into Properties; Access becomes a
+   "Locked" tick plus Properties (so Classic loses the Access > submenu too).
+4. No Copy and Move buttons.
+5. Large, Small, Full info only; Owner/Group/Mode columns later, not now.
+6. Take ownership and Reset permissions through a NEW narrow Users SWI,
+   administrator only, the check done in the module, asking for the admin's own
+   password (Run as pattern); recursive through Filer_Action with progress.
+7. Path/breadcrumb bar optional in both themes, off by default.
+8. Properties key: Alt+Return if the keyboard delivers it distinctly, else
+   Ctrl-F3; support both if possible.
+9. Toolbar on/off: a global setting on the Configure Filer page, plus a
+   per-window toggle that is NOT remembered.
+Also: the theme's subtle focus title (light #F8F5E6, dark #3A382F); Permissions
+per filing system as the table in 4.2 says; branch includes tcream2 (merged).
+Test in QEMU only (Tools/qemu/rq, own RQ_HOME and instance), never the boards.
