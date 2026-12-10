@@ -128,8 +128,18 @@ static void changes(void)
 
     f = made(d3, "Open_11");
     written(f, "Open_11", 0, 200000);
+    /* Then the machine resets (Service_PreReset), with Open_11's length
+     * still to write: the module writes it, after a flush, and refuses
+     * every change after (e7065500c's check, for main's frozen flag). */
+    memcpy(&discs[0], &disc, sizeof disc);
+    discs[0].mount = &discs[0];          /* mounted, as far as the module looks */
+    adfs_service((int)Service_PreReset, NULL, NULL);
+    want(is_frozen() && discs[0].pendings == 0,
+         "after Service_PreReset: every length written, changes refused");
+    want(l_write(&discs[0], f, NULL, 200000, "more", 4) != NULL,
+         "a write after the reset's service is refused");
+    want(discs[0].dirs.next == discs[0].dirs.serving, "and the directory lock is free");
   }
-  lengths_written(&disc);
 }
 
 /* --- the power cut ------------------------------------------------------------- */
