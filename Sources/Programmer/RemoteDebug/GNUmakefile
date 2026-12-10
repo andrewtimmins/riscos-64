@@ -27,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module zmodem receive send screenshot input net putname
+SOURCES  := module zmodem receive send screenshot input net putname lz4
 OBJECTS  := $(OBJ)/RemoteDebugHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -81,6 +81,11 @@ hosttest:
 	cc -std=c11 -Wall -Wextra -Werror -I$(WORK)/host/inc -o $(WORK)/host/puttest \
 	   -x c hosttest/c/puttest -x c c/putname
 	$(WORK)/host/puttest
+	@mkdir -p $(WORK)/host/lz4
+	@ln -sf $(abspath h/lz4) $(WORK)/host/inc/lz4.h
+	cc -std=c11 -Wall -Wextra -Werror -I$(WORK)/host/inc -o $(WORK)/host/lz4test \
+	   -x c hosttest/c/lz4test -x c c/lz4
+	$(WORK)/host/lz4test $(WORK)/host/lz4
 
 clean:
 	rm -rf $(WORK)
