@@ -877,6 +877,51 @@ What needs a board is in Doc.Interface.Hypervisor.  One correction to 2: the
 RK3399's interrupt controller is a GIC-500 (GICv3), which is what 2 says; it
 is not a GIC-400, which has the GICv2 `GICH`/`GICV` interface.
 
+### 12.4 Phase 4 as built: vmrun, !VMs and the Configure page (tvms, 10/12/2026)
+
+Branch `tvms` (from `thyp2`); `Sources/Apps/VMs` and `Doc/Interface/VMs` describe it; QEMU only
+(`-M virt,virtualization=on`, nested in TCG), no board touched.
+
+* **The monitor** (`c.vmm`, `c.vdev`, `c.vnet`, `c.vmdef`): a user-space VMM on `OS_Hypervisor`, one
+  `OS_Thread` per vCPU, in two programs: `vmrun` (headless, `*VMStart`/`*VMList`/`*VMStop`) and `!VMs`.
+  It makes the device tree, a GICv3 (distributor, redistributors, ICC_* by trap, priorities, SPI routing,
+  SGIs for SMP), the physical timer in software and the virtual one in the CPU, a PL011, fw_cfg with
+  ramfb, and virtio-mmio (legacy) blk, net and input; NAT as a user-mode stack over RiscOS-64's sockets
+  (ARP, DHCP, ICMP to the gateway, UDP flows, TCP relayed).  Kernel changes it needed: `OS_Hypervisor`
+  reason 19, **Counter** (the physical count, its frequency and the machine's CNTVOFF: the guest's
+  timers cannot be emulated in a program without it); 4 KB (not 1 KB) copy chunks for
+  ReadMemory/WriteMemory; and a **bug fix in `hyp_vcpu_interrupt`/`hyp_vm_stop`/destroy**: they read the
+  volatile `on_cpu` three times, and a vCPU leaving the guest set it to -1 in between, so
+  `ipi_send` indexed a CPU block with 0xFFFFFFFF and the host faulted in the kernel (found with 4
+  vCPUs).
+* **Results in QEMU** (nested TCG, 1 to 4 vCPUs): the Phase 1 RiscOS-64 image boots as a guest to its
+  desktop and `*` prompt; its framebuffer shows in a Wimp window of `!VMs`; `*Cat` of a FAT disc on
+  virtio-blk and `*Type` of a file on it; DHCP (10.0.2.15) and `*Ping 10.0.2.2` from it.  A **Debian 13
+  arm64 netboot kernel** (6.12.117, sha256 checked against Debian's SHA256SUMS) with its installer initrd
+  boots on 1 and 2 vCPUs to the installer and then a BusyBox shell on the PL011 (PSCI, arch timer,
+  ttyAMA0 interrupt, three virtio devices), DHCP, ping, DNS through the NAT and a TCP fetch from
+  deb.debian.org (HTTP 200).
+* **Found by running Linux:** the guest reads `ICC_CTLR_EL1` through the trap and writes `ICC_AP0R<n>`
+  for as many registers as its PRIbits say: with 8 priority bits QEMU's real interface has no
+  `ICC_AP0R3` and the guest took an undefined instruction, so the monitor reports 5 (PRIbits 4).
+* **!VMs** (`c.vms`, `c.vmlayout`, on Configure's `c.plugin`, `c.uikit`, `c.uipage`): the icon bar (Select
+  manager, Menu quick-start list with the running machines ticked, New VM..., Info, Quit; Adjust does
+  nothing), the manager (toolbar, list, card with Show and Console), the New VM wizard and the settings
+  window (one dialogue made again per step), a display window per machine, a console window, VM files
+  (type `&AE9`, double-click starts, the save box from Menu), `*VMStart/*VMStop/*VMList`.  Snapshots
+  and shared folders are shaded "later".
+* **Configure, Virtual machines** (`VMSetup`, `c.vmsetup`, `c.vmcfglayout`): General, Resources (the
+  memory and CPU caps `!VMs`/`vmrun` enforce when they start a machine), Networking, Old machines,
+  Linux VM (the last three shown as later) and Status (running machines, each stoppable).
+* **Not done, or not proved:** the boards (nothing was run on the Pi or the Pinebook; the guest's GICv3
+  needs the RK3399's GIC or, on the Pi, the software back end with a GICv2 HAL_Virt); the Modern theme
+  (the QEMU host image boots Classic and `*WimpTheme Modern` did not change it, so only Classic was
+  seen; the Configure page's icon `co_vms` has no Modern SVG); the pointer capture was driven by
+  QEMU's monitor and the guest pointer followed on a slow nested guest only roughly; qcow2, virtio-gpu,
+  virtio-console, a disc attached to a running machine, bridged networking and port forwards, snapshots,
+  shared folders, RISC OS 5 and the old machines; the Linux guest's display (a `simple-framebuffer`
+  node for ramfb is not made, so Linux has the console only).
+
 ## 13 Open points
 
 1. **GICv2 in HAL_Virt** is needed by the Pi back end of the hypervisor and by
