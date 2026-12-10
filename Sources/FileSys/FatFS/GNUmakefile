@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module fat dir name time exfat exdir exname free fatcheck exfatcheck
+SOURCES  := module fatgrow fat dir name time exfat exdir exname free fatcheck exfatcheck
 OBJECTS  := $(OBJ)/FatFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc

@@ -135,7 +135,45 @@ class Shape:
     """What HForm works out for a disc of `sectors` 512-byte sectors on
     SDFS, which is what a card partition is."""
 
-    def __init__(self, sectors):
+    def __init__(self, sectors, ref=None):
+        """With ref (a Shape of a larger disc), this disc takes ref's id
+        length, allocation unit and spare bits, so that it can later be
+        grown to ref's size in place (FileSys.ADFS c.gcheck ggrow_run):
+        only the zones count and the map's place change then.  The disc
+        may come out a few sectors short of `sectors`, to a size those
+        parameters can make."""
+        if ref is not None:
+            while True:
+                self._geometry(sectors)
+                self.log2_alloc = ref.log2_alloc
+                shift = LOG2_SECTOR - self.log2_alloc
+                self.map_bits = sectors << shift if shift > 0 else sectors >> -shift
+                self.spare_bits = ref.spare_bits
+                self.link_bits = ref.link_bits
+                self.calc_zones()
+                self.calc_ids()
+                if self.odd_bits == 0 or self.odd_bits > self.link_bits:
+                    break
+                sectors -= 1
+            self.sectors = sectors
+            self.log2_share = ref.log2_share
+            self.best = (ref.link_bits, ref.spare_bits, self.zones)
+            self.new_structure()
+            self.log2_share = ref.log2_share
+            return
+        self._geometry(sectors)
+        self.sectors = sectors
+        self.link_bits = MIN_LINK_BITS
+        self.log2_share = 0
+        # "Pick a nice LFAU": from 2^7, at least a sector, until FNdoalloc
+        # finds one that works.
+        log = max(7, LOG2_SECTOR)
+        self.log2_alloc = log
+        while not self.doalloc(self.log2_alloc):
+            pass
+        self.new_structure()
+
+    def _geometry(self, sectors):
         self.sectors = sectors
         # PROCProbeDriveDetails, WHEN fsnumber_SDFS: the shape that wastes
         # fewest sectors, 63 to 16 sectors a track and 255 to 16 heads.
@@ -152,15 +190,6 @@ class Shape:
         self.disc_size = size & 0xFFFFFFFF
         self.disc_size2 = size >> 32
         self.big_disc = (self.disc_size & 0xE0000000) != 0 or self.disc_size2 != 0
-        self.link_bits = MIN_LINK_BITS
-        self.log2_share = 0
-        # "Pick a nice LFAU": from 2^7, at least a sector, until FNdoalloc
-        # finds one that works.
-        log = max(7, LOG2_SECTOR)
-        self.log2_alloc = log
-        while not self.doalloc(self.log2_alloc):
-            pass
-        self.new_structure()
 
     # FNMinMapObj
     def min_map_obj(self):
@@ -277,6 +306,29 @@ class Shape:
 # The map, held as fragments
 # ---------------------------------------------------------------------------
 
+def grow_limit(sectors, limit=None):
+    """The largest disc, in sectors, that has the allocation unit a disc of
+    `sectors` has (up to limit): a disc made with Shape(sectors,
+    Shape(grow_limit(sectors))) can grow in place that far, at the cost of
+    an id length that may be a bit or two longer than it needs (a minimum
+    object of (idlen+1) allocation units).  Found by doubling and halving;
+    the map's one zone for object 2 is what bounds it."""
+    log2 = Shape(sectors).log2_alloc
+    cap = limit or (1 << 33)            # 4 TB
+    lo = sectors
+    hi = lo * 2
+    while hi <= cap and Shape(hi).log2_alloc == log2:
+        lo, hi = hi, hi * 2
+    hi = min(hi, cap + 1)
+    while hi - lo > 2048 * 64:          # to 64 MiB
+        mid = (lo + hi) // 2
+        if Shape(mid).log2_alloc == log2:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 class Disc:
     """A G disc in an image file, from byte `base` of it."""
 
@@ -362,8 +414,16 @@ def zone_fragments(d, z, raw):
 class Writer(Disc):
     """A new disc, formatted and filled on the host."""
 
-    def format(self, sectors, name, boot_option=2):
-        s = self.shape = Shape(sectors)
+    def format(self, sectors, name, boot_option=2, grow_to=None):
+        """A new disc of sectors sectors.  grow_to: a size in sectors the
+        disc is to be able to grow to in place (grow_limit gives the
+        largest the format allows for the allocation unit this disc would
+        have): its id length, allocation unit and spare bits are used."""
+        if grow_to is not None and grow_to > sectors:
+            s = self.shape = Shape(sectors, Shape(grow_to))
+            sectors = s.sectors
+        else:
+            s = self.shape = Shape(sectors)
         self.setup(s.link_bits, s.log2_alloc, s.zones, s.spare_bits, s.root,
                    s.map_add * SECTOR)
         self.sectors = sectors
