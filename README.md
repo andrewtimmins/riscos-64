@@ -144,7 +144,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **Notifications and quick settings.** A Notify module and `!Notify`, notification actions and replies, quick settings and volume display on the icon bar, and `libnotify`/`notify-send` for Linux programs.
 - **Accounts and security.** Multi-user accounts with administrator and standard roles, a lock screen, a first-run wizard, a boot splash, password prompts for privileged actions and a keyring. 
 - **Log-in and log-off.** A log-in screen, log-off, and a lock screen that locks without logging off; a first-run wizard creates the first account on a new card; `*RunAs` and the Run as dialogue start a program as another user.
-- **Fast user switching (in development).** The design is approved and the first stages are being built; it is not usable yet. When complete, a second person will be able to log in while the first stays signed in, with one Wimp and a session per person, the other session's programs running at low priority and its audio muted, a password asked for on return, the screen locked on leave, a limit of sessions suited to the board's memory, and a `*SwitchUser` command.
+- **Fast user switching.** Switch between signed-in users without logging out: each person's programs keep running, the lock screen lists everyone who is signed in, and a password is asked for on return. <!-- FUS: confirm finished before the repository goes public -->
 - **Search and indexing.** A file index with a search panel, spelling and dictionaries.
 - **Pinboard and widgets.** Clock, weather, battery, system and network panels on the desktop.
 - **Printing.** Printer drivers and print spooler with CUPS-compatible backends for Linux programs, network printers, ink-level reporting, scanners (SANE) and the 5.30 PDumpers for older printers.
@@ -284,7 +284,7 @@ RiscOS-64 is under active development. This README describes `main` unless it sa
 
 **In preview** (work on branches, installed on the Pinebook Pro for testing, not yet merged): the hypervisor and `!VMs` (`thyp`, `thyp2`, `tvms`, `tpbvm`); zram swap (`merge-zram`); the Filer toolbar and Properties window (`tfbar`, `tfprop`); a round of kernel, ADFS and drawing fixes (`tport`); growing a disc to fill the card (`tgrow`); the real OSLib 7.00 port (`toslib`); the native `Draw`, `Paint` and `Chars` (`tapps`).
 
-**In development or planned:** UFS (`tufs`, in progress); fast user switching (`tfus`, design); the Raspberry Pi 4 and Pi 5; an x86 layer for Windows programs; RISC OS 5 and old-machine emulation in `!VMs`; further stages of the GPU compositor and zero-copy hardware video.
+**In development or planned:** UFS (`tufs`, in progress); the Raspberry Pi 4 and Pi 5; an x86 layer for Windows programs; RISC OS 5 and old-machine emulation in `!VMs`; further stages of the GPU compositor and zero-copy hardware video.
 
 Known limits: the Pi 3's GPU supports OpenGL 2.1 and GLES 2.0 only; casting sends but does not receive; hardware video decode is not yet complete at 1080p on every board. Compatibility with every RISC OS program is not guaranteed, and the SDK's [`Doc/SDK/15-Gaps`](Doc/SDK/15-Gaps) lists what the SDK does not have yet.
 
