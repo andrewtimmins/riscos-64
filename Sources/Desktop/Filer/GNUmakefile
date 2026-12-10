@@ -97,7 +97,8 @@ TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/
              $(OBJ)/sdk/recache.o \
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
              $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o \
-             $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o $(OBJ)/sdk/binicon.o
+             $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o $(OBJ)/sdk/binicon.o \
+             $(OBJ)/sdk/toolbar.o
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 
@@ -130,7 +131,8 @@ RES_EXTRA := $(WORK)/Filer,e1f Resources.Filer.Filer \
              $(WORK)/Thumbnailer,e1f Resources.Filer.Thumbnailer \
              Resources/UK/Templates,fec Resources.Filer.Templates \
              Resources/UK/Messages Resources.Filer.Messages \
-             $(WORK)/BinSprites,ff9 Resources.Filer.BinSprites
+             $(WORK)/BinSprites,ff9 Resources.Filer.BinSprites \
+             $(WORK)/ToolSprites,ff9 Resources.Filer.ToolSprites
 include $(TOOLS)/mk/resources.mk
 
 # The Bin's icon on the icon bar in Classic (c.binicon): "bin" and
@@ -139,6 +141,11 @@ include $(TOOLS)/mk/resources.mk
 $(WORK)/BinSprites,ff9: Bin/mkbinsprites
 	@mkdir -p $(WORK)
 	python3 Bin/mkbinsprites $(WORK)/BinSprites,ff9
+
+# The toolbar's pictures (c.toolbar), drawn by Bin/mktoolbar.
+$(WORK)/ToolSprites,ff9: Bin/mktoolbar
+	@mkdir -p $(WORK)
+	python3 Bin/mktoolbar $(WORK)/ToolSprites,ff9
 
 all: $(RES_SOURCES)
 
