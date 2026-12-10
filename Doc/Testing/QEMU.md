@@ -111,3 +111,12 @@ Not run: the boot test of Images/BCM2837 (`gmake test`), whose
 `test/boot.expected` predates the current boot log (it still says the HAL's
 console is the PL011) and has to be regenerated from the main boot before it
 can be used again.
+
+## QEMU virt (Images/Virt, Tools/qemu/rqv)
+
+`rqv` boots Images/Virt's `work/Image` on `-M virt` (HAL_Virt: GICv3, PL011,
+virtio-mmio devices, ramfb), beside `rq`'s raspi3b.  It is for the hypervisor
+work (Doc.Plans.Hypervisor) and fast tests of everything that is not a board's
+hardware: the desktop reaches the icon bar in a few seconds against `rq`'s
+117.  `rqv start N --machine-opts gic-version=3,virtualization=on` gives the
+guest EL2.  See Doc.Plans.Hypervisor 14 for what each virtio driver does.

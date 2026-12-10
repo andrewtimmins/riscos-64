@@ -45,7 +45,16 @@ MODS := \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Programmer/Obey:Obey \
   Programmer/BootCmds:BootCmds Utilities/Terminal:Terminal Programmer/Debugger:Debugger \
-  HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk FileSys/FatFS:FatFS FileSys/ADFS:ADFS
+  HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk FileSys/FatFS:FatFS FileSys/ADFS:ADFS \
+  HWSupport/VirtioNet:VirtioNet HWSupport/VirtioInput:VirtioInput Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
+  Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
+  Video/Render/ScrBlank:ScreenBlanker Video/UserI/ScrModes:ScreenModes Video/HWSupport/RKVideo:RKVideo \
+  Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
+  Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
+  Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs Desktop/FilerAct:FilerAct \
+  FileSys/ResFiler:ResFiler Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
+  Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker Desktop/Notify:Notify \
+  Desktop/Desktop:Desktop
 
 MODDIRS  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m))))
 MODULES  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
