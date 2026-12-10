@@ -32,14 +32,59 @@ CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -
 .PHONY: all clean headers
 .SECONDARY:
 
-all: $(WORK)/vmrun,e1f
+APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
+UI_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/vmpage.h $(WORK)/inc/vmkeys.h
+
+all: $(WORK)/vmrun,e1f $(APP)/!RunImage,e1f $(APP)/vmrun,e1f $(APP)/Templates,fec $(APP)/Messages,fff \
+     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9
 
 headers:
 	$(call link_headers,$(WORK)/inc)
+	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
+	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -x c -c -o $@ $<
+
+# Configure's plug-in protocol and the Network page's helpers, as !Printers takes them.
+$(OBJ)/plugin.o: $(CFG)/c/plugin $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/uikit.o: $(CFG)/c/uikit $(CFG)/h/uipage $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/uipage.o: $(CFG)/c/uipage $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(WORK)/VMs.elf: $(APP_OBJS) $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
+
+$(APP)/!RunImage,e1f: $(WORK)/VMs.elf
+	@mkdir -p $(APP)
+	$(CROSS)strip -o $@ $<
+$(APP)/vmrun,e1f: $(WORK)/vmrun,e1f
+	@mkdir -p $(APP)
+	cp $< $@
+$(APP)/Templates,fec: mkres ../../../Tools/mk/wimpgrid.py
+	@mkdir -p $(APP)
+	python3 -I mkres $@
+$(APP)/!Sprites,ff9: mksprite
+	@mkdir -p $(APP)
+	python3 mksprite $@
+$(APP)/Messages,fff: Messages
+	@mkdir -p $(APP)
+	cp $< $@
+$(APP)/!Run,feb: !Run,feb
+	@mkdir -p $(APP)
+	cp '$<' '$@'
+$(APP)/!Boot,feb: !Boot,feb
+	@mkdir -p $(APP)
+	cp '$<' '$@'
+$(APP)/!Help,fff: !Help,fff
+	@mkdir -p $(APP)
+	cp '$<' '$@'
 
 $(WORK)/vmrun: $(OBJ)/vmrun.o $(VMM_OBJ) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/vmrun.o $(VMM_OBJ)
