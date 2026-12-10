@@ -96,6 +96,7 @@
 #include "services.h"
 #include "putname.h"
 #include "zmodem.h"
+#include "lz4.h"
 
 #define Socket_Creat      0x41200
 #define Socket_Bind       0x41201
@@ -104,6 +105,8 @@
 #define Socket_Recv       0x41205
 #define Socket_Send       0x41208
 #define Socket_Setsockopt 0x4120C
+#define IPPROTO_TCP       6L
+#define TCP_NODELAY       1L
 #define Socket_Close      0x41210
 #define Socket_Select     0x41211
 #define Socket_Ioctl      0x41212
@@ -131,14 +134,14 @@
 #define LINE_MOST     1024u
 #define CHUNK         16384u           /* the Internet module's socket buffer (SB_BYTES) */
 #define BURST         2u               /* centiseconds a tick keeps at a transfer */
-#define PUT_BUFFER    (256u * 1024u)   /* a PUT is written in pieces this big: a
-                                          card took 16 KB writes at a quarter of
-                                          *Copy's rate */
-#define GET_BUFFER    PUT_BUFFER       /* and a GET read in pieces as big (06/11/2026:
-                                          read 16 KB at a time, the card's
-                                          kernel came at 2 MB/s, a RAM disc
-                                          file at 6.5 MB/s, and *Copy from the
-                                          card ran at 7 MB/s) */
+#define XBUF          (1024u * 1024u)  /* a transfer's buffers: a card took 16 KB writes at a
+                                          quarter of *Copy's rate (06/11/2026), and a GET read 16 KB
+                                          at a time came at 2 MB/s, *Copy at 7 */
+#define SYNC_MAX      (256u * 1024u)   /* a file up to this big is done by the network worker alone:
+                                          the hand-over to the disc worker costs more than it saves */
+#define ZEROS         4096u
+#define ZRAW          (15u * LZ4_BLOCK) /* what one compressed read takes: its frames fit XBUF */
+#define ZSTORED       0x80000000u      /* a frame's length: stored, not compressed */
 /* A command's time: under Tools.pi.rd's own wait for an answer (TIMEOUT,
  * 120 s), so that the host hears why rather than timing out. */
 #define CMD_LIMIT_CS  10000ul
@@ -154,23 +157,43 @@
 extern void rd_tick_entry(void);
 extern void rd_work_entry(void);
 extern void rd_callback_entry(void);
+extern void rd_disc_entry(void);
 
 static _kernel_oserror syntax  = { 0x4B0, "Syntax: *RemoteDebug [Listen [<port>] | Allow <address>[/<bits>] | Allow None | Off]" };
 static _kernel_oserror bad_addr = { 0x4B0, "*RemoteDebug Allow takes an address as a.b.c.d, with /bits if a network" };
 static _kernel_oserror full    = { 0x4B3, "*RemoteDebug Allow has no room for another address" };
 static _kernel_oserror no_tick = { 0x4B3, "RemoteDebug could not start its ticker" };
 static _kernel_oserror no_worker = { 0x4B3, "RemoteDebug could not start its worker thread" };
-static _kernel_oserror short_file = { 0x4B2, "The file ended before its length" };
 static _kernel_oserror not_found  = { 0xD6, "Not found" };
 static _kernel_oserror bad_put    = { 0x4B0, "PUT <path> <type> <length>" };
+static _kernel_oserror bad_offset = { 0x4B0, "GETR: the offset is beyond the end of the file" };
+static _kernel_oserror not_dir    = { 0x4B0, "MKDIR: something that is not a directory is there" };
+static _kernel_oserror no_buffers = { 0x4B2, "RemoteDebug has no room for its buffers" };
 static _kernel_oserror too_long   = { 0x4B0, "The line is too long" };
-static _kernel_oserror unknown    = { 0x4B0, "Unknown request: CMD, PUT, GET, STAT, SHOT, MOUSE, MOUSETO, CLICK, KEY or QUIT" };
+static _kernel_oserror unknown    = { 0x4B0, "Unknown request: CMD, PUT, GET, GETR, STAT, MKDIR, LIST, SHOT, SHOTZ, MOUSE, MOUSETO, CLICK, KEY, HELLO or QUIT" };
 
 typedef struct {
   uint32_t addr, mask;                  /* a.b.c.d as (a << 24) | ... */
 } allow_t;
 
-typedef enum { FREE, OPEN, ORPHAN } conn_use_t;   /* ORPHAN: gone, its command still running */
+/* ORPHAN: gone, its command still running.  CLOSING: gone, but the disc worker has
+ * a job of its own for it still (the connection's files and buffers are let go of
+ * once it has done it, reap). */
+typedef enum { FREE, OPEN, ORPHAN, CLOSING } conn_use_t;
+
+/* A transfer's two big buffers (Doc.Plans.RemoteDebugFast): the network worker
+ * fills one from the socket while the disc worker writes the other (a PUT), or
+ * the disc worker reads one ahead while the network worker sends the other (a
+ * GET), so that the network and the disc overlap rather than take turns.  st is
+ * the hand-over: the owner of a buffer is whoever its state names. */
+enum { XB_FREE, XB_WRITE, XB_READ, XB_DONE };   /* WRITE/READ: the disc worker's job;
+                                                 * DONE: read, for the network worker */
+typedef struct {
+  uint8_t         *p;
+  size_t           len, at;            /* bytes in it, and (a GET) bytes of them sent */
+  volatile int     st;
+  volatile unsigned seq;               /* the order jobs of one connection are done in */
+} xbuf_t;
 
 /* One connection's state.  task, ended and end are the only fields the
  * service handler touches. */
@@ -179,13 +202,15 @@ typedef struct {
   unsigned         index;
   long             sock;
   uint32_t         peer;
-  enum { IN_LINE, IN_PUT, IN_TASK } state;
+  enum { IN_LINE, IN_PUT, IN_DRAIN, IN_TASK } state;   /* IN_DRAIN: a PUT's bytes are all in, the
+                                                          * disc worker has some still to write */
   char             line[LINE_MOST];
   size_t           line_len;
   bool             line_long;
   uint8_t          inbuf[CHUNK];
   size_t           in_at, in_len;
   bool             closing;           /* QUIT: close once the answer is out */
+  bool             abort_kill;        /* when it goes, its command is ended */
 
   long             put_handle;
   uint64_t         put_left, put_total;
@@ -203,15 +228,29 @@ typedef struct {
   long             put_attr;
   uint32_t         put_load, put_exec;   /* the old file's */
   bool             put_type_given;
+  bool             put_have_addr, put_have_attr;   /* "load=" and "exec=", "attr=": a tree's files */
+  uint32_t         put_new_load, put_new_exec, put_new_attr;
   unsigned         put_uid, put_gid;
   unsigned long    put_start;
-  uint8_t         *put_buf;           /* PUT_BUFFER bytes gathered before each write */
-  size_t           put_buf_len;
+  xbuf_t           xb[2];             /* the transfer's buffers, XBUF bytes each, kept
+                                         * until the connection closes */
+  unsigned         xb_net;            /* the one the network worker is at */
+  unsigned         xb_req;            /* GET: the next to be read */
+  unsigned         job_seq;
+  bool             async;             /* the disc worker does the file's side of it */
+  bool             abort;             /* the connection has gone: jobs are dropped */
+  uint64_t         put_got;           /* bytes taken into buffers so far */
+  volatile bool    disc_failed;       /* a job failed: disc_error says how */
+  char             disc_error[300];
+  uint64_t         src_unsent;        /* GET: bytes still to send; src_left is those still to read */
+  bool             src_failed;
+  _kernel_oserror  src_err;
+  bool             zip;               /* SHOTZ: the file goes in LZ4 frames (lz4) */
+  uint8_t         *zraw;              /* what a read gets, before it is compressed */
+  uint16_t        *ztab;
 
   uint8_t          out[CHUNK + 512];
   size_t           out_at, out_len;
-  uint8_t         *get_buf;           /* GET_BUFFER bytes read ahead of out, or NULL */
-  size_t           get_at, get_len;
   long             src_handle;
   uint64_t         src_left;
   uint32_t         src_crc;
@@ -233,6 +272,7 @@ typedef struct {
   _kernel_oserror  end;               /* and the error it ended with, if end_failed */
   volatile bool    end_failed;
   bool             shot;              /* a SHOT: send the screenshot, not the output */
+  bool             shot_zip;          /* ... compressed (SHOTZ) */
   bool             timed_out;         /* ended for running too long */
   unsigned long    task_start;
   char             capture[256], shotfile[256];
@@ -436,21 +476,197 @@ static void queue_error(conn_t *c, const _kernel_oserror *e)
   queue_text(c, text);
 }
 
-/* A file to send after "DATA <n>": its bytes go out a chunk at a time
- * (refill), and then the trailer. */
+static void wake(void);
+static void drop(conn_t *c, bool kill);
+static unsigned long disc_worker;       /* the disc worker's handle, while started; 0 none */
+
+static void wake_disc(void)
+{
+  if (disc_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, disc_worker);
+}
+
+/* --- the disc worker ----------------------------------------------------- */
+
+/* A transfer's file side runs on a worker of its own ("RemoteDebugDisc" in
+ * *Threads), so that the network worker is never held up by a disc and the
+ * disc by the network (Doc.Plans.RemoteDebugFast: the 256 KB write that the
+ * network worker waited for, a card's 25 ms, was a window of 64 KB sent and
+ * then nothing).  The network worker hands a full buffer over by setting its
+ * state to XB_WRITE (a PUT) or asks for one to be filled with XB_READ (a GET);
+ * the disc worker does them in the order they were asked, and hands the
+ * buffer back as XB_FREE or XB_DONE.  The network worker lets go of a file only
+ * when no job of the connection is waiting (jobs_pending). */
+static bool jobs_pending(const conn_t *c)
+{
+  for (unsigned i = 0; i < 2; i++) {
+    int st = __atomic_load_n(&c->xb[i].st, __ATOMIC_ACQUIRE);
+    if (st == XB_WRITE || st == XB_READ)
+      return true;
+  }
+  return false;
+}
+
+static xbuf_t *oldest_job(conn_t *c)
+{
+  xbuf_t *best = NULL;
+
+  for (unsigned i = 0; i < 2; i++) {
+    int st = __atomic_load_n(&c->xb[i].st, __ATOMIC_ACQUIRE);
+    if ((st == XB_WRITE || st == XB_READ) &&
+        (best == NULL || (int)(c->xb[i].seq - best->seq) < 0))
+      best = &c->xb[i];
+  }
+  return best;
+}
+
+static void disc_fail(conn_t *c, const _kernel_oserror *e)
+{
+  if (!c->disc_failed) {
+    snprintf(c->disc_error, sizeof c->disc_error, "ERR &%X %s\n", (unsigned)e->errnum,
+             e->errmess);
+    __atomic_store_n(&c->disc_failed, true, __ATOMIC_RELEASE);
+  }
+}
+
+static _kernel_oserror short_file_error = { 0x4B2, "The file ended before its length" };
+
+/* One job, by whoever has the buffer: a write of b's len bytes (its CRC
+ * taken on the way) or a read of up to len bytes into it. */
+static void run_job(conn_t *c, xbuf_t *b, int kind)
+{
+  _kernel_oserror *e = NULL;
+
+  if (kind == XB_WRITE) {
+    if (!c->abort && !c->disc_failed) {
+      c->put_crc = crc32_add(c->put_crc, b->p, b->len);
+      e = _swix(OS_GBPB, _INR(0, 3), 2L, c->put_handle, b->p, (long)b->len);
+      if (e != NULL)
+        disc_fail(c, e);
+    }
+    b->len = 0;
+    __atomic_store_n(&b->st, XB_FREE, __ATOMIC_RELEASE);
+  } else {
+    size_t want = b->len, got = 0;
+    long   unread = 0;
+
+    b->len = 0;
+    b->at = 0;
+    if (!c->abort && !c->disc_failed) {
+      uint8_t *into = c->zip ? c->zraw : b->p;
+
+      e = _swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, c->src_handle, into, (long)want, &unread);
+      if (e == NULL) {
+        got = want - (size_t)unread;
+        if (got != want)
+          e = &short_file_error;
+      }
+      if (e != NULL)
+        disc_fail(c, e);
+      if (got > 0) {
+        c->src_crc = crc32_add(c->src_crc, into, got);
+        b->len = got;
+        if (c->zip) {                      /* frames: raw length, length (ZSTORED if raw), bytes */
+          uint8_t *op = b->p;
+          for (size_t at = 0; at < got; at += LZ4_BLOCK) {
+            size_t   blk = got - at > LZ4_BLOCK ? LZ4_BLOCK : got - at;
+            uint32_t head[2];
+            size_t   clen = lz4_compress(into + at, blk, op + 8, c->ztab);
+
+            head[0] = (uint32_t)blk;
+            if (clen >= blk) {
+              memcpy(op + 8, into + at, blk);
+              clen = blk;
+              head[1] = (uint32_t)clen | ZSTORED;
+            } else
+              head[1] = (uint32_t)clen;
+            memcpy(op, head, 8);
+            op += 8 + clen;
+          }
+          b->len = (size_t)(op - b->p);
+        }
+      }
+    }
+    __atomic_store_n(&b->st, c->abort ? XB_FREE : XB_DONE, __ATOMIC_RELEASE);
+  }
+}
+
+_kernel_oserror *rd_disc(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rd_disc(_kernel_swi_regs *r, void *pw)
+{
+  bool did;
+
+  (void)r;
+  (void)pw;
+  do {
+    did = false;
+    for (unsigned i = 0; i < CONNS; i++) {
+      conn_t *c = &conns[i];
+      xbuf_t *b;
+
+      if (__atomic_load_n(&c->use, __ATOMIC_ACQUIRE) == FREE)
+        continue;
+      while ((b = oldest_job(c)) != NULL) {
+        int kind = __atomic_load_n(&b->st, __ATOMIC_ACQUIRE);
+        run_job(c, b, kind);
+        did = true;
+        wake();                          /* the network worker has a buffer to use */
+      }
+    }
+  } while (did);
+  return NULL;
+}
+
+/* Buffers for a transfer: n of them, kept until the connection goes. */
+static bool xb_alloc(conn_t *c, unsigned n)
+{
+  for (unsigned i = 0; i < n; i++)
+    if (c->xb[i].p == NULL && (c->xb[i].p = malloc(XBUF)) == NULL)
+      return false;
+  return true;
+}
+
+static void xb_reset(conn_t *c)
+{
+  for (unsigned i = 0; i < 2; i++) {
+    c->xb[i].len = c->xb[i].at = 0;
+    __atomic_store_n(&c->xb[i].st, XB_FREE, __ATOMIC_RELEASE);
+  }
+  c->xb_net = c->xb_req = 0;
+  c->job_seq = 0;
+  c->disc_failed = false;
+}
+
+/* A file to send after "DATA <n>": its bytes are read a buffer at a time
+ * (get_request, on the disc worker for a big one), sent from the buffers
+ * as they come (get_send), and then the trailer (get_finish). */
 static void send_file(conn_t *c, long handle, uint64_t length, bool crc_trailer,
-                      const char *fixed)
+                      const char *fixed, bool zip)
 {
   char text[40];
 
-  snprintf(text, sizeof text, "DATA %lu\n", (unsigned long)length);
+  snprintf(text, sizeof text, "%s %lu\n", zip ? "ZDATA" : "DATA", (unsigned long)length);
   queue_text(c, text);
   c->src_handle = handle;
-  c->src_left = length;
+  c->src_left = c->src_unsent = length;
   c->src_crc = 0;
   c->src_crc_trailer = crc_trailer;
+  c->src_failed = false;
   c->src_delete[0] = '\0';
   snprintf(c->trailer, sizeof c->trailer, "%s", fixed != NULL ? fixed : "");
+  xb_reset(c);
+  c->async = disc_worker != 0 && length > SYNC_MAX;
+  c->zip = zip;
+  if (zip && c->zraw == NULL)
+    c->zraw = malloc(ZRAW);
+  if (zip && c->ztab == NULL)
+    c->ztab = malloc(LZ4_TABLE_ENTRIES * sizeof c->ztab[0]);
+  if (!xb_alloc(c, c->async ? 2 : 1) || (zip && (c->zraw == NULL || c->ztab == NULL))) {
+    static _kernel_oserror no_memory = { 0x4B2, "RemoteDebug has no room for its buffers" };
+    c->src_failed = true;
+    c->src_err = no_memory;
+    c->src_left = 0;
+  }
 }
 
 /* RemoteDebug's own RAM:: files go once their bytes have gone, so that
@@ -462,74 +678,111 @@ static void forget(const char *path)
     (void)_swix(OS_File, _INR(0, 1), 6L, path);
 }
 
-static void wake(void);
-
-/* The next chunk into out: from get_buf, which is read from the file a
- * GET_BUFFER at a time (a CHUNK at a time into out if there was no room
- * for it), and the trailer once the last of it has gone. */
-static void refill(conn_t *c)
+/* Reads asked for: both buffers if the disc worker is there, one done
+ * here if not. */
+static void get_request(conn_t *c)
 {
-  _kernel_oserror *e = NULL;
+  for (unsigned k = 0; k < (c->async ? 2u : 1u); k++) {
+    xbuf_t *b = &c->xb[c->xb_req];
+    size_t  want;
 
-  c->out_at = c->out_len = 0;
-  if (c->get_at == c->get_len && c->src_left > 0) {
-    uint8_t *to;
-    size_t   room;
-    long     want, unread = 0;
+    if (c->src_left == 0 || c->src_failed || c->disc_failed ||
+        __atomic_load_n(&b->st, __ATOMIC_ACQUIRE) != XB_FREE)
+      break;
+    want = c->src_left > (c->zip ? ZRAW : XBUF) ? (c->zip ? ZRAW : XBUF) : (size_t)c->src_left;
+    b->len = want;
+    b->at = 0;
+    c->src_left -= want;
+    c->job_seq++;
+    b->seq = c->job_seq;
+    if (c->async) {
+      __atomic_store_n(&b->st, XB_READ, __ATOMIC_RELEASE);
+      c->xb_req ^= 1;
+      wake_disc();
+    } else
+      run_job(c, b, XB_READ);
+  }
+}
 
-    if (c->get_buf == NULL)
-      c->get_buf = malloc(GET_BUFFER);
-    to = c->get_buf != NULL ? c->get_buf : c->out;
-    room = c->get_buf != NULL ? GET_BUFFER : CHUNK;
-    want = c->src_left > room ? (long)room : (long)c->src_left;
-    c->get_at = c->get_len = 0;
-    e = _swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, c->src_handle, to, want, &unread);
-    if (e == NULL) {
-      size_t got = (size_t)(want - unread);
-      c->src_crc = crc32_add(c->src_crc, to, got);
-      c->src_left -= got;
-      if (c->get_buf != NULL)
-        c->get_len = got;
-      else
-        c->out_len = got;
-      if (got == 0)
-        e = &short_file;
+/* The next bytes out of the buffer the network worker is at: how many went. */
+static size_t get_send(conn_t *c)
+{
+  xbuf_t *b = &c->xb[c->xb_net];
+  long    sent = 0;
+
+  if (__atomic_load_n(&b->st, __ATOMIC_ACQUIRE) != XB_DONE)
+    return 0;
+  if (b->at < b->len) {
+    _kernel_oserror *e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), c->sock, b->p + b->at,
+                               (long)(b->len - b->at), 0L, &sent);
+    if (e != NULL && !would_block(e)) {
+      drop(c, true);                    /* the connection is gone */
+      return 0;
     }
+    if (e != NULL || sent < 0)
+      sent = 0;
+    b->at += (size_t)sent;
+    c->src_unsent -= (uint64_t)sent;
   }
-  if (e == NULL && c->get_at < c->get_len) {
-    size_t n = c->get_len - c->get_at > CHUNK ? CHUNK : c->get_len - c->get_at;
-    memcpy(c->out, c->get_buf + c->get_at, n);
-    c->out_len = n;
-    c->get_at += n;
+  if (b->at >= b->len) {
+    b->len = b->at = 0;
+    __atomic_store_n(&b->st, XB_FREE, __ATOMIC_RELEASE);
+    if (c->async)
+      c->xb_net ^= 1;
   }
-  if (e != NULL || (c->src_left == 0 && c->get_at == c->get_len)) {
-    char text[300];
+  return (size_t)sent;
+}
 
-    (void)_swix(OS_Find, _INR(0, 1), 0L, c->src_handle);
-    c->src_handle = 0;
-    free(c->get_buf);
-    c->get_buf = NULL;
-    c->get_at = c->get_len = 0;
-    forget(c->src_delete);
-    c->src_delete[0] = '\0';
-    if (e != NULL) {
-      /* The length was promised: the rest is made up with zeros so the
-       * host stays in step, and the error says the bytes are wrong. */
-      static const uint8_t zero[512];
-      while (c->src_left > 0) {
-        size_t n = c->src_left > sizeof zero ? sizeof zero : (size_t)c->src_left;
-        if (n > sizeof c->out - c->out_len)
-          break;
-        queue(c, zero, n);
-        c->src_left -= n;
-      }
-      error_line(text, sizeof text, e);
-    } else if (c->src_crc_trailer)
-      snprintf(text, sizeof text, "OK %08X\n", (unsigned)c->src_crc);
-    else
-      snprintf(text, sizeof text, "%s", c->trailer);
-    queue_text(c, text);
+static bool all_free(const conn_t *c)
+{
+  return __atomic_load_n(&c->xb[0].st, __ATOMIC_ACQUIRE) == XB_FREE &&
+         __atomic_load_n(&c->xb[1].st, __ATOMIC_ACQUIRE) == XB_FREE;
+}
+
+/* The file has gone, or cannot: its trailer, or the error with the rest of
+ * what was promised made up with zeros, so that the host stays in step. */
+static void get_finish(conn_t *c)
+{
+  char text[300];
+
+  bool failed = c->src_failed || c->disc_failed;
+
+  if (jobs_pending(c))
+    return;
+  if (failed && c->zip) {              /* an error in place of the next frame */
+    static const uint32_t marker[2] = { 0xFFFFFFFFu, 0 };
+    if (c->out_len != 0)
+      return;
+    queue(c, marker, sizeof marker);
+    c->zip = false;                    /* the rest is as an error is anywhere */
+    c->src_unsent = 0;
   }
+  if (failed && c->src_unsent > 0) {
+    static const uint8_t zero[ZEROS];
+    size_t n = c->src_unsent > ZEROS ? ZEROS : (size_t)c->src_unsent;
+    if (c->out_len == 0 && n <= sizeof c->out) {
+      queue(c, zero, n);
+      c->src_unsent -= n;
+    }
+    return;
+  }
+  if (c->src_handle > 0)
+    (void)_swix(OS_Find, _INR(0, 1), 0L, c->src_handle);
+  c->src_handle = 0;
+  forget(c->src_delete);
+  c->src_delete[0] = '\0';
+  if (failed) {
+    if (c->disc_failed)
+      queue_text(c, c->disc_error);
+    else
+      queue_error(c, &c->src_err);
+    return;
+  }
+  if (c->src_crc_trailer)
+    snprintf(text, sizeof text, "OK %08X\n", (unsigned)c->src_crc);
+  else
+    snprintf(text, sizeof text, "%s", c->trailer);
+  queue_text(c, text);
 }
 
 static bool answering(const conn_t *c)
@@ -686,6 +939,7 @@ static void sweep(const char *dir)
  * in a group of its own, its output into the connection's capture file. */
 static void start_task(conn_t *c, const char *command, bool shot)
 {
+  c->shot_zip = false;
   char             line[LINE_MOST + 600];
   uint32_t         attr[6] = { PROCESS_ATTR_GROUP | PROCESS_ATTR_DETACHED | PROCESS_ATTR_ROOT,
                                  0, 0, 0, 0, 0 };
@@ -775,7 +1029,7 @@ static void task_done(conn_t *c)
       return;
     }
     (void)_swix(OS_Args, _INR(0, 1) | _OUT(2), 2L, handle, &extent);
-    send_file(c, handle, (uint64_t)extent, true, NULL);
+    send_file(c, handle, (uint64_t)extent, true, NULL, c->shot_zip);
     snprintf(c->src_delete, sizeof c->src_delete, "%s", c->shotfile);
     forget(c->capture);
     return;
@@ -794,7 +1048,7 @@ static void task_done(conn_t *c)
     queue_text(c, text);
     return;
   }
-  send_file(c, handle, (uint64_t)extent, false, text);
+  send_file(c, handle, (uint64_t)extent, false, text, false);
   snprintf(c->src_delete, sizeof c->src_delete, "%s", c->capture);
 }
 
@@ -821,7 +1075,7 @@ static void watch_task(conn_t *c)
   }
 }
 
-static void do_get(conn_t *c, const char *path)
+static void do_get(conn_t *c, const char *path, uint64_t offset)
 {
   long             handle = 0, extent = 0;
   _kernel_oserror *e;
@@ -839,12 +1093,111 @@ static void do_get(conn_t *c, const char *path)
     queue_error(c, e);
     return;
   }
-  if (extent == 0) {
+  if (offset > (uint64_t)extent ||
+      (offset > 0 && (e = _swix(OS_Args, _INR(0, 2), 1L, handle, (long)offset)) != NULL)) {
+    (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+    if (e != NULL)
+      queue_error(c, e);
+    else
+      queue_error(c, &bad_offset);
+    return;
+  }
+  if ((uint64_t)extent == offset) {
     (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
     queue_text(c, "DATA 0\nOK 00000000\n");
     return;
   }
-  send_file(c, handle, (uint64_t)extent, true, NULL);
+  send_file(c, handle, (uint64_t)extent - offset, true, NULL, false);
+}
+
+/* MKDIR <path>: a directory, if there is not one; OK either way. */
+static void do_mkdir(conn_t *c, const char *path)
+{
+  long             kind = 0;
+  _kernel_oserror *e = _swix(OS_File, _INR(0, 1) | _OUT(0), 17L, path, &kind);
+
+  if (e == NULL && kind == 2) {
+    queue_text(c, "OK\n");
+    return;
+  }
+  if (e == NULL && kind != 0) {
+    queue_error(c, &not_dir);
+    return;
+  }
+  e = _swix(OS_File, _INR(0, 1) | _IN(4), 8L, path, 0L);
+  if (e != NULL)
+    queue_error(c, e);
+  else
+    queue_text(c, "OK\n");
+}
+
+/* LIST <dir>: DATA <n>, then n bytes of lines "<kind> <length> <load> <exec>
+ * <attr> <type> <name>" (kind 1 file, 2 directory, 3 image; load, exec and
+ * attr in hex; type three hex digits or --- if the file has none), then OK.
+ * The text is made in the connection's first buffer and sent from there as a
+ * file is (src_handle -1, no file behind it). */
+static void do_list(conn_t *c, const char *path)
+{
+  char             text[400];
+  long             offset = 0;
+  size_t           used = 0;
+  _kernel_oserror *e = NULL;
+  uint8_t         *block;
+  static _kernel_oserror too_big = { 0x4B2, "The directory's listing is more than a megabyte" };
+
+  xb_reset(c);
+  c->async = false;
+  if (!xb_alloc(c, 1) || (block = malloc(16384)) == NULL) {
+    queue_error(c, &no_buffers);
+    return;
+  }
+  while (offset != -1 && e == NULL) {
+    long count = 0;
+    e = _swix(OS_GBPB, _INR(0, 6) | _OUTR(3, 4), 10L, path, block, 200L, offset, 16384L, 0L,
+              &count, &offset);
+    for (long i = 0, at = 0; e == NULL && i < count; i++) {
+      uint32_t       w[5];
+      const char    *name;
+      size_t         n;
+      unsigned       type;
+
+      memcpy(w, block + at, 20);
+      name = (const char *)block + at + 20;
+      at += (long)((20 + strlen(name) + 1 + 3) & ~(size_t)3);
+      type = (w[0] >> 20) == 0xFFFu ? (w[0] >> 8) & 0xFFFu : 0x1000u;
+      if (type == 0x1000u)
+        n = (size_t)snprintf(text, sizeof text, "%u %u %08X %08X %X --- %s\n", (unsigned)w[4],
+                             (unsigned)w[2], (unsigned)w[0], (unsigned)w[1], (unsigned)w[3],
+                             name);
+      else
+        n = (size_t)snprintf(text, sizeof text, "%u %u %08X %08X %X %03X %s\n", (unsigned)w[4],
+                             (unsigned)w[2], (unsigned)w[0], (unsigned)w[1], (unsigned)w[3],
+                             type, name);
+      if (n >= sizeof text || used + n > XBUF) {
+        e = &too_big;
+        break;
+      }
+      memcpy(c->xb[0].p + used, text, n);
+      used += n;
+    }
+  }
+  free(block);
+  if (e != NULL) {
+    queue_error(c, e);
+    return;
+  }
+  snprintf(text, sizeof text, "DATA %lu\n", (unsigned long)used);
+  queue_text(c, text);
+  c->xb[0].len = used;
+  c->xb[0].at = 0;
+  c->src_handle = -1;
+  c->src_left = 0;
+  c->src_unsent = used;
+  c->src_crc_trailer = false;
+  c->src_failed = false;
+  c->src_delete[0] = '\0';
+  snprintf(c->trailer, sizeof c->trailer, "OK\n");
+  __atomic_store_n(&c->xb[0].st, used > 0 ? XB_DONE : XB_FREE, __ATOMIC_RELEASE);
 }
 
 static void do_stat(conn_t *c, const char *path)
@@ -854,19 +1207,19 @@ static void do_stat(conn_t *c, const char *path)
   _kernel_oserror *e = _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUTR(2, 5), 17L, path, &type,
                              &load, &exec, &length, &attr);
 
-  (void)exec;
-  (void)attr;
   if (e != NULL) {
     queue_error(c, e);
     return;
   }
-  snprintf(text, sizeof text, "OK %ld %lu %03X\n", type, (unsigned long)length,
+  /* load, exec and attributes (hex) after the three an old rd reads, which
+   * ignores what follows them: the new rd's resume and tree copies use them. */
+  snprintf(text, sizeof text, "OK %ld %lu %03X %08lX %08lX %lX\n", type, (unsigned long)length,
            ((unsigned long)load & 0xFFF00000u) == 0xFFF00000u
-               ? (unsigned)(((unsigned long)load >> 8) & 0xFFFu) : 0xFFFu + 1u);
+               ? (unsigned)(((unsigned long)load >> 8) & 0xFFFu) : 0xFFFu + 1u,
+           (unsigned long)load & 0xFFFFFFFFu, (unsigned long)exec & 0xFFFFFFFFu,
+           (unsigned long)attr & 0xFFFFFFFFu);
   queue_text(c, text);
 }
-
-static void put_write(conn_t *c, const uint8_t *p, size_t n);
 
 
 
@@ -886,11 +1239,12 @@ static void put_finish(conn_t *c)
 {
   char text[300];
 
-  if (c->put_buf != NULL) {
-    put_write(c, c->put_buf, c->put_buf_len);
-    free(c->put_buf);
-    c->put_buf = NULL;
-    c->put_buf_len = 0;
+  if (c->disc_failed) {                 /* a write failed on the disc worker */
+    if (c->put_error[0] == '\0')
+      snprintf(c->put_error, sizeof c->put_error, "%s", c->disc_error);
+    if (c->put_handle != 0)
+      (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+    c->put_handle = 0;
   }
   if (c->put_handle != 0) {
     _kernel_oserror *e = _swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
@@ -901,6 +1255,17 @@ static void put_finish(conn_t *c)
      * not run at boot (&409) on either board. */
     if (e == NULL) {
       unsigned type;
+      if (c->put_have_attr) {
+        c->put_attr = (long)c->put_new_attr;
+        if (!c->put_replacing && e == NULL)
+          e = _swix(OS_File, _INR(0, 1) | _IN(5), 4L, c->put_into, c->put_attr);
+      }
+      if (c->put_have_addr) {
+        if (e == NULL)
+          e = _swix(OS_File, _INR(0, 3), 2L, c->put_into, (long)c->put_new_load, 0L);
+        if (e == NULL)
+          e = _swix(OS_File, _INR(0, 3), 3L, c->put_into, 0L, (long)c->put_new_exec);
+      } else
       switch (put_type_choice(c->put_type_given, c->put_type, c->put_replacing, c->put_load,
                               &type)) {
       case PUT_TYPE_ADDRESSES:
@@ -1017,6 +1382,24 @@ static void do_put(conn_t *c, const char *args)
   word(&p, c->put_path, sizeof c->put_path);
   word(&p, type, sizeof type);
   word(&p, length, sizeof length);
+  /* After the three words, in any order, "load=<hex> exec=<hex>" (both: the
+   * file's load and exec addresses, an untyped file's, which replace its
+   * type) and "attr=<hex>" (its attributes).  The new rd's tree copies use
+   * them; an old module ignores them, as it did anything after the three. */
+  c->put_have_addr = c->put_have_attr = false;
+  while (*p != '\0') {
+    char opt[40];
+    word(&p, opt, sizeof opt);
+    if (strncmp(opt, "load=", 5) == 0) {
+      c->put_new_load = (uint32_t)strtoul(opt + 5, NULL, 16);
+      c->put_have_addr = true;
+    } else if (strncmp(opt, "exec=", 5) == 0)
+      c->put_new_exec = (uint32_t)strtoul(opt + 5, NULL, 16);
+    else if (strncmp(opt, "attr=", 5) == 0) {
+      c->put_new_attr = (uint32_t)strtoul(opt + 5, NULL, 16);
+      c->put_have_attr = true;
+    }
+  }
   /* "-" for no type: Data for a new file, the old one's for a file put
    * in place of another (put_finish). */
   c->put_type_given = strcmp(type, "-") != 0;
@@ -1042,46 +1425,68 @@ static void do_put(conn_t *c, const char *args)
     put_discard(c);
     error_line(c->put_error, sizeof c->put_error, e);   /* the bytes are still read, and dropped */
   }
-  c->put_buf_len = 0;
-  if (c->put_handle != 0 && c->put_left > 0)
-    c->put_buf = malloc(PUT_BUFFER);    /* if not, each piece is written as it comes */
+  c->put_got = 0;
+  c->async = false;
+  xb_reset(c);
+  if (c->put_handle != 0 && c->put_left > 0) {
+    c->async = disc_worker != 0 && c->put_total > SYNC_MAX;
+    if (!xb_alloc(c, c->async ? 2 : 1)) {
+      static _kernel_oserror no_memory = { 0x4B2, "RemoteDebug has no room for its buffers" };
+      (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
+      c->put_handle = 0;
+      put_discard(c);
+      error_line(c->put_error, sizeof c->put_error, &no_memory);
+    }
+  }
   c->state = IN_PUT;
   if (c->put_left == 0)
     put_finish(c);
 }
 
-static void put_write(conn_t *c, const uint8_t *p, size_t n)
+/* How much more the network worker can put in the buffer it is at: none
+ * if the disc worker has not finished with it. */
+static size_t put_room(const conn_t *c)
 {
-  if (c->put_handle != 0 && n > 0) {
-    _kernel_oserror *e = _swix(OS_GBPB, _INR(0, 3), 2L, c->put_handle, p, (long)n);
-    if (e != NULL) {
-      error_line(c->put_error, sizeof c->put_error, e);
-      (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
-      c->put_handle = 0;
-    }
+  const xbuf_t *b = &c->xb[c->xb_net];
+  size_t        room;
+
+  if (c->state != IN_PUT || c->put_handle == 0 ||
+      __atomic_load_n(&b->st, __ATOMIC_ACQUIRE) != XB_FREE)
+    return 0;
+  room = XBUF - b->len;
+  return room > c->put_left ? (size_t)c->put_left : room;
+}
+
+/* n bytes have come into the buffer: written when it is full or it is the
+ * last, by the disc worker if there is one for this file. */
+static void put_took(conn_t *c, size_t n)
+{
+  xbuf_t *b = &c->xb[c->xb_net];
+
+  b->len += n;
+  c->put_left -= n;
+  if (b->len == XBUF || c->put_left == 0) {
+    if (c->async) {
+      c->job_seq++;
+      b->seq = c->job_seq;
+      __atomic_store_n(&b->st, XB_WRITE, __ATOMIC_RELEASE);
+      c->xb_net ^= 1;
+      wake_disc();
+    } else
+      run_job(c, b, XB_WRITE);
+  }
+  if (c->put_left == 0) {
+    if (c->async && jobs_pending(c))
+      c->state = IN_DRAIN;
+    else
+      put_finish(c);
   }
 }
 
-static void put_bytes(conn_t *c, const uint8_t *p, size_t n)
+/* A PUT's last bytes are all in the disc worker's hands: done when it has them. */
+static void put_drain(conn_t *c)
 {
-  c->put_crc = crc32_add(c->put_crc, p, n);
-  c->put_left -= n;
-  if (c->put_buf == NULL)
-    put_write(c, p, n);
-  else {
-    while (n > 0) {
-      size_t take = PUT_BUFFER - c->put_buf_len < n ? PUT_BUFFER - c->put_buf_len : n;
-      memcpy(c->put_buf + c->put_buf_len, p, take);
-      c->put_buf_len += take;
-      p += take;
-      n -= take;
-      if (c->put_buf_len == PUT_BUFFER) {
-        put_write(c, c->put_buf, c->put_buf_len);
-        c->put_buf_len = 0;
-      }
-    }
-  }
-  if (c->put_left == 0)
+  if (c->state == IN_DRAIN && !jobs_pending(c))
     put_finish(c);
 }
 
@@ -1109,12 +1514,30 @@ static void request(conn_t *c, char *text)
     start_task(c, rest, false);
   else if (verb(text, "PUT", &rest))
     do_put(c, rest);
-  else if (verb(text, "GET", &rest)) {
+  else if (verb(text, "GETR", &rest)) {
+    char off[24];
     word(&rest, path, sizeof path);
-    do_get(c, path);
+    word(&rest, off, sizeof off);
+    do_get(c, path, strtoull(off, NULL, 10));
+  } else if (verb(text, "GET", &rest)) {
+    word(&rest, path, sizeof path);
+    do_get(c, path, 0);
+  } else if (verb(text, "MKDIR", &rest)) {
+    word(&rest, path, sizeof path);
+    do_mkdir(c, path);
+  } else if (verb(text, "LIST", &rest)) {
+    word(&rest, path, sizeof path);
+    do_list(c, path);
+  } else if (verb(text, "HELLO", &rest)) {
+    char text2[80];
+    snprintf(text2, sizeof text2, "OK RDX 2 %u %u\n", XBUF, disc_worker != 0 ? 1u : 0u);
+    queue_text(c, text2);
   } else if (verb(text, "STAT", &rest)) {
     word(&rest, path, sizeof path);
     do_stat(c, path);
+  } else if (verb(text, "SHOTZ", &rest)) {
+    start_task(c, NULL, true);
+    c->shot_zip = true;
   } else if (verb(text, "SHOT", &rest))
     start_task(c, NULL, true);
   else if (verb(text, "MOUSETO", &rest) || verb(text, "MOUSE", &rest) ||
@@ -1136,14 +1559,29 @@ static void request(conn_t *c, char *text)
  * before an answer has to go out. */
 static void consume(conn_t *c)
 {
-  while (c->in_at < c->in_len && c->use == OPEN && c->state != IN_TASK && !answering(c) &&
-         !c->closing) {
+  while (c->in_at < c->in_len && c->use == OPEN && c->state != IN_TASK &&
+         c->state != IN_DRAIN && !answering(c) && !c->closing) {
     if (c->state == IN_PUT) {
       size_t n = c->in_len - c->in_at;
       if (n > c->put_left)
         n = (size_t)c->put_left;
-      c->in_at += n;
-      put_bytes(c, c->inbuf + c->in_at - n, n);
+      if (c->put_handle == 0) {                  /* it failed: the bytes are read and dropped */
+        c->in_at += n;
+        c->put_left -= n;
+        if (c->put_left == 0)
+          put_finish(c);
+        continue;
+      }
+      {
+        size_t room = put_room(c);
+        if (room == 0)                           /* the disc worker has the buffer yet */
+          break;
+        if (n > room)
+          n = room;
+        memcpy(c->xb[c->xb_net].p + c->xb[c->xb_net].len, c->inbuf + c->in_at, n);
+        c->in_at += n;
+        put_took(c, n);
+      }
       continue;
     }
     {
@@ -1171,13 +1609,15 @@ static void consume(conn_t *c)
 /* The connection closed.  A command still running for it is ended if
  * kill is true (its peer has gone, from the ticker), and the slot is kept
  * until it has (ORPHAN), so that its news is not taken for another's. */
-static void drop(conn_t *c, bool kill)
+/* What a closed connection still holds, once the disc worker has no job of
+ * its own for it: the files, the buffers, and the slot (or the ORPHAN's, if a
+ * command of its is running; ended if kill). */
+static void finish_drop(conn_t *c)
 {
   unsigned id;
+  bool     kill = c->abort_kill;
 
-  if (c->use != OPEN)
-    return;
-  if (c->src_handle != 0)
+  if (c->src_handle > 0)
     (void)_swix(OS_Find, _INR(0, 1), 0L, c->src_handle);
   if (c->put_handle != 0)
     (void)_swix(OS_Find, _INR(0, 1), 0L, c->put_handle);
@@ -1185,27 +1625,47 @@ static void drop(conn_t *c, bool kill)
   put_discard(c);                         /* a put cut off: its new file goes */
   forget(c->src_delete);
   c->src_delete[0] = '\0';
-  free(c->put_buf);
-  c->put_buf = NULL;
-  c->put_buf_len = 0;
-  free(c->get_buf);
-  c->get_buf = NULL;
-  c->get_at = c->get_len = 0;
-  if (c->sock >= 0)
-    (void)_swix(Socket_Close, _IN(0), c->sock);
-  c->sock = -1;
+  for (unsigned i = 0; i < 2; i++) {
+    free(c->xb[i].p);
+    c->xb[i].p = NULL;
+    c->xb[i].len = c->xb[i].at = 0;
+  }
+  free(c->zraw);
+  free(c->ztab);
+  c->zraw = NULL;
+  c->ztab = NULL;
+  c->out_at = c->out_len = 0;
   id = __atomic_load_n(&c->task, __ATOMIC_ACQUIRE);
   if (id == 0) {
-    c->use = FREE;
+    __atomic_store_n(&c->use, FREE, __ATOMIC_RELEASE);
     return;
   }
-  c->use = ORPHAN;
+  __atomic_store_n(&c->use, ORPHAN, __ATOMIC_RELEASE);
   if (kill) {
     char text[NOTE_MOST];
     kill_task(id);
     snprintf(text, sizeof text, "RemoteDebug: the connection went; task %u ended", id);
     note(text);
   }
+}
+
+/* The connection closed.  A command still running for it is ended if
+ * kill is true (its peer has gone, from the ticker), and the slot is kept
+ * until it has (ORPHAN), so that its news is not taken for another's. */
+static void drop(conn_t *c, bool kill)
+{
+  if (c->use != OPEN)
+    return;
+  if (c->sock >= 0)
+    (void)_swix(Socket_Close, _IN(0), c->sock);
+  c->sock = -1;
+  c->abort = true;
+  c->abort_kill = kill;
+  if (jobs_pending(c)) {                  /* the disc worker is at a file of its: wait */
+    __atomic_store_n(&c->use, CLOSING, __ATOMIC_RELEASE);
+    return;
+  }
+  finish_drop(c);
 }
 
 static void accept_one(void)
@@ -1239,6 +1699,10 @@ static void accept_one(void)
     note(text);
     return;
   }
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_TCP, TCP_NODELAY, &one, 4L);
+  c->abort = false;
+  c->disc_failed = false;
+  c->src_handle = c->put_handle = 0;
   c->use = OPEN;
   c->sock = s;
   c->peer = from;
@@ -1270,6 +1734,21 @@ static bool wait_for(const conn_t *c, bool write)
   return found > 0;
 }
 
+/* Whether the connection can do nothing till the disc worker has done
+ * something: it wakes the network worker when it has (rd_disc). */
+static bool disc_wait(const conn_t *c)
+{
+  if (c->state == IN_DRAIN)
+    return true;
+  if (c->state == IN_PUT && c->async && c->put_handle != 0 && c->in_at == c->in_len)
+    return put_room(c) == 0;
+  if (c->state == IN_PUT && c->async && c->put_handle != 0)
+    return put_room(c) == 0;               /* bytes waiting in inbuf, no buffer for them */
+  if (c->src_handle != 0 && c->out_at == c->out_len && c->async)
+    return jobs_pending(c);
+  return false;
+}
+
 static void serve(conn_t *c)
 {
   unsigned long start = now_cs();
@@ -1278,6 +1757,7 @@ static void serve(conn_t *c)
     bool             progress = false;
     _kernel_oserror *e;
 
+    put_drain(c);
     if (c->out_at < c->out_len) {
       long sent = 0;
       e = _swix(Socket_Send, _INR(0, 3) | _OUT(0), c->sock, c->out + c->out_at,
@@ -1294,29 +1774,57 @@ static void serve(conn_t *c)
     if (c->out_at == c->out_len) {
       c->out_at = c->out_len = 0;
       if (c->src_handle != 0) {
-        refill(c);
-        progress = true;
+        get_request(c);
+        if (get_send(c) > 0)
+          progress = true;
+        if (c->use != OPEN)
+          return;
+        if ((c->src_left == 0 && all_free(c)) ||
+            ((c->disc_failed || c->src_failed) && all_free(c))) {
+          get_finish(c);
+          progress = true;
+        }
       } else if (c->closing) {
         drop(c, true);
         return;
       }
     }
-    if (!answering(c) && c->in_at == c->in_len) {
+    if (!answering(c) && c->in_at == c->in_len && c->state != IN_DRAIN) {
       long got = 0;
-      e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->inbuf, (long)sizeof c->inbuf,
-                0L, &got);
-      if (e != NULL && !would_block(e)) {
-        drop(c, true);
-        return;
-      }
-      if (e == NULL && got == 0) {     /* the other end has closed */
-        drop(c, true);
-        return;
-      }
-      if (e == NULL && got > 0) {
-        c->in_at = 0;
-        c->in_len = (size_t)got;
-        progress = true;
+      if (c->state == IN_PUT && put_room(c) > 0) {
+        /* straight into the buffer the disc worker will write: no copy, and as
+         * much as the socket has (the stack's receive ring, 64 KB at most) */
+        xbuf_t *b = &c->xb[c->xb_net];
+        e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, b->p + b->len, (long)put_room(c),
+                  0L, &got);
+        if (e != NULL && !would_block(e)) {
+          drop(c, true);
+          return;
+        }
+        if (e == NULL && got == 0) {
+          drop(c, true);
+          return;
+        }
+        if (e == NULL && got > 0) {
+          put_took(c, (size_t)got);
+          progress = true;
+        }
+      } else if (!(c->state == IN_PUT && c->put_handle != 0)) {
+        e = _swix(Socket_Recv, _INR(0, 3) | _OUT(0), c->sock, c->inbuf, (long)sizeof c->inbuf,
+                  0L, &got);
+        if (e != NULL && !would_block(e)) {
+          drop(c, true);
+          return;
+        }
+        if (e == NULL && got == 0) {     /* the other end has closed */
+          drop(c, true);
+          return;
+        }
+        if (e == NULL && got > 0) {
+          c->in_at = 0;
+          c->in_len = (size_t)got;
+          progress = true;
+        }
       }
     }
     consume(c);
@@ -1328,13 +1836,13 @@ static void serve(conn_t *c)
      * (06/11/2026: it waited up to a centisecond in every three).  Idle:
      * until the next tick. */
     if (now_cs() - start >= BURST) {
-      if (answering(c) || c->state == IN_PUT)
+      if ((answering(c) || c->state == IN_PUT) && !disc_wait(c))
         wake();
       return;
     }
     if (!progress) {
       bool transfer = answering(c) || c->state == IN_PUT;
-      if (!transfer || !wait_for(c, answering(c)))
+      if (disc_wait(c) || !transfer || !wait_for(c, answering(c)))
         return;
     }
   }
@@ -1369,10 +1877,22 @@ static bool has_work(void)
 
     if (c->use == FREE)
       continue;
+    if (c->use == CLOSING) {
+      if (!jobs_pending(c))
+        return true;
+      continue;
+    }
     if (id != 0 && (__atomic_load_n(&c->ended, __ATOMIC_ACQUIRE) == id ||
                     (!c->timed_out && now_cs() - c->task_start >= CMD_LIMIT_CS)))
       return true;
     if (c->use != OPEN)
+      continue;
+    if (c->state == IN_DRAIN) {
+      if (!jobs_pending(c))
+        return true;
+      continue;
+    }
+    if (disc_wait(c))                    /* the disc worker wakes us */
       continue;
     if (answering(c) || c->closing ||
         (c->in_at < c->in_len && c->state != IN_TASK) ||
@@ -1445,6 +1965,11 @@ _kernel_oserror *rd_work(_kernel_swi_regs *r, void *pw)
     conn_t *c = &conns[i];
     if (c->use == FREE)
       continue;
+    if (c->use == CLOSING) {
+      if (!jobs_pending(c))
+        finish_drop(c);
+      continue;
+    }
     watch_task(c);
     if (c->use == OPEN)
       serve(c);
@@ -1521,6 +2046,12 @@ static _kernel_oserror *listen_on(unsigned p)
     stop_listening();
     return &no_worker;
   }
+  /* The disc worker: without one (it could not start) every transfer is
+   * done by the network worker alone, as it was. */
+  if (disc_worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, rd_disc_entry, private_word, "RemoteDebugDisc",
+            -1L, &disc_worker) != NULL)
+    disc_worker = 0;
   if (!ticking) {
     tick_cs = IDLE_TICK_CS;
     if (_swix(OS_CallEvery, _INR(0, 2), tick_cs - 1L, rd_tick_entry, private_word) != NULL) {
@@ -1662,6 +2193,15 @@ void net_finalise(void)
     unsigned long w = worker;
     worker = 0;
     (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+  }
+  if (disc_worker != 0) {
+    unsigned long w = disc_worker;
+    disc_worker = 0;
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+    for (unsigned i = 0; i < CONNS; i++)        /* jobs it never did */
+      for (unsigned k = 0; k < 2; k++)
+        if (conns[i].xb[k].st == XB_WRITE || conns[i].xb[k].st == XB_READ)
+          conns[i].xb[k].st = XB_FREE;
   }
   (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rd_tick_entry, private_word);
   ticking = false;

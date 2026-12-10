@@ -8,6 +8,12 @@
   rd HOST put <local> <remote> [<type>] send a file (type in hex, FFD if none)
   rd HOST get <remote> <local>         fetch a file
   rd HOST stat <remote>                object type, length and file type
+  rd HOST putdir <local dir> <remote dir>
+                                       a whole tree in one pipelined stream
+                                       (a name ending ,xxx is typed xxx; an
+                                       ELF or #! executable is &E1F; else &FFD)
+  rd HOST getdir <remote dir> <local dir>
+                                       a whole tree back, with ,xxx types
   rd HOST shot <out.png>               the screen, through sprite2png.py
   rd HOST mouse <dx> <dy> | mouseto <x> <y> | click [<button>] [Hold|Release]
      | key <text>                      the * commands of those names
@@ -26,6 +32,15 @@
 HOST is a name or address, with :port if not 5400 (or RD_PORT in the
 environment).  Every transfer is checked against the CRC-32 the machine
 sends back, and the time taken and rate are printed on standard error.
+
+Fast path (Doc.Plans.RemoteDebugFast): rd asks a machine HELLO; one with the
+new RemoteDebug answers, and then put and get use big socket buffers, shot
+asks for the screen compressed (SHOTZ), a dropped connection is retried
+(get resumes from the bytes it has when the file is unchanged), and putdir
+and getdir send many files without waiting for each answer.  A machine
+with the old module does not answer HELLO and gets the old requests, one
+at a time, as before.  RD_OLD=1 in the environment forces that, for timing
+the difference; RD_RETRIES (default 3) is the attempts a transfer gets.
 Exit status: 0 on success, 1 on a failure or an error from the machine,
 2 on a usage error.
 
@@ -41,19 +56,32 @@ Two traps when timing a test (tshot, 29/11/2026):
     (WaylandServer c.keys), never sees them; a RISC OS window with the
     caret, or a program reading the console in its foreground, does.
 """
+import collections
 import os
+import queue
+import re
 import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TIMEOUT = float(os.environ.get("RD_TIMEOUT", "120"))  # slow links (Wi-Fi) need more for a kernel
+RETRIES = max(1, int(os.environ.get("RD_RETRIES", "3")))
+OLD = os.environ.get("RD_OLD", "") not in ("", "0")    # the old requests only
+BIG = 1 << 20                                          # reads, writes and socket buffers
+SOCKBUF = 4 << 20
 
 
 class Fail(Exception):
     pass
+
+
+class Lost(Fail):
+    """The connection went (not an error the machine reported): worth retrying."""
 
 
 class Conn:
@@ -62,9 +90,17 @@ class Conn:
         if ":" in host:
             host, p = host.rsplit(":", 1)
             port = int(p)
+        self.host, self.port = host, port
         self.s = socket.create_connection((host, port), timeout=TIMEOUT)
         self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+            try:
+                self.s.setsockopt(socket.SOL_SOCKET, opt, SOCKBUF)
+            except OSError:
+                pass
         self.buf = b""
+        self.big = bytearray(BIG)
+        self.fast = None
         hello = self.line()
         if not hello.startswith("RemoteDebug ready"):
             raise Fail(hello)
@@ -78,7 +114,7 @@ class Conn:
     def fill(self):
         d = self.s.recv(1 << 20)
         if not d:
-            raise Fail("the machine closed the connection")
+            raise Lost("the machine closed the connection")
         self.buf += d
 
     def line(self):
@@ -88,19 +124,32 @@ class Conn:
         return text.decode("latin-1").rstrip("\r")
 
     def exactly(self, n, sink=None):
-        """n bytes: returned, or written to sink as they come."""
-        parts, got = [], 0
-        while got < n:
-            if not self.buf:
-                self.fill()
-            take = self.buf[:n - got]
-            self.buf = self.buf[len(take):]
-            got += len(take)
-            if sink:
-                sink.write(take)
-            else:
+        """n bytes: returned, or written to sink as they come (a sink is
+        written whole memoryviews of a reused buffer; it must not keep them)."""
+        if sink is None:
+            parts, got = [], 0
+            while got < n:
+                if not self.buf:
+                    self.fill()
+                take = self.buf[:n - got]
+                self.buf = self.buf[len(take):]
+                got += len(take)
                 parts.append(take)
-        return b"".join(parts)
+            return b"".join(parts)
+        left = n
+        if self.buf:
+            take = self.buf[:left]
+            self.buf = self.buf[len(take):]
+            sink.write(take)
+            left -= len(take)
+        view = memoryview(self.big)
+        while left > 0:
+            got = self.s.recv_into(view, min(left, BIG))
+            if got == 0:
+                raise Lost("the machine closed the connection")
+            sink.write(view[:got])
+            left -= got
+        return b""
 
     def result(self):
         r = self.line()
@@ -117,6 +166,17 @@ class Conn:
             raise Fail("unexpected answer: " + head)
         body = self.exactly(int(head[5:]), sink)
         return body, self.result()
+
+    def hello(self):
+        """Whether the machine has the fast requests (the new RemoteDebug)."""
+        if self.fast is None:
+            if OLD:
+                self.fast = False
+            else:
+                self.request("HELLO 2")
+                r = self.line()
+                self.fast = r.startswith("OK RDX")
+        return self.fast
 
     def close(self):
         try:
@@ -147,32 +207,121 @@ def run(c, line, echo=True):
     return body
 
 
-def put(c, local, remote, ftype="FFD"):
-    data = open(local, "rb").read()
-    crc = zlib.crc32(data) & 0xFFFFFFFF
+class CrcFile:
+    """A file written through, with the CRC-32 of what went in."""
+
+    def __init__(self, f):
+        self.f, self.crc = f, 0
+
+    def write(self, b):
+        self.crc = zlib.crc32(b, self.crc)
+        self.f.write(b)
+
+
+def send_file(c, path, crc_box=None):
+    """A file's bytes onto the connection, its CRC-32 in crc_box[0]."""
+    crc = 0
+    with open(path, "rb", buffering=0) as f:
+        while True:
+            b = f.read(BIG)
+            if not b:
+                break
+            crc = zlib.crc32(b, crc)
+            if crc_box is not None:           # before the send: the answer may come the
+                crc_box[0] = crc & 0xFFFFFFFF  # moment the last of it has gone (putdir's reader)
+            c.send(b)
+    return crc & 0xFFFFFFFF
+
+
+def file_crc(path):
+    crc = 0
+    with open(path, "rb", buffering=0) as f:
+        while True:
+            b = f.read(BIG)
+            if not b:
+                return crc & 0xFFFFFFFF
+            crc = zlib.crc32(b, crc)
+
+
+def retrying(host, fn):
+    """fn(c) with a fresh connection, again (up to RD_RETRIES times) if the
+    connection goes; the machine's own errors are final."""
+    last = None
+    for attempt in range(RETRIES):
+        c = None
+        try:
+            c = Conn(host)
+            return fn(c)
+        except (Lost, OSError) as e:
+            last = e
+            sys.stderr.write("rd: the connection went (%s); %s\n" % (
+                e, "trying again" if attempt + 1 < RETRIES else "giving up"))
+            time.sleep(1 + attempt)
+        finally:
+            if c is not None:
+                try:
+                    c.s.close()
+                except OSError:
+                    pass
+    raise Fail(str(last))
+
+
+def put(c, local, remote, ftype="FFD", extra=""):
+    size = os.path.getsize(local)
     t0 = time.time()
-    c.request("PUT %s %s %d" % (remote, ftype, len(data)))
-    c.send(data)
+    c.request("PUT %s %s %d%s" % (remote, ftype, size, (" " + extra) if extra else ""))
+    box = [0]
+    send_file(c, local, box)
     r = c.result()
     t = time.time() - t0
+    crc = box[0]
     if r != "OK %08X" % crc:
         raise Fail("CRC: sent %08X, the machine says %s" % (crc, r))
-    rate("put", len(data), t)
+    rate("put", size, t)
     return crc
 
 
 def get(c, remote, local):
     t0 = time.time()
-    c.request("GET " + remote)
-    with open(local + ".part", "wb") as f:
-        _, r = c.data(f)
+    part = local + ".part"
+    resume = 0
+    if c.hello() and os.path.exists(part):
+        # A get that was cut off goes on from what it has if the file there
+        # is the one it was (same length, load and exec addresses).
+        try:
+            side = open(part + ".rd").read().split()
+            now = stat_full(c, remote)
+            if side == [str(now[1]), now[3], now[4]] and 0 < os.path.getsize(part) <= now[1]:
+                resume = os.path.getsize(part)
+        except (OSError, Fail, ValueError, IndexError):
+            resume = 0
+    if c.fast and not os.path.exists(part + ".rd"):
+        try:
+            now = stat_full(c, remote)
+            open(part + ".rd", "w").write("%d %s %s" % (now[1], now[3], now[4]))
+        except Fail:
+            pass
+    if resume:
+        sys.stderr.write("rd: going on from byte %d\n" % resume)
+        c.request("GETR %s %d" % (remote, resume))
+    else:
+        c.request("GET " + remote)
+    with open(part, "ab" if resume else "wb") as f:
+        sink = CrcFile(f)
+        try:
+            _, r = c.data(sink)
+        except Lost:
+            f.flush()
+            raise
     t = time.time() - t0
-    data = open(local + ".part", "rb").read()
-    crc = zlib.crc32(data) & 0xFFFFFFFF
+    crc = sink.crc & 0xFFFFFFFF
     if r != "OK %08X" % crc:
         raise Fail("CRC: received %08X, the machine says %s" % (crc, r))
-    os.replace(local + ".part", local)
-    rate("get", len(data), t)
+    size = os.path.getsize(part)
+    os.replace(part, local)
+    if os.path.exists(part + ".rd"):
+        os.remove(part + ".rd")
+    rate("get", size - resume, t)
     return crc
 
 
@@ -182,19 +331,357 @@ def stat(c, remote):
     return int(r[1]), int(r[2]), r[3]
 
 
+def stat_full(c, remote):
+    """(object type, length, file type, load, exec, attributes) of the new module's STAT."""
+    c.request("STAT " + remote)
+    r = c.result().split()
+    if len(r) < 7:
+        raise Fail("this RemoteDebug is the old one: no load and exec addresses")
+    return int(r[1]), int(r[2]), r[3], r[4], r[5], r[6]
+
+
+def lz4_block(data, rawlen):
+    """The bytes an LZ4 block (RemoteDebug's SHOTZ frames) makes."""
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        token = data[i]
+        i += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = data[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        out += data[i:i + lit]
+        i += lit
+        if i >= n:
+            break
+        off = data[i] | data[i + 1] << 8
+        i += 2
+        ml = token & 15
+        if ml == 15:
+            while True:
+                b = data[i]
+                i += 1
+                ml += b
+                if b != 255:
+                    break
+        ml += 4
+        if off == 0 or off > len(out):
+            raise Fail("SHOTZ: a bad match offset")
+        if off >= ml:
+            out += out[-off:len(out) - off + ml]
+        else:
+            pat = bytes(out[-off:])
+            out += (pat * (ml // off + 1))[:ml]
+    if len(out) != rawlen:
+        raise Fail("SHOTZ: a block of %d bytes should be %d" % (len(out), rawlen))
+    return out
+
+
+def zdata(c, sink):
+    """ZDATA <n>, then frames (raw length, compressed length with bit 31
+    for 'stored'), then the result line: the n bytes into sink."""
+    head = c.line()
+    if head.startswith("ERR"):
+        raise Fail(head[4:])
+    if not head.startswith("ZDATA "):
+        raise Fail("unexpected answer: " + head)
+    total = int(head[6:])
+    done = 0
+    while done < total:
+        raw, clen = struct.unpack("<II", c.exactly(8))
+        if raw == 0xFFFFFFFF:                     # the machine's error, in place of a frame
+            r = c.line()
+            raise Fail(r[4:] if r.startswith("ERR") else r)
+        stored = clen & 0x80000000
+        body = c.exactly(clen & 0x7FFFFFFF)
+        sink.write(body if stored else lz4_block(body, raw))
+        done += raw
+    return c.result()
+
+
 def shot(c, png):
     t0 = time.time()
-    c.request("SHOT")
     sprite = png + ".ff9"
+    fast = c.hello()
+    c.request("SHOTZ" if fast else "SHOT")
     with open(sprite, "wb") as f:
-        _, r = c.data(f)
-    data = open(sprite, "rb").read()
-    crc = zlib.crc32(data) & 0xFFFFFFFF
+        sink = CrcFile(f)
+        if fast:
+            r = zdata(c, sink)
+        else:
+            _, r = c.data(sink)
+    crc = sink.crc & 0xFFFFFFFF
     if r != "OK %08X" % crc:
         raise Fail("CRC: received %08X, the machine says %s" % (crc, r))
-    rate("shot", len(data), time.time() - t0)
+    rate("shot", os.path.getsize(sprite), time.time() - t0)
     subprocess.check_call([sys.executable, os.path.join(HERE, "sprite2png.py"), sprite, png])
     os.remove(sprite)
+
+
+# --- trees ---------------------------------------------------------------
+
+class Pipe:
+    """Requests sent without waiting for the answer to each, and the answers
+    read in order (the machine takes one request, answers it, then takes the
+    next: it never reads ahead of an answer, so nothing is lost).  A sender
+    thread writes, so that a full socket never stops the reader that
+    empties the other direction."""
+
+    def __init__(self, c):
+        self.c = c
+        self.q = queue.Queue()
+        self.expect = collections.deque()
+        self.cv = threading.Condition()
+        self.outstanding = 0
+        self.sealed = False
+        self.error = None
+        self.errors = []
+        self.t = threading.Thread(target=self._sender, daemon=True)
+        self.t.start()
+
+    def submit(self, header, payload, handler):
+        """header: the request line; payload(c) sends bytes after it, if any;
+        handler(c) reads the answer."""
+        with self.cv:
+            self.outstanding += 1
+        self.q.put((header, payload, handler))
+
+    def seal(self):
+        """No more requests are coming but those the handlers make."""
+        with self.cv:
+            self.sealed = True
+            self.cv.notify_all()
+
+    def _sender(self):
+        try:
+            while True:
+                item = self.q.get()
+                if item is None:
+                    return
+                header, payload, handler = item
+                with self.cv:
+                    self.expect.append(handler)
+                    self.cv.notify_all()
+                self.c.request(header)
+                if payload is not None:
+                    payload(self.c)
+        except (OSError, Fail) as e:
+            with self.cv:
+                self.error = e
+                self.cv.notify_all()
+
+    def run(self):
+        """Read the answers until every request is answered."""
+        while True:
+            with self.cv:
+                while not self.expect and not (self.sealed and self.outstanding == 0):
+                    if self.error is not None:
+                        raise Lost(str(self.error))
+                    self.cv.wait(1.0)
+                if not self.expect:
+                    break
+                h = self.expect.popleft()
+            try:
+                h(self.c)
+            except Lost:
+                raise
+            except Fail as e:
+                self.errors.append(str(e))
+            with self.cv:
+                self.outstanding -= 1
+                self.cv.notify_all()
+        self.q.put(None)
+        self.t.join()
+
+
+def executable(path):
+    """An ELF executable, or a #! script with an x bit (what chmod +x makes
+    on the machine: type &E1F; Kernel c.ospath type_for_mode)."""
+    with open(path, "rb") as f:
+        h = f.read(18)
+    if len(h) == 18 and h[:4] == b"\x7fELF" and h[16] == 2:
+        return True
+    return h[:2] == b"#!" and os.access(path, os.X_OK)
+
+
+SUFFIX = re.compile(r"(.*),([0-9a-fA-F]{3})$")
+ADDRS = re.compile(r"(.*),([0-9a-fA-F]{8})-([0-9a-fA-F]{8})$")
+
+
+def to_riscos(name):
+    """A local name as a RISC OS one: '.' is '/' (POSIX's rule, Kernel c.ospath)."""
+    return name.replace(".", "/")
+
+
+def from_riscos(name):
+    return name.replace("/", ".")
+
+
+def putdir(c, local, remote, log=True):
+    """local, a directory, to remote (a RISC OS directory name), in one
+    stream: directories made, files put with their types (",xxx" on the
+    name, else &E1F for an executable and &FFD for the rest; ",llllllll-
+    eeeeeeee" for an untyped file's load and exec addresses), and the
+    attributes in a .rdattrs file at the top if getdir wrote one."""
+    fast = c.hello()
+    pipe = Pipe(c)
+    t0 = time.time()
+    stats = {"files": 0, "bytes": 0, "dirs": 0, "skipped": 0}
+    attrs = {}
+    try:
+        for line in open(os.path.join(local, ".rdattrs")):
+            a, _, p = line.rstrip("\n").partition("\t")
+            if p:
+                attrs[p] = a
+    except OSError:
+        pass
+
+    def mkdir(path):
+        def done(c):
+            c.result()
+            stats["dirs"] += 1
+        if fast:
+            pipe.submit("MKDIR " + path, None, done)
+        else:
+            def old(c):
+                c.exactly(int(c.line()[5:]))
+                c.line()                      # a command's OK or its error: it may exist
+                stats["dirs"] += 1
+            pipe.submit("CMD CDir " + path, None, old)
+
+    def one(path, there, ftype, extra, rel):
+        size = os.path.getsize(path)
+        box = [0]
+
+        def payload(c):
+            send_file(c, path, box)
+
+        def done(c):
+            r = c.result()
+            if r != "OK %08X" % box[0]:
+                raise Fail("%s: CRC: sent %08X, the machine says %s" % (rel, box[0], r))
+            stats["files"] += 1
+            stats["bytes"] += size
+        pipe.submit("PUT %s %s %d%s" % (there, ftype, size, (" " + extra) if extra else ""),
+                    payload, done)
+
+    def walk():
+        try:
+            mkdir(remote)
+            for root, dirs, files in os.walk(local):
+                dirs.sort()
+                rel = os.path.relpath(root, local)
+                there = remote if rel == "." else remote + "." + ".".join(
+                    to_riscos(p) for p in rel.split(os.sep))
+                if rel != ".":
+                    mkdir(there)
+                for f in sorted(files):
+                    if f == ".rdattrs" and rel == ".":
+                        continue
+                    path = os.path.join(root, f)
+                    if " " in f or any(ord(ch) < 32 for ch in f):
+                        pipe.errors.append("%s: a name with a space or control character: "
+                                           "skipped" % os.path.join(rel, f))
+                        stats["skipped"] += 1
+                        continue
+                    m, ma = SUFFIX.match(f), ADDRS.match(f)
+                    extra = ""
+                    if ma:
+                        name, ftype = ma.group(1), "-"
+                        extra = "load=%s exec=%s" % (ma.group(2), ma.group(3))
+                    elif m:
+                        name, ftype = m.group(1), m.group(2).upper()
+                    else:
+                        name, ftype = f, "E1F" if executable(path) else "FFD"
+                    relp = os.path.normpath(os.path.join(rel, name)) if rel != "." else name
+                    if relp in attrs:
+                        extra = (extra + " attr=" + attrs[relp]).strip()
+                    one(path, there + "." + to_riscos(name), ftype, extra,
+                        os.path.join(rel, f))
+        except Exception as e:                   # a walk that failed must not hang run()
+            pipe.errors.append("walking %s: %s" % (local, e))
+        finally:
+            pipe.seal()
+
+    threading.Thread(target=walk, daemon=True).start()
+    pipe.run()
+    t = time.time() - t0
+    rate("putdir (%d files, %d directories)" % (stats["files"], stats["dirs"]), stats["bytes"], t)
+    for e in pipe.errors:
+        sys.stderr.write("rd: %s\n" % e)
+    if pipe.errors:
+        raise Fail("%d errors in putdir" % len(pipe.errors))
+
+
+def getdir(c, remote, local):
+    """remote, a RISC OS directory, to local: files that were typed get
+    ",xxx" on their names (not &FFD), an untyped file ",load-exec"; "/" in a
+    name becomes "."; attributes other than the plain ones go in
+    local/.rdattrs, which putdir reads back."""
+    if not c.hello():
+        raise Fail("getdir needs the new RemoteDebug (LIST); this one is the old one")
+    pipe = Pipe(c)
+    t0 = time.time()
+    stats = {"files": 0, "bytes": 0, "dirs": 0}
+    attrs = []
+    os.makedirs(local, exist_ok=True)
+
+    def listing(rpath, lpath):
+        def done(c):
+            head = c.line()
+            if head.startswith("ERR"):
+                raise Fail("%s: %s" % (rpath, head[4:]))
+            text = c.exactly(int(head[5:])).decode("latin-1")
+            c.result()
+            os.makedirs(lpath, exist_ok=True)
+            stats["dirs"] += 1
+            for ln in text.splitlines():
+                kind, length, load, exe, attr, ftype, name = ln.split(" ", 6)
+                rp, lname = rpath + "." + name, from_riscos(name)
+                if kind == "2":
+                    listing(rp, os.path.join(lpath, lname))
+                    continue
+                if ftype != "---":
+                    suffix = "" if ftype.upper() == "FFD" else "," + ftype.lower()
+                else:
+                    suffix = ",%s-%s" % (load.lower(), exe.lower())
+                dest = os.path.join(lpath, lname + suffix)
+                if int(attr, 16) not in (0x03, 0x33):
+                    attrs.append("%s\t%s\n" % (attr, os.path.relpath(
+                        os.path.join(lpath, lname), local)))
+                fetch(rp, dest, int(length))
+        pipe.submit("LIST " + rpath, None, done)
+
+    def fetch(rpath, dest, length):
+        def done(c):
+            with open(dest + ".part", "wb") as f:
+                sink = CrcFile(f)
+                _, r = c.data(sink)
+            if r != "OK %08X" % (sink.crc & 0xFFFFFFFF):
+                raise Fail("%s: CRC: received %08X, the machine says %s" % (
+                    rpath, sink.crc & 0xFFFFFFFF, r))
+            os.replace(dest + ".part", dest)
+            stats["files"] += 1
+            stats["bytes"] += length
+        pipe.submit("GET " + rpath, None, done)
+
+    listing(remote, local)
+    pipe.seal()
+    pipe.run()
+    if attrs:
+        with open(os.path.join(local, ".rdattrs"), "w") as f:
+            f.writelines(sorted(attrs))
+    rate("getdir (%d files, %d directories)" % (stats["files"], stats["dirs"]), stats["bytes"],
+         time.time() - t0)
+    for e in pipe.errors:
+        sys.stderr.write("rd: %s\n" % e)
+    if pipe.errors:
+        raise Fail("%d errors in getdir" % len(pipe.errors))
 
 
 def kernel(c, image, disc="ADFS::HardDisc"):
@@ -269,6 +756,20 @@ def main(argv):
         sys.stderr.write(__doc__)
         return 2
     host, what, args = argv[1], argv[2], argv[3:]
+    if what == "put" and len(args) in (2, 3):
+        # a whole new connection if it drops: a put cut off leaves no file (it is
+        # written beside its name and renamed over it when it is all there)
+        retrying(host, lambda c: put(c, args[0], args[1], args[2] if len(args) == 3 else "FFD"))
+        return 0
+    if what == "get" and len(args) == 2:
+        retrying(host, lambda c: get(c, args[0], args[1]))
+        return 0
+    if what == "putdir" and len(args) == 2:
+        retrying(host, lambda c: putdir(c, args[0], args[1]))
+        return 0
+    if what == "getdir" and len(args) == 2:
+        retrying(host, lambda c: getdir(c, args[0], args[1]))
+        return 0
     c = Conn(host)
     try:
         if what == "cmd" and len(args) == 1:
@@ -276,10 +777,6 @@ def main(argv):
                 raise Fail("refused: %r starts a program in the listener's "
                            "context; use *WimpTask or *Filer_Run" % args[0])
             run(c, args[0])
-        elif what == "put" and len(args) in (2, 3):
-            put(c, args[0], args[1], args[2] if len(args) == 3 else "FFD")
-        elif what == "get" and len(args) == 2:
-            get(c, args[0], args[1])
         elif what == "stat" and len(args) == 1:
             print("%d %d %s" % stat(c, args[0]))
         elif what == "shot" and len(args) == 1:
