@@ -78,3 +78,33 @@ one network worker), a resumable put.
 - On the machine (QEMU for correctness, a board for speed): see Results.
 
 ## Results
+
+Measured 10/12/2026 on the Pinebook Pro (192.168.0.141), host rd on Wi-Fi, old module then the
+new one loaded from $.Scratch with *RMKill/*RMLoad (the installed module and the board's boot
+are untouched; a reboot returns to the old one). Same files both times (a 50 MB random file, a
+tree of 2000 files of 100 B to 20 KB in 41 directories, 11.2 MB, and the 1920 by 1080 screen).
+
+| | before (old rd, old module) | after (new rd, new module) |
+|---|---|---|
+| put 50 MB | 84.8 s, 604 KB/s | 49.2 s, 1041 KB/s |
+| get 50 MB | 52.0 s, 984 KB/s | 57.9 s, 885 KB/s |
+| shot (1920x1080, 8.29 MB) | 8.9 s, 910 KB/s | 5.1 s (4.0 MB on the wire, 2.1 times smaller) |
+| tree of 2000 files, put | about 410 s (rdtree: one rd process a file, 0.2 s each, measured on 50 files) | 57.4 s |
+| tree of 2000 files, get | one rd process a file (rdpull) | 5.8 s |
+
+**These do not show the protocol's ceiling.** The link was the limit: the host and the board
+were both on Wi-Fi (2.4 GHz, -77 dBm; ping 2 to 50 ms, 40% loss in one run), which carries about
+1 MB/s whatever is sent over it. The Pinebook's wired dock was not connected and the Pi was away,
+so no wired number could be taken. The module-side changes (disc worker overlap, no copies,
+hardware CRC) matter where the link is faster than the disc or the CPU, which Wi-Fi never is;
+they are in and verified correct on the board, not yet measured fast. What the Wi-Fi numbers do
+show: the 2000-file tree is 7 times faster (one connection, no process and handshake a file,
+TCP_NODELAY) and a screenshot is about 1.7 times faster; each small file still costs about
+25 ms on the board (200 empty files: 5.1 s), which is the filing system's create and the lossy
+link, not the protocol.
+
+Best next step for Wi-Fi installs, where 1 MB/s is the ceiling: compress what goes over it. Most
+of an install is ELF and text, which deflate to a third. That needs an inflate in the module and
+a compressed PUT (frames as SHOTZ's, deflate on the host with zlib); it is not built.
+LZ4 does the screen (2.1 times) but a screen is busy; the Python decoder is too slow for
+general get.
