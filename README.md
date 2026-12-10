@@ -14,6 +14,7 @@ RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd,
 
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
+- [Tour](#tour)
 - [Search](#search)
 - [Notifications and quick settings](#notifications-and-quick-settings)
 - [Platforms](#platforms)
@@ -82,6 +83,17 @@ The images below are real screens from the Pinebook Pro, the Raspberry Pi 3 and 
 | ![Configure, Modern](Doc/Screenshots/configure-modern.png) <br> **!Configure** in the Paper theme: pages for network, devices, system, accounts and Unix programs, with search. | ![Configure, Classic](Doc/Screenshots/configure-classic.png) <br> The same pages in the **Classic** look, in the style of RISC OS 5.30. |
 | ![Linux programs and theme](Doc/Screenshots/linux-apps-light-dark.png) <br> **Linux programs** (Mousepad, galculator) beside the native Theme page, light and dark, taking the desktop theme. | ![Studio](Doc/Screenshots/studio.png) <br> **!Studio**, the SDK's IDE: project tree, editor, build and problems panels. |
 | ![SDK example programs](Doc/Screenshots/sdk-example.png) <br> **SDK example programs** (a drawing window using the Font Manager, a text editor and desktop examples built from `Examples/`). | ![RAID discs page](Doc/Screenshots/raid-discs.png) <br> **Software RAID** on the Discs page, showing a failed member of an array (QEMU capture). |
+
+---
+
+## Tour
+
+Real screens from the Pinebook Pro, with demo files only.
+
+| | |
+|---|---|
+| ![Desktop search](Doc/Screenshots/search-panel.png) <br> **Desktop search** (Ctrl-Space): apps, folders and files as you type, with a details pane. | ![LibreOffice and KiCad](Doc/Screenshots/linux-apps-together.png) <br> **Linux programs** (LibreOffice Writer and KiCad) running natively in the desktop, with RISC OS window furniture. |
+| ![VS Code](Doc/Screenshots/linux-vscode.png) <br> **VS Code** editing a C file beside LibreOffice. | |
 
 ---
 
