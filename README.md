@@ -94,7 +94,7 @@ Real screens from the Pinebook Pro, with demo files only.
 | | |
 |---|---|
 | ![Desktop search](Doc/Screenshots/search-panel.png) <br> **Desktop search** (Ctrl-Space): apps, folders and files as you type, with a details pane. | ![LibreOffice and KiCad](Doc/Screenshots/linux-apps-together.png) <br> **Linux programs** (LibreOffice Writer and KiCad) running natively in the desktop, with RISC OS window furniture. |
-| ![VS Code](Doc/Screenshots/linux-vscode.png) <br> **VS Code** editing a C file beside LibreOffice. | ![Classic desktop](Doc/Screenshots/desktop-classic.png) <br> The **Classic** desktop: textured icon bar and the 5.30 icon set. |
+| ![VS Code](Doc/Screenshots/linux-vscode.png) <br> **VS Code** editing a C file beside LibreOffice. | |
 
 ---
 
