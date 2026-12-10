@@ -139,6 +139,13 @@ What it allows:
   the GPL from OSLib's own files. The SDK's source offer (Licences.Sources)
   includes OSLib's.
 
+OSLibSupport (the separate library in Source/OSLibSupport) is not shipped: its
+headers carry the exception, but its C files (event.c, x.c and the rest) have
+only the plain GPL 1 or later header, so what is linked into a program would
+rest on the project's statement alone. It is also mostly for the Toolbox. Its
+sources compile for AArch64 (13 files, warnings only); it can be added when a
+solicitor or the OSLib maintainers have confirmed the exception covers it.
+
 What stays open for a solicitor: the plain-header files in point 4 (the
 hand-written headers) rely on the readme's statement and the project's pages
 rather than on a sentence in the file; the SourceForge page naming GPLv2 where

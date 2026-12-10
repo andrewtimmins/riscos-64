@@ -240,8 +240,14 @@ OSLIB_DIR  := ../OSLib-upstream
 OSLIB_OWN  := soundstream:../../HWSupport/Sound/SoundStream/SWIs \
               acornssl:../../Networking/AcornSSL/SWIs
 
-$(SDK)/.oslib: $(SDK)/.headers $(SWIGEN) FORCE
-	$(MAKE) -C $(OSLIB_DIR)
+OSLIB_INPUTS := $(shell find $(OSLIB_DIR)/upstream/Source $(OSLIB_DIR)/upstream/Tools/DefMod2 \
+                  $(OSLIB_DIR)/riscos64 $(OSLIB_DIR)/GNUmakefile -type f)
+
+# Several makes of the tree reach this at once (gmake -j): one builds OSLib,
+# the others wait for it.
+$(SDK)/.oslib: $(SDK)/.headers $(SWIGEN) $(OSLIB_INPUTS) $(foreach o,$(OSLIB_OWN),$(word 2,$(subst :, ,$(o))))
+	mkdir -p $(OSLIB_DIR)/work
+	flock $(OSLIB_DIR)/work/.lock $(MAKE) -C $(OSLIB_DIR)
 	mkdir -p $(SDKDIR)/include/oslib
 	cp $(OSLIB_DIR)/work/include/oslib/*.h $(SDKDIR)/include/oslib/
 	cp $(OSLIB_DIR)/work/liboslib.a $(SDKDIR)/lib/liboslib.a
