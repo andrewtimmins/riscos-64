@@ -187,8 +187,8 @@ def generate(tree, outdir, skip_numbers):
                 else:
                     items.append(('%s_%s' % (prefix, swi['name']), swi['summary'], None, 0, swi['regs']))
                 for name, summ, rreg, rnum, regs in items:
-                    if not regs and rreg is None:
-                        continue                  # nothing typed to define
+                    if not regs and rreg is None and prefix != 'OS':
+                        continue                  # nothing typed to define: a module's file may just not say
                     text = emit_swi(title, name, num, summ, rreg, rnum, regs, hmap(sec))
                     made.setdefault(title, []).append(text)
                     extra.setdefault(title, sec)
