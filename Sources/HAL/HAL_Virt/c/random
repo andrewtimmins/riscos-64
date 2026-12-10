@@ -15,14 +15,19 @@
  */
 
 /* HAL_Random (entry 135): words from the CPU's RNDR (FEAT_RNG), where it
- * has one (QEMU -cpu max, KVM on any ARMv8.5 host).  A CPU without it gives
- * none; the virtio-rng module (HWSupport) then feeds the kernel's pool.
+ * has one (QEMU -cpu max, KVM on any ARMv8.5 host), else from the machine's
+ * virtio-rng device (DeviceID 4), driven here with polling and one request
+ * at a time: the kernel's /dev/random needs it from its first use, before any
+ * module is there.  A machine with neither gives none.
  */
 
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "halapi.h"
+#include "init.h"
+#include "log.h"
+#include "virt.h"
 
 hal_random_fn HAL_Random;
 
@@ -33,21 +38,169 @@ static bool have_rndr(void)
   return ((isar0 >> 60) & 0xFu) != 0;
 }
 
+/* --- virtio-rng (specification 5.4, transport 4.2), one polled queue ------- */
+
+#define V_MAGIC 0x000u
+#define V_VER   0x004u
+#define V_ID    0x008u
+#define V_DFEAT 0x010u
+#define V_DFSEL 0x014u
+#define V_GFEAT 0x020u
+#define V_GFSEL 0x024u
+#define V_GPAGE 0x028u
+#define V_QSEL  0x030u
+#define V_QMAX  0x034u
+#define V_QNUM  0x038u
+#define V_QALGN 0x03Cu
+#define V_QPFN  0x040u
+#define V_QRDY  0x044u
+#define V_QNOT  0x050u
+#define V_STAT  0x070u
+#define V_QDL   0x080u
+#define V_QDH   0x084u
+#define V_QRL   0x090u
+#define V_QRH   0x094u
+#define V_QUL   0x0A0u
+#define V_QUH   0x0A4u
+
+#define QN 4u
+/* desc table (16 x QN), avail ring at +64, used ring at +4096: one 8 KB
+ * area, page aligned, then the 32-byte answer. */
+static uint8_t area[8192 + 64] __attribute__((aligned(4096)));
+static uint64_t slot_base;               /* the transport's registers */
+static bool     rng_state;               /* 0 untried; set when tried */
+static bool     rng_ok;
+static uint16_t last_used;
+
+static uint64_t phys_of(const void *p)
+{
+  return init_physical((uintptr_t)p);
+}
+
+static void vw(unsigned off, uint32_t v)
+{
+  virt_write(slot_base + off, v);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint32_t vr(unsigned off)
+{
+  return virt_read(slot_base + off);
+}
+
+static void rng_setup(void)
+{
+  uint64_t p;
+  uint32_t ver;
+
+  rng_state = true;
+  for (unsigned i = 0; i < board.nmmio; i++) {
+    slot_base = board.mmio[i].base;
+    if (vr(V_MAGIC) == 0x74726976u && vr(V_ID) == 4u)
+      goto found;
+  }
+  return;
+found:
+  ver = vr(V_VER);
+  vw(V_STAT, 0);
+  vw(V_STAT, 1);
+  vw(V_STAT, 3);
+  if (ver >= 2) {
+    vw(V_DFSEL, 1);
+    if ((vr(V_DFEAT) & 1u) == 0)
+      return;
+    vw(V_GFSEL, 0); vw(V_GFEAT, 0);
+    vw(V_GFSEL, 1); vw(V_GFEAT, 1);                 /* VERSION_1 */
+    vw(V_STAT, 11);
+    if ((vr(V_STAT) & 8u) == 0)
+      return;
+  } else {
+    vw(V_GPAGE, 4096);
+  }
+  vw(V_QSEL, 0);
+  if (vr(V_QMAX) < QN)
+    return;
+  vw(V_QNUM, QN);
+  p = phys_of(area);
+  for (unsigned i = 0; i < sizeof area; i++)
+    area[i] = 0;
+  if (ver >= 2) {
+    vw(V_QDL, (uint32_t)p); vw(V_QDH, (uint32_t)(p >> 32));
+    vw(V_QRL, (uint32_t)(p + 64)); vw(V_QRH, (uint32_t)((p + 64) >> 32));
+    vw(V_QUL, (uint32_t)(p + 4096)); vw(V_QUH, (uint32_t)((p + 4096) >> 32));
+    vw(V_QRDY, 1);
+  } else {
+    vw(V_QALGN, 4096);
+    vw(V_QPFN, (uint32_t)(p >> 12));
+  }
+  vw(V_STAT, vr(V_STAT) | 4u);
+  rng_ok = true;
+  hlog("Random: virtio-rng at &%lX (%s) is the hardware generator", (unsigned long)slot_base,
+       ver >= 2 ? "modern" : "legacy");
+}
+
+/* 32 bytes from the device; false if it did not answer in about 50 ms. */
+static bool rng_fill(uint32_t out[8])
+{
+  volatile uint16_t *d = (volatile uint16_t *)(void *)area;       /* descriptor 0 */
+  volatile uint16_t *avail = (volatile uint16_t *)(void *)(area + 64);
+  volatile uint16_t *used = (volatile uint16_t *)(void *)(area + 4096);
+  uint8_t           *buf = area + 8192;
+  uint64_t           b = phys_of(buf), f, t0, t;
+
+  d[0] = (uint16_t)b; d[1] = (uint16_t)(b >> 16); d[2] = (uint16_t)(b >> 32); d[3] = (uint16_t)(b >> 48);
+  d[4] = 32; d[5] = 0; d[6] = 2; d[7] = 0;                     /* 32 bytes, device writes */
+  avail[2] = 0;
+  __asm__ volatile("dsb sy" ::: "memory");
+  avail[1] = (uint16_t)(avail[1] + 1u);
+  __asm__ volatile("dsb sy" ::: "memory");
+  vw(V_QNOT, 0);
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t0));
+  do {
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (used[1] != last_used)
+      break;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+  } while (t - t0 < f / 20u);
+  if (used[1] == last_used)
+    return false;
+  last_used++;
+  for (unsigned i = 0; i < 8; i++)
+    out[i] = (uint32_t)buf[4 * i] | (uint32_t)buf[4 * i + 1] << 8 | (uint32_t)buf[4 * i + 2] << 16 |
+             (uint32_t)buf[4 * i + 3] << 24;
+  return true;
+}
+
+static volatile uint32_t rng_busy;
+
 uint32_t HAL_Random(uint32_t *words, uint32_t count)
 {
   uint32_t got = 0;
 
-  if (!have_rndr())
-    return 0;
-  while (got < count) {
-    uint64_t v;
-    uint64_t ok;
-    __asm__ volatile("mrs %0, S3_3_C2_C4_0\n\tcset %1, ne" : "=r"(v), "=r"(ok) : : "cc");
-    if (!ok)
-      break;
-    words[got++] = (uint32_t)v;
-    if (got < count)
-      words[got++] = (uint32_t)(v >> 32);
+  if (have_rndr()) {
+    while (got < count) {
+      uint64_t v, ok;
+      __asm__ volatile("mrs %0, S3_3_C2_C4_0\n\tcset %1, ne" : "=r"(v), "=r"(ok) : : "cc");
+      if (!ok)
+        break;
+      words[got++] = (uint32_t)v;
+      if (got < count)
+        words[got++] = (uint32_t)(v >> 32);
+    }
+    return got;
   }
+  while (__atomic_exchange_n(&rng_busy, 1u, __ATOMIC_ACQUIRE) != 0)
+    ;
+  if (!rng_state)
+    rng_setup();
+  while (rng_ok && got < count) {
+    uint32_t block[8];
+    if (!rng_fill(block))
+      break;
+    for (unsigned i = 0; i < 8u && got < count; i++)
+      words[got++] = block[i];
+  }
+  __atomic_store_n(&rng_busy, 0u, __ATOMIC_RELEASE);
   return got;
 }
