@@ -371,7 +371,11 @@ is needed before any module), and VirtioConsole and VirtioGPU are not built.
 
 Like KVM's ioctls and Hypervisor.framework's calls, in the **VM** SWI group
 (chunk `&82840`, 64 SWIs, proposed: the next free after `&82800`).  The module
-is `Hypervisor`.  All are SMP-safe; a handle is a small integer owned by the
+is `Hypervisor`.  **Changed 10/12/2026 (thyp2, 12.3): `&82840` is ToolboxTestSWI's
+and the facility is built as one kernel SWI, `OS_Hypervisor` (`&91`), with a
+reason per call below; Doc.Interface.Hypervisor is the definition.  The calls
+below are its reasons (`VM_Create` is `OS_Hypervisor 1`, and so on), the exits
+are as 8.3.**  All are SMP-safe; a handle is a small integer owned by the
 creating task (and closed if the task ends: a VM does not outlive the program
 that made it unless it is handed to the VM service, below).
 
@@ -764,14 +768,124 @@ Pinebook is Andy's: scheduled with him).
 
 Built and working on QEMU; see section 14 for each driver and the boot times.
 
+### 12.3 Phases 2 and 3 as built: the core and its interface (thyp2, 10/12/2026)
+
+Numbering: this table's Phase 2 (EL2 stub) and the core of its Phase 3 (the
+VM SWIs, vCPU run, exits, PSCI, interrupt injection) were built together on
+branch `thyp2` (from `thyp`), as "Phase 2: the core" and "Phase 3: the
+interface".  What stays in this table's Phase 3 is `vmrun`, the device models,
+the vGIC and running the Phase 1 image inside a VM.
+
+What was built, and how it differs from 3 to 5 above:
+
+* **Entry (3.1) confirmed from the tree.**  All three HALs (BCM2837, RK3399,
+  Virt) keep a `drop_to_el1` that now also installs `hyp_stub_vectors` in
+  `VBAR_EL2` on every CPU that leaves EL2 (`Sources/Arch/AArch64/s/hyp`, in
+  `libaarch64.a`, linked into the HAL only).  A new HAL entry 148,
+  `HAL_Hypervisor`, tells the kernel whether the stub is in place (entered at
+  EL2 or EL3) or not (EL1: "not available", logged at boot).  The Pi's
+  firmware path and U-Boot's `booti` path both enter at EL2 or EL3 by the code,
+  not yet by a board.
+* **The stub (3.2)** has two vector tables, as Linux's: `hyp_stub_vectors`
+  (installed at boot: HVC answers `STUB_VERSION` and `STUB_INIT` only) and
+  `hyp_vectors` (installed by `STUB_INIT`, once per CPU, lazily, by the first
+  `Run` on that CPU).  `STUB_INIT` turns the EL2 MMU on with a table the kernel
+  builds: **an identity map of RAM in 2 MB blocks** (the kernel's tables, not
+  a table in the HAL image: the kernel knows the RAM).  The CPU's area is 8 KB
+  from the kernel's page allocator, not a HAL reservation.  `TLB_VMID` and
+  `TLB_IPA` are there; `STUB_SHUTDOWN` is not.
+* **The world switch (3.3)** saves and restores the host's FP and SIMD state
+  as well as the guest's, eagerly (no `CPTR_EL2.TFP` laziness yet); the
+  host's `X18` to `X30`, `SP_EL0/EL1`, the EL1 system registers listed in
+  3.3, and `CNTV_CTL/CVAL` are saved in the CPU's area.  The guest runs with
+  `HCR_EL2` = `RW | VM | SWIO | FMO | IMO | AMO | TWI | TSC` plus `VI`/`VF` from
+  its interrupt lines (**not `DC`**: while `HCR_EL2.DC` is 1 the PE behaves as if
+  `SCTLR_EL1.M` were 0, so a guest that turns its MMU on gets no stage 1; found
+  when the Phase 1 image, run as a guest, jumped to its virtual addresses.  A guest
+  with its MMU off gets Device memory, as on a real machine, and the host
+  cleans what it writes to the guest and invalidates what it reads;
+  `SWIO` makes DC ISW act as DC CISW); `MDCR_EL2` traps its debug and PMU registers; on a CPU
+  with the GICv3 system registers `ICH_HCR_EL2` `TALL0 | TALL1 | TC` traps its
+  use of `ICC_*` (otherwise a guest could acknowledge the host's interrupts);
+  `CNTHCTL_EL2` gives it the counter but not the physical timer (4.2 as
+  designed: `CNTP` traps).  `VMPIDR_EL2` is put back to the real `MPIDR_EL1` on
+  every exit (EL1 reads it as `MPIDR_EL1`: found while designing, not by a
+  bug).  A vCPU that follows another vCPU of its VM on a CPU flushes that
+  CPU's stage 1 TLB entries for the VMID.
+* **Interrupts (4.3): only the `HCR_EL2.VI`/`VF` route is built** (the one that
+  works everywhere, and the Pi's).  The GICv2/GICv3 list-register back end
+  and the emulated distributor are not.  **The host's `CNTV` deadline (4.2's
+  `CNTHP` trick) is not built**: while a guest runs, the host's `CNTV` state
+  is saved and the guest's loaded, so a host deadline set on that CPU waits
+  for the tick (at most one tick late).
+* **Memory (5)**: stage 2 with 31 to 39 address bits (one root page; 40 bits
+  needs the concatenated root, not built), 4 KB granule, 2 MB blocks where
+  aligned, VMIDs 1 to 255.  The hypervisor **allocates** a VM's RAM
+  (`AllocMemory`: zeroed, contiguous) and copies in and out
+  (`WriteMemory`, `ReadMemory`); `MapPhysical` is for modules.  Mapping a
+  program's own pages without a copy (pinning), memslots, "map on fault",
+  dirty tracking and snapshots are not built.
+* **SWI (8)**: `OS_Hypervisor` (`&91`), reasons 0 to 16 (Doc.Interface.
+  Hypervisor); `VM_Interrupt` as 0 to 1 line to a vCPU (no `ipa`/`irq` SPI
+  routing without a vGIC), no `VM_SetDevice`, `VM_SaveState`, `VM_LoadState`,
+  `VM_Notify`, `VM_Pause/Resume` (`Stop` does the pause).  A VM is freed with
+  the task that made it.  The permission is `cred_may_run_vms`: root, group
+  wheel or group kvm (`CRED_KVM`, gid 104).  **No `*VMList`, `*VMStart`,
+  `*VMStop`, `*VMInfo` yet; only `*VMTest`.**
+* **Tests**: `*VMTest` (57 checks, kernel `c.testhypervisor`, guest
+  `s.testhypguest`: MMIO read and write, HVC, PSCI, a trapped system register,
+  WFI, EL1/FP/timer state across exits, `CNTVOFF`, a virtual IRQ taken, PSCI
+  `CPU_ON` and a second vCPU on another CPU, `SYSTEM_OFF`, four kinds of
+  guest misbehaviour contained, a physical IRQ exit, stop and destroy of a
+  running guest, every CPU creating and running guests at once, no page
+  leaked); host tests in `Sources/Kernel/hosttest/hyptest.c`.  It runs from the
+  `*` prompt and as part of `*SelfTest`; **the boot-time self-test run is not
+  usable on the `virt` image** (it stops in `c.testmodules` where the test
+  modules are missing: Phase 1's), so `rqv ... --append selftest=off` and
+  `*VMTest` is how it is run.
+
+* **The Phase 1 image as a guest (this table's Phase 3, first step) works in QEMU.**
+  `*VMBoot <file>` (kernel `c.vmboot`, a test tool: an in-kernel VMM, not
+  `vmrun`) runs `Images/Virt` `work/Image` as a guest of the hypervisor on one
+  vCPU with 128 MB: it builds a device tree (memory, a CPU with PSCI by HVC, the
+  GICv3, the four timer PPIs, a PL011), loads the image at `RAM + 0x80000` with the
+  tree in X0, and emulates the PL011 (output to the log as `guest: ...`), the
+  GICv3's registers (as registers that read back, with their identification
+  words and a redistributor that wakes), the `ICC_*` registers and `CNTP_*` (by
+  system register trap) and the timers' interrupts through the virtual IRQ line
+  (a one-source GIC: `ICC_IAR1_EL1` gives PPI 27 or 30 when its timer is
+  due).  Result, on QEMU 11.1 `-M virt,virtualization=on -cpu cortex-a72`, the
+  hypervisor nested in TCG: the guest's HAL prints at once, the kernel starts its
+  milestones 4, 5 (interrupts, the tick and preemptive threads, so the timer
+  interrupt path works), 6, 8, 9 and the `*` prompt ("Supervisor") after about 25 s
+  of the host's time, 510 console lines in 90 s, then idles in `WFI` (177147 `WFI`
+  exits, 2394 host interrupts taken while it ran).  Run it with
+  `Tools/qemu/hyptest vmboot`.  Not built: more than one vCPU, virtio devices, the
+  GIC for any other interrupt, `vmrun`.
+* **Found by it**: `HCR_EL2.DC` makes the guest's own stage 1 never come on
+  (above); the first debugging hint was the guest's `ESR_EL1` (a data abort
+  with `DFSC` 0, address size fault, at a virtual address used as physical).
+* **Open**: the boot-time self-test run does not work on the `virt` image (it
+  stops in `c.testmodules`, where TestSMP and TestLegacy are not in the image):
+  Phase 1's.  The Pi image (QEMU `raspi3b`, EL2 at entry, no GICv3 system
+  registers, the BCM2836 local interrupt controller) runs the boot-time pass and
+  it passes there too: 57 checks, 0 failed, so the `HCR_EL2.IMO` route works with
+  the Pi's controller as QEMU models it (`kernel8.img` from Images/BCM2837, qemu
+  `-M raspi3b -kernel kernel8.img`, 70 s in).
+
+What needs a board is in Doc.Interface.Hypervisor.  One correction to 2: the
+RK3399's interrupt controller is a GIC-500 (GICv3), which is what 2 says; it
+is not a GIC-400, which has the GICv2 `GICH`/`GICV` interface.
+
 ## 13 Open points
 
 1. **GICv2 in HAL_Virt** is needed by the Pi back end of the hypervisor and by
    QEMU's default machine; Phase 1 has GICv3 only.
 2. **EL2 on the Pi** is assumed from the HAL's `drop_to_el1` which handles EL3 and
    EL2; to be confirmed on the board (the stub's first job, `STUB_VERSION`, logs it).
-3. **Number allocations**: the SWI chunk `&82840` and the file type for VM
-   definitions are ours until ROOL's list is asked (Doc.Plans.Allocations).
+3. **Number allocations**: the SWI is `OS_Hypervisor` `&91` (12.3; `&82840` was
+   taken by ToolboxTestSWI) and the file type for VM definitions is ours
+   until ROOL's list is asked (Doc.Plans.Allocations).
 4. **qcow2** for guest discs: a reader and writer for qcow2 (backing files,
    snapshots) is a module of its own; Phase 4 starts with raw images and adds it.
 5. **Security**: a guest can use a stage-2 mapping error, a vGIC bug or a device model bug
