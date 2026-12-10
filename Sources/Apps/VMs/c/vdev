@@ -1,0 +1,647 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* vdev.c: the virtio-mmio devices of the monitor (h.vmint): the legacy (version 1) transport that
+ * Sources.HWSupport.Virtio drives and Linux's virtio_mmio also takes, with virtio-blk (a raw disc
+ * image through FileSwitch), virtio-net (frames to c.vnet) and virtio-input (a keyboard and a
+ * mouse from the VM window).  Called with the machine's lock held; uses SWIs only. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "vmint.h"
+
+#define OS_Find 0x0D
+#define OS_GBPB 0x0C
+#define OS_Args 0x09
+
+#define VF_BLK_SIZE  (1u << 6)
+#define VF_BLK_FLUSH (1u << 9)
+#define VF_NET_MAC   (1u << 5)
+#define VF_NET_STATUS (1u << 16)
+
+#define EV_SYN 0
+#define EV_KEY 1
+#define EV_REL 2
+#define BTN_LEFT 0x110
+
+/* --- files -------------------------------------------------------------------------------- */
+
+static long file_open(const char *name, uint64_t *size)
+{
+  _kernel_swi_regs in, o;
+  long h;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0xCC;                                         /* open for update */
+  in.r[1] = (long)(uintptr_t)name;
+  if (_kernel_swi(OS_Find, &in, &o) != NULL || o.r[0] == 0) {
+    in.r[0] = 0x4C;                                       /* read only */
+    if (_kernel_swi(OS_Find, &in, &o) != NULL || o.r[0] == 0)
+      return 0;
+    h = o.r[0];
+    *size = 0;
+    memset(&in, 0, sizeof in);
+    in.r[0] = 2;
+    in.r[1] = h;
+    if (_kernel_swi(OS_Args, &in, &o) == NULL)
+      *size = (uint64_t)(uint32_t)o.r[2];
+    return -h;                                            /* negative: read only */
+  }
+  h = o.r[0];
+  *size = 0;
+  memset(&in, 0, sizeof in);
+  in.r[0] = 2;
+  in.r[1] = h;
+  if (_kernel_swi(OS_Args, &in, &o) == NULL)
+    *size = (uint64_t)(uint32_t)o.r[2];
+  return h;
+}
+
+static void file_close(long h)
+{
+  _kernel_swi_regs in, o;
+
+  if (h == 0)
+    return;
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0;
+  in.r[1] = h < 0 ? -h : h;
+  (void)_kernel_swi(OS_Find, &in, &o);
+}
+
+static bool file_io(long h, bool write, void *buf, size_t n, uint64_t at)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = write ? 4 : 3;
+  in.r[1] = h < 0 ? -h : h;
+  in.r[2] = (long)(uintptr_t)buf;
+  in.r[3] = (long)n;
+  in.r[4] = (long)at;
+  return _kernel_swi(OS_GBPB, &in, &o) == NULL && o.r[3] == 0;
+}
+
+/* --- virtqueues, legacy layout --------------------------------------------------------------- */
+
+static void q_layout(vdev_t *d, vq_t *q)
+{
+  uint64_t avail_end;
+
+  q->desc = (uint64_t)q->pfn * (d->page != 0 ? d->page : 4096u);
+  q->avail = q->desc + 16ull * q->num;
+  avail_end = q->avail + 6 + 2ull * q->num;
+  q->used = (avail_end + d->qalign - 1) & ~((uint64_t)d->qalign - 1);
+  q->ready = q->pfn != 0 && q->num != 0;
+  q->last_avail = 0;
+  q->used_idx = 0;
+}
+
+typedef struct {
+  uint64_t addr;
+  uint32_t len;
+  uint16_t flags, next;
+} desc_t;
+
+#define CHAIN_MAX 24
+
+/* The next chain the guest has made available on queue qi: its head and descriptors; the count,
+ * or 0 if there is none. */
+static unsigned q_pop(vm_t *v, vdev_t *d, unsigned qi, uint16_t *head, desc_t *chain)
+{
+  vq_t    *q = &d->q[qi];
+  uint16_t idx, h;
+  unsigned n = 0;
+
+  if (!q->ready)
+    return 0;
+  if (!gr(v, q->avail + 2, &idx, 2) || idx == q->last_avail)
+    return 0;
+  if (!gr(v, q->avail + 4 + 2ull * (q->last_avail % q->num), &h, 2))
+    return 0;
+  q->last_avail++;
+  *head = h;
+  for (uint16_t i = h; n < CHAIN_MAX;) {
+    if (i >= q->num || !gr(v, q->desc + 16ull * i, &chain[n], 16))
+      return 0;
+    n++;
+    if ((chain[n - 1].flags & 1) == 0)
+      break;
+    i = chain[n - 1].next;
+  }
+  return n;
+}
+
+static void q_push(vm_t *v, vdev_t *d, unsigned qi, uint16_t head, uint32_t written)
+{
+  vq_t    *q = &d->q[qi];
+  uint32_t e[2] = { head, written };
+  uint16_t idx;
+
+  (void)gw(v, q->used + 4 + 8ull * (q->used_idx % q->num), e, 8);
+  idx = ++q->used_idx;
+  (void)gw(v, q->used + 2, &idx, 2);
+  d->int_status |= 1;
+  gic_level(v, 32 + SPI_VIRTIO0 + d->slot, true);
+}
+
+/* --- block -------------------------------------------------------------------------------------- */
+
+static void blk_queue(vm_t *v, vdev_t *d)
+{
+  desc_t   chain[CHAIN_MAX];
+  uint16_t head;
+  unsigned n;
+
+  while ((n = q_pop(v, d, 0, &head, chain)) != 0) {
+    uint8_t  hdr[16];
+    uint32_t type = 0, written = 0;
+    uint64_t sector = 0, off;
+    uint8_t  status = 0;
+
+    if (n < 2 || chain[0].len < 16 || !gr(v, chain[0].addr, hdr, 16)) {
+      status = 1;
+    } else {
+      memcpy(&type, hdr, 4);
+      memcpy(&sector, hdr + 8, 8);
+      off = sector * 512ull;
+      if (type == 0 || type == 1) {
+        for (unsigned i = 1; i + 1 < n && status == 0; i++) {
+          uint64_t done = 0;
+
+          while (done < chain[i].len && status == 0) {
+            uint32_t m = chain[i].len - (uint32_t)done < sizeof v->iobuf ? chain[i].len - (uint32_t)done
+                                                                         : (uint32_t)sizeof v->iobuf;
+
+            if (d->file == 0 || off + m > d->sectors * 512ull) {
+              status = 1;
+            } else if (type == 0) {
+              if (!file_io(d->file, false, v->iobuf, m, off) || !gw(v, chain[i].addr + done, v->iobuf, m))
+                status = 1;
+              else
+                written += m;
+            } else {
+              if (d->readonly || !gr(v, chain[i].addr + done, v->iobuf, m) || !file_io(d->file, true, v->iobuf, m, off))
+                status = 1;
+            }
+            off += m;
+            done += m;
+          }
+        }
+      } else if (type == 4) {
+        _kernel_swi_regs in, o;
+
+        memset(&in, 0, sizeof in);
+        in.r[0] = 255;
+        in.r[1] = d->file < 0 ? -d->file : d->file;
+        (void)_kernel_swi(OS_Args, &in, &o);
+      } else if (type == 8) {
+        char id[20] = "riscos64-vm-disc";
+
+        (void)gw(v, chain[1].addr, id, chain[1].len < sizeof id ? chain[1].len : sizeof id);
+        written += chain[1].len < sizeof id ? chain[1].len : (uint32_t)sizeof id;
+      } else {
+        status = 2;
+      }
+    }
+    (void)gw(v, chain[n - 1].addr, &status, 1);
+    q_push(v, d, 0, head, written + 1);
+  }
+}
+
+/* --- network ------------------------------------------------------------------------------------- */
+
+#define NET_HDR 10
+
+static void net_tx_queue(vm_t *v, vdev_t *d)
+{
+  desc_t   chain[CHAIN_MAX];
+  uint16_t head;
+  unsigned n;
+
+  while ((n = q_pop(v, d, 1, &head, chain)) != 0) {
+    size_t at = 0;
+    bool   ok = true;
+
+    for (unsigned i = 0; i < n; i++) {
+      uint32_t len = chain[i].len;
+
+      if (at + len > sizeof v->pkt) {
+        ok = false;
+        break;
+      }
+      if (!gr(v, chain[i].addr, v->pkt + at, len)) {
+        ok = false;
+        break;
+      }
+      at += len;
+    }
+    if (ok && at > NET_HDR && v->net != NULL)
+      vnet_tx(v, v->pkt + NET_HDR, at - NET_HDR);
+    q_push(v, d, 1, head, 0);
+  }
+}
+
+/* A frame from the network into the guest's receive queue (lock held). */
+void vdev_net_rx(vm_t *v, const uint8_t *frame, size_t len)
+{
+  vdev_t  *d = vdev_find(v, VD_NET);
+  desc_t   chain[CHAIN_MAX];
+  uint16_t head;
+  unsigned n;
+  uint8_t  hdr[NET_HDR];
+  size_t   at = 0, total = len + NET_HDR;
+
+  if (d == NULL || (d->status & 4) == 0 || len + NET_HDR > sizeof v->pkt)
+    return;
+  if ((n = q_pop(v, d, 0, &head, chain)) == 0)
+    return;
+  memset(hdr, 0, sizeof hdr);
+  for (unsigned i = 0; i < n && at < total; i++) {
+    uint32_t m = chain[i].len;
+    size_t   from = at;
+
+    if (m > total - at)
+      m = (uint32_t)(total - at);
+    for (size_t k = 0; k < m; k++) {
+      size_t p = from + k;
+
+      v->iobuf[k] = p < NET_HDR ? hdr[p] : frame[p - NET_HDR];
+    }
+    if (!gw(v, chain[i].addr, v->iobuf, m))
+      break;
+    at += m;
+  }
+  q_push(v, d, 0, head, (uint32_t)at);
+}
+
+/* --- input ---------------------------------------------------------------------------------------- */
+
+static void ev_flush(vm_t *v, vdev_t *d)
+{
+  desc_t   chain[CHAIN_MAX];
+  uint16_t head;
+
+  while (d->ev_r != d->ev_w) {
+    unsigned n = q_pop(v, d, 0, &head, chain);
+    uint32_t *e = d->ev[d->ev_r % EVQ_SIZE];
+    uint8_t   b[8];
+
+    if (n == 0)
+      return;
+    b[0] = (uint8_t)(e[0] >> 16);
+    b[1] = (uint8_t)(e[0] >> 24);
+    b[2] = (uint8_t)e[0];
+    b[3] = (uint8_t)(e[0] >> 8);
+    memcpy(b + 4, &e[1], 4);
+    /* type (u16), code (u16), value (u32): e[0] holds type<<16 | code */
+    {
+      uint16_t type = (uint16_t)(e[0] >> 16), code = (uint16_t)e[0];
+
+      memcpy(b, &type, 2);
+      memcpy(b + 2, &code, 2);
+    }
+    (void)gw(v, chain[0].addr, b, 8);
+    q_push(v, d, 0, head, 8);
+    d->ev_r++;
+  }
+}
+
+static void ev_put(vdev_t *d, unsigned type, unsigned code, int32_t value)
+{
+  if (d->ev_w - d->ev_r >= EVQ_SIZE)
+    return;
+  d->ev[d->ev_w % EVQ_SIZE][0] = (uint32_t)(type << 16 | code);
+  d->ev[d->ev_w % EVQ_SIZE][1] = (uint32_t)value;
+  d->ev_w++;
+}
+
+void vdev_key(vm_t *v, unsigned code, bool down)
+{
+  vdev_t *d = vdev_find(v, VD_KBD);
+
+  if (d == NULL)
+    return;
+  osmutex_lock(&v->lock);
+  ev_put(d, EV_KEY, code, down ? 1 : 0);
+  ev_put(d, EV_SYN, 0, 0);
+  ev_flush(v, d);
+  osmutex_unlock(&v->lock);
+}
+
+void vdev_pointer(vm_t *v, int dx, int dy, int wheel, unsigned buttons)
+{
+  vdev_t *d = vdev_find(v, VD_MOUSE);
+  static unsigned last;
+
+  if (d == NULL)
+    return;
+  osmutex_lock(&v->lock);
+  if (dx != 0)
+    ev_put(d, EV_REL, 0, dx);
+  if (dy != 0)
+    ev_put(d, EV_REL, 1, dy);
+  if (wheel != 0)
+    ev_put(d, EV_REL, 8, wheel);
+  for (unsigned b = 0; b < 3; b++) {
+    static const unsigned code[3] = { BTN_LEFT, BTN_LEFT + 1, BTN_LEFT + 2 };
+
+    if (((buttons ^ last) >> b & 1) != 0)
+      ev_put(d, EV_KEY, code[b], (buttons >> b & 1) != 0 ? 1 : 0);
+  }
+  last = buttons;
+  ev_put(d, EV_SYN, 0, 0);
+  ev_flush(v, d);
+  osmutex_unlock(&v->lock);
+}
+
+static void input_config(vdev_t *d, uint8_t *cfg)
+{
+  /* cfg: select, subsel, size, reserved[5], u[128] */
+  bool mouse = d->kind == VD_MOUSE;
+
+  memset(cfg, 0, 136);
+  cfg[0] = d->cfg_select;
+  cfg[1] = d->cfg_sub;
+  if (d->cfg_select == 1 && d->cfg_sub == 0) {                       /* ID_NAME */
+    const char *n = mouse ? "RiscOS-64 VM mouse" : "RiscOS-64 VM keyboard";
+
+    cfg[2] = (uint8_t)strlen(n);
+    memcpy(cfg + 8, n, strlen(n));
+  } else if (d->cfg_select == 3) {                                   /* DEVIDS: bus virtual, vendor, product */
+    cfg[2] = 8;
+    cfg[8] = 6;
+    cfg[10] = 0x34;
+    cfg[11] = 0x12;
+    cfg[12] = mouse ? 2 : 1;
+  } else if (d->cfg_select == 0x11) {                                /* EV_BITS */
+    if (d->cfg_sub == EV_SYN) {
+      cfg[8] = 1;
+      cfg[2] = 1;
+    } else if (d->cfg_sub == EV_KEY) {
+      if (mouse) {
+        cfg[8 + (BTN_LEFT >> 3)] = 7;                                 /* BTN_LEFT, RIGHT, MIDDLE */
+        cfg[2] = (BTN_LEFT >> 3) + 1;
+      } else {
+        for (unsigned i = 1; i < 128; i++)
+          cfg[8 + (i >> 3)] |= (uint8_t)(1u << (i & 7));
+        cfg[2] = 16;
+      }
+    } else if (d->cfg_sub == EV_REL && mouse) {
+      cfg[8] = 3;                                                     /* REL_X, REL_Y */
+      cfg[9] = 1;                                                     /* REL_WHEEL (8) */
+      cfg[2] = 2;
+    }
+  }
+}
+
+/* --- the transport --------------------------------------------------------------------------------- */
+
+vdev_t *vdev_find(vm_t *v, unsigned kind)
+{
+  for (unsigned i = 0; i < v->ndev; i++)
+    if (v->dev[i].kind == kind)
+      return &v->dev[i];
+  return NULL;
+}
+
+static unsigned dev_id(const vdev_t *d)
+{
+  switch (d->kind) {
+  case VD_BLK: return 2;
+  case VD_NET: return 1;
+  default: return 18;
+  }
+}
+
+static unsigned nqueues(const vdev_t *d)
+{
+  return d->kind == VD_BLK ? 1 : 2;
+}
+
+static void dev_reset(vm_t *v, vdev_t *d)
+{
+  d->status = 0;
+  d->int_status = 0;
+  d->gfeat[0] = d->gfeat[1] = 0;
+  for (unsigned i = 0; i < 2; i++)
+    memset(&d->q[i], 0, sizeof d->q[i]);
+  gic_level(v, 32 + SPI_VIRTIO0 + d->slot, false);
+}
+
+static uint32_t host_features(const vdev_t *d, unsigned bank)
+{
+  if (bank != 0)
+    return 0;
+  switch (d->kind) {
+  case VD_BLK: return VF_BLK_SIZE | VF_BLK_FLUSH;
+  case VD_NET: return VF_NET_MAC | VF_NET_STATUS;
+  default: return 0;
+  }
+}
+
+static void notify(vm_t *v, vdev_t *d, unsigned qi)
+{
+  switch (d->kind) {
+  case VD_BLK: blk_queue(v, d); break;
+  case VD_NET:
+    if (qi == 1)
+      net_tx_queue(v, d);
+    break;
+  default:
+    if (qi == 0)
+      ev_flush(v, d);
+    else {
+      desc_t   chain[CHAIN_MAX];
+      uint16_t head;
+
+      while (q_pop(v, d, 1, &head, chain) != 0)
+        q_push(v, d, 1, head, 0);
+    }
+    break;
+  }
+}
+
+static uint64_t cfg_read(vdev_t *d, unsigned off, unsigned size)
+{
+  uint8_t  cfg[136];
+  uint64_t r = 0;
+
+  memset(cfg, 0, sizeof cfg);
+  if (d->kind == VD_BLK) {
+    memcpy(cfg, &d->sectors, 8);
+    cfg[20] = 0;
+    cfg[21] = 2;                                                       /* blk_size 512 */
+  } else if (d->kind == VD_NET) {
+    memcpy(cfg, d->mac, 6);
+    cfg[6] = 1;                                                        /* status: link up */
+  } else {
+    input_config(d, cfg);
+  }
+  for (unsigned i = 0; i < size && off + i < sizeof cfg; i++)
+    r |= (uint64_t)cfg[off + i] << (8 * i);
+  return r;
+}
+
+bool vdev_mmio(vm_t *v, uint64_t ipa, unsigned size, bool write, uint64_t *data)
+{
+  unsigned slot = (unsigned)((ipa - VIRTIO_BASE) / VIRTIO_SIZE);
+  unsigned off = (unsigned)((ipa - VIRTIO_BASE) % VIRTIO_SIZE);
+  vdev_t  *d;
+  uint64_t x = *data, r = 0;
+
+  if (slot >= v->ndev) {
+    if (!write && off == 0)
+      *data = 0x74726976;                                              /* magic, device id 0: nothing there */
+    else if (!write)
+      *data = 0;
+    return true;
+  }
+  d = &v->dev[slot];
+  if (off >= 0x100) {
+    if (write) {
+      if (d->kind != VD_BLK && d->kind != VD_NET) {
+        if (off == 0x100)
+          d->cfg_select = (uint8_t)x;
+        else if (off == 0x101)
+          d->cfg_sub = (uint8_t)x;
+      }
+    } else {
+      *data = cfg_read(d, off - 0x100, size);
+    }
+    return true;
+  }
+  if (!write) {
+    switch (off) {
+    case 0x000: r = 0x74726976; break;
+    case 0x004: r = 1; break;
+    case 0x008: r = dev_id(d); break;
+    case 0x00C: r = 0x554D4551; break;
+    case 0x010: r = host_features(d, d->hfsel); break;
+    case 0x034: r = 128; break;
+    case 0x040: r = d->qsel < 2 ? d->q[d->qsel].pfn : 0; break;
+    case 0x060: r = d->int_status; break;
+    case 0x070: r = d->status; break;
+    default: break;
+    }
+    *data = r;
+    return true;
+  }
+  switch (off) {
+  case 0x014: d->hfsel = (uint32_t)x; break;
+  case 0x020:
+    if (d->gfsel < 2)
+      d->gfeat[d->gfsel] = (uint32_t)x;
+    break;
+  case 0x024: d->gfsel = (uint32_t)x; break;
+  case 0x028: d->page = (uint32_t)x; break;
+  case 0x030: d->qsel = (uint32_t)x; break;
+  case 0x038:
+    if (d->qsel < 2)
+      d->q[d->qsel].num = (uint32_t)x;
+    break;
+  case 0x03C: d->qalign = (uint32_t)x; break;
+  case 0x040:
+    if (d->qsel < nqueues(d)) {
+      d->q[d->qsel].pfn = (uint32_t)x;
+      q_layout(d, &d->q[d->qsel]);
+    }
+    break;
+  case 0x050:
+    if ((x & 0xFFFF) < nqueues(d) && (d->status & 4) != 0)
+      notify(v, d, (unsigned)x & 0xFFFF);
+    break;
+  case 0x064:
+    d->int_status &= ~(uint32_t)x;
+    if (d->int_status == 0)
+      gic_level(v, 32 + SPI_VIRTIO0 + d->slot, false);
+    break;
+  case 0x070:
+    if ((uint32_t)x == 0) {
+      dev_reset(v, d);
+    } else {
+      d->status = (uint32_t)x;
+      if ((d->status & 4) != 0 && d->kind != VD_BLK && d->kind != VD_NET)
+        ev_flush(v, d);
+    }
+    break;
+  default: break;
+  }
+  return true;
+}
+
+/* --- setup ------------------------------------------------------------------------------------------ */
+
+static void add(vm_t *v, unsigned kind)
+{
+  if (v->ndev >= VIRTIO_SLOTS)
+    return;
+  memset(&v->dev[v->ndev], 0, sizeof v->dev[0]);
+  v->dev[v->ndev].kind = kind;
+  v->dev[v->ndev].slot = v->ndev;
+  v->dev[v->ndev].qalign = 4096;
+  v->ndev++;
+}
+
+void vdev_setup(vm_t *v)
+{
+  v->ndev = 0;
+  if (v->def.disc[0] != 0) {
+    uint64_t size = 0;
+    long     f = file_open(v->def.disc, &size);
+
+    if (f != 0 && size >= 512) {
+      add(v, VD_BLK);
+      v->dev[v->ndev - 1].file = f;
+      v->dev[v->ndev - 1].sectors = size / 512;
+      v->dev[v->ndev - 1].readonly = f < 0;
+    } else {
+      file_close(f);
+      vm_note(v, "[vmm] the disc image %s could not be opened", v->def.disc);
+    }
+  }
+  if (v->def.net) {
+    add(v, VD_NET);
+    v->dev[v->ndev - 1].mac[0] = 0x52;
+    v->dev[v->ndev - 1].mac[1] = 0x54;
+    v->dev[v->ndev - 1].mac[2] = 0x00;
+    v->dev[v->ndev - 1].mac[3] = 0x12;
+    v->dev[v->ndev - 1].mac[4] = 0x34;
+    v->dev[v->ndev - 1].mac[5] = 0x56;
+  }
+  add(v, VD_KBD);
+  add(v, VD_MOUSE);
+}
+
+void vdev_close(vm_t *v)
+{
+  for (unsigned i = 0; i < v->ndev; i++)
+    if (v->dev[i].kind == VD_BLK) {
+      file_close(v->dev[i].file);
+      v->dev[i].file = 0;
+    }
+}
+
+bool vm_attach_disc2(vm_t *v, const char *path)
+{
+  (void)v;
+  (void)path;
+  return false;
+}

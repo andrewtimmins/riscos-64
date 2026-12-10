@@ -1,0 +1,1465 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* vmm.c: the virtual machine monitor (h.vmm): a machine on OS_Hypervisor with the guest platform of
+ * QEMU's virt machine (which Images.Virt's HAL_Virt and any arm64 Linux know): RAM at &40000000, a
+ * device tree, a GICv3 emulated here (distributor and redistributors in memory, the CPU interface
+ * by system register traps, interrupts by the virtual IRQ line), the generic timers' physical
+ * timer in software and the virtual one in hardware, a PL011 console, fw_cfg with ramfb, and the
+ * virtio-mmio devices of c.vdev.  One OS_Thread per virtual CPU; PSCI is the kernel's.
+ *
+ * The design is Doc.Plans.Hypervisor 4 and the test VMM in Sources.Kernel c.vmboot, which this
+ * takes to several CPUs, SPIs, and a program of its own. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "osthread.h"
+#include "vmint.h"
+
+#define OS_Hypervisor 0x91
+#define OS_Clock      0x85
+#define OS_Futex      0x83
+#define OS_Find       0x0D
+#define OS_GBPB       0x0C
+#define OS_Args       0x09
+
+/* --- SWIs ------------------------------------------------------------------------- */
+
+static _kernel_oserror *hv(int reason, long a, long b, long c, long d, long e, long *out)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = reason;
+  in.r[1] = a;
+  in.r[2] = b;
+  in.r[3] = c;
+  in.r[4] = d;
+  in.r[5] = e;
+  _kernel_oserror *err = _kernel_swi(OS_Hypervisor, &in, &o);
+  if (err == NULL && out != NULL)
+    memcpy(out, o.r, 6 * sizeof(long));
+  return err;
+}
+
+bool gr(vm_t *v, uint64_t ipa, void *buf, size_t n)
+{
+  return hv(H_READ, v->h, (long)ipa, (long)(uintptr_t)buf, (long)n, 0, NULL) == NULL;
+}
+
+bool gw(vm_t *v, uint64_t ipa, const void *buf, size_t n)
+{
+  return hv(H_WRITE, v->h, (long)ipa, (long)(uintptr_t)buf, (long)n, 0, NULL) == NULL;
+}
+
+uint64_t now_ms(void)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0;
+  in.r[1] = 1;
+  if (_kernel_swi(OS_Clock, &in, &o) != NULL)
+    return 0;
+  return (uint64_t)o.r[0] / 1000000u;
+}
+
+void vm_sleep_ms(unsigned ms)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 3;
+  in.r[1] = 1;
+  in.r[2] = 0;
+  in.r[3] = (long)ms * 1000000L;
+  (void)_kernel_swi(OS_Clock, &in, &o);
+}
+
+static void futex_wait(volatile uint32_t *word, uint32_t value, int64_t ns)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0;
+  in.r[1] = (long)(uintptr_t)word;
+  in.r[2] = (long)value;
+  in.r[3] = (long)ns;
+  (void)_kernel_swi(OS_Futex, &in, &o);
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 1;
+  in.r[1] = (long)(uintptr_t)word;
+  in.r[2] = 8;
+  (void)_kernel_swi(OS_Futex, &in, &o);
+}
+
+void vm_note(vm_t *v, const char *fmt, ...)
+{
+  char    line[160];
+  va_list ap;
+  int     n;
+
+  va_start(ap, fmt);
+  n = vsnprintf(line, sizeof line - 2, fmt, ap);
+  va_end(ap);
+  if (n < 0)
+    return;
+  if ((size_t)n > sizeof line - 3)
+    n = (int)sizeof line - 3;
+  line[n++] = '\r';
+  line[n++] = '\n';
+  for (int i = 0; i < n; i++)
+    v->con[v->con_w++ % CON_SIZE] = (uint8_t)line[i];
+}
+
+/* --- the device tree ---------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t st[6144];
+  size_t  nst;
+  char    strs[1024];
+  size_t  nstr;
+} fdt_t;
+
+static void be32_put(uint8_t *p, uint32_t x)
+{
+  p[0] = (uint8_t)(x >> 24);
+  p[1] = (uint8_t)(x >> 16);
+  p[2] = (uint8_t)(x >> 8);
+  p[3] = (uint8_t)x;
+}
+
+static void st32(fdt_t *f, uint32_t x)
+{
+  be32_put(&f->st[f->nst], x);
+  f->nst += 4;
+}
+
+static void begin(fdt_t *f, const char *name)
+{
+  size_t n = strlen(name) + 1;
+
+  st32(f, 1);
+  memcpy(&f->st[f->nst], name, n);
+  f->nst += n;
+  while (f->nst & 3)
+    f->st[f->nst++] = 0;
+}
+
+static void end(fdt_t *f)
+{
+  st32(f, 2);
+}
+
+static void prop(fdt_t *f, const char *name, const void *data, size_t len)
+{
+  size_t off = f->nstr;
+
+  memcpy(&f->strs[f->nstr], name, strlen(name) + 1);
+  f->nstr += strlen(name) + 1;
+  st32(f, 3);
+  st32(f, (uint32_t)len);
+  st32(f, (uint32_t)off);
+  memcpy(&f->st[f->nst], data, len);
+  f->nst += len;
+  while (f->nst & 3)
+    f->st[f->nst++] = 0;
+}
+
+static void pstr(fdt_t *f, const char *name, const char *s)
+{
+  prop(f, name, s, strlen(s) + 1);
+}
+
+static void pcells(fdt_t *f, const char *name, const uint32_t *x, unsigned n)
+{
+  uint8_t b[128];
+
+  for (unsigned i = 0; i < n; i++)
+    be32_put(&b[4 * i], x[i]);
+  prop(f, name, b, 4u * n);
+}
+
+static void pu32(fdt_t *f, const char *name, uint32_t x)
+{
+  pcells(f, name, &x, 1);
+}
+
+static void reg2(fdt_t *f, uint64_t a, uint64_t s)
+{
+  uint32_t c[4] = { (uint32_t)(a >> 32), (uint32_t)a, (uint32_t)(s >> 32), (uint32_t)s };
+
+  pcells(f, "reg", c, 4);
+}
+
+#define PH_GIC 1u
+#define PH_CLK 2u
+
+static size_t build_dtb(vm_t *v, uint8_t *out, size_t cap, uint64_t dtb_at, uint64_t initrd_start,
+                        uint64_t initrd_end, const char *bootargs)
+{
+  static fdt_t f;
+  uint32_t     c[24];
+  size_t       struct_off = 40 + 16 + 16, total;
+  char         name[40];
+
+  memset(&f, 0, sizeof f);
+  begin(&f, "");
+  pu32(&f, "#address-cells", 2);
+  pu32(&f, "#size-cells", 2);
+  pu32(&f, "interrupt-parent", PH_GIC);
+  pstr(&f, "compatible", "linux,dummy-virt");
+  pstr(&f, "model", "RiscOS-64 VM (!VMs)");
+  begin(&f, "chosen");
+  pstr(&f, "bootargs", bootargs);
+  pstr(&f, "stdout-path", "/pl011@9000000");
+  if (initrd_end != 0) {
+    c[0] = (uint32_t)(initrd_start >> 32);
+    c[1] = (uint32_t)initrd_start;
+    pcells(&f, "linux,initrd-start", c, 2);
+    c[0] = (uint32_t)(initrd_end >> 32);
+    c[1] = (uint32_t)initrd_end;
+    pcells(&f, "linux,initrd-end", c, 2);
+  }
+  end(&f);
+  snprintf(name, sizeof name, "memory@%llx", (unsigned long long)RAM_BASE);
+  begin(&f, name);
+  pstr(&f, "device_type", "memory");
+  reg2(&f, RAM_BASE, v->ram_size);
+  end(&f);
+  begin(&f, "cpus");
+  pu32(&f, "#address-cells", 1);
+  pu32(&f, "#size-cells", 0);
+  for (unsigned i = 0; i < v->ncpus; i++) {
+    snprintf(name, sizeof name, "cpu@%u", i);
+    begin(&f, name);
+    pstr(&f, "device_type", "cpu");
+    pstr(&f, "compatible", "arm,arm-v8");
+    pstr(&f, "enable-method", "psci");
+    pu32(&f, "reg", i);
+    end(&f);
+  }
+  end(&f);
+  begin(&f, "psci");
+  pstr(&f, "compatible", "arm,psci-1.0");
+  pstr(&f, "method", "hvc");
+  end(&f);
+  begin(&f, "apb-pclk");
+  pstr(&f, "compatible", "fixed-clock");
+  pu32(&f, "#clock-cells", 0);
+  pu32(&f, "clock-frequency", 24000000);
+  pstr(&f, "clock-output-names", "clk24mhz");
+  pu32(&f, "phandle", PH_CLK);
+  end(&f);
+  begin(&f, "timer");
+  pstr(&f, "compatible", "arm,armv8-timer");
+  prop(&f, "always-on", "", 0);
+  c[0] = 1; c[1] = 13; c[2] = 4;  c[3] = 1; c[4] = 14; c[5] = 4;
+  c[6] = 1; c[7] = 11; c[8] = 4;  c[9] = 1; c[10] = 10; c[11] = 4;
+  pcells(&f, "interrupts", c, 12);
+  end(&f);
+  snprintf(name, sizeof name, "intc@%llx", (unsigned long long)GICD_BASE);
+  begin(&f, name);
+  pstr(&f, "compatible", "arm,gic-v3");
+  pu32(&f, "#interrupt-cells", 3);
+  pu32(&f, "#address-cells", 2);
+  pu32(&f, "#size-cells", 2);
+  prop(&f, "ranges", "", 0);
+  prop(&f, "interrupt-controller", "", 0);
+  c[0] = (uint32_t)(GICD_BASE >> 32); c[1] = (uint32_t)GICD_BASE; c[2] = 0; c[3] = 0x10000;
+  c[4] = (uint32_t)(GICR_BASE >> 32); c[5] = (uint32_t)GICR_BASE; c[6] = 0; c[7] = 0x20000u * v->ncpus;
+  pcells(&f, "reg", c, 8);
+  pu32(&f, "phandle", PH_GIC);
+  end(&f);
+  begin(&f, "pl011@9000000");
+  prop(&f, "compatible", "arm,pl011\0arm,primecell", 24);
+  reg2(&f, PL011_BASE, 0x1000);
+  c[0] = 0; c[1] = SPI_PL011; c[2] = 4;
+  pcells(&f, "interrupts", c, 3);
+  c[0] = PH_CLK; c[1] = PH_CLK;
+  pcells(&f, "clocks", c, 2);
+  prop(&f, "clock-names", "uartclk\0apb_pclk", 17);
+  end(&f);
+  begin(&f, "fw-cfg@9020000");
+  pstr(&f, "compatible", "qemu,fw-cfg-mmio");
+  reg2(&f, FWCFG_BASE, 0x18);
+  prop(&f, "dma-coherent", "", 0);
+  end(&f);
+  for (unsigned i = 0; i < v->ndev; i++) {
+    snprintf(name, sizeof name, "virtio_mmio@%llx", (unsigned long long)(VIRTIO_BASE + i * VIRTIO_SIZE));
+    begin(&f, name);
+    pstr(&f, "compatible", "virtio,mmio");
+    reg2(&f, VIRTIO_BASE + i * VIRTIO_SIZE, VIRTIO_SIZE);
+    c[0] = 0; c[1] = SPI_VIRTIO0 + i; c[2] = 1;
+    pcells(&f, "interrupts", c, 3);
+    prop(&f, "dma-coherent", "", 0);
+    end(&f);
+  }
+  end(&f);
+  st32(&f, 9);
+  total = struct_off + f.nst + f.nstr;
+  if (total > cap)
+    return 0;
+  memset(out, 0, total);
+  be32_put(out + 0, 0xD00DFEEDu);
+  be32_put(out + 4, (uint32_t)total);
+  be32_put(out + 8, (uint32_t)struct_off);
+  be32_put(out + 12, (uint32_t)(struct_off + f.nst));
+  be32_put(out + 16, 40);
+  be32_put(out + 20, 17);
+  be32_put(out + 24, 16);
+  be32_put(out + 32, (uint32_t)f.nstr);
+  be32_put(out + 36, (uint32_t)f.nst);
+  be32_put(out + 40 + 4, (uint32_t)dtb_at);                /* reserve the tree itself */
+  be32_put(out + 40 + 12, (uint32_t)total);
+  memcpy(out + struct_off, f.st, f.nst);
+  memcpy(out + struct_off + f.nst, f.strs, f.nstr);
+  return total;
+}
+
+/* --- the GICv3 ---------------------------------------------------------------------- */
+
+#define SR(op0, op1, crn, crm, op2) (((op0) << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2))
+#define SR_CNTP_TVAL SR(3, 3, 14, 2, 0)
+#define SR_CNTP_CTL  SR(3, 3, 14, 2, 1)
+#define SR_CNTP_CVAL SR(3, 3, 14, 2, 2)
+#define SR_ICC_PMR    SR(3, 0, 4, 6, 0)
+#define SR_ICC_IAR0   SR(3, 0, 12, 8, 0)
+#define SR_ICC_EOIR0  SR(3, 0, 12, 8, 1)
+#define SR_ICC_HPPIR0 SR(3, 0, 12, 8, 2)
+#define SR_ICC_BPR0   SR(3, 0, 12, 8, 3)
+#define SR_ICC_DIR    SR(3, 0, 12, 11, 1)
+#define SR_ICC_RPR    SR(3, 0, 12, 11, 3)
+#define SR_ICC_SGI1R  SR(3, 0, 12, 11, 5)
+#define SR_ICC_ASGI1R SR(3, 0, 12, 11, 6)
+#define SR_ICC_SGI0R  SR(3, 0, 12, 11, 7)
+#define SR_ICC_IAR1   SR(3, 0, 12, 12, 0)
+#define SR_ICC_EOIR1  SR(3, 0, 12, 12, 1)
+#define SR_ICC_HPPIR1 SR(3, 0, 12, 12, 2)
+#define SR_ICC_BPR1   SR(3, 0, 12, 12, 3)
+#define SR_ICC_CTLR   SR(3, 0, 12, 12, 4)
+#define SR_ICC_SRE    SR(3, 0, 12, 12, 5)
+#define SR_ICC_IGRPEN0 SR(3, 0, 12, 12, 6)
+#define SR_ICC_IGRPEN1 SR(3, 0, 12, 12, 7)
+
+static uint8_t prio_of(vm_t *v, vcpu_t *c, unsigned id)
+{
+  return id < 32 ? c->r_prio[id] : v->d_prio[id];
+}
+
+static bool routed_here(vm_t *v, vcpu_t *c, unsigned id)
+{
+  uint64_t r = v->d_route[id];
+  unsigned target = (r >> 31 & 1) ? 0 : (unsigned)(r & 0xFF);
+
+  if (target >= v->ncpus)
+    target = 0;
+  return target == c->id;
+}
+
+/* The highest-priority interrupt this CPU could take now (its priority in *prio), or 1023. */
+static unsigned hppi(vm_t *v, vcpu_t *c, unsigned *prio)
+{
+  unsigned best = 1023, bp = 0x100;
+  uint32_t m = c->r_enable & (c->r_pend | c->r_level) & ~c->r_active;
+
+  for (unsigned id = 0; id < 32; id++)
+    if ((m >> id & 1) && c->r_prio[id] < bp) {
+      bp = c->r_prio[id];
+      best = id;
+    }
+  for (unsigned w = 1; w < GIC_LINES / 32; w++) {
+    uint32_t s = v->d_enable[w] & (v->d_pend[w] | v->d_level[w]) & ~v->d_active[w];
+
+    for (unsigned b = 0; s != 0 && b < 32; b++)
+      if ((s >> b & 1) && routed_here(v, c, w * 32 + b) && v->d_prio[w * 32 + b] < bp) {
+        bp = v->d_prio[w * 32 + b];
+        best = w * 32 + b;
+      }
+  }
+  *prio = bp;
+  return best;
+}
+
+static unsigned running_priority(vm_t *v, vcpu_t *c)
+{
+  unsigned p = 0xFF;
+
+  for (unsigned id = 0; id < 32; id++)
+    if ((c->r_active >> id & 1) && c->r_prio[id] < p)
+      p = c->r_prio[id];
+  for (unsigned id = 32; id < GIC_LINES; id++)
+    if ((v->d_active[id / 32] >> (id % 32) & 1) && v->d_owner[id] == c->id && v->d_prio[id] < p)
+      p = v->d_prio[id];
+  return p;
+}
+
+static void gic_update(vm_t *v, vcpu_t *c)
+{
+  unsigned prio, id = hppi(v, c, &prio);
+  bool     want = id != 1023 && (c->igrpen1 & 1) != 0 && prio < (unsigned)(c->pmr & 0xFF) &&
+                  prio < running_priority(v, c);
+
+  if (want != c->line && v->h >= 0 && c->started) {
+    c->line = want;
+    (void)hv(H_INTERRUPT, v->h, c->id, 0, want ? 1 : 0, 0, NULL);
+  }
+  if (want) {
+    c->kick++;
+    futex_wake(&c->kick);
+  }
+}
+
+void gic_update_all(vm_t *v)
+{
+  for (unsigned i = 0; i < v->ncpus; i++)
+    gic_update(v, &v->cpu[i]);
+}
+
+void gic_level(vm_t *v, unsigned intid, bool level)
+{
+  if (intid < 32 || intid >= GIC_LINES)
+    return;
+  if (level)
+    v->d_level[intid / 32] |= 1u << (intid % 32);
+  else
+    v->d_level[intid / 32] &= ~(1u << (intid % 32));
+  gic_update_all(v);
+}
+
+static unsigned gic_acknowledge(vm_t *v, vcpu_t *c)
+{
+  unsigned prio, id = hppi(v, c, &prio);
+
+  if (id == 1023 || (c->igrpen1 & 1) == 0 || prio >= (unsigned)(c->pmr & 0xFF) || prio >= running_priority(v, c))
+    return 1023;
+  if (id < 32) {
+    c->r_pend &= ~(1u << id);
+    c->r_active |= 1u << id;
+  } else {
+    v->d_pend[id / 32] &= ~(1u << (id % 32));
+    v->d_active[id / 32] |= 1u << (id % 32);
+    v->d_owner[id] = (uint8_t)c->id;
+  }
+  return id;
+}
+
+static void gic_deactivate(vm_t *v, vcpu_t *c, unsigned id)
+{
+  if (id < 32)
+    c->r_active &= ~(1u << id);
+  else if (id < GIC_LINES)
+    v->d_active[id / 32] &= ~(1u << (id % 32));
+}
+
+static void gic_sgi(vm_t *v, vcpu_t *from, uint64_t val)
+{
+  unsigned intid = (unsigned)(val >> 24) & 0xF;
+  uint16_t list = (uint16_t)val;
+  bool     all = (val >> 40 & 1) != 0;
+
+  (void)from;
+  for (unsigned i = 0; i < v->ncpus; i++) {
+    bool hit = all ? i != from->id : (i < 16 && (list >> i & 1) != 0);
+
+    if (hit) {
+      v->cpu[i].r_pend |= 1u << intid;
+      gic_update(v, &v->cpu[i]);
+    }
+  }
+}
+
+/* A write of val (size bytes) to a bank of 32-bit set/clear registers at word w. */
+static uint32_t *bank(vm_t *v, vcpu_t *c, unsigned kind, unsigned w)
+{
+  switch (kind) {
+  case 0: return w == 0 ? &c->r_enable : &v->d_enable[w];
+  case 1: return w == 0 ? &c->r_pend : &v->d_pend[w];
+  case 2: return w == 0 ? &c->r_active : &v->d_active[w];
+  default: return NULL;
+  }
+}
+
+/* A register of the distributor, or of one redistributor's SGI frame (c != NULL): the layout of
+ * the GICv3 architecture, for the registers HAL_Virt and Linux use. */
+static uint64_t gic_regs(vm_t *v, vcpu_t *c, unsigned off, unsigned size, bool write, uint64_t val)
+{
+  uint64_t r = 0;
+  bool     sgi = c != NULL;
+
+  /* set/clear banks, one 32-bit word at a time */
+  struct { unsigned base, kind; bool set; } banks[] = {
+    { 0x100, 0, true }, { 0x180, 0, false }, { 0x200, 1, true }, { 0x280, 1, false },
+    { 0x300, 2, true }, { 0x380, 2, false },
+  };
+
+  for (unsigned i = 0; i < 6; i++) {
+    unsigned b = banks[i].base;
+
+    if (off >= b && off < b + (sgi ? 4u : GIC_LINES / 8u)) {
+      unsigned w = (off - b) / 4;
+      uint32_t *p = bank(v, c != NULL ? c : &v->cpu[0], banks[i].kind, w);
+
+      if (!sgi && w == 0)
+        return 0;                                        /* the distributor has no banked word 0 */
+      if (write) {
+        uint32_t x = (uint32_t)val;
+
+        if (banks[i].set)
+          *p |= x;
+        else
+          *p &= ~x;
+      } else {
+        r = *p;
+      }
+      return r;
+    }
+  }
+  if (off >= 0x80 && off < 0x80 + (sgi ? 4u : GIC_LINES / 8u)) {           /* IGROUPR */
+    unsigned w = (off - 0x80) / 4;
+    uint32_t *p = sgi ? &c->r_group : &v->d_group[w];
+
+    if (write)
+      *p = (uint32_t)val;
+    else
+      r = *p;
+    return r;
+  }
+  if (off >= 0x400 && off < 0x400 + (sgi ? 32u : GIC_LINES)) {              /* IPRIORITYR */
+    uint8_t *p = sgi ? &c->r_prio[off - 0x400] : &v->d_prio[off - 0x400];
+
+    for (unsigned i = 0; i < size && i < 4; i++)
+      if (write)
+        p[i] = (uint8_t)(val >> (8 * i));
+      else
+        r |= (uint64_t)p[i] << (8 * i);
+    return r;
+  }
+  if (off >= 0xC00 && off < 0xC00 + (sgi ? 8u : GIC_LINES / 4u)) {          /* ICFGR */
+    unsigned w = (off - 0xC00) / 4;
+    uint32_t *p = sgi ? &c->r_cfg[w] : &v->d_cfg[w];
+
+    if (write)
+      *p = (uint32_t)val;
+    else
+      r = *p;
+    return r;
+  }
+  if (!sgi && off >= 0x6000 + 8 * 32 && off < 0x6000 + 8 * GIC_LINES) {     /* IROUTER */
+    unsigned id = (off - 0x6000) / 8;
+
+    if (write) {
+      if (size == 8)
+        v->d_route[id] = val;
+      else if (((off - 0x6000) & 7) == 0)
+        v->d_route[id] = (v->d_route[id] & ~0xFFFFFFFFull) | (uint32_t)val;
+      else
+        v->d_route[id] = (v->d_route[id] & 0xFFFFFFFFull) | val << 32;
+    } else {
+      r = size == 8 ? v->d_route[id] : ((off - 0x6000) & 7) == 0 ? (uint32_t)v->d_route[id] : v->d_route[id] >> 32;
+    }
+    return r;
+  }
+  return 0;
+}
+
+static uint64_t gicd_access(vm_t *v, unsigned off, unsigned size, bool write, uint64_t val)
+{
+  if (off == 0x000) {                                    /* GICD_CTLR */
+    if (write)
+      v->d_ctlr = (uint32_t)val & ~0x80000000u;
+    return v->d_ctlr;
+  }
+  if (off == 0x004)
+    return 0x3u | (9u << 19);                            /* 128 lines, 10 ID bits */
+  if (off == 0x008)
+    return 0x0200143B;
+  if (off == 0xFFE8)
+    return 0x3B;
+  if (off >= 0xFFD0 && off < 0xFFFF)
+    return 0;
+  return gic_regs(v, NULL, off, size, write, val);
+}
+
+static uint64_t gicr_access(vm_t *v, uint64_t off, unsigned size, bool write, uint64_t val)
+{
+  unsigned n = (unsigned)(off / 0x20000);
+  unsigned o = (unsigned)(off % 0x20000);
+  vcpu_t  *c;
+
+  if (n >= v->ncpus)
+    return 0;
+  c = &v->cpu[n];
+  if (o < 0x10000) {
+    switch (o) {
+    case 0x000:
+      return 0;
+    case 0x004:
+      return 0x0200143B;
+    case 0x008:
+    case 0x00C: {
+      uint64_t t = (uint64_t)n << 32 | (uint64_t)n << 8 | (n == v->ncpus - 1 ? 0x10u : 0u);
+
+      return size == 8 ? t : o == 0x008 ? (uint32_t)t : t >> 32;
+    }
+    case 0x014:
+      if (write)
+        c->r_waker = ((uint32_t)val & 2u) != 0 ? (((uint32_t)val & 2u) | 4u) : 0;
+      return c->r_waker;
+    case 0xFFE8:
+      return 0x3B;
+    default:
+      return 0;
+    }
+  }
+  return gic_regs(v, c, o - 0x10000, size, write, val);
+}
+
+/* --- the timers ----------------------------------------------------------------------- */
+
+typedef struct {
+  uint64_t count, freq, off;
+} clock_t_;
+
+static bool counter(vm_t *v, clock_t_ *k)
+{
+  long o[6];
+
+  if (hv(H_COUNTER, v->h, 0, 0, 0, 0, o) != NULL)
+    return false;
+  k->count = (uint64_t)o[0];
+  k->freq = (uint64_t)o[1];
+  k->off = (uint64_t)o[2];
+  return true;
+}
+
+static bool timer_on(uint64_t ctl, uint64_t cval, uint64_t now)
+{
+  return (ctl & 1) != 0 && (ctl & 2) == 0 && now >= cval;
+}
+
+/* The timers' interrupts as of now: CNTP (software) as the level of PPI 30, CNTV (the guest's own
+ * hardware timer, its state saved at the exit) latched as PPI 27 and masked, as c.vmboot does. */
+static void timers_poll(vm_t *v, vcpu_t *c)
+{
+  clock_t_ k;
+  uint64_t sys[24];
+
+  if (!counter(v, &k))
+    return;
+  if (timer_on(c->cntp_ctl, c->cntp_cval, k.count))
+    c->r_level |= 1u << 30;
+  else
+    c->r_level &= ~(1u << 30);
+  if (hv(H_GETREGS, v->h, c->id, 1, (long)(uintptr_t)sys, 24, NULL) == NULL) {
+    if (timer_on(sys[22], sys[23], k.count - k.off)) {
+      c->r_pend |= 1u << 27;
+      sys[22] |= 2;
+      (void)hv(H_SETREGS, v->h, c->id, 1, (long)(uintptr_t)sys, 24, NULL);
+    }
+  }
+}
+
+/* Nanoseconds until the next timer of the guest, at most max. */
+static int64_t timers_next_ns(vm_t *v, vcpu_t *c, int64_t max)
+{
+  clock_t_ k;
+  uint64_t sys[24];
+  int64_t  best = max;
+
+  if (!counter(v, &k) || k.freq == 0)
+    return max;
+  if ((c->cntp_ctl & 1) && !(c->cntp_ctl & 2)) {
+    int64_t d = c->cntp_cval > k.count ? (int64_t)((c->cntp_cval - k.count) * 1000000000ull / k.freq) : 0;
+
+    if (d < best)
+      best = d;
+  }
+  if (hv(H_GETREGS, v->h, c->id, 1, (long)(uintptr_t)sys, 24, NULL) == NULL && (sys[22] & 1) && !(sys[22] & 2)) {
+    uint64_t due = sys[23] + k.off;
+    int64_t  d = due > k.count ? (int64_t)((due - k.count) * 1000000000ull / k.freq) : 0;
+
+    if (d < best)
+      best = d;
+  }
+  return best;
+}
+
+/* --- system register traps --------------------------------------------------------------- */
+
+static void sysreg_exit(vm_t *v, vcpu_t *c, hrun_t *run)
+{
+  uint32_t enc = run->sysreg;
+
+  v->n_sysreg++;
+  if (run->is_write) {
+    uint64_t x = run->data;
+    clock_t_ k;
+
+    switch (enc) {
+    case SR_CNTP_CTL:
+      c->cntp_ctl = x & 3;
+      break;
+    case SR_CNTP_CVAL:
+      c->cntp_cval = x;
+      break;
+    case SR_CNTP_TVAL:
+      if (counter(v, &k))
+        c->cntp_cval = k.count + (uint64_t)(int64_t)(int32_t)x;
+      break;
+    case SR_ICC_PMR:
+      c->pmr = x & 0xFF;
+      break;
+    case SR_ICC_CTLR:
+      c->ctlr = x & 2;
+      break;
+    case SR_ICC_BPR1:
+      c->bpr1 = x & 7;
+      break;
+    case SR_ICC_IGRPEN1:
+      c->igrpen1 = x & 1;
+      break;
+    case SR_ICC_EOIR1:
+    case SR_ICC_EOIR0:
+      if ((c->ctlr & 2) == 0)
+        gic_deactivate(v, c, (unsigned)x & 0xFFFFFF);
+      break;
+    case SR_ICC_DIR:
+      gic_deactivate(v, c, (unsigned)x & 0xFFFFFF);
+      break;
+    case SR_ICC_SGI1R:
+    case SR_ICC_ASGI1R:
+      gic_sgi(v, c, x);
+      break;
+    default:
+      break;
+    }
+    timers_poll(v, c);
+    gic_update(v, c);
+  } else {
+    uint64_t r = 0;
+    clock_t_ k;
+
+    switch (enc) {
+    case SR_CNTP_CTL:
+      r = c->cntp_ctl;
+      if (counter(v, &k) && timer_on(c->cntp_ctl, c->cntp_cval, k.count))
+        r |= 4;
+      break;
+    case SR_CNTP_CVAL:
+      r = c->cntp_cval;
+      break;
+    case SR_CNTP_TVAL:
+      if (counter(v, &k))
+        r = (uint32_t)(c->cntp_cval - k.count);
+      break;
+    case SR_ICC_PMR:
+      r = c->pmr;
+      break;
+    case SR_ICC_CTLR:
+      r = (c->ctlr & 2) | (7u << 8);                        /* 8 priority bits, 16 ID bits */
+      break;
+    case SR_ICC_BPR1:
+      r = c->bpr1;
+      break;
+    case SR_ICC_SRE:
+      r = c->sre | 7u;
+      break;
+    case SR_ICC_IGRPEN1:
+      r = c->igrpen1;
+      break;
+    case SR_ICC_RPR:
+      r = running_priority(v, c);
+      break;
+    case SR_ICC_IAR1:
+    case SR_ICC_IAR0:
+      timers_poll(v, c);
+      r = gic_acknowledge(v, c);
+      gic_update(v, c);
+      break;
+    case SR_ICC_HPPIR1:
+    case SR_ICC_HPPIR0: {
+      unsigned p;
+
+      r = hppi(v, c, &p);
+      break;
+    }
+    default:
+      break;
+    }
+    run->data = r;
+  }
+}
+
+/* --- the PL011 ---------------------------------------------------------------------------- */
+
+static unsigned rx_count(vm_t *v)
+{
+  return v->rx_w - v->rx_r;
+}
+
+static void uart_update(vm_t *v)
+{
+  uint32_t ris = 0x20;                                   /* TX: always room */
+
+  if (rx_count(v) != 0)
+    ris |= 0x10;
+  v->u_ris = ris;
+  gic_level(v, 32 + SPI_PL011, (ris & v->u_imsc) != 0);
+}
+
+static uint64_t uart_access(vm_t *v, unsigned off, unsigned size, bool write, uint64_t val)
+{
+  (void)size;
+  switch (off) {
+  case 0x000:
+    if (write) {
+      v->con[v->con_w++ % CON_SIZE] = (uint8_t)val;
+      return 0;
+    }
+    if (rx_count(v) != 0) {
+      uint8_t b = v->rx[v->rx_r++ % RX_SIZE];
+
+      uart_update(v);
+      return b;
+    }
+    return 0;
+  case 0x018:
+    return 0x90 & ~(rx_count(v) != 0 ? 0x10u : 0u);      /* TXFE, RXFE */
+  case 0x024:
+    if (write) v->u_ibrd = (uint32_t)val;
+    return v->u_ibrd;
+  case 0x028:
+    if (write) v->u_fbrd = (uint32_t)val;
+    return v->u_fbrd;
+  case 0x02C:
+    if (write) v->u_lcr = (uint32_t)val;
+    return v->u_lcr;
+  case 0x030:
+    if (write) v->u_cr = (uint32_t)val;
+    return v->u_cr | 0x300;
+  case 0x034:
+    if (write) v->u_ifls = (uint32_t)val;
+    return v->u_ifls;
+  case 0x038:
+    if (write) {
+      v->u_imsc = (uint32_t)val & 0x7FF;
+      uart_update(v);
+    }
+    return v->u_imsc;
+  case 0x03C:
+    return v->u_ris;
+  case 0x040:
+    return v->u_ris & v->u_imsc;
+  case 0x044:
+    return 0;
+  case 0xFE0: return 0x11;
+  case 0xFE4: return 0x10;
+  case 0xFE8: return 0x34;
+  case 0xFEC: return 0x00;
+  case 0xFF0: return 0x0D;
+  case 0xFF4: return 0xF0;
+  case 0xFF8: return 0x05;
+  case 0xFFC: return 0xB1;
+  default:
+    return 0;
+  }
+}
+
+/* --- fw_cfg with ramfb ------------------------------------------------------------------------- */
+
+static uint32_t be32v(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* The contents of fw_cfg item sel (the signature, the interface id, the file directory with
+ * etc/ramfb), in buf; its length. */
+static size_t fw_item(uint32_t sel, uint8_t *buf)
+{
+  memset(buf, 0, 72);
+  if (sel == 0) {
+    memcpy(buf, "QEMU", 4);
+    return 4;
+  }
+  if (sel == 1) {
+    buf[0] = 3;                                          /* traditional and DMA interfaces */
+    return 4;
+  }
+  if (sel == 0x0019) {
+    be32_put(buf, 1);                                    /* one file */
+    be32_put(buf + 4, 28);                               /* its size */
+    buf[8] = 0x00;
+    buf[9] = 0x20;                                       /* its select: &20 */
+    memcpy(buf + 12, "etc/ramfb", 10);
+    return 4 + 64;
+  }
+  return 0;
+}
+
+static void fw_dma(vm_t *v, uint64_t at)
+{
+  uint8_t  d[16];
+  uint32_t control, length;
+  uint64_t addr;
+
+  if (!gr(v, at, d, 16))
+    return;
+  control = be32v(d);
+  length = be32v(d + 4);
+  addr = (uint64_t)be32v(d + 8) << 32 | be32v(d + 12);
+  if (control & 8) {
+    v->fw_sel = control >> 16;
+    v->fw_off = 0;
+  }
+  if ((control & 2) != 0 && length <= sizeof v->pkt) {            /* read */
+    uint8_t item[72];
+    size_t  n = fw_item(v->fw_sel, item);
+
+    memset(v->pkt, 0, length);
+    if (v->fw_off < n)
+      memcpy(v->pkt, item + v->fw_off, n - v->fw_off < length ? n - v->fw_off : length);
+    v->fw_off += length;
+    (void)gw(v, addr, v->pkt, length);
+  } else if ((control & 4) != 0) {                                /* skip */
+    v->fw_off += length;
+  } else if ((control & 16) != 0 && length <= sizeof v->pkt && v->fw_sel == 0x20 && length >= 28) {   /* write ramfb */
+    if (gr(v, addr, v->pkt, length)) {
+      v->fb_addr = (uint64_t)be32v(v->pkt) << 32 | be32v(v->pkt + 4);
+      v->fb_fourcc = be32v(v->pkt + 8);
+      v->fb_w = be32v(v->pkt + 16);
+      v->fb_h = be32v(v->pkt + 20);
+      v->fb_stride = be32v(v->pkt + 24);
+      v->fb_gen++;
+    }
+  }
+  memset(d, 0, 4);                                                  /* control: done, no error */
+  (void)gw(v, at, d, 4);
+}
+
+static uint64_t fwcfg_access(vm_t *v, unsigned off, unsigned size, bool write, uint64_t val)
+{
+  (void)size;
+  if (off == 8 && write) {
+    v->fw_sel = (uint32_t)(((val & 0xFF) << 8) | ((val >> 8) & 0xFF));
+    v->fw_off = 0;
+    return 0;
+  }
+  if (off == 0x10 && write) {
+    v->fw_dma_hi = __builtin_bswap32((uint32_t)val);
+    return 0;
+  }
+  if (off == 0x14 && write) {
+    fw_dma(v, (uint64_t)v->fw_dma_hi << 32 | __builtin_bswap32((uint32_t)val));
+    return 0;
+  }
+  return 0;
+}
+
+/* --- exits ----------------------------------------------------------------------------------------- */
+
+static void mmio_exit(vm_t *v, hrun_t *run)
+{
+  uint64_t ipa = run->ipa, r = 0;
+  bool     w = run->is_write != 0;
+
+  v->n_mmio++;
+  if (ipa >= GICD_BASE && ipa < GICD_BASE + 0x10000)
+    r = gicd_access(v, (unsigned)(ipa - GICD_BASE), run->size, w, run->data);
+  else if (ipa >= GICR_BASE && ipa < GICR_BASE + 0x20000u * v->ncpus)
+    r = gicr_access(v, ipa - GICR_BASE, run->size, w, run->data);
+  else if (ipa >= PL011_BASE && ipa < PL011_BASE + 0x1000)
+    r = uart_access(v, (unsigned)(ipa - PL011_BASE), run->size, w, run->data);
+  else if (ipa >= FWCFG_BASE && ipa < FWCFG_BASE + 0x18)
+    r = fwcfg_access(v, (unsigned)(ipa - FWCFG_BASE), run->size, w, run->data);
+  else if (ipa >= VIRTIO_BASE && ipa < VIRTIO_BASE + VIRTIO_SIZE * VIRTIO_SLOTS) {
+    uint64_t d = run->data;
+
+    (void)vdev_mmio(v, ipa, run->size, w, &d);
+    r = d;
+  }
+  if (!w)
+    run->data = r;
+}
+
+static void vcpu_loop(void *arg)
+{
+  vcpu_t  *c = arg;
+  vm_t    *v = c->vm;
+  hrun_t   run;
+  uint64_t polled = 0;
+
+  memset(&run, 0, sizeof run);
+  /* a CPU that PSCI has not started yet waits */
+  for (;;) {
+    long o[6];
+
+    if (v->stop_req || v->ended)
+      goto out;
+    if (hv(H_STATE, v->h, c->id, 0, 0, 0, o) != NULL)
+      goto out;
+    if (o[0] != 0)
+      goto out;                                              /* the machine is over */
+    if (o[3] != 0)
+      break;
+    vm_sleep_ms(2);
+  }
+  c->started = true;
+  for (;;) {
+    long reason;
+    long o[6];
+
+    if (v->stop_req || v->ended)
+      break;
+    while (v->paused && !v->stop_req)
+      vm_sleep_ms(20);
+    osmutex_lock(&v->lock);
+    gic_update(v, c);
+    osmutex_unlock(&v->lock);
+    if (hv(H_RUN, v->h, c->id, (long)(uintptr_t)&run, 0, 0, o) != NULL) {
+      if (!v->stop_req)
+        v->ended = 1;
+      break;
+    }
+    reason = o[0];
+    c->exits++;
+    v->n_exit++;
+    switch (reason) {
+    case 1:
+      osmutex_lock(&v->lock);
+      mmio_exit(v, &run);
+      if ((polled++ & 15) == 0)
+        timers_poll(v, c);
+      gic_update(v, c);
+      osmutex_unlock(&v->lock);
+      break;
+    case 6:
+      osmutex_lock(&v->lock);
+      sysreg_exit(v, c, &run);
+      osmutex_unlock(&v->lock);
+      break;
+    case 2:
+    case 3: {
+      uint64_t core[34];
+
+      if (hv(H_GETREGS, v->h, c->id, 0, (long)(uintptr_t)core, 34, NULL) == NULL) {
+        core[0] = (uint64_t)(int64_t)-1;
+        (void)hv(H_SETREGS, v->h, c->id, 0, (long)(uintptr_t)core, 34, NULL);
+      }
+      break;
+    }
+    case 4: {                                                /* WFI: until a timer or a kick */
+      uint32_t k0;
+      int64_t  ns;
+
+      v->n_wfi++;
+      osmutex_lock(&v->lock);
+      timers_poll(v, c);
+      gic_update(v, c);
+      osmutex_unlock(&v->lock);
+      k0 = c->kick;
+      ns = timers_next_ns(v, c, 10000000);
+      if (!c->line && ns > 0)
+        futex_wait(&c->kick, k0, ns);
+      break;
+    }
+    case 5:
+      osmutex_lock(&v->lock);
+      timers_poll(v, c);
+      gic_update(v, c);
+      osmutex_unlock(&v->lock);
+      break;
+    case 7:
+      if (run.shutdown == 2) {
+        c->started = false;                                  /* CPU_OFF: this CPU waits to be started again */
+        for (;;) {
+          if (v->stop_req || v->ended)
+            goto out;
+          if (hv(H_STATE, v->h, c->id, 0, 0, 0, o) != NULL || o[0] != 0)
+            goto out;
+          if (o[3] != 0)
+            break;
+          vm_sleep_ms(2);
+        }
+        c->started = true;
+        break;
+      }
+      vm_note(v, "[vmm] the guest %s", run.shutdown == 1 ? "asked for a reset" : "turned itself off");
+      v->reset = run.shutdown == 1;
+      v->ended = 1;
+      (void)hv(H_STOP, v->h, 1, 0, 0, 0, NULL);
+      goto out;
+    default:
+      vm_note(v, "[vmm] the guest was ended: cause %u at &%llX (ESR &%llX)", run.cause,
+              (unsigned long long)run.ipa, (unsigned long long)run.esr);
+      snprintf(v->why, sizeof v->why, "failed: cause %u at &%llX", run.cause, (unsigned long long)run.ipa);
+      v->state = VM_FAILED;
+      v->ended = 1;
+      (void)hv(H_STOP, v->h, 1, 0, 0, 0, NULL);
+      goto out;
+    }
+  }
+out:
+  c->done = true;
+  __atomic_fetch_sub(&v->live, 1, __ATOMIC_SEQ_CST);
+}
+
+/* --- the public calls ---------------------------------------------------------------------------------- */
+
+const char *vm_available(void)
+{
+  long o[6];
+  _kernel_oserror *e = hv(H_INFO, 0, 0, 0, 0, 0, o);
+
+  if (e != NULL)
+    return e->errmess;
+  if ((o[0] & 1) == 0)
+    return "Virtual machines are not available: this computer did not start the OS at EL2";
+  return NULL;
+}
+
+vm_t *vm_new(const vmdef_t *def)
+{
+  vm_t *v = calloc(1, sizeof *v);
+
+  if (v == NULL)
+    return NULL;
+  v->def = *def;
+  v->h = -1;
+  v->state = VM_OFF;
+  if (v->def.cpus < 1)
+    v->def.cpus = 1;
+  if (v->def.cpus > VM_MAX_CPUS)
+    v->def.cpus = VM_MAX_CPUS;
+  if (v->def.memory_mb < 64)
+    v->def.memory_mb = 64;
+  v->ncpus = v->def.cpus;
+  v->ram_size = (uint64_t)v->def.memory_mb << 20;
+  v->lock.word = 0;
+  return v;
+}
+
+void vm_free(vm_t *v)
+{
+  if (v == NULL)
+    return;
+  (void)vm_state(v, NULL, 0);
+  free(v);
+}
+
+const vmdef_t *vm_def(const vm_t *v)
+{
+  return &v->def;
+}
+
+/* A host file as bytes in guest memory at ipa; its length, or 0. */
+static uint64_t load_file(vm_t *v, uint64_t ipa, const char *name, uint64_t max)
+{
+  _kernel_swi_regs in, o;
+  long             handle;
+  uint64_t         size = 0, at = 0;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0x4C;
+  in.r[1] = (long)(uintptr_t)name;
+  if (_kernel_swi(OS_Find, &in, &o) != NULL || o.r[0] == 0)
+    return 0;
+  handle = o.r[0];
+  memset(&in, 0, sizeof in);
+  in.r[0] = 2;
+  in.r[1] = handle;
+  if (_kernel_swi(OS_Args, &in, &o) == NULL)
+    size = (uint64_t)(uint32_t)o.r[2];
+  if (size > max)
+    size = 0;
+  while (size != 0 && at < size) {
+    uint64_t n = size - at < sizeof v->iobuf ? size - at : sizeof v->iobuf;
+
+    memset(&in, 0, sizeof in);
+    in.r[0] = 3;
+    in.r[1] = handle;
+    in.r[2] = (long)(uintptr_t)v->iobuf;
+    in.r[3] = (long)n;
+    in.r[4] = (long)at;
+    if (_kernel_swi(OS_GBPB, &in, &o) != NULL || o.r[3] != 0 || !gw(v, ipa + at, v->iobuf, n)) {
+      size = 0;
+      break;
+    }
+    at += n;
+  }
+  memset(&in, 0, sizeof in);
+  in.r[0] = 0;
+  in.r[1] = handle;
+  (void)_kernel_swi(OS_Find, &in, &o);
+  return size;
+}
+
+const char *vm_start(vm_t *v)
+{
+  static uint8_t   dtb[8192];
+  const char      *e;
+  _kernel_oserror *err;
+  long             o[6];
+  uint64_t         image_at, dtb_at, initrd_at = 0, initrd_end = 0, length;
+  const char      *args;
+
+  if ((e = vm_available()) != NULL)
+    return e;
+  if (v->def.kernel[0] == 0)
+    return "This machine has no kernel image to boot";
+  vdev_setup(v);
+  if ((err = hv(H_CREATE, 0, 36, 0, 0, 0, o)) != NULL) {
+    vdev_close(v);
+    return err->errmess;
+  }
+  v->h = o[0];
+  v->created = true;
+  if ((err = hv(H_ALLOC, v->h, (long)RAM_BASE, (long)v->ram_size, 7, 0, NULL)) != NULL) {
+    e = err->errmess;
+    goto fail;
+  }
+  image_at = RAM_BASE + (v->def.kind == VM_KIND_LINUX ? 0x200000ull : 0x80000ull);
+  length = load_file(v, image_at, v->def.kernel, v->ram_size / 2);
+  if (length == 0) {
+    e = "The kernel image could not be read (or is too large for the machine's memory)";
+    goto fail;
+  }
+  if (v->def.kind == VM_KIND_LINUX) {
+    uint8_t  hdr[64];
+
+    if (!gr(v, image_at, hdr, sizeof hdr) || memcmp(hdr + 56, "ARM\x64", 4) != 0) {
+      e = "That is not an arm64 Linux Image";
+      goto fail;
+    }
+    {
+      uint64_t off = 0;
+
+      for (int i = 7; i >= 0; i--)
+        off = off << 8 | hdr[8 + i];
+      if (off != 0x200000ull && off != 0) {
+        /* reload where the header says */
+        uint64_t at2 = RAM_BASE + off;
+
+        if (at2 != image_at) {
+          memset(v->iobuf, 0, 16);
+          length = load_file(v, at2, v->def.kernel, v->ram_size / 2);
+          image_at = at2;
+        }
+      }
+    }
+    if (v->def.initrd[0] != 0) {
+      initrd_at = RAM_BASE + (v->ram_size / 2 & ~0x1FFFFFull);
+      length = load_file(v, initrd_at, v->def.initrd, v->ram_size / 4);
+      if (length == 0) {
+        e = "The initial RAM disc could not be read";
+        goto fail;
+      }
+      initrd_end = initrd_at + length;
+    }
+  }
+  dtb_at = RAM_BASE + v->ram_size - 0x200000ull;
+  args = v->def.cmdline[0] != 0 ? v->def.cmdline : v->def.kind == VM_KIND_LINUX ? "console=ttyAMA0" : "selftest=off";
+  {
+    size_t n = build_dtb(v, dtb, sizeof dtb, dtb_at, initrd_at, initrd_end, args);
+
+    if (n == 0 || !gw(v, dtb_at, dtb, n)) {
+      e = "The device tree could not be made";
+      goto fail;
+    }
+  }
+  for (unsigned i = 0; i < v->ncpus; i++) {
+    vcpu_t *c = &v->cpu[i];
+
+    c->vm = v;
+    c->id = i;
+    c->pmr = 0xFF;
+    memset(c->r_prio, 0xA0, sizeof c->r_prio);
+    if ((err = hv(H_ADDCPU, v->h, 0, 0, 0, 0, o)) != NULL) {
+      e = err->errmess;
+      goto fail;
+    }
+  }
+  memset(v->d_prio, 0xA0, sizeof v->d_prio);
+  if ((err = hv(H_STARTCPU, v->h, 0, (long)image_at, (long)dtb_at, 0, NULL)) != NULL) {
+    e = err->errmess;
+    goto fail;
+  }
+  (void)hv(H_OPTION, v->h, 0, 1, 0, 0, NULL);
+  vm_note(v, "[vmm] %s: %u CPU(s), %u MB, kernel %s", v->def.name, v->ncpus, v->def.memory_mb, v->def.kernel);
+  v->started_ms = now_ms();
+  v->state = VM_RUNNING;
+  v->live = v->ncpus;
+  for (unsigned i = 0; i < v->ncpus; i++) {
+    osthread_attr_t a = OSTHREAD_ATTR_DEFAULT;
+    char            tname[24];
+
+    snprintf(tname, sizeof tname, "vCPU %u", i);
+    a.stack = v->stacks[i];
+    a.stack_size = sizeof v->stacks[i];
+    a.name = tname;
+    if (osthread_create(&v->cpu[i].th, &a, vcpu_loop, &v->cpu[i]) != NULL) {
+      __atomic_fetch_sub(&v->live, 1, __ATOMIC_SEQ_CST);
+      v->cpu[i].done = true;
+    } else {
+      v->cpu[i].started = i == 0;
+    }
+  }
+  if (v->def.net) {
+    osthread_attr_t a = OSTHREAD_ATTR_DEFAULT;
+
+    vnet_init(v);
+    a.stack = v->net_stack;
+    a.stack_size = sizeof v->net_stack;
+    a.name = "VM network";
+    if (osthread_create(&v->net_th, &a, vnet_thread, v) == NULL)
+      v->net_started = true;
+  }
+  return NULL;
+fail:
+  (void)hv(H_DESTROY, v->h, 0, 0, 0, 0, NULL);
+  v->h = -1;
+  v->created = false;
+  vdev_close(v);
+  return e;
+}
+
+void vm_pause(vm_t *v, bool pause)
+{
+  if (v->state != VM_RUNNING && v->state != VM_PAUSED)
+    return;
+  v->paused = pause;
+  v->state = pause ? VM_PAUSED : VM_RUNNING;
+  (void)hv(H_STOP, v->h, pause ? 1 : 0, 0, 0, 0, NULL);
+}
+
+void vm_stop(vm_t *v)
+{
+  if (v->h < 0)
+    return;
+  v->stop_req = 1;
+  v->paused = 0;
+  (void)hv(H_STOP, v->h, 1, 0, 0, 0, NULL);
+  for (unsigned i = 0; i < v->ncpus; i++) {
+    v->cpu[i].kick++;
+    futex_wake(&v->cpu[i].kick);
+  }
+}
+
+/* The machine's state; once every thread has ended, the hypervisor's machine and the devices
+ * are let go (on this thread, which may call free). */
+vm_state_t vm_state(vm_t *v, char *why, size_t size)
+{
+  if (v->created && !v->reaped && v->live == 0 && v->state != VM_OFF) {
+    for (unsigned i = 0; i < v->ncpus; i++)
+      if (v->cpu[i].th.stack != NULL)
+        (void)osthread_join(&v->cpu[i].th);
+    if (v->net_started) {
+      v->ended = 1;
+      (void)osthread_join(&v->net_th);
+      v->net_started = false;
+    }
+    (void)hv(H_DESTROY, v->h, 0, 0, 0, 0, NULL);
+    v->h = -1;
+    v->reaped = true;
+    vdev_close(v);
+    if (v->state != VM_FAILED)
+      v->state = VM_ENDED;
+  }
+  if (why != NULL && size != 0)
+    snprintf(why, size, "%s", v->why);
+  return v->state;
+}
+
+uint64_t vm_uptime_ms(vm_t *v)
+{
+  return v->state == VM_RUNNING || v->state == VM_PAUSED ? now_ms() - v->started_ms : 0;
+}
+
+void vm_stats(vm_t *v, uint64_t *mmio, uint64_t *sysreg, uint64_t *wfi, uint64_t *exits)
+{
+  *mmio = v->n_mmio;
+  *sysreg = v->n_sysreg;
+  *wfi = v->n_wfi;
+  *exits = v->n_exit;
+}
+
+size_t vm_console_read(vm_t *v, uint64_t *pos, char *out, size_t max)
+{
+  uint64_t w = v->con_w;
+  size_t   n = 0;
+
+  if (w - *pos > CON_SIZE)
+    *pos = w - CON_SIZE;
+  while (*pos < w && n < max)
+    out[n++] = (char)v->con[(*pos)++ % CON_SIZE];
+  return n;
+}
+
+void vm_console_type(vm_t *v, const char *s, size_t n)
+{
+  if (v->state != VM_RUNNING)
+    return;
+  osmutex_lock(&v->lock);
+  for (size_t i = 0; i < n; i++)
+    if (rx_count(v) < RX_SIZE)
+      v->rx[v->rx_w++ % RX_SIZE] = (uint8_t)s[i];
+  uart_update(v);
+  osmutex_unlock(&v->lock);
+}
+
+bool vm_display_info(vm_t *v, unsigned *w, unsigned *h, unsigned *stride, unsigned *gen)
+{
+  if (v->fb_w == 0 || v->fb_h == 0 || v->fb_addr == 0 || v->h < 0)
+    return false;
+  *w = v->fb_w;
+  *h = v->fb_h;
+  *stride = v->fb_stride;
+  *gen = v->fb_gen;
+  return true;
+}
+
+bool vm_display_rows(vm_t *v, unsigned y0, unsigned n, uint8_t *dst)
+{
+  if (v->fb_w == 0 || v->h < 0 || y0 >= v->fb_h)
+    return false;
+  if (y0 + n > v->fb_h)
+    n = v->fb_h - y0;
+  return gr(v, v->fb_addr + (uint64_t)y0 * v->fb_stride, dst, (size_t)n * v->fb_stride);
+}
+
+void vm_key(vm_t *v, unsigned evdev, bool down)
+{
+  if (v->state == VM_RUNNING)
+    vdev_key(v, evdev, down);
+}
+
+void vm_pointer(vm_t *v, int dx, int dy, int wheel, unsigned buttons)
+{
+  if (v->state == VM_RUNNING)
+    vdev_pointer(v, dx, dy, wheel, buttons);
+}
