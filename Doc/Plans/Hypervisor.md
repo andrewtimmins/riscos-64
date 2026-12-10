@@ -832,7 +832,7 @@ What was built, and how it differs from 3 to 5 above:
   the task that made it.  The permission is `cred_may_run_vms`: root, group
   wheel or group kvm (`CRED_KVM`, gid 104).  **No `*VMList`, `*VMStart`,
   `*VMStop`, `*VMInfo` yet; only `*VMTest`.**
-* **Tests**: `*VMTest` (46 checks, kernel `c.testhypervisor`, guest
+* **Tests**: `*VMTest` (57 checks, kernel `c.testhypervisor`, guest
   `s.testhypguest`: MMIO read and write, HVC, PSCI, a trapped system register,
   WFI, EL1/FP/timer state across exits, `CNTVOFF`, a virtual IRQ taken, PSCI
   `CPU_ON` and a second vCPU on another CPU, `SYSTEM_OFF`, four kinds of
@@ -868,7 +868,10 @@ What was built, and how it differs from 3 to 5 above:
 * **Open**: the boot-time self-test run does not work on the `virt` image (it
   stops in `c.testmodules`, where TestSMP and TestLegacy are not in the image):
   Phase 1's.  The Pi image (QEMU `raspi3b`, EL2 at entry, no GICv3 system
-  registers) is the one that runs the boot-time pass.
+  registers, the BCM2836 local interrupt controller) runs the boot-time pass and
+  it passes there too: 57 checks, 0 failed, so the `HCR_EL2.IMO` route works with
+  the Pi's controller as QEMU models it (`kernel8.img` from Images/BCM2837, qemu
+  `-M raspi3b -kernel kernel8.img`, 70 s in).
 
 What needs a board is in Doc.Interface.Hypervisor.  One correction to 2: the
 RK3399's interrupt controller is a GIC-500 (GICv3), which is what 2 says; it
