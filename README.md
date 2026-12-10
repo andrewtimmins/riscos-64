@@ -81,6 +81,7 @@ The images below are real screens from the Pinebook Pro, the Raspberry Pi 3 and 
 | ![Tabbed task window, light](Doc/Screenshots/taskwindow-tabs-light.png) <br> **Tabbed task window** with profiles for the `*` prompt, a Unix shell and BBC BASIC (Paper, light). | ![Tabbed task window, dark](Doc/Screenshots/taskwindow-tabs-dark.png) <br> The same window in the dark variant of the Paper theme. |
 | ![Filer toolbar, light](Doc/Screenshots/filer-toolbar-light.png) <br> **Filer toolbar** with view, sort, share, search, terminal, properties and Bin buttons (in preview, QEMU capture). | ![Filer toolbar, dark](Doc/Screenshots/filer-toolbar-dark.png) <br> Filer toolbar, path bar and Properties window in the dark theme (in preview, QEMU capture). |
 | ![Configure, Modern](Doc/Screenshots/configure-modern.png) <br> **!Configure** in the Paper theme: pages for network, devices, system, accounts and Unix programs, with search. | ![Configure, Classic](Doc/Screenshots/configure-classic.png) <br> The same pages in the **Classic** look, in the style of RISC OS 5.30. |
+| ![Desktop widgets](Doc/Screenshots/desktop-widgets.png) <br> **Desktop widgets**: clock and calendar, weather, battery, CPU and memory, network and recent files, in the light Paper theme. | ![Filer toolbar, Classic](Doc/Screenshots/filer-toolbar-classic.png) <br> The **Filer toolbar** in the **Classic** look: 3D buttons, scroll bars and the 5.30 icons. |
 | ![Linux programs and theme](Doc/Screenshots/linux-apps-light-dark.png) <br> **Linux programs** (Mousepad, galculator) beside the native Theme page, light and dark, taking the desktop theme. | ![Studio](Doc/Screenshots/studio.png) <br> **!Studio**, the SDK's IDE: project tree, editor, build and problems panels. |
 | ![SDK example programs](Doc/Screenshots/sdk-example.png) <br> **SDK example programs** (a drawing window using the Font Manager, a text editor and desktop examples built from `Examples/`). | ![RAID discs page](Doc/Screenshots/raid-discs.png) <br> **Software RAID** on the Discs page, showing a failed member of an array (QEMU capture). |
 
@@ -93,7 +94,7 @@ Real screens from the Pinebook Pro, with demo files only.
 | | |
 |---|---|
 | ![Desktop search](Doc/Screenshots/search-panel.png) <br> **Desktop search** (Ctrl-Space): apps, folders and files as you type, with a details pane. | ![LibreOffice and KiCad](Doc/Screenshots/linux-apps-together.png) <br> **Linux programs** (LibreOffice Writer and KiCad) running natively in the desktop, with RISC OS window furniture. |
-| ![VS Code](Doc/Screenshots/linux-vscode.png) <br> **VS Code** editing a C file beside LibreOffice. | |
+| ![VS Code](Doc/Screenshots/linux-vscode.png) <br> **VS Code** editing a C file beside LibreOffice. | ![Classic desktop](Doc/Screenshots/desktop-classic.png) <br> The **Classic** desktop: textured icon bar and the 5.30 icon set. |
 
 ---
 
