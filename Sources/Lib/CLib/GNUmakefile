@@ -233,28 +233,19 @@ $(SDK)/riscos64-dynamic.specs: riscos64/riscos64-dynamic.specs $(SDK)/.headers
 # in ../OSLib-upstream from its own SWI definitions by its own DefMod for
 # AArch64: include/oslib/<name>.h (every module; the Toolbox's headers only)
 # and lib/liboslib.a (the veneers).  It is GPL with OSLib's linking exception,
-# in a directory of its own.  The two modules OSLib has no definitions for
-# are the tree's own, made by Tools.swigen in the same style (SoundStream and
-# AcornSSL, which the examples use).
+# in a directory of its own.  RiscOS-64's own SWIs (OS_Thread, SoundStream,
+# AcornSSL, Notify ...) are in it too, as definitions made from the tree's SWI
+# definitions or written beside them (riscos64/swi), not OSLib's.
 OSLIB_DIR  := ../OSLib-upstream
-OSLIB_OWN  := soundstream:../../HWSupport/Sound/SoundStream/SWIs \
-              acornssl:../../Networking/AcornSSL/SWIs
-
-OSLIB_INPUTS := $(shell find $(OSLIB_DIR)/upstream/Source $(OSLIB_DIR)/upstream/Tools/DefMod2 \
-                  $(OSLIB_DIR)/riscos64 $(OSLIB_DIR)/GNUmakefile -type f)
 
 # Several makes of the tree reach this at once (gmake -j): one builds OSLib,
 # the others wait for it.
-$(SDK)/.oslib: $(SDK)/.headers $(SWIGEN) $(OSLIB_INPUTS) $(foreach o,$(OSLIB_OWN),$(word 2,$(subst :, ,$(o))))
+$(SDK)/.oslib: $(SDK)/.headers FORCE
 	mkdir -p $(OSLIB_DIR)/work
 	flock $(OSLIB_DIR)/work/.lock $(MAKE) -C $(OSLIB_DIR)
 	mkdir -p $(SDKDIR)/include/oslib
 	cp $(OSLIB_DIR)/work/include/oslib/*.h $(SDKDIR)/include/oslib/
 	cp $(OSLIB_DIR)/work/liboslib.a $(SDKDIR)/lib/liboslib.a
-	@for o in $(OSLIB_OWN); do \
-	  echo "$(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:}"; \
-	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; \
-	  sed -i 's#"oslib/types.h"#"oslib/os.h"#' $(SDKDIR)/include/oslib/$${o%%:*}.h; done
 	touch $@
 
 # Position-independent, so that a dynamically linked port can take them

@@ -6,8 +6,9 @@
 # Doc.Licences.OldLibraries), not the Apache-2.0 the rest of the tree is.
 #
 #   gmake              work/include/oslib/*.h and work/liboslib.a
-#   gmake test         every header compiles (-Wall), liboslib.a links, and
-#                      the layout of the blocks the system reads is checked
+#   gmake test         no SWI of the tree is missing from OSLib's definitions
+#                      (check.py); every header compiles (-Wall -Werror), liboslib.a
+#                      links, and the layout of the blocks the system reads is checked
 #   gmake clean
 #
 # What is where:
@@ -37,6 +38,13 @@ BYTEWIDE := $(UP)/Source/ByteWide
 # the Toolbox's get headers only (RiscOS-64 has no Toolbox modules yet).
 VENEER_SWIS  := $(sort $(wildcard $(UP)/Source/Core/oslib/*.swi \
                   $(UP)/Source/Computer/oslib/*.swi $(UP)/Source/User/oslib/*.swi))
+# RiscOS-64's own SWIs, which OSLib 7.00 has no definition for: made from the
+# tree's SWI definitions by riscos64/tools/mkswi.py (so they cannot drift), and
+# written by hand in riscos64/swi where the tree has none (Doc.SDK 16.6).
+TREE         := $(abspath ../../..)
+$(shell mkdir -p $(WORK)/swi && python3 -I $(RS)/tools/mkswi.py $(TREE) $(WORK)/swi >/dev/null)
+OWN_SWIS     := $(sort $(wildcard $(WORK)/swi/*.swi $(RS)/swi/*.swi))
+VENEER_SWIS  := $(VENEER_SWIS) $(OWN_SWIS)
 HEADER_SWIS  := $(VENEER_SWIS) $(sort $(wildcard $(UP)/Source/Toolbox/oslib/*.swi))
 lower = $(shell echo $(1) | tr A-Z a-z)
 modname = $(basename $(notdir $(1)))
@@ -113,8 +121,12 @@ $(INC)/$(call lower,$(notdir $(1))): $(1)
 endef
 $(foreach h,$(filter-out %/Types.h %/Macros.h,$(HAND)),$(eval $(call HAND_RULE,$(h))))
 
+# The drift check first (riscos64/tools/check.py): every SWI in the kernel's
+# table and the modules' cmhg headers has an OSLib definition or is named in
+# riscos64/swi/UNDEFINED; then RiscOS-64's tests of the headers and library.
 test: all
-	$(MAKE) -C test
+	python3 -I $(RS)/tools/check.py $(TREE) $(WORK)
+	$(MAKE) -C ../OSLib test
 
 clean:
 	rm -rf $(WORK)

@@ -139,6 +139,13 @@ What it allows:
   the GPL from OSLib's own files. The SDK's source offer (Licences.Sources)
   includes OSLib's.
 
+RiscOS-64's own SWIs (OS_Thread, OS_Clock, SoundStream, AcornSSL, Notify and
+more) are described to DefMod in definitions of our own (Sources.Lib.OSLib-
+upstream.riscos64: mkswi.py's output and riscos64/swi/*.swi), which are
+Apache-2.0 and are not part of OSLib's release. The headers and veneers DefMod
+makes from them carry OSLib's notice (DefMod writes it into everything it
+makes) and are shipped with OSLib under its licence; the definitions stay ours.
+
 OSLibSupport (the separate library in Source/OSLibSupport) is not shipped: its
 headers carry the exception, but its C files (event.c, x.c and the rest) have
 only the plain GPL 1 or later header, so what is linked into a program would

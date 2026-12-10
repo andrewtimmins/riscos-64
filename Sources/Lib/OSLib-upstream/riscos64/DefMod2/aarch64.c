@@ -63,13 +63,23 @@ lookup_t main_wide;
   an address in a register but a 32-bit word in a block.  Loaded by -wide.*/
 osbool aarch64_wide_name (const char *id)
 {
-   return main_wide != NULL && lookup (main_wide, id, NULL) == NULL;
+   void *v = NULL;
+
+   return main_wide != NULL && lookup (main_wide, id, &v) == NULL && v == (void *) 1;
+}
+
+/*A 64-bit integer type (a name given as Name:s or Name:u in the -wide file).*/
+osbool aarch64_int64_name (const char *id)
+{
+   void *v = NULL;
+
+   return main_wide != NULL && lookup (main_wide, id, &v) == NULL && v == (void *) 2;
 }
 
 os_error *aarch64_load_wide (const char *file)
 {
    FILE *f = fopen (file, "r");
-   char buffer [256];
+   char buffer [256], *colon;
 
    if (f == NULL)
    {
@@ -78,7 +88,16 @@ os_error *aarch64_load_wide (const char *file)
    }
    while (fscanf (f, "%255s", buffer) == 1)
       if (buffer [0] != '#')
-         lookup_insert (main_wide, buffer, (void *) 1);
+      {
+         void *kind = (void *) 1;
+
+         if ((colon = strchr (buffer, ':')) != NULL)
+         {
+            *colon = '\0';
+            kind = (void *) 2;
+         }
+         lookup_insert (main_wide, buffer, kind);
+      }
    fclose (f);
    return NULL;
 }
@@ -109,7 +128,7 @@ static int Width
          return 8;
 
       case def_TYPE_ID:
-         if (aarch64_wide_name (t->data AS id))
+         if (aarch64_wide_name (t->data AS id) || aarch64_int64_name (t->data AS id))
             return 8;
          if (lookup (types, t->data AS id, (void **) &t1) == NULL)
          {
