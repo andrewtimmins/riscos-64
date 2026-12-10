@@ -1,0 +1,353 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The interrupt entries (h.halapi) for a virtual machine's GICv3
+ * (QEMU virt: GICD &8000000, GICR &80A0000, 128 KB a CPU; the addresses come
+ * from the device tree, c.fdt):
+ * HAL_IRQEnable, HAL_IRQDisable, HAL_IRQClear, HAL_IRQSource, HAL_IRQMax,
+ * HAL_IPISend and HAL_IPIDevice.
+ *
+ * The CPU interface is the GICv3 system registers (ICC_*_EL1, turned on
+ * per CPU by s.start's gic_cpu_interface_on); the distributor and each
+ * CPU's redistributor are memory, written from any CPU.  TF-A owns the
+ * Secure side and, by its default, has made every SPI, PPI and SGI
+ * non-secure Group 1, which is all EL1 can see (GICv3 architecture
+ * specification, IHI 0069, 2.3 and 12.9; read for facts).
+ *
+ * Device numbers (h.rk3399): an SPI is its INTID (32 to 167).  SGIs and
+ * PPIs are banked, one copy for each CPU, and the kernel wants a number
+ * for each copy, so CPU n's physical timer, virtual timer and IPI are
+ * 192 + 8n + 0, 1, 2.
+ *
+ * Acknowledging is reading ICC_IAR1_EL1 (HAL_IRQSource), and the end of
+ * the interrupt is writing its INTID to ICC_EOIR1_EL1 (HAL_IRQClear, or
+ * HAL_IRQDisable, which the kernel's rule says clears it too: Kernel
+ * h.irq).  Each CPU remembers the INTID it acknowledged last, since the
+ * kernel handles one device at a time.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "barrier.h"
+#include "cpuid.h"
+#include "gic.h"
+#include "halapi.h"
+#include "log.h"
+#include "virt.h"
+
+hal_irq_enable_fn  HAL_IRQEnable;
+hal_irq_enable_fn  HAL_IRQDisable;
+hal_irq_clear_fn   HAL_IRQClear;
+hal_irq_source_fn  HAL_IRQSource;
+hal_irq_max_fn     HAL_IRQMax;
+hal_ipi_send_fn    HAL_IPISend;
+hal_ipi_device_fn  HAL_IPIDevice;
+
+/* Distributor registers. */
+#define GICD_CTLR        0x0000u
+#define GICD_TYPER       0x0004u
+#define GICD_IIDR        0x0008u
+#define GICD_IGROUPR     0x0080u
+#define GICD_ISENABLER   0x0100u
+#define GICD_ICENABLER   0x0180u
+#define GICD_IPRIORITYR  0x0400u
+#define GICD_IROUTER     0x6000u
+#define GICD_CTLR_RWP    (1u << 31)
+#define GICD_CTLR_ARE_NS (1u << 4)
+#define GICD_CTLR_GRP1A  (1u << 1)
+
+/* Redistributor: RD_base, then SGI_base 64 KB on. */
+#define GICR_CTLR        0x0000u
+#define GICR_TYPER       0x0008u        /* 64 bits: affinity in 63:32, Last in bit 4 */
+#define GICR_WAKER       0x0014u
+#define GICR_SGI         0x10000u
+#define GICR_IGROUPR0    (GICR_SGI + 0x0080u)
+#define GICR_ISENABLER0  (GICR_SGI + 0x0100u)
+#define GICR_ICENABLER0  (GICR_SGI + 0x0180u)
+#define GICR_IPRIORITYR  (GICR_SGI + 0x0400u)
+#define GICR_CTLR_RWP    (1u << 3)
+
+#define PRIORITY         0xA0u          /* every device alike, under ICC_PMR_EL1's &F0 */
+#define SPURIOUS         1020u
+
+static uint64_t frame[VIRT_CPUS_MAX];         /* each CPU's redistributor, physical */
+static bool     have_frame[VIRT_CPUS_MAX];
+static volatile uint32_t active[8];     /* each CPU's acknowledged INTID */
+static bool     ready;
+
+static inline uint32_t gicd(uint32_t reg)
+{
+  return virt_read(board.gicd + reg);
+}
+
+static inline void gicd_write(uint32_t reg, uint32_t v)
+{
+  virt_write(board.gicd + reg, v);
+}
+
+static void gicd_wait(void)
+{
+  for (unsigned i = 0; i < 1000000u && (gicd(GICD_CTLR) & GICD_CTLR_RWP); i++)
+    ;
+}
+
+static void gicr_wait(unsigned cpu)
+{
+  for (unsigned i = 0; i < 1000000u && (virt_read(frame[cpu] + GICR_CTLR) & GICR_CTLR_RWP); i++)
+    ;
+}
+
+static uint64_t gicr_typer(uint64_t f)
+{
+  return (uint64_t)virt_read(f + GICR_TYPER) | (uint64_t)virt_read(f + GICR_TYPER + 4) << 32;
+}
+
+static bool waker_asleep(uint64_t f)
+{
+  return (virt_read(f + GICR_WAKER) & 2u) != 0;
+}
+
+static unsigned me(void)
+{
+  return cpuid_core_index() & 7u;
+}
+
+void gic_init(void)
+{
+  uint32_t ctlr = gicd(GICD_CTLR), typer = gicd(GICD_TYPER);
+  unsigned lines = 32u * ((typer & 0x1Fu) + 1u);
+
+  hlog("GIC: distributor &%08X: GICD_CTLR &%X as the monitor left it, GICD_TYPER &%X (%u interrupt "
+       "lines), GICD_IIDR &%X", (unsigned)board.gicd, (unsigned)ctlr, (unsigned)typer, lines,
+       (unsigned)gicd(GICD_IIDR));
+
+  /* Every SPI: off, priority, to CPU 0 (affinity 0.0.0.0, not "any"). */
+  for (unsigned n = VIRT_SPI_FIRST; n <= VIRT_SPI_LAST && n < lines; n++) {
+    volatile uint8_t *pri = (volatile uint8_t *)virt_reg(board.gicd + GICD_IPRIORITYR) + n;
+    gicd_write(GICD_ICENABLER + 4u * (n / 32u), 1u << (n % 32u));
+    gicd_write(GICD_IGROUPR + 4u * (n / 32u), gicd(GICD_IGROUPR + 4u * (n / 32u)) | 1u << (n % 32u));
+    *pri = PRIORITY;
+    virt_write(board.gicd + GICD_IROUTER + 8u * n, 0);
+    virt_write(board.gicd + GICD_IROUTER + 8u * n + 4u, 0);
+  }
+  gicd_wait();
+  gicd_write(GICD_CTLR, ctlr | GICD_CTLR_ARE_NS | GICD_CTLR_GRP1A);
+  gicd_wait();
+  hlog("GIC: GICD_CTLR now &%X (affinity routing and Group 1 on); SPIs %u to %u off, "
+       "priority &%X, routed to CPU 0", (unsigned)gicd(GICD_CTLR), (unsigned)VIRT_SPI_FIRST,
+       (unsigned)VIRT_SPI_LAST, (unsigned)PRIORITY);
+
+  /* Each CPU's frame, by the affinity in its GICR_TYPER. */
+  for (unsigned i = 0; i < board.gicr_size / 0x20000u; i++) {
+    uint64_t f = board.gicr_or_gicc + i * 0x20000u;
+    uint64_t t = gicr_typer(f);
+    uint32_t aff = (uint32_t)(t >> 32);
+    unsigned cpu = ((aff >> 8) & 0xFFu) * 4u + (aff & 0xFFu);
+
+    if (cpu < board.cpus && (board.cpu_mpidr[cpu] & 0xFFFFu) == (aff & 0xFFFFu)) {
+      frame[cpu] = f;
+      have_frame[cpu] = true;
+    }
+    hlog("GIC: redistributor %u at &%08X: affinity &%X (CPU %u), GICR_WAKER &%X%s", i,
+         (unsigned)f, (unsigned)aff, cpu, (unsigned)virt_read(f + GICR_WAKER),
+         (t & (1u << 4)) ? ", the last" : "");
+    if (t & (1u << 4))
+      break;
+  }
+  for (unsigned cpu = 0; cpu < board.cpus; cpu++) {
+    if (!have_frame[cpu]) {
+      hlog("GIC: no redistributor found for CPU %u: its timers and IPIs will not work", cpu);
+      continue;
+    }
+    /* Awake: with no firmware at EL3 (QEMU virt, a KVM guest) the redistributors
+     * come up asleep (GICR_WAKER.ProcessorSleep), and software must wake each
+     * one: clear the bit, wait for ChildrenAsleep to clear. */
+    if (waker_asleep(frame[cpu])) {
+      virt_write(frame[cpu] + GICR_WAKER, virt_read(frame[cpu] + GICR_WAKER) & ~2u);
+      for (unsigned i = 0; i < 100000u && (virt_read(frame[cpu] + GICR_WAKER) & 4u); i++)
+        ;
+      hlog("GIC: CPU %u's redistributor woken; GICR_WAKER now &%X%s", cpu,
+           (unsigned)virt_read(frame[cpu] + GICR_WAKER),
+           (virt_read(frame[cpu] + GICR_WAKER) & 4u) ? " (still asleep)" : "");
+    }
+    /* Its SGIs and PPIs: off, and at the one priority. */
+    virt_write(frame[cpu] + GICR_IGROUPR0, 0xFFFFFFFFu);        /* Group 1, which EL1 takes */
+    virt_write(frame[cpu] + GICR_ICENABLER0, 0xFFFFFFFFu);
+    for (unsigned n = 0; n < 32; n++)
+      ((volatile uint8_t *)virt_reg(frame[cpu] + GICR_IPRIORITYR))[n] = PRIORITY;
+    gicr_wait(cpu);
+  }
+  for (unsigned i = 0; i < 8; i++)
+    active[i] = SPURIOUS;
+  ready = true;
+}
+
+/* Where device's enable bit is: *reg the set-enable register (the clear
+ * one is &80 on), *bit its bit; false if it is not a device here. */
+static bool locate(int device, uint64_t *reg, uint32_t *bit, unsigned *cpu)
+{
+  unsigned d = (unsigned)device;
+
+  if (device < 0 || !ready)
+    return false;
+  if (d >= VIRT_SPI_FIRST && d <= VIRT_SPI_LAST) {
+    *reg = board.gicd + GICD_ISENABLER + 4u * (d / 32u);
+    *bit = 1u << (d % 32u);
+    *cpu = VIRT_CPUS_MAX;
+    return true;
+  }
+  if (d >= VIRT_IDEV_PERCPU && d < VIRT_IDEV_MAX) {
+    unsigned n = (d - VIRT_IDEV_PERCPU) / 8u, k = (d - VIRT_IDEV_PERCPU) % 8u;
+    unsigned intid = k == VIRT_IDEV_K_CNTP ? board.ppi_cntp : k == VIRT_IDEV_K_CNTV ? board.ppi_cntv
+                   : k == VIRT_IDEV_K_IPI ? VIRT_SGI_IPI : 1023u;
+    if (intid == 1023u || !have_frame[n])
+      return false;
+    *reg = frame[n] + GICR_ISENABLER0;
+    *bit = 1u << intid;
+    *cpu = n;
+    return true;
+  }
+  return false;
+}
+
+/* The INTID behind a device, as the calling CPU sees it. */
+static unsigned intid_of(int device)
+{
+  unsigned d = (unsigned)device;
+
+  if (d >= VIRT_SPI_FIRST && d <= VIRT_SPI_LAST)
+    return d;
+  if (d >= VIRT_IDEV_PERCPU && d < VIRT_IDEV_MAX) {
+    unsigned k = (d - VIRT_IDEV_PERCPU) % 8u;
+    return k == VIRT_IDEV_K_CNTP ? board.ppi_cntp : k == VIRT_IDEV_K_CNTV ? board.ppi_cntv
+         : k == VIRT_IDEV_K_IPI ? VIRT_SGI_IPI : 1023u;
+  }
+  return 1023u;
+}
+
+static void eoi(unsigned intid)
+{
+  __asm__ volatile("msr S3_0_C12_C12_1, %0\n\tisb" : : "r"((uint64_t)intid) : "memory");
+}
+
+/* Enable device; returns whether it was enabled before. */
+int HAL_IRQEnable(int device)
+{
+  uint64_t reg; uint32_t bit, was;
+  unsigned cpu;
+
+  if (!locate(device, &reg, &bit, &cpu))
+    return 0;
+  barrier_dsb();
+  was = virt_read(reg);
+  virt_write(reg, bit);
+  barrier_dsb();
+  return (was & bit) != 0;
+}
+
+/* Disable device, and end it if this CPU is in the middle of it. */
+int HAL_IRQDisable(int device)
+{
+  uint64_t reg; uint32_t bit, was;
+  unsigned cpu, c = me();
+
+  if (!locate(device, &reg, &bit, &cpu))
+    return 0;
+  barrier_dsb();
+  was = virt_read(reg);
+  virt_write(reg + 0x80u, bit);
+  if (cpu < VIRT_CPUS_MAX)
+    gicr_wait(cpu);
+  else
+    gicd_wait();
+  if (active[c] != SPURIOUS && active[c] == intid_of(device)) {
+    eoi(active[c]);
+    active[c] = SPURIOUS;
+  }
+  return (was & bit) != 0;
+}
+
+void HAL_IRQClear(int device)
+{
+  unsigned c = me();
+
+
+  if (active[c] != SPURIOUS && active[c] == intid_of(device)) {
+    barrier_dsb();
+    eoi(active[c]);
+    active[c] = SPURIOUS;
+  }
+}
+
+/* The next device on this CPU, acknowledged; -1 if none.  An INTID with
+ * no device here (another PPI or SGI) is ended at once and the next one
+ * looked for. */
+int HAL_IRQSource(void)
+{
+  unsigned c = me();
+
+  for (unsigned round = 0; round < 8; round++) {
+    uint64_t iar;
+    unsigned intid;
+
+    __asm__ volatile("mrs %0, S3_0_C12_C12_0" : "=r"(iar) : : "memory");
+    intid = (unsigned)iar & 0xFFFFFFu;
+    if (intid >= SPURIOUS)
+      return -1;
+    if (intid >= VIRT_SPI_FIRST && intid <= VIRT_SPI_LAST) {
+      active[c] = intid;
+      return (int)intid;
+    }
+    if (intid == board.ppi_cntp) {
+      active[c] = intid;
+      return (int)VIRT_IDEV_CPU(c, VIRT_IDEV_K_CNTP);
+    }
+    if (intid == board.ppi_cntv) {
+      active[c] = intid;
+      return (int)VIRT_IDEV_CPU(c, VIRT_IDEV_K_CNTV);
+    }
+    if (intid == VIRT_SGI_IPI) {
+      active[c] = intid;
+      return (int)VIRT_IDEV_CPU(c, VIRT_IDEV_K_IPI);
+    }
+    eoi(intid);
+  }
+  return -1;
+}
+
+int HAL_IRQMax(void)
+{
+  return (int)VIRT_IDEV_MAX;
+}
+
+/* SGI 1 to one CPU, by ICC_SGI1R_EL1: Aff1 in bits 23:16, the target list
+ * (one bit per Aff0) in 15:0, the INTID in 27:24. */
+void HAL_IPISend(int core)
+{
+  uint64_t mpidr, v;
+
+  if (core < 0 || core >= (int)board.cpus)
+    return;
+  mpidr = board.cpu_mpidr[core];
+  v = ((mpidr >> 8) & 0xFFu) << 16 | (1u << (mpidr & 0xFu)) | (uint64_t)VIRT_SGI_IPI << 24;
+  __asm__ volatile("dsb ishst\n\tmsr S3_0_C12_C11_5, %0\n\tisb" : : "r"(v) : "memory");
+}
+
+int HAL_IPIDevice(int core)
+{
+  return core >= 0 && core < (int)board.cpus ? (int)VIRT_IDEV_CPU((unsigned)core, VIRT_IDEV_K_IPI) : -1;
+}
