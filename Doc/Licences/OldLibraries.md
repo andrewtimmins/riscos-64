@@ -7,10 +7,15 @@ reading for engineering, not legal advice; have a solicitor confirm before a
 release. It replaces the provisional note of the same date, which was read
 from search results.
 
+Revised 10/12/2026 for OSLib: Andy decided to port the real OSLib
+("do whatever to get oslib ported"), so its licence was read again, this
+time in the official release (OSLib 7.00 from SourceForge), not in RISC OS
+Open's copy. See "OSLib: GPL with a linking exception, ported".
+
 | Library | Licence (read in the source) | In the SDK | Ported | Decision |
 |---|---|---|---|---|
 | RISC_OSLib | Apache-2.0, every file's header and the repository's LICENSE | yes | yes | ported (Sources.Lib.RISC_OSLib) |
-| OSLib | GPL 1 or later, in every header; no linking exception in that copy | its text not copied | not copied | names and layouts generated from our own SWI definitions |
+| OSLib | GPL 1 or later with a linking exception: in the 7.00 release (SourceForge), in the header DefMod writes into every generated header, in the readme and on the project site; RISC OS Open's older copy has no exception | yes: headers, veneers, DefMod and the source, in a directory of its own | yes (AArch64 back end for DefMod) | the real OSLib 7.00, built from its own SWI definitions (Sources.Lib.OSLib-upstream) |
 | DeskLib | the "Desk licence": unaltered copies only, no profit | no | no | not ported; needs the moderator's permission, or a reimplementation |
 
 ## RISC_OSLib: Apache 2.0, ported
@@ -37,45 +42,114 @@ notices kept, changes stated, and Apache's patent grant. That covers this
 port. Its notices are in Doc.Licences.NOTICES; each ported file keeps its
 header and says what was changed.
 
-## OSLib: GPL, not copied
+## OSLib: GPL with a linking exception, ported
 
-Source: https://gitlab.riscosopen.org/RiscOS/Sources/Lib/OSLib (RISC OS Open's
-unmodified copy of Jonathan Coxhead's OSLib, 2007 DefMod output, with a
-Copying file) and the SourceForge project ro-oslib
-(https://ro-oslib.sourceforge.io/faq.html).
+Source: the official release, OSLib 7.00 (09/12/2012), the file
+OSLib-src-7.00.zip from https://sourceforge.net/projects/ro-oslib/files/OSLib/7.00/
+(sha256 2e54dc272a641459a105e8291b59ed39c34744eb1d1bba7704939ca529335dd6),
+fetched 10/12/2026 into an empty directory, opened as data and read before
+anything was built. The project is https://ro-oslib.sourceforge.io; the
+copyright holders are Jonathan Coxhead and the OSLib maintainers.
 
-The licence text in every header of RISC OS Open's copy (read in
-Dist/OSLib/User/oslib/h/wimp and the others) is, in full:
+What was checked, and where the exact text is:
 
-> OSLib is free software; you can redistribute it and/or modify it under the
-> terms of the GNU General Public License as published by the Free Software
-> Foundation; either version 1, or (at your option) any later version.
+1. The exception is present in the release. DefMod2 builds the licence text
+   into the tool: `Tools/DefMod2/oslib_licence.c` holds it as a C string, and
+   every header DefMod generates (`-h`) opens with it. It is, in full (OSLib's
+   own words; the same text is in Sources.Lib.OSLib-upstream.NOTICE):
 
-Copying is GNU General Public Licence version 1, February 1989. There is no
-linking exception in the headers or in Copying. (The OSLib FAQ describes an
-exception allowing independent programs to link with the library under other
-licences, and says the licence is GPL 1 or later; RISC OS Open's copy, which
-is what is in this tree's reference, does not carry it, and the SourceForge
-project page names GPLv2. The headers are the authoritative text, and they
-give no exception.)
+   > OSLib is free software; you can redistribute it and/or modify it under
+   > the terms of the GNU General Public License as published by the Free
+   > Software Foundation; either version 1, or (at your option) any later
+   > version - and this with the following clarification and special
+   > exception:
+   >
+   > Linking this library statically or dynamically with other modules is
+   > making a combined work based on this library. Thus, the terms and
+   > conditions of the GNU General Public License cover the whole
+   > combination.
+   >
+   > As a special exception, the copyright holders of this library give you
+   > permission to link this library with independent modules to produce an
+   > executable, regardless of the license terms of these independent
+   > modules, and to copy and distribute the resulting executable under terms
+   > of your choice, provided that you also meet, for each linked independent
+   > module, the terms and conditions of the license of that module. An
+   > independent module is a module which is not derived from or based on
+   > this library. If you modify this library, you may extend this exception
+   > to your version of the library, but you are not obliged to do so. If you
+   > do not wish to do so, delete this exception statement from your version.
 
-What it allows us: the headers define types, macros and inline code that every
-program including them uses, so a program that includes GPL headers is, on
-the usual reading, a combined work under the GPL. Shipping OSLib's headers in
-the SDK would put every OSLib-style program under the GPL, which the SDK's
-Apache licence for programs does not intend, and GPL 1 does not mix with
-Apache 2.0.
+   (followed by the usual no-warranty paragraphs; copyright "(c) 1994-2012
+   Jonathan Coxhead and OSLib maintainers").
+2. The same exception is in the headers of OSLibSupport (Source/OSLibSupport:
+   Event.h, Err.h, Task.h and eight more), in docs/OSLib_readme ("The
+   copyright holders have granted a relaxation of the conditions of this
+   licence to allow its use in constructing proprietary software ... any
+   changes to OSLib itself (the contents of the directories Tools, Source, and
+   OSLibSupport) fall under the terms of the GNU Public Licence; but programmes
+   written using OSLib do not"), in !Readme, and in the FAQ and History pages
+   of the project's site ("any code linked with OSLib may be distributed in
+   whichever way the developer sees fit"). DefMod's CHANGES file records
+   "Add GPL license and special exception in all output".
+3. The licence text of the GPL is docs/COPYING: the GNU General Public
+   Licence version 1 (February 1989), sha256
+   5588e91c72f89f347cb84ad0f7701a038e8ed7fbe6e225a90368f724132aef8d.
+4. What does not carry the exception in its own comment: the source files of
+   DefMod2 (assembler.c, cheader.c and the rest) and the eleven hand-written
+   headers (Types.h, Macros.h and the nine "...32.h" synonym headers) have the
+   short plain header "GNU General Public License ... version 1, or (at your
+   option) any later version". DefMod is a build tool: no program links it, and
+   nothing it writes carries its code. The hand-written headers are part of
+   OSLib, which the readme and the project's pages say the exception covers,
+   and their content (typedefs, constants and macros that every OSLib header
+   includes) is the part of OSLib that a program includes. The licence of
+   every generated header and of the library built from the definitions is
+   the text above.
 
-Decision (Andy, 09/12/2026: "flesh out what we have"): nothing of OSLib's text
-or code is copied. The SDK's OSLib headers are generated by Tools.swigen from
-this tree's own SWI definitions. What is taken from OSLib is the interface:
-the names of functions, types and constants, the register each argument is
-in, the reason codes, and the field names and sizes of the blocks, so that
-source written for OSLib compiles. Names and numbers are facts of the RISC OS
-interface, not expression. The extraction is Tools.swigen.oslib.oslib2veneer
-and addreturns, which read facts and write our own text (every summary is made
-from the function's name). A solicitor should confirm that this is clear of
-the GPL; if not, the fallback is a veneer set under names of our own.
+This is the opposite of what the note of 09/12/2026 found in RISC OS Open's
+copy (older: GPL "version 1, or (at your option) any later version", Copying
+and no exception in the headers). The two are not in conflict: the exception
+was added by the OSLib maintainers after that copy was taken (RISC OS Open's
+is 2007 DefMod output; DefMod's CHANGES file lists "Add GPL license and special
+exception in all output" among the changes of mid 2007 to end 2012), and the
+official 7.00 release has it. The FAQ on the project's site
+and the SourceForge page (which names "GPLv2") disagree on the version; the
+release's own text, GPL 1 or later, is the one to follow.
+
+What it allows:
+
+- A program linked with OSLib's library or built with its headers may be under
+  any licence and be distributed in any form (source or binary, open or
+  closed), as long as the licence of each independent module the program links
+  is also met. So the SDK can ship OSLib's headers and liboslib.a, and a
+  developer's program is not made GPL by using them.
+- The SDK ships OSLib (headers, library, notice) as OSLib's own files under
+  OSLib's own licence. The Apache-2.0 code of the SDK and OSLib are separate
+  works: Apache-2.0 and GPL 1 do not mix in one file, so no file is both. The
+  OSLib directory (Sources.Lib.OSLib-upstream) is marked, carries OSLib's
+  notice and its GPL text (Tools.licence.texts.GPL-1.0), and builds into its own
+  work directory.
+- Our changes to OSLib files are GPL 1 or later with the same exception (the
+  patch files under riscos64/patches say so), and the new DefMod back end
+  (riscos64/DefMod2/aarch64.c) is likewise part of DefMod, under DefMod's GPL;
+  they can be offered back to the OSLib project.
+- Anyone who copies OSLib itself (or changes DefMod) and distributes it must do
+  so under the GPL and keep the notices; the exception does not let them remove
+  the GPL from OSLib's own files. The SDK's source offer (Licences.Sources)
+  includes OSLib's.
+
+What stays open for a solicitor: the plain-header files in point 4 (the
+hand-written headers) rely on the readme's statement and the project's pages
+rather than on a sentence in the file; the SourceForge page naming GPLv2 where
+the release says "version 1 or later". Neither changes the engineering
+decision, and the headers' own text is unambiguous for everything DefMod
+generates, which is nearly all of OSLib.
+
+Decision (Andy, 10/12/2026: "do whatever to get oslib ported"): OSLib 7.00 is
+ported, in Sources.Lib.OSLib-upstream. It replaces the interface-only headers
+that Tools.swigen generated on 09/12/2026 (Andy: "flesh out what we have"),
+which had been the decision because RISC OS Open's copy had no exception.
 
 ## DeskLib: the Desk licence, not ported
 
@@ -137,6 +211,8 @@ a compatible library from DeskLib's documentation.
 
 - RISC_OSLib: Sources.Lib.RISC_OSLib, in the SDK as Include.RISC_OSLib and
   Lib.libriscoslib.a, with its LICENSE in Licences.
-- OSLib's interface: Sources.Lib.OSLib.swis and the SWI definitions of the
-  components, in the SDK as Include.OSLib.
+- OSLib: Sources.Lib.OSLib-upstream (the release as it was published in
+  upstream/, RiscOS-64's changes in riscos64/), in the SDK as Include.OSLib and
+  Lib.liboslib.a, with its notice in Licences.Notices.OSLib-NOTICE and the GPL
+  text in Licences.Texts.GPL-1.0.
 - How to use them: Doc.SDK, chapter 16.

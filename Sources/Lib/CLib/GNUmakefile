@@ -229,26 +229,26 @@ $(SPECS): riscos64/riscos64.specs $(SDK)/.headers
 $(SDK)/riscos64-dynamic.specs: riscos64/riscos64-dynamic.specs $(SDK)/.headers
 	cp $< $@
 
-# OSLib-style headers (Doc.Plans.SDK, 8): include/oslib/<name>.h, typed
-# veneers made by Tools.swigen -o from each module's SWI definitions (the
-# SDK's examples use SoundStream's and AcornSSL's, Doc.SDK), and
-# oslib/types.h, what they share.  The kernel's give OS_SpriteOp's.
-OSLIB_SWIS := osspriteop:$(OS_SWIS) wimp:../../Desktop/Wimp/SWIs \
-              colourtrans:../../Video/Render/Colours/SWIs \
-              font:../../Video/Render/Fonts/FontManager/SWIs \
-              draw:../../Video/Render/Draw/SWIs hourglass:../../Video/Render/Hourglass/SWIs \
-              messagetrans:../../Internat/MsgTrans/SWIs \
-              soundstream:../../HWSupport/Sound/SoundStream/SWIs \
-              acornssl:../../Networking/AcornSSL/SWIs \
-              $(foreach o,os osbyte osword osmodule osheap osreadsysinfo territory osfile \
-                osfind osgbpb osargs osfscontrol fileswitch,$(o):../OSLib/swis/$(o))
+# OSLib (Doc.SDK 16.6, Doc.Licences.OldLibraries): the real OSLib 7.00, built
+# in ../OSLib-upstream from its own SWI definitions by its own DefMod for
+# AArch64: include/oslib/<name>.h (every module; the Toolbox's headers only)
+# and lib/liboslib.a (the veneers).  It is GPL with OSLib's linking exception,
+# in a directory of its own.  The two modules OSLib has no definitions for
+# are the tree's own, made by Tools.swigen in the same style (SoundStream and
+# AcornSSL, which the examples use).
+OSLIB_DIR  := ../OSLib-upstream
+OSLIB_OWN  := soundstream:../../HWSupport/Sound/SoundStream/SWIs \
+              acornssl:../../Networking/AcornSSL/SWIs
 
-$(SDK)/.oslib: $(SDK)/.headers riscos64/h/oslib_types $(foreach o,$(OSLIB_SWIS),$(word 2,$(subst :, ,$(o)))) $(SWIGEN)
+$(SDK)/.oslib: $(SDK)/.headers $(SWIGEN) FORCE
+	$(MAKE) -C $(OSLIB_DIR)
 	mkdir -p $(SDKDIR)/include/oslib
-	cp riscos64/h/oslib_types $(SDKDIR)/include/oslib/types.h
-	@for o in $(OSLIB_SWIS); do \
+	cp $(OSLIB_DIR)/work/include/oslib/*.h $(SDKDIR)/include/oslib/
+	cp $(OSLIB_DIR)/work/liboslib.a $(SDKDIR)/lib/liboslib.a
+	@for o in $(OSLIB_OWN); do \
 	  echo "$(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:}"; \
-	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; done
+	  $(SWIGEN) -o $(SDKDIR)/include/oslib/$${o%%:*}.h $${o#*:} || exit 1; \
+	  sed -i 's#"oslib/types.h"#"oslib/os.h"#' $(SDKDIR)/include/oslib/$${o%%:*}.h; done
 	touch $@
 
 # Position-independent, so that a dynamically linked port can take them
