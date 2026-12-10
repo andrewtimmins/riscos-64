@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module crc volume journal alloc inode map file dir xattr riscos free
+SOURCES  := module crc volume journal alloc inode map file dir xattr riscos mkfs free
 OBJECTS  := $(OBJ)/ExtFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc

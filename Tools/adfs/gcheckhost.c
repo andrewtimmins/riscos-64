@@ -61,7 +61,7 @@ static void say(void *h, const char *line) { (void)h; printf("checkg: %s\n", lin
 
 int main(int argc, char **argv)
 {
-  gcheck_io_t     io;
+  gcheck_io_t     io = { 0 };
   gcheck_result_t r;
   FILE           *f;
   bool            repair = argc >= 3 && strcmp(argv[2], "--repair") == 0;

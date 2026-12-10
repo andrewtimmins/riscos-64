@@ -1,0 +1,604 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* *VMBoot <file> [<seconds>]: runs a RiscOS-64 image for QEMU's virt machine
+ * (Images.Virt work/Image, Doc.Plans.Hypervisor 7) as a guest of the
+ * hypervisor, with a small VMM in the kernel: the guest's RAM and device
+ * tree, a PL011 whose output goes to the log ("guest: ..."), a GICv3 that
+ * answers the HAL's start-up (distributor and redistributor as registers
+ * that read back what was written, with their identification), the ICC
+ * system registers (trapped), the guest's physical timer (CNTP, trapped) and
+ * its virtual timer, with their interrupts delivered through the virtual IRQ
+ * line as a one-CPU GIC would.  A test tool for Phase 3 of the plan, not the
+ * VMM (vmrun, a program with the device models): it shows the guest reaches
+ * its console and how far it gets.  Administrators only. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cpu.h"
+#include "cred.h"
+#include "hypervisor.h"
+#include "kernel.h"
+#include "kmessages.h"
+#include "log.h"
+#include "output.h"
+#include "process.h"
+#include "stdio.h"
+#include "string.h"
+#include "thread.h"
+#include "timer.h"
+#include "vmboot.h"
+
+#define RAM_BASE   0x40000000ull
+#define RAM_SIZE   0x8000000ull          /* 128 MB */
+#define DTB_AT     (RAM_BASE + RAM_SIZE - 0x100000ull)
+#define IMAGE_AT   (RAM_BASE + 0x80000ull)
+
+#define PL011_BASE 0x09000000ull
+#define GICD_BASE  0x08000000ull
+#define GICR_BASE  0x080A0000ull
+
+/* --- the device tree ----------------------------------------------------- */
+
+typedef struct {
+  uint8_t  st[1536];
+  size_t   nst;
+  char     strs[512];
+  size_t   nstr;
+} fdt_t;
+
+static void be32_put(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void st32(fdt_t *f, uint32_t v)
+{
+  be32_put(&f->st[f->nst], v);
+  f->nst += 4;
+}
+
+static void begin(fdt_t *f, const char *name)
+{
+  size_t n = strlen(name) + 1;
+
+  st32(f, 1);
+  memcpy(&f->st[f->nst], name, n);
+  f->nst += n;
+  while (f->nst & 3)
+    f->st[f->nst++] = 0;
+}
+
+static void end(fdt_t *f)
+{
+  st32(f, 2);
+}
+
+static void prop(fdt_t *f, const char *name, const void *data, size_t len)
+{
+  size_t off = f->nstr;
+
+  memcpy(&f->strs[f->nstr], name, strlen(name) + 1);
+  f->nstr += strlen(name) + 1;
+  st32(f, 3);
+  st32(f, (uint32_t)len);
+  st32(f, (uint32_t)off);
+  memcpy(&f->st[f->nst], data, len);
+  f->nst += len;
+  while (f->nst & 3)
+    f->st[f->nst++] = 0;
+}
+
+static void prop_str(fdt_t *f, const char *name, const char *s)
+{
+  prop(f, name, s, strlen(s) + 1);
+}
+
+static void prop_cells(fdt_t *f, const char *name, const uint32_t *v, unsigned n)
+{
+  uint8_t b[96];
+
+  for (unsigned i = 0; i < n; i++)
+    be32_put(&b[4 * i], v[i]);
+  prop(f, name, b, 4u * n);
+}
+
+static void prop_u32(fdt_t *f, const char *name, uint32_t v)
+{
+  prop_cells(f, name, &v, 1);
+}
+
+/* The tree the HAL reads (Sources.HAL.HAL_Virt c.fdt), in a buffer; its size. */
+static size_t build_dtb(uint8_t *out, size_t cap, const char *bootargs)
+{
+  static fdt_t f;
+  uint32_t     c[24];
+  size_t       struct_off = 40 + 16 + 16, total;
+
+  memset(&f, 0, sizeof f);
+  begin(&f, "");
+  prop_u32(&f, "#address-cells", 2);
+  prop_u32(&f, "#size-cells", 2);
+  prop_str(&f, "compatible", "linux,dummy-virt");
+  prop_str(&f, "model", "RiscOS-64 hypervisor (VMBoot)");
+  begin(&f, "chosen");
+  prop_str(&f, "bootargs", bootargs);
+  end(&f);
+  begin(&f, "memory@40000000");
+  prop_str(&f, "device_type", "memory");
+  c[0] = 0; c[1] = (uint32_t)RAM_BASE; c[2] = 0; c[3] = (uint32_t)RAM_SIZE;
+  prop_cells(&f, "reg", c, 4);
+  end(&f);
+  begin(&f, "cpus");
+  prop_u32(&f, "#address-cells", 1);
+  prop_u32(&f, "#size-cells", 0);
+  begin(&f, "cpu@0");
+  prop_str(&f, "device_type", "cpu");
+  prop_str(&f, "compatible", "arm,arm-v8");
+  prop_str(&f, "enable-method", "psci");
+  prop_u32(&f, "reg", 0);
+  end(&f);
+  end(&f);
+  begin(&f, "psci");
+  prop_str(&f, "compatible", "arm,psci-1.0");
+  prop_str(&f, "method", "hvc");
+  end(&f);
+  begin(&f, "timer");
+  prop_str(&f, "compatible", "arm,armv8-timer");
+  c[0] = 1; c[1] = 13; c[2] = 4;  c[3] = 1; c[4] = 14; c[5] = 4;
+  c[6] = 1; c[7] = 11; c[8] = 4;  c[9] = 1; c[10] = 10; c[11] = 4;
+  prop_cells(&f, "interrupts", c, 12);
+  end(&f);
+  begin(&f, "intc@8000000");
+  prop_str(&f, "compatible", "arm,gic-v3");
+  prop_u32(&f, "#interrupt-cells", 3);
+  prop(&f, "interrupt-controller", "", 0);
+  c[0] = 0; c[1] = (uint32_t)GICD_BASE; c[2] = 0; c[3] = 0x10000;
+  c[4] = 0; c[5] = (uint32_t)GICR_BASE; c[6] = 0; c[7] = 0x20000;
+  prop_cells(&f, "reg", c, 8);
+  end(&f);
+  begin(&f, "pl011@9000000");
+  prop(&f, "compatible", "arm,pl011\0arm,primecell", 24);
+  c[0] = 0; c[1] = (uint32_t)PL011_BASE; c[2] = 0; c[3] = 0x1000;
+  prop_cells(&f, "reg", c, 4);
+  c[0] = 0; c[1] = 1; c[2] = 4;
+  prop_cells(&f, "interrupts", c, 3);
+  end(&f);
+  end(&f);
+  st32(&f, 9);
+  total = struct_off + f.nst + f.nstr;
+  if (total > cap)
+    return 0;
+  memset(out, 0, total);
+  be32_put(out + 0, 0xD00DFEEDu);
+  be32_put(out + 4, (uint32_t)total);
+  be32_put(out + 8, (uint32_t)struct_off);
+  be32_put(out + 12, (uint32_t)(struct_off + f.nst));
+  be32_put(out + 16, 40);                    /* the memory reservation map */
+  be32_put(out + 20, 17);
+  be32_put(out + 24, 16);
+  be32_put(out + 32, (uint32_t)f.nstr);
+  be32_put(out + 36, (uint32_t)f.nst);
+  /* one reserved block: the tree itself (the guest kernel must not hand it out) */
+  be32_put(out + 40 + 4, (uint32_t)DTB_AT);
+  be32_put(out + 40 + 12, (uint32_t)total);
+  memcpy(out + struct_off, f.st, f.nst);
+  memcpy(out + struct_off + f.nst, f.strs, f.nstr);
+  return total;
+}
+
+/* --- the devices --------------------------------------------------------- */
+
+typedef struct {
+  uint64_t base, size;
+  uint8_t *mem;               /* what a register reads as, byte addressable */
+  const char *name;
+} region_t;
+
+static uint8_t pl011_mem[0x1000], gicd_mem[0x10000], gicr_mem[0x20000];
+static region_t regions[] = {
+  { PL011_BASE, 0x1000, pl011_mem, "PL011" },
+  { GICD_BASE, 0x10000, gicd_mem, "GICD" },
+  { GICR_BASE, 0x20000, gicr_mem, "GICR" },
+};
+
+static struct {
+  char     line[200];
+  unsigned n, lines, bytes;
+  bool     first_seen;
+  uint64_t cntp_ctl, cntp_cval;
+  uint64_t icc[16][2];                      /* encoding, value */
+  unsigned nicc;
+  bool     active30, active27;
+  unsigned unknown;
+  uint64_t mmio, sysreg, wfi, irq;
+} g;
+
+static void put32le(uint8_t *m, size_t off, uint32_t v)
+{
+  memcpy(m + off, &v, 4);
+}
+
+static uint32_t get32le(const uint8_t *m, size_t off)
+{
+  uint32_t v;
+
+  memcpy(&v, m + off, 4);
+  return v;
+}
+
+static void devices_reset(void)
+{
+  memset(&g, 0, sizeof g);
+  memset(pl011_mem, 0, sizeof pl011_mem);
+  memset(gicd_mem, 0, sizeof gicd_mem);
+  memset(gicr_mem, 0, sizeof gicr_mem);
+  put32le(pl011_mem, 0x18, 0x90);            /* FR: TX FIFO empty, RX FIFO empty */
+  put32le(pl011_mem, 0x30, 0x300);
+  put32le(pl011_mem, 0xFE0, 0x11);           /* the PL011's PeriphID and PrimeCell ID */
+  put32le(pl011_mem, 0xFE4, 0x10);
+  put32le(pl011_mem, 0xFE8, 0x34);
+  put32le(pl011_mem, 0xFF0, 0x0D);
+  put32le(pl011_mem, 0xFF4, 0xF0);
+  put32le(pl011_mem, 0xFF8, 0x05);
+  put32le(pl011_mem, 0xFFC, 0xB1);
+  put32le(gicd_mem, 0x04, 0x00000003u | (9u << 19));       /* 128 interrupt lines, 10 ID bits */
+  put32le(gicd_mem, 0x08, 0x0200143B);
+  put32le(gicd_mem, 0xFFE8, 0x3B);                         /* GICv3 */
+  put32le(gicr_mem, 0x04, 0x0200143B);
+  put32le(gicr_mem, 0x08, 0x10);                           /* GICR_TYPER: Last, CPU 0, affinity 0 */
+  put32le(gicr_mem, 0x14, 0x6);                            /* GICR_WAKER: asleep */
+  put32le(gicr_mem, 0xFFE8, 0x3B);
+}
+
+static void console_flush(void)
+{
+  if (g.n == 0)
+    return;
+  g.line[g.n] = 0;
+  klog("guest: %s", g.line);
+  g.lines++;
+  if (strstr(g.line, "HAL_Virt") != NULL)
+    g.first_seen = true;
+  g.n = 0;
+}
+
+static void console_put(char c)
+{
+  g.bytes++;
+  if (c == '\n' || g.n >= sizeof g.line - 1) {
+    console_flush();
+    return;
+  }
+  if (c != '\r')
+    g.line[g.n++] = c;
+}
+
+/* An access to a device. */
+static void mmio(hyp_run_t *run)
+{
+  region_t *r = NULL;
+  uint64_t  off;
+
+  g.mmio++;
+  for (unsigned i = 0; i < sizeof regions / sizeof regions[0]; i++)
+    if (run->ipa >= regions[i].base && run->ipa < regions[i].base + regions[i].size)
+      r = &regions[i];
+  if (r == NULL) {
+    if (g.unknown++ < 8)
+      klog("VMBoot: guest %s of unknown device &%lX (%u bytes): reads zero, writes lost",
+           run->is_write ? "store" : "load", (unsigned long)run->ipa, run->size);
+    run->data = 0;
+    return;
+  }
+  off = run->ipa - r->base;
+  if (off + run->size > r->size) {
+    run->data = 0;
+    return;
+  }
+  if (run->is_write) {
+    if (r->mem == pl011_mem && off == 0) {
+      console_put((char)run->data);
+      return;
+    }
+    memcpy(r->mem + off, &run->data, run->size);
+    if (r->mem == gicr_mem && off == 0x14) {                  /* ChildrenAsleep follows ProcessorSleep */
+      uint32_t w = get32le(gicr_mem, 0x14);
+
+      put32le(gicr_mem, 0x14, (w & 2u) != 0 ? (w | 4u) : (w & ~4u));
+    }
+  } else {
+    run->data = 0;
+    memcpy(&run->data, r->mem + off, run->size);
+  }
+}
+
+/* --- system registers the guest may not touch directly ------------------- */
+
+#define SR(op0, op1, crn, crm, op2) (((op0) << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2))
+#define SR_CNTP_TVAL SR(3, 3, 14, 2, 0)
+#define SR_CNTP_CTL  SR(3, 3, 14, 2, 1)
+#define SR_CNTP_CVAL SR(3, 3, 14, 2, 2)
+#define SR_ICC_IAR1  SR(3, 0, 12, 12, 0)
+#define SR_ICC_EOIR1 SR(3, 0, 12, 12, 1)
+#define SR_ICC_SRE   SR(3, 0, 12, 12, 5)
+
+static uint64_t *icc_slot(uint32_t enc)
+{
+  for (unsigned i = 0; i < g.nicc; i++)
+    if (g.icc[i][0] == enc)
+      return &g.icc[i][1];
+  if (g.nicc < 16) {
+    g.icc[g.nicc][0] = enc;
+    g.icc[g.nicc][1] = 0;
+    return &g.icc[g.nicc++][1];
+  }
+  return &g.icc[15][1];
+}
+
+static bool timer_asserted(uint64_t ctl, uint64_t cval, uint64_t now)
+{
+  return (ctl & 1) != 0 && (ctl & 2) == 0 && now >= cval;
+}
+
+/* The guest's CNTV state, from the vCPU (the stub saved it): words 22 and 23 of the system set. */
+static void cntv_get(unsigned vm, uint64_t *ctl, uint64_t *cval)
+{
+  uint64_t sys[HYP_WORDS_SYS];
+
+  *ctl = *cval = 0;
+  if (hyp_vcpu_get(vm, 0, HYP_REGS_SYS, sys, HYP_WORDS_SYS) == NULL) {
+    *ctl = sys[22];
+    *cval = sys[23];
+  }
+}
+
+/* PPI n is enabled in the redistributor and Group 1 is on. */
+static bool ppi_enabled(unsigned n)
+{
+  return (get32le(gicr_mem, 0x10100) & (1u << n)) != 0 && (*icc_slot(SR(3, 0, 12, 12, 7)) & 1u) != 0;
+}
+
+static void sysreg(unsigned vm, hyp_run_t *run)
+{
+  uint32_t enc = run->sysreg;
+  uint64_t now = timer_count();
+
+  g.sysreg++;
+  if (run->is_write) {
+    uint64_t v = run->data;
+
+    switch (enc) {
+    case SR_CNTP_CTL:
+      g.cntp_ctl = v & 3;
+      break;
+    case SR_CNTP_CVAL:
+      g.cntp_cval = v;
+      break;
+    case SR_CNTP_TVAL:
+      g.cntp_cval = now + (uint64_t)(int64_t)(int32_t)v;
+      break;
+    case SR_ICC_EOIR1:
+      if ((uint32_t)v == 30)
+        g.active30 = false;
+      else if ((uint32_t)v == 27)
+        g.active27 = false;
+      break;
+    default:
+      *icc_slot(enc) = v;
+      break;
+    }
+  } else {
+    uint64_t v = 0;
+    uint64_t vctl, vcval;
+
+    switch (enc) {
+    case SR_CNTP_CTL:
+      v = g.cntp_ctl | (timer_asserted(g.cntp_ctl, g.cntp_cval, now) ? 4u : 0u);
+      break;
+    case SR_CNTP_CVAL:
+      v = g.cntp_cval;
+      break;
+    case SR_CNTP_TVAL:
+      v = (uint64_t)(uint32_t)(g.cntp_cval - now);
+      break;
+    case SR_ICC_SRE:
+      v = *icc_slot(enc) | 7u;
+      break;
+    case SR_ICC_IAR1:
+      cntv_get(vm, &vctl, &vcval);
+      {
+        uint64_t off = 0;
+
+        (void)hyp_vm_counter_offset(vm, &off);
+        if (!g.active27 && ppi_enabled(27) && timer_asserted(vctl, vcval, now - off)) {
+          g.active27 = true;
+          v = 27;
+        } else if (!g.active30 && ppi_enabled(30) && timer_asserted(g.cntp_ctl, g.cntp_cval, now)) {
+          g.active30 = true;
+          v = 30;
+        } else {
+          v = 1023;
+        }
+      }
+      break;
+    default:
+      v = *icc_slot(enc);
+      break;
+    }
+    run->data = v;
+  }
+}
+
+/* Assert the virtual IRQ if a timer's interrupt is pending, clear it if not.  The virtual
+ * timer's own interrupt is masked (IMASK, in the guest's CNTV_CTL) once it is delivered, as
+ * the host's hardware would otherwise take the physical one again and again. */
+static void poll_irq(unsigned vm)
+{
+  uint64_t vctl, vcval, now = timer_count(), off = 0;
+  bool     pend;
+
+  (void)hyp_vm_counter_offset(vm, &off);
+  cntv_get(vm, &vctl, &vcval);
+  pend = (!g.active27 && ppi_enabled(27) && timer_asserted(vctl, vcval, now - off)) ||
+         (!g.active30 && ppi_enabled(30) && timer_asserted(g.cntp_ctl, g.cntp_cval, now));
+  if (!g.active27 && timer_asserted(vctl, vcval, now - off)) {
+    uint64_t sys[HYP_WORDS_SYS];
+
+    if (hyp_vcpu_get(vm, 0, HYP_REGS_SYS, sys, HYP_WORDS_SYS) == NULL) {
+      sys[22] |= 2;
+      (void)hyp_vcpu_set(vm, 0, HYP_REGS_SYS, sys, HYP_WORDS_SYS);
+    }
+  }
+  (void)hyp_vcpu_interrupt(vm, 0, 0, pend);
+}
+
+/* --- the run ------------------------------------------------------------- */
+
+const os_error_t *vmboot(const char *file, unsigned seconds, const char *bootargs, vmboot_result_t *out)
+{
+  static uint8_t    dtb[2304];
+  static bool       busy;
+  const os_error_t *e;
+  unsigned          vm = 0;
+  uint64_t          length = 0, until, freq = timer_frequency();
+  hyp_run_t         run;
+  size_t            dtb_size;
+
+  if (__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE))
+    return kernel_error(HYP_E_BUSY, "HypBusy:A guest started by *VMBoot is running already");
+  memset(out, 0, sizeof *out);
+  devices_reset();
+  dtb_size = build_dtb(dtb, sizeof dtb, bootargs);
+  if (dtb_size == 0) {
+    e = kernel_error(HYP_E_BAD_ARGS, "HypBadArgs:Bad argument to OS_Hypervisor");
+    goto done;
+  }
+  if ((e = hyp_vm_create(0, 36, 0, &vm)) != NULL)
+    goto done;
+  if ((e = hyp_vm_alloc(vm, RAM_BASE, RAM_SIZE, S2_R | S2_W | S2_X)) != NULL)
+    goto destroy;
+  if ((e = hyp_vm_load_file(vm, IMAGE_AT, file, &length)) != NULL)
+    goto destroy;
+  if ((e = hyp_vm_write(vm, DTB_AT, dtb, dtb_size)) != NULL)
+    goto destroy;
+  {
+    unsigned cpu;
+
+    if ((e = hyp_vcpu_add(vm, 0, &cpu)) != NULL)
+      goto destroy;
+  }
+  /* The kernel's own header is at the image's start; the guest enters it at EL1, X0 the tree. */
+  if ((e = hyp_vcpu_start(vm, 0, IMAGE_AT, DTB_AT)) != NULL)
+    goto destroy;
+  (void)hyp_vm_option(vm, 0, 1);
+  klog("VMBoot: guest image %s (%lu bytes) at &%lX, device tree (%lu bytes) at &%lX, 128 MB of RAM, "
+       "one CPU; running for %u s", file, (unsigned long)length, (unsigned long)IMAGE_AT,
+       (unsigned long)dtb_size, (unsigned long)DTB_AT, seconds);
+  until = timer_count() + (uint64_t)seconds * freq;
+  memset(&run, 0, sizeof run);
+  for (;;) {
+    e = hyp_vcpu_run(vm, 0, &run);
+    if (e != NULL)
+      break;
+    switch (run.reason) {
+    case HYP_EXIT_MMIO:
+      mmio(&run);
+      break;
+    case HYP_EXIT_SYSREG:
+      sysreg(vm, &run);
+      break;
+    case HYP_EXIT_WFI: {
+      uint64_t vctl, vcval, off = 0, wake = 0;
+
+      g.wfi++;
+      /* until a timer is due, at most one tick */
+      (void)hyp_vm_counter_offset(vm, &off);
+      cntv_get(vm, &vctl, &vcval);
+      if ((vctl & 1) && !(vctl & 2))
+        wake = vcval + off;
+      if ((g.cntp_ctl & 1) && !(g.cntp_ctl & 2) && (wake == 0 || g.cntp_cval < wake))
+        wake = g.cntp_cval;
+      if (wake == 0 || wake > timer_count() + freq / 100)
+        thread_sleep(1);
+      else if (wake > timer_count())
+        thread_sleep(0);
+      break;
+    }
+    case HYP_EXIT_IRQ:
+      g.irq++;
+      break;
+    case HYP_EXIT_HVC:
+    case HYP_EXIT_SMC: {
+      uint64_t core[HYP_WORDS_CORE];
+
+      klog("VMBoot: guest %s #%u, X0 &%lX: not supported", run.reason == HYP_EXIT_HVC ? "HVC" : "SMC",
+           run.imm, (unsigned long)run.args[0]);
+      if (hyp_vcpu_get(vm, 0, HYP_REGS_CORE, core, HYP_WORDS_CORE) == NULL) {
+        core[0] = (uint64_t)(int64_t)-1;
+        (void)hyp_vcpu_set(vm, 0, HYP_REGS_CORE, core, HYP_WORDS_CORE);
+      }
+      break;
+    }
+    case HYP_EXIT_SHUTDOWN:
+      klog("VMBoot: the guest %s", run.shutdown == HYP_SHUT_RESET ? "asked for a reset" : "turned itself off");
+      out->ended = run.shutdown == HYP_SHUT_RESET ? 2 : 1;
+      goto finished;
+    default:
+      klog("VMBoot: the guest was ended: cause %u at &%lX (ESR &%lX)", run.cause,
+           (unsigned long)run.ipa, (unsigned long)run.esr);
+      out->ended = 3;
+      goto finished;
+    }
+    poll_irq(vm);
+    if (timer_count() >= until)
+      break;
+  }
+finished:
+  console_flush();
+  out->lines = g.lines;
+  out->bytes = g.bytes;
+  out->first_seen = g.first_seen;
+  out->mmio = g.mmio;
+  out->sysreg = g.sysreg;
+  out->wfi = g.wfi;
+  out->irq = g.irq;
+  {
+    uint64_t core[HYP_WORDS_CORE];
+
+    uint64_t sys[HYP_WORDS_SYS];
+
+    if (hyp_vcpu_get(vm, 0, HYP_REGS_CORE, core, HYP_WORDS_CORE) == NULL)
+      out->pc = core[32];
+    if (hyp_vcpu_get(vm, 0, HYP_REGS_SYS, sys, HYP_WORDS_SYS) == NULL) {
+      klog("VMBoot: the guest's EL1: ESR_EL1 &%lX, FAR_EL1 &%lX, ELR_EL1 &%lX, SPSR_EL1 &%lX, SCTLR_EL1 "
+           "&%lX, TTBR0 &%lX, TTBR1 &%lX, VBAR &%lX, PC &%lX, SP_EL1 &%lX", (unsigned long)sys[12],
+           (unsigned long)sys[13], (unsigned long)sys[19], (unsigned long)sys[18],
+           (unsigned long)sys[0], (unsigned long)sys[1], (unsigned long)sys[2], (unsigned long)sys[6],
+           (unsigned long)core[32], (unsigned long)core[31]);
+    }
+  }
+destroy:
+  (void)hyp_vm_destroy(vm, 0, true);
+done:
+  __atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+  return e;
+}

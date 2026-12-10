@@ -12,35 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The OSLib-style headers are made by CLib's makefile (gmake -C ../CLib sdk,
-# OSLIB_SWIS) from swis/ and the components' SWI definitions.  This checks
-# them:
+# RiscOS-64's own tests of OSLib (Sources.Lib.OSLib-upstream is OSLib itself,
+# GPL with its linking exception, built there; these are ours, Apache-2.0):
 #
-#   gmake test    every header, included together, builds with no warning
-#                 (-Wall -Wextra), and test/oslibtest.c links, against the
-#                 SDK CLib built
+#   gmake test    every OSLib header, included together, builds with no
+#                 warning (-Wall -Wextra); layout.c checks that the blocks
+#                 the system reads keep their 32-bit sizes; oslibtest links
+#                 with -loslib (it is run on the machine)
 #   gmake clean
 
 CROSS    ?= aarch64-elf-
 CC       := $(CROSS)gcc
 CLIB_SDK := $(abspath ../CLib/work/sdk)
+OSLIB    := $(abspath ../OSLib-upstream)
 WORK     := work
-CFLAGS   := -B$(CLIB_SDK)/ -specs=riscos64.specs -std=gnu17 -O2 -Wall -Wextra -Werror
+CFLAGS   := -B$(CLIB_SDK)/ -specs=riscos64.specs -std=gnu17 -O2 -Wall -Wextra -Werror \
+            -I$(OSLIB)/work/include
 
 .PHONY: test clean
-test: $(WORK)/oslibtest
+test: $(WORK)/oslibtest $(WORK)/layout.o
 
-$(WORK)/all.c: $(wildcard $(CLIB_SDK)/riscos64/include/oslib/*.h)
+$(WORK)/all.c: $(wildcard $(OSLIB)/work/include/oslib/*.h)
 	@mkdir -p $(WORK)
-	@for h in $(CLIB_SDK)/riscos64/include/oslib/*.h; do echo "#include \"oslib/$$(basename $$h)\""; done > $@
+	@for h in $(OSLIB)/work/include/oslib/*.h; do echo "#include \"oslib/$$(basename $$h)\""; done > $@
 	@echo "int main(void) { return 0; }" >> $@
 
 $(WORK)/all.o: $(WORK)/all.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(WORK)/layout.o: test/layout.c $(WORK)/all.o
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 $(WORK)/oslibtest: test/oslibtest.c $(WORK)/all.o
-	$(CC) $(CFLAGS) -o $@ $<
-	@echo "OSLib: every header builds, and oslibtest links"
+	$(CC) $(CFLAGS) -o $@ $< -L$(OSLIB)/work -loslib
+	@echo "OSLib: every header builds together, the blocks keep their sizes, and oslibtest links"
 
 clean:
-	$(RM) -r $(WORK)
+	rm -r $(WORK)

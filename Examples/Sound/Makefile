@@ -3,4 +3,5 @@
 #   make          builds tune
 
 COMPONENT = tune
+LIBS      = -loslib
 include $(or $(SDK),$(RISCOS64_SDK))/Makefiles/CUtil

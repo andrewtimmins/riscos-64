@@ -3,4 +3,5 @@
 #   make          builds fetch
 
 COMPONENT = fetch
+LIBS      = -loslib
 include $(or $(SDK),$(RISCOS64_SDK))/Makefiles/CUtil

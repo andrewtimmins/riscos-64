@@ -53,6 +53,11 @@
 #define DISCS 8u
 
 static adfs_disc_t discs[DISCS];
+static void       *private_word;
+/* The worker's use of each disc slot (disc_enter), kept outside the disc,
+ * which a mount clears. */
+static volatile uint32_t disc_busy[DISCS];
+static volatile bool     disc_leaving[DISCS];
 
 static _kernel_oserror read_only = { ADFS_ERROR(0xE0), "The disc is write protected" };
 static _kernel_oserror bad_dir = { ADFS_ERROR(0xA8), "Broken directory" };
@@ -123,6 +128,274 @@ static uint32_t kind_of(const adfs_entry_t *entry)
   return entry->kind == ADFS_KIND_SYMLINK ? VFS_SYMLINK : VFS_FILE;
 }
 
+/* Set at Service_PreReset (pre_reset, below): no more changes are made. */
+static volatile int frozen;
+static inline bool is_frozen(void)
+{
+  return __atomic_load_n(&frozen, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* --- lengths written later ------------------------------------------------ */
+
+/* A file made longer by a write has its new length kept here (h.adfs,
+ * adfs_pending_t), not written into its directory at once.  Until
+ * 26/11/2026 every write that made a file longer wrote its directory
+ * again: a G directory is written as a whole, CRC and all, so a file of
+ * 200 MB written 64 KB at a time wrote its directory 3200 times, and a
+ * directory of a thousand entries cost more to write than the data.
+ *
+ * Kept only on a new-map disc, where a file grows in place: an old map's
+ * file may have to move, and its directory is written at once as before.
+ *
+ * Written (commit) when the file is synced (the driver's flush, which
+ * FileSwitch's close and fsync come to through VFS_Sync), when it is
+ * renamed or linked, by the worker a second or so after it was made
+ * (POSIX's close, which does not sync, as Linux's does not), when there
+ * is no room for another, at a dismount, and before the machine resets
+ * (Service_PreReset).
+ *
+ * The order is what makes a crash safe: the device's own cache is
+ * written out first (VFS_BlockFlush), and only then the new length, so
+ * that a disc whose power went at any moment has each file at a length
+ * whose data is on it, the old length or the new.  Its space comes
+ * before both: the map is changed (and is in the same cache, so goes out
+ * with the data) before any length that covers it is written.  A crash
+ * may leave a file with more space than its length says, which every
+ * checker allows (c.gcheck), never less.
+ *
+ * Every call that says how long a file is answers from here first
+ * (length_of): get_attr, read_dir, read, write and truncate.  Everything
+ * else that writes the entry (set_attr, a G attribute change) writes the
+ * length on the disc, which is never longer than the data. */
+static adfs_pending_t *pending_find(adfs_disc_t *d, uint64_t ino)
+{
+  if (__atomic_load_n(&d->pendings, __ATOMIC_ACQUIRE) == 0)
+    return NULL;
+  for (unsigned i = 0; i < ADFS_PENDING; i++)
+    if (d->pending[i].ino == ino)
+      return &d->pending[i];
+  return NULL;
+}
+
+static uint64_t length_of(adfs_disc_t *d, uint64_t ino, uint64_t on_disc)
+{
+  adfs_pending_t *p = pending_find(d, ino);
+
+  return p != NULL ? p->length : on_disc;
+}
+
+static void pending_drop(adfs_disc_t *d, adfs_pending_t *p)
+{
+  p->ino = 0;
+  __atomic_sub_fetch(&d->pendings, 1u, __ATOMIC_ACQ_REL);
+}
+
+static uint32_t monotonic_cs(void)
+{
+  long now = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
+  return (uint32_t)now;
+}
+
+static void frees_given(adfs_disc_t *d);
+static _kernel_oserror *pending_set(adfs_disc_t *d, uint64_t ino, uint64_t length);
+
+static bool to_write(adfs_disc_t *d)
+{
+  return __atomic_load_n(&d->pendings, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&d->nfrees, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* The pending lengths of ino (every one, for ino 0) written into their
+ * directories, the device's cache written out first when barrier says so
+ * (the data before the length).  With the directory lock held. */
+static _kernel_oserror *commit(adfs_disc_t *d, uint64_t ino, bool barrier)
+{
+  _kernel_oserror *first = NULL;
+  bool             any = false;
+
+  if (__atomic_load_n(&d->pendings, __ATOMIC_ACQUIRE) == 0 &&
+      (ino != 0 || d->nfrees == 0))
+    return NULL;
+  for (unsigned i = 0; i < ADFS_PENDING && !any; i++)
+    any = d->pending[i].ino != 0 && (ino == 0 || d->pending[i].ino == ino);
+  if (!any && (ino != 0 || d->nfrees == 0))
+    return NULL;
+  if (barrier) {
+    _kernel_oserror *e = _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d->device);
+
+    /* The data did not all reach the disc: a length over it would cover
+     * what is not there, so the lengths wait for the next try. */
+    if (e != NULL)
+      return e;
+    /* The removals before the flush are on the disc now: their space can
+     * go back ("Space given back later"). */
+    frees_given(d);
+  }
+  for (unsigned i = 0; i < ADFS_PENDING; i++) {
+    adfs_pending_t   p = d->pending[i];
+    adfs_entry_t     entry;
+    _kernel_oserror *e;
+
+    if (p.ino == 0 || (ino != 0 && p.ino != ino))
+      continue;
+    pending_drop(d, &d->pending[i]);
+    /* Gone (removed meanwhile), or already as long: nothing to write. */
+    if (adfs_entry_at(d, p.ino, &entry) != NULL || entry.length == p.length)
+      continue;
+    e = adfs_dir_set(d, ADFS_INO_DIR(p.ino), ADFS_INO_OBJECT(p.ino), entry.load, entry.exec,
+                     p.length, entry.address, entry.attributes);
+    if (e != NULL) {
+      (void)pending_set(d, p.ino, p.length);   /* tried again later, not lost */
+      if (first == NULL)
+        first = e;
+    }
+  }
+  return first;
+}
+
+/* --- space given back later ------------------------------------------------ */
+
+/* A removed file's space goes back to the map only once the directory
+ * without it is on the disc (after the next VFS_BlockFlush, in commit):
+ * given back at once, it could be taken by the next file made and written
+ * before the removal reached the disc, and a power cut between the two
+ * would leave the removed file's name leading to the new file's data, two
+ * files on one piece of disc (Tools.adfs testgcrash, "reordered").  A cut
+ * before it is given back leaves space nothing leads to, which a check
+ * gives back (c.gcheck) and which loses nobody anything.  With the
+ * directory lock held. */
+static void frees_given(adfs_disc_t *d)
+{
+  uint32_t n = d->nfrees;
+
+  d->nfrees = 0;
+  for (uint32_t i = 0; i < n; i++)
+    (void)adfs_free_object(d, d->frees[i], 0);
+}
+
+/* Those of the n addresses that are still waiting given back, the rest
+ * kept in order (commit_outside: only removals that were waiting before
+ * its flush; another commit may have given some back, and others been
+ * removed, while the lock was free). */
+static void frees_given_these(adfs_disc_t *d, const uint32_t *these, uint32_t n)
+{
+  for (uint32_t k = 0; k < n; k++)
+    for (uint32_t i = 0; i < d->nfrees; i++)
+      if (d->frees[i] == these[k]) {
+        (void)adfs_free_object(d, these[k], 0);
+        memmove(d->frees + i, d->frees + i + 1, (d->nfrees - i - 1) * sizeof d->frees[0]);
+        d->nfrees--;
+        break;
+      }
+}
+
+/* As commit, called without the directory lock, and taking it only to see
+ * what is waiting and, after the flush, to write it: the flush (all the
+ * device's dirty data, a quarter of a second for 4 MB on a card) is made
+ * with the lock free, so that the Filer listing a directory, or the
+ * writer itself, is not held up by it once a second.  What was waiting
+ * before the flush is what is written: a length only if the file is still
+ * pending at least that long (not removed, renamed or cut short
+ * meanwhile, each of which writes or drops it itself), and dropped only
+ * if it is exactly that long; a removal's space only if it was waiting
+ * before.  For ino 0, every file and the removals; else that file alone. */
+static _kernel_oserror *commit_outside(adfs_disc_t *d, uint64_t ino)
+{
+  adfs_pending_t   snap[ADFS_PENDING];
+  uint32_t         gone[ADFS_FREES];
+  unsigned         count = 0;
+  uint32_t         frees = 0;
+  _kernel_oserror *e, *first = NULL;
+
+  if (!to_write(d))
+    return NULL;
+  adfs_dirs_lock(&d->dirs);
+  if (!is_frozen()) {
+    for (unsigned i = 0; i < ADFS_PENDING; i++)
+      if (d->pending[i].ino != 0 && (ino == 0 || d->pending[i].ino == ino))
+        snap[count++] = d->pending[i];
+    if (ino == 0) {
+      frees = d->nfrees;
+      memcpy(gone, d->frees, frees * sizeof gone[0]);
+    }
+  }
+  adfs_dirs_unlock(&d->dirs);
+  if (count == 0 && frees == 0)
+    return NULL;
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d->device)) != NULL)
+    return e;                            /* the lengths wait for the next try */
+  adfs_dirs_lock(&d->dirs);
+  if (!is_frozen()) {
+    for (unsigned i = 0; i < count; i++) {
+      adfs_pending_t *p = pending_find(d, snap[i].ino);
+      adfs_entry_t    entry;
+
+      if (p == NULL || p->gen != snap[i].gen || p->length < snap[i].length)
+        continue;
+      if (p->length == snap[i].length)
+        pending_drop(d, p);
+      if (adfs_entry_at(d, snap[i].ino, &entry) != NULL || entry.length >= snap[i].length)
+        continue;
+      e = adfs_dir_set(d, ADFS_INO_DIR(snap[i].ino), ADFS_INO_OBJECT(snap[i].ino), entry.load,
+                       entry.exec, snap[i].length, entry.address, entry.attributes);
+      if (e != NULL && first == NULL)
+        first = e;
+    }
+    frees_given_these(d, gone, frees);
+  }
+  adfs_dirs_unlock(&d->dirs);
+  return first;
+}
+
+static _kernel_oserror *free_later(adfs_disc_t *d, uint32_t address, uint64_t bytes)
+{
+  if (d->map != ADFS_NEW_MAP)
+    return adfs_free_object(d, address, bytes);   /* an old map's: at once, as before */
+  if (d->nfrees == ADFS_FREES) {
+    _kernel_oserror *e = _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d->device);
+
+    if (e != NULL)
+      return adfs_free_object(d, address, bytes);
+    frees_given(d);
+  }
+  adfs_dircache_forget(d, address);       /* nothing kept outlives its name */
+  d->frees[d->nfrees++] = address;
+  return NULL;
+}
+
+/* ino's new length kept, to be written later.  With the directory lock
+ * held. */
+static _kernel_oserror *pending_set(adfs_disc_t *d, uint64_t ino, uint64_t length)
+{
+  adfs_pending_t *p = pending_find(d, ino);
+
+  if (p == NULL) {
+    for (unsigned i = 0; i < ADFS_PENDING && p == NULL; i++)
+      if (d->pending[i].ino == 0)
+        p = &d->pending[i];
+    if (p == NULL) {
+      /* No room: every one written now, the data first. */
+      _kernel_oserror *e = commit(d, 0, true);
+
+      if (e != NULL)
+        return e;
+      p = &d->pending[0];
+    }
+    p->ino = ino;
+    p->since = monotonic_cs();
+    p->gen = ++d->pending_gen;
+    __atomic_add_fetch(&d->pendings, 1u, __ATOMIC_ACQ_REL);
+  } else if (length < p->length) {
+    /* Shorter (cut): a commit that saw the longer one before its flush
+     * must not write it (commit_outside). */
+    p->gen = ++d->pending_gen;
+  }
+  p->length = length;
+  return NULL;
+}
+
 /* --- what the VFS core calls ---------------------------------------------- */
 
 static _kernel_oserror *adfs_lookup(void *disc, uint64_t dir, const char *name,
@@ -186,7 +459,7 @@ static _kernel_oserror *adfs_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr
   if ((e = adfs_entry_at(d, ino, &entry)) != NULL)
     return e;
   attr->kind = kind_of(&entry);
-  attr->size = entry.length;
+  attr->size = length_of(d, ino, entry.length);
   attr->load = entry.load;
   attr->exec = entry.exec;
   attr->access = access_of(d, entry.attributes);
@@ -235,7 +508,7 @@ static _kernel_oserror *adfs_read_dir(void *disc, uint64_t dir, uint64_t *index,
   memset(out, 0, sizeof *out);
   strncpy(out->name, entry.name, sizeof out->name - 1);
   out->attr.kind = kind_of(&entry);
-  out->attr.size = entry.length;
+  out->attr.size = length_of(d, entry.ino, entry.length);
   out->attr.load = entry.load;
   out->attr.exec = entry.exec;
   out->attr.access = access_of(d, entry.attributes);
@@ -253,6 +526,8 @@ static _kernel_oserror *adfs_read(void *disc, uint64_t ino, void *data, uint64_t
   *done = 0;
   adfs_dirs_lock(&d->dirs);
   e = adfs_entry_at(d, ino, &entry);
+  if (e == NULL)
+    entry.length = length_of(d, ino, entry.length);
   adfs_dirs_unlock(&d->dirs);
   if (e != NULL)
     return e;
@@ -473,9 +748,18 @@ static _kernel_oserror *adfs_remove(void *disc, uint64_t dir, const char *name,
   if ((e = dir_of(d, dir, &parent)) != NULL)
     return e;
   /* One name of a file that has others: the file goes with its last
-   * (Doc.Interface.Discs, "Hard links"). */
-  if (entry.node != 0)
+   * (Doc.Interface.Discs, "Hard links"), and keeps its length. */
+  if (entry.node != 0) {
+    if ((e = commit(d, ino, true)) != NULL)
+      return e;
     return adfs_g_unlink(d, parent, name, entry.node);
+  }
+  {
+    adfs_pending_t *p = pending_find(d, ino);    /* going: never written */
+
+    if (p != NULL)
+      pending_drop(d, p);
+  }
   /* A G object's extended attributes go last of all, after its data
    * (Doc.Interface.Discs, "Extended attributes"). */
   if (d->dir_format == ADFS_G_DIR) {
@@ -491,7 +775,13 @@ static _kernel_oserror *adfs_remove(void *disc, uint64_t dir, const char *name,
    * are free to be given away is one none of them can. */
   if ((e = adfs_dir_remove(d, parent, name)) != NULL)
     return e;
-  if ((e = adfs_free_object(d, entry.address, adfs_object_size(d, entry.length))) != NULL)
+  /* A directory's object goes now (nothing can write into a removed
+   * directory); a file's after the removal is on the disc. */
+  if ((entry.attributes & ADFS_ATTR_DIRECTORY) != 0)
+    e = adfs_free_object(d, entry.address, adfs_object_size(d, entry.length));
+  else
+    e = free_later(d, entry.address, adfs_object_size(d, entry.length));
+  if (e != NULL)
     return e;
   return xattrs != 0 ? adfs_g_xattrs_free(d, xattrs) : NULL;
 }
@@ -508,6 +798,10 @@ static _kernel_oserror *adfs_rename(void *disc, uint64_t ino, uint64_t from_dir,
     return e;
   if (!adfs_name_ok(d, to))
     return &bad_name;
+  /* Its number may change (the directory half), so its length is written
+   * first rather than kept under the old one. */
+  if ((e = commit(d, ino, true)) != NULL)
+    return e;
   if ((e = dir_of(d, from_dir, &from_at)) != NULL ||
       (e = dir_of(d, to_dir, &to_at)) != NULL)
     return e;
@@ -570,6 +864,9 @@ static _kernel_oserror *zero_fill(const adfs_disc_t *d, uint32_t address, uint64
   return NULL;
 }
 
+#define AHEAD_FROM (64u * 1024u)
+#define AHEAD_MOST (32u * 1024u * 1024u)
+
 static _kernel_oserror *adfs_write(void *disc, uint64_t ino, void *data, uint64_t offset,
                                    const void *buffer, uint64_t length)
 {
@@ -590,12 +887,25 @@ static _kernel_oserror *adfs_write(void *disc, uint64_t ino, void *data, uint64_
     return &too_big;
 
   address = entry.address;
-  now = entry.length;
+  now = length_of(d, ino, entry.length);
   if (offset + length > now) {
     uint64_t was = adfs_object_size(d, now);
     uint64_t want = adfs_object_size(d, offset + length);
 
-    if (want > was && (e = adfs_resize(d, &address, was, want)) != NULL)
+    /* On a new map a file already 64 KB long and growing takes space
+     * ahead, as much again as it has up to 32 MB (c.newmap,
+     * adfs_new_grow), given back as it is closed (l_flush): a file
+     * written 64 KB at a time then changes the map a dozen times in its
+     * first 200 MB, not 3200. */
+    /* Not for a file sharing an object with others (a sector offset in
+     * its address, as FileCore packs small files): that object is grown
+     * as before and never trimmed. */
+    if (d->map == ADFS_NEW_MAP && ADFS_ADDR_SECTOR(address) == 0) {
+      uint64_t ahead = now < AHEAD_FROM ? 0 : now > AHEAD_MOST ? AHEAD_MOST : now;
+
+      if (want > was && (e = adfs_new_grow(d, address, want, ahead)) != NULL)
+        return e;
+    } else if (want > was && (e = adfs_resize(d, &address, was, want)) != NULL)
       return e;
   }
 
@@ -612,8 +922,18 @@ static _kernel_oserror *adfs_write(void *disc, uint64_t ino, void *data, uint64_
   /* Written within its length, where it was: the entry says the same as
    * before (a write sets no time; the file is stamped as it is closed),
    * so the directory is not written again. */
-  if (now == entry.length && address == entry.address)
+  if (now == length_of(d, ino, entry.length) && address == entry.address)
     return NULL;
+  /* Longer, where it was, on a new map: the length is written later,
+   * after the data ("Lengths written later", above). */
+  if (address == entry.address && d->map == ADFS_NEW_MAP)
+    return pending_set(d, ino, now);
+  {
+    adfs_pending_t *p = pending_find(d, ino);
+
+    if (p != NULL)
+      pending_drop(d, p);
+  }
   if ((e = adfs_dir_set(d, ADFS_INO_DIR(ino), ADFS_INO_OBJECT(ino), entry.load,
                         entry.exec, now, address, entry.attributes)) != NULL)
     return e;
@@ -626,6 +946,7 @@ static _kernel_oserror *adfs_truncate(void *disc, uint64_t ino, uint64_t size)
   adfs_disc_t     *d = disc;
   adfs_entry_t     entry;
   uint32_t         address;
+  uint64_t         now;
   _kernel_oserror *e;
 
   if ((e = to_change(d, ino, &entry)) != NULL)
@@ -634,17 +955,29 @@ static _kernel_oserror *adfs_truncate(void *disc, uint64_t ino, uint64_t size)
     return &is_locked;
   if (size > most_length(d))
     return &too_big;
-  if (size == entry.length)
+  now = length_of(d, ino, entry.length);
+  if (size == now)
     return NULL;
 
   address = entry.address;
-  if ((e = adfs_resize(d, &address, adfs_object_size(d, entry.length),
+  if ((e = adfs_resize(d, &address, adfs_object_size(d, now),
                        adfs_object_size(d, size))) != NULL)
     return e;
   /* Grown: what it grew into reads as zeros, not as what used to be in
    * those sectors. */
-  if (size > entry.length && (e = zero_fill(d, address, entry.length, size)) != NULL)
+  if (size > now && (e = zero_fill(d, address, now, size)) != NULL)
     return e;
+  /* Longer than the directory says, where it was: later, after the
+   * zeros, as a write's length is.  Shorter: now, as nothing a shorter
+   * length covers can be missing. */
+  if (size > entry.length && address == entry.address && d->map == ADFS_NEW_MAP)
+    return pending_set(d, ino, size);
+  {
+    adfs_pending_t *p = pending_find(d, ino);
+
+    if (p != NULL)
+      pending_drop(d, p);
+  }
   if ((e = adfs_dir_set(d, ADFS_INO_DIR(ino), ADFS_INO_OBJECT(ino), entry.load,
                         entry.exec, size, address, entry.attributes)) != NULL)
     return e;
@@ -652,10 +985,42 @@ static _kernel_oserror *adfs_truncate(void *disc, uint64_t ino, uint64_t size)
   return NULL;
 }
 
+/* What a file took ahead of its length (adfs_write) given back: at its
+ * close, and when nothing has it any more.  With the directory lock held. */
+static void trim(adfs_disc_t *d, uint64_t ino)
+{
+  adfs_entry_t entry;
+
+  if (d->map != ADFS_NEW_MAP || d->read_only || is_frozen() || is_root(ino) ||
+      adfs_entry_at(d, ino, &entry) != NULL || ADFS_ADDR_SECTOR(entry.address) != 0)
+    return;
+  (void)adfs_new_trim(d, entry.address, length_of(d, ino, entry.length));
+}
+
+/* The directory lock taken only if it is free now (h.adfs, adfs_lock_t):
+ * the ticket is taken only when it is the one being served. */
+static bool dirs_trylock(adfs_lock_t *l)
+{
+  uint32_t serving = __atomic_load_n(&l->serving, __ATOMIC_ACQUIRE);
+  uint32_t expect = serving;
+
+  return __atomic_compare_exchange_n(&l->next, &expect, serving + 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* The kernel may call forget from inside a call this driver made with the
+ * lock held (VFS_Renumber letting go of a node): the lock is taken only if
+ * free, else the trim is left (e7065500c). */
 static void adfs_forget(void *disc, uint64_t ino)
 {
-  (void)disc;
-  (void)ino;
+  adfs_disc_t *d = disc;
+
+  /* A backstop for a file written without a close (through a mapping):
+   * the close's flush has given back what was taken ahead already. */
+  if (d->map != ADFS_NEW_MAP || !dirs_trylock(&d->dirs))
+    return;
+  trim(d, ino);
+  adfs_dirs_unlock(&d->dirs);
 }
 
 /* Another name for a G file (Doc.Interface.Discs, "Hard links").  The
@@ -674,6 +1039,9 @@ static _kernel_oserror *adfs_link(void *disc, uint64_t dir, const char *name, ui
   if (!adfs_name_ok(d, name))
     return &bad_name;
   if ((e = dir_of(d, dir, &at)) != NULL)
+    return e;
+  /* The file's length goes into its node with it: written first. */
+  if ((e = commit(d, ino, true)) != NULL)
     return e;
   if ((e = adfs_g_link(d, at, name, ino, &now)) != NULL)
     return e;
@@ -813,7 +1181,6 @@ void adfs_dirs_unlock(adfs_lock_t *l)
  * kernel writes it back for the last time and half not (Doc.Bugs.ADFSG
  * G1: directories "written half way" by a TryBoot and by the Pinebook's
  * low-battery power off, 28/11/2026).  Reading goes on. */
-static volatile int frozen;
 static _kernel_oserror frozen_error = { ADFS_ERROR(0xC9),
     "Disc protected: the computer is restarting" };
 
@@ -916,6 +1283,27 @@ static _kernel_oserror *l_remove_xattr(void *disc, uint64_t ino, const char *nam
   WRITING((adfs_disc_t *)disc, adfs_remove_xattr(disc, ino, name));
 }
 
+static void lengths_written(adfs_disc_t *d);
+static void disc_drain(adfs_disc_t *d);
+static void start_worker(void *pw);
+static void stop_worker(void);
+
+/* The driver's flush (vfs.h, VFS_DRIVER_FLUSH): a sync writes the file's
+ * length now, after its data ("Lengths written later"); a close leaves it
+ * to the worker, as POSIX's close does not sync. */
+static _kernel_oserror *l_flush(void *disc, uint64_t ino, unsigned how)
+{
+  adfs_disc_t *d = disc;
+
+  if (how == VFS_FLUSH_CLOSE) {
+    adfs_dirs_lock(&d->dirs);
+    trim(d, ino);                         /* what it took ahead, given back */
+    adfs_dirs_unlock(&d->dirs);
+    return NULL;
+  }
+  return commit_outside(d, ino);
+}
+
 static _kernel_oserror *l_dismount(void *disc);
 static _kernel_oserror *l_name_disc(void *disc, const char *name);
 static _kernel_oserror *l_check(void *disc, uint32_t flags, char *report, size_t size);
@@ -923,7 +1311,8 @@ static _kernel_oserror *l_format(void *device, const char *name, uint32_t flags,
                                  size_t size);
 
 static const vfs_driver_t adfs_driver = {
-  VFS_DRIVER_VERSION, VFS_DRIVER_DISC_OPS | VFS_DRIVER_FORMAT_OPS | VFS_DRIVER_NAME_CACHE,
+  VFS_DRIVER_VERSION,
+  VFS_DRIVER_DISC_OPS | VFS_DRIVER_FORMAT_OPS | VFS_DRIVER_NAME_CACHE | VFS_DRIVER_FLUSH,
   "ADFS", "ADFS", ADFS_NUMBER,
   l_lookup, l_get_attr, l_set_attr, l_create, l_remove, l_rename,
   l_read_dir, adfs_read, l_write, l_truncate, adfs_space, adfs_forget,
@@ -931,7 +1320,8 @@ static const vfs_driver_t adfs_driver = {
   NULL, NULL, NULL,
   NULL, NULL, NULL, NULL,
   l_dismount, l_name_disc,
-  l_check, l_format
+  l_check, l_format,
+  l_flush
 };
 
 /* G discs are mounted through this one, which has links, extended
@@ -942,7 +1332,7 @@ static const vfs_driver_t adfs_driver = {
 static const vfs_driver_t adfs_g_driver = {
   VFS_DRIVER_VERSION,
   VFS_DRIVER_LINKS | VFS_DRIVER_XATTRS | VFS_DRIVER_FIFOS | VFS_DRIVER_DISC_OPS |
-      VFS_DRIVER_FORMAT_OPS | VFS_DRIVER_NAME_CACHE, "ADFS", NULL,
+      VFS_DRIVER_FORMAT_OPS | VFS_DRIVER_NAME_CACHE | VFS_DRIVER_FLUSH, "ADFS", NULL,
   ADFS_NUMBER,
   l_lookup, l_get_attr, l_set_attr, l_create, l_remove, l_rename,
   l_read_dir, adfs_read, l_write, l_truncate, adfs_space, adfs_forget,
@@ -950,7 +1340,8 @@ static const vfs_driver_t adfs_g_driver = {
   l_link, l_symlink, l_read_link,
   l_get_xattr, l_list_xattr, l_set_xattr, l_remove_xattr,
   l_dismount, l_name_disc,
-  l_check, l_format
+  l_check, l_format,
+  l_flush
 };
 
 /* --- the module ------------------------------------------------------------ */
@@ -1000,6 +1391,7 @@ static void discs_unlock(void)
  * nothing can be using it then, and for the disc the computer starts
  * from it is the only such moment. */
 static bool mount_device_repairing(long device, char *report, size_t size);
+static void grow_if_asked(long device, const block_info_t *info);
 
 static bool mount_device(long device)
 {
@@ -1027,6 +1419,10 @@ static bool mount_device_repairing(long device, char *report, size_t size)
     }
   if (d == NULL)
     return false;
+
+  /* A card bigger than its image (Kernel h.growdisc): before the disc is
+   * mounted, and so before anything can write to it. */
+  grow_if_asked(device, &info);
 
   if (adfs_mount((void *)(uintptr_t)device, d) != NULL) {
     d->device = NULL;
@@ -1071,6 +1467,7 @@ static bool mount_device_repairing(long device, char *report, size_t size)
     d->device = NULL;
     return false;
   }
+  __atomic_store_n(&disc_leaving[d - discs], false, __ATOMIC_SEQ_CST);
   d->mount = (void *)(uintptr_t)mount;
   {
     char line[160];
@@ -1127,6 +1524,7 @@ static void dismount_device(long device)
         d = &discs[i];
         snprintf(disc, sizeof disc, "ADFS::%s", names[i]);
         (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_DismountGone, d->mount);
+        disc_drain(d);                    /* the worker out of it first */
         adfs_unmount(d);
         d->mount = NULL;
         d->device = NULL;
@@ -1158,8 +1556,11 @@ static _kernel_oserror *l_dismount(void *disc)
   for (unsigned i = 0; i < DISCS; i++)
     if (&discs[i] == d && d->mount != NULL)
       slot = (int)i;
+  if (slot >= 0)
+    lengths_written(d);
   if (slot >= 0 && (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, d->mount)) == NULL) {
     snprintf(name, sizeof name, "ADFS::%s", names[slot]);
+    disc_drain(d);                        /* the worker out of it first */
     adfs_unmount(d);
     d->mount = NULL;
     d->device = NULL;
@@ -1335,7 +1736,7 @@ static void g_say(void *handle, const char *line)
 
 static gcheck_io_t g_io(gio_t *g, void *device, char *report, size_t size)
 {
-  gcheck_io_t io = { g, g_read, g_write, g_alloc, g_release, g_say, NULL };
+  gcheck_io_t io = { g, g_read, g_write, g_alloc, g_release, g_say, NULL, NULL };
 
   g->device = device;
   g->report = report;
@@ -1345,6 +1746,59 @@ static gcheck_io_t g_io(gio_t *g, void *device, char *report, size_t size)
   if (size > 0)
     report[0] = 0;
   return io;
+}
+
+/* A card bigger than its image: when the kernel says this partition is the
+ * one the card's marker means (OS_VFS GrowQuery), and it holds an F+ or G
+ * disc, the disc is made to fill the partition (c.gcheck, ggrow_run),
+ * offline.  The marker is taken out here when the partition is such a
+ * disc, whether it was grown or the reason it could not be is said; an I/O
+ * error leaves it for the next start; a partition that is not one of ours
+ * is left to the driver that knows it. */
+static int g_flush(void *handle)
+{
+  gio_t *g = handle;
+
+  return _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, g->device) != NULL;
+}
+
+static void grow_if_asked(long device, const block_info_t *info)
+{
+  long           wanted = 0;
+  gio_t          g;
+  char           report[512], line[300];
+  gcheck_io_t    io;
+  ggrow_result_t r;
+  int            result;
+
+  if (info->partition == 0 || (info->flags & BLOCK_READ_ONLY) != 0 ||
+      _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_GrowQuery, device, &wanted) != NULL ||
+      wanted == 0)
+    return;
+  io = g_io(&g, (void *)(uintptr_t)device, report, sizeof report);
+  io.flush = g_flush;
+  result = ggrow_run(&io, info->sectors, &r);
+  if (result == GGROW_UNSUPPORTED && r.old_zones == 0)
+    return;                              /* not a new-map ADFS disc: another driver's */
+  switch (result) {
+  case GGROW_GROWN:
+    snprintf(line, sizeof line, "ADFS: %s grown from %llu to %llu sectors (%llu MB)%s", info->name,
+             (unsigned long long)r.old_sectors, (unsigned long long)r.new_sectors,
+             (unsigned long long)(r.new_sectors / 2048u),
+             r.limited ? ": the format's limits stop it filling the partition" : "");
+    break;
+  case GGROW_ERROR:
+    snprintf(line, sizeof line, "ADFS: %s could not be grown (%s): left as it is", info->name,
+             r.why[0] != 0 ? r.why : "disc error");
+    break;
+  default:
+    snprintf(line, sizeof line, "ADFS: %s not grown: %s", info->name,
+             r.why[0] != 0 ? r.why : "it fills its partition already");
+    break;
+  }
+  modlog_say(line);
+  if (result != GGROW_ERROR)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_GrowDone, device);
 }
 
 /* The checker's state is one, so one check or format at a time. */
@@ -1479,15 +1933,130 @@ static _kernel_oserror *l_format(void *device, const char *name, uint32_t flags,
   return NULL;
 }
 
-/* The directory lock taken only if it is free now (h.adfs, adfs_lock_t):
- * the ticket is taken only when it is the one being served. */
-static bool dirs_trylock(adfs_lock_t *l)
-{
-  uint32_t serving = __atomic_load_n(&l->serving, __ATOMIC_ACQUIRE);
-  uint32_t expect = serving;
+/* --- writing lengths: the worker, and the reset ---------------------------- */
 
-  return __atomic_compare_exchange_n(&l->next, &expect, serving + 1u, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+/* The worker runs alongside everything else, so a disc it is writing
+ * lengths for could otherwise be dismounted under it, its map freed and
+ * its device gone (a card taken out).  It enters a disc before it looks
+ * at it and leaves after; a dismount marks the disc leaving and waits for
+ * the worker to leave before it lets the disc go. */
+static bool disc_enter(adfs_disc_t *d)
+{
+  unsigned i = (unsigned)(d - discs);
+
+  __atomic_add_fetch(&disc_busy[i], 1u, __ATOMIC_SEQ_CST);
+  if (d->mount == NULL || __atomic_load_n(&disc_leaving[i], __ATOMIC_SEQ_CST)) {
+    if (__atomic_sub_fetch(&disc_busy[i], 1u, __ATOMIC_SEQ_CST) == 0)
+      runtime_futex_wake(&disc_busy[i], UINT32_MAX);
+    return false;
+  }
+  return true;
+}
+
+static void disc_leave(adfs_disc_t *d)
+{
+  unsigned i = (unsigned)(d - discs);
+
+  if (__atomic_sub_fetch(&disc_busy[i], 1u, __ATOMIC_SEQ_CST) == 0)
+    runtime_futex_wake(&disc_busy[i], UINT32_MAX);
+}
+
+static void disc_drain(adfs_disc_t *d)
+{
+  unsigned i = (unsigned)(d - discs);
+
+  __atomic_store_n(&disc_leaving[i], true, __ATOMIC_SEQ_CST);
+  for (;;) {
+    uint32_t now = __atomic_load_n(&disc_busy[i], __ATOMIC_SEQ_CST);
+
+    if (now == 0)
+      return;
+    (void)runtime_futex_wait(&disc_busy[i], now, 10000000);    /* 10 ms */
+  }
+}
+
+/* Every pending length of a disc written, its data first, and every
+ * removal's space given back (commit_outside). */
+static void lengths_written(adfs_disc_t *d)
+{
+  (void)commit_outside(d, 0);
+}
+
+/* The worker (OS_Worker), woken every second by the ticker while any disc
+ * has a length to write: POSIX's close does not sync, so without it a
+ * file written and closed would keep its old length on the disc until
+ * something else came along ("Lengths written later").  A length is
+ * written once it has waited a second, so a file still being written has
+ * its length written about once a second, each time after its data. */
+#define WAIT_CS 100u
+
+static long worker;
+static bool ticking;
+
+_kernel_oserror *adfs_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *adfs_work(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t now = monotonic_cs();
+
+  (void)r;
+  (void)pw;
+  for (unsigned i = 0; i < DISCS; i++) {
+    adfs_disc_t *d = &discs[i];
+    bool         due = false;
+
+    if (d->mount == NULL || !to_write(d) || !disc_enter(d))
+      continue;
+    adfs_dirs_lock(&d->dirs);
+    due = d->nfrees != 0;
+    for (unsigned j = 0; j < ADFS_PENDING && !due; j++)
+      due = d->pending[j].ino != 0 && now - d->pending[j].since >= WAIT_CS;
+    adfs_dirs_unlock(&d->dirs);
+    if (due)
+      (void)commit_outside(d, 0);
+    disc_leave(d);
+  }
+  return NULL;
+}
+
+_kernel_oserror *adfs_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *adfs_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (worker == 0)
+    return NULL;
+  for (unsigned i = 0; i < DISCS; i++)
+    if (discs[i].mount != NULL && to_write(&discs[i])) {
+      (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+      break;
+    }
+  return NULL;
+}
+
+static void start_worker(void *pw)
+{
+  if (worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, adfs_work_entry, pw, "ADFS", -1L,
+            &worker) != NULL)
+    worker = 0;
+  if (worker != 0 && !ticking &&
+      _swix(OS_CallEvery, _INR(0, 2), (long)WAIT_CS - 1, adfs_tick_entry, pw) == NULL)
+    ticking = true;
+  if (worker == 0 || !ticking) {
+    _swix(OS_Write0, _IN(0), "ADFS: no worker to write lengths later: each is written "
+                             "at its sync, rename or dismount");
+    _swix(OS_NewLine, 0);
+  }
+}
+
+static void stop_worker(void)
+{
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), adfs_tick_entry, private_word);
+  ticking = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
 }
 
 /* Service_PreReset (OS_Reset, *Reboot and so *TryBoot, the Power
@@ -1522,6 +2091,8 @@ static void pre_reset(void)
     }
     if (!held[i])
       _swix(OS_Write0, _IN(0), "ADFS: a disc was still busy after 3 s; written back as it is\r\n");
+    else
+      (void)commit(d, 0, true);     /* the pending lengths, after their data ("Lengths written later") */
     (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d->device);
   }
   /* Let go, so that a reader (or a writer, who is refused) does not wait
@@ -1555,7 +2126,7 @@ _kernel_oserror *adfs_init(const char *cmd_tail, int podule_base, void *pw)
 
   (void)cmd_tail;
   (void)podule_base;
-  (void)pw;
+  private_word = pw;
   if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &adfs_driver)) != NULL)
     return e;
   if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &adfs_g_driver)) != NULL) {
@@ -1563,6 +2134,7 @@ _kernel_oserror *adfs_init(const char *cmd_tail, int podule_base, void *pw)
     return e;
   }
   mount_everything();
+  start_worker(pw);
   return NULL;
 }
 
@@ -1583,9 +2155,13 @@ _kernel_oserror *adfs_final(int fatal, int podule, void *pw)
    * this disc holds the machine's !Boot.  Until 18/11/2026 the disc's
    * state was freed whether its dismount had worked or not, leaving the
    * VFS a mount whose driver had gone. */
+  stop_worker();
   for (unsigned i = 0; i < DISCS; i++)
     if (discs[i].mount != NULL) {
-      _kernel_oserror *e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, discs[i].mount);
+      _kernel_oserror *e;
+
+      lengths_written(&discs[i]);
+      e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, discs[i].mount);
 
       if (e != NULL) {
         if (!refused)
@@ -1593,12 +2169,14 @@ _kernel_oserror *adfs_final(int fatal, int podule, void *pw)
         refused = true;
         continue;
       }
+      disc_drain(&discs[i]);
       adfs_unmount(&discs[i]);
       discs[i].mount = NULL;
       discs[i].device = NULL;
     }
   if (refused) {
     mount_everything();                   /* the discs dismounted above, back */
+    start_worker(pw);
     return &in_use;
   }
   (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &adfs_g_driver);

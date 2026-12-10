@@ -292,6 +292,7 @@ int main(int argc, char *argv[])
     want(same, "files in many fragments read back whole and in pieces");
   }
 
+  lengths_written(&disc);          /* as the module's worker, a second later */
   fclose(f);
   printf("perf: %u failed\n", failures);
   return failures == 0 ? 0 : 1;
