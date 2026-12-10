@@ -23,12 +23,13 @@
 #   daspacetest c.daspace: where dynamic areas go, the 24/11 boot replayed,
 #               and the 25/11 one with native areas above 4 GB
 #   hibtest     c.hiblz: the hibernation image's page compressor
+#   lz4test     c.lz4: compressed memory's compressor, round trips of pages
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -44,6 +45,7 @@ work/inc:
 	@ln -sf $(KH)/dynamicarea work/inc/dynamicarea.h
 	@ln -sf $(KH)/memmap work/inc/memmap.h
 	@ln -sf $(KH)/hiblz work/inc/hiblz.h
+	@ln -sf $(KH)/lz4 work/inc/lz4.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -61,6 +63,10 @@ work/daspacetest: daspacetest.c ../c/daspace ../h/daspace ../h/dynamicarea ../h/
 
 work/hibtest: hibtest.c ../c/hiblz ../h/hiblz | work/inc
 	$(CC) $(CFLAGS) -O2 -o $@ hibtest.c -x c ../c/hiblz -x none
+
+work/lz4test: lz4test.c ../c/lz4 ../h/lz4 | work/inc
+	@ln -sf $(KH)/lz4 work/inc/lz4.h
+	$(CC) $(CFLAGS) -O2 -o $@ lz4test.c -x c ../c/lz4 -x none
 
 clean:
 	rm -rf work
