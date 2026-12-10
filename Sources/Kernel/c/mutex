@@ -20,15 +20,37 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "log.h"
 #include "mutex.h"
 #include "sched.h"
 #include "thread.h"
 
+/* Wakes that readied a waiter which had not been handed the mutex, and
+ * the times a thread asked for one it held already: both read by
+ * *SelfTest and said, the first few times, with who did it. */
+volatile uint64_t mutex_foreign_wakes, mutex_reentries, mutex_bad_unlocks;
+
+#define MUTEX_SAY_MOST 16u
+
+static void say_foreign(const thread_t *self, const mutex_t *m, uint64_t from, unsigned by)
+{
+  static unsigned said;
+
+  if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) > MUTEX_SAY_MOST)
+    return;
+  klog("mutex: thread &%X %s, waiting for the kernel mutex &%lX, was woken by thread &%X "
+       "from &%lX without being handed it: it waited again", self->id, self->name,
+       (unsigned long)(uintptr_t)m, by, (unsigned long)from);
+}
+
 void mutex_lock(mutex_t *m)
 {
   thread_t *self = thread_self();
-  uint64_t  daif, state;
+  uint64_t  daif, state, from = 0;
+  unsigned  by = 0, foreign = 0;
+  bool      reentered = false;
 
+again:
   /* Masked from joining the queue until the switch, so the hand-over
    * cannot come between them unseen (h.sched, sched_block). */
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
@@ -36,8 +58,32 @@ void mutex_lock(mutex_t *m)
   if (m->owner == NULL) {
     m->owner = self;
     spinlock_release(&m->lock, state);
+    if (self != NULL)
+      self->mutexes_held++;
     __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
     return;
+  }
+  /* Its own already: not re-entrant, so this waits for itself for ever.
+   * Said, the first few times, with where from: the only way out is the
+   * code that asked, and a page fault taken under a lock (a program's
+   * memory paged in from the file system the lock is for) is one way in. */
+  if (m->owner == self && self != NULL && !reentered) {
+    reentered = true;
+    spinlock_release(&m->lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (__atomic_add_fetch(&mutex_reentries, 1, __ATOMIC_RELAXED) <= MUTEX_SAY_MOST) {
+      /* Its caller's caller too, by the frame chain (frame pointers are
+       * kept: Tools.mk aarch64.mk). */
+      const uint64_t *fp = __builtin_frame_address(0);
+      uint64_t        outer = 0;
+
+      if (fp != NULL && fp[0] != 0)
+        outer = ((const uint64_t *)(uintptr_t)fp[0])[1];
+      klog("mutex: thread &%X %s asks again for the kernel mutex &%lX it holds, from &%lX "
+           "and &%lX: it waits for itself", self->id, self->name, (unsigned long)(uintptr_t)m,
+           (unsigned long)(uintptr_t)__builtin_return_address(0), (unsigned long)outer);
+    }
+    goto again;
   }
   self->state = THREAD_BLOCKED;
   self->next = NULL;
@@ -49,15 +95,41 @@ void mutex_lock(mutex_t *m)
   self->waits_for = "a kernel mutex";
   self->waits_on = (uint64_t)(uintptr_t)m;
   spinlock_release(&m->lock, state);
-  sched_block();                      /* woken as its owner (mutex_unlock) */
+  /* Woken as its owner (mutex_unlock), and only then does it return.  Any
+   * other wake (a waker with a stale pointer to it, from a wait it has
+   * left: c.sched, sched_wake) leaves it in the queue, and it waits
+   * again.  Returning on such a wake, as this did until 10/12/2026, made
+   * the thread the owner of a mutex it was only queued for: two threads
+   * inside, and the next mutex_unlock handing the mutex to a waiter that
+   * had gone on, which then asked for it again and waited for itself
+   * (the block cache's lock held by a Filer_Boot blocked on it, the
+   * Wimp's lock behind that and every task behind the Wimp). */
+  for (;;) {
+    sched_block();
+    state = spinlock_acquire(&m->lock);
+    if (m->owner == self) {
+      spinlock_release(&m->lock, state);
+      break;
+    }
+    foreign++;
+    __atomic_add_fetch(&mutex_foreign_wakes, 1, __ATOMIC_RELAXED);
+    from = self->woken_from;
+    by = self->woken_by;
+    self->state = THREAD_BLOCKED;       /* still in the queue: wait again */
+    spinlock_release(&m->lock, state);
+  }
   self->waits_for = NULL;
+  self->mutexes_held++;
   __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+  if (foreign != 0)
+    say_foreign(self, m, from, by);
 }
 
 void mutex_unlock(mutex_t *m)
 {
-  thread_t *next;
+  thread_t *next, *self = thread_self();
   uint64_t  state = spinlock_acquire(&m->lock);
+  thread_t *was = m->owner;
 
   next = m->head;
   if (next != NULL) {
@@ -69,6 +141,13 @@ void mutex_unlock(mutex_t *m)
   if (next != NULL)
     sched_wake(next);
   spinlock_release(&m->lock, state);
+  if (self != NULL && self->mutexes_held != 0)
+    self->mutexes_held--;
+  if (was != self && __atomic_add_fetch(&mutex_bad_unlocks, 1, __ATOMIC_RELAXED) <= MUTEX_SAY_MOST)
+    klog("mutex: thread &%X %s let go of the kernel mutex &%lX, held by thread &%X, from &%lX",
+         self != NULL ? self->id : 0u, self != NULL ? self->name : "?",
+         (unsigned long)(uintptr_t)m, was != NULL ? was->id : 0u,
+         (unsigned long)(uintptr_t)__builtin_return_address(0));
 }
 
 bool mutex_trylock(mutex_t *m)
@@ -80,10 +159,31 @@ bool mutex_trylock(mutex_t *m)
   if (got)
     m->owner = self;
   spinlock_release(&m->lock, state);
+  if (got && self != NULL)
+    self->mutexes_held++;
   return got;
 }
 
 bool mutex_held(const mutex_t *m)
 {
   return __atomic_load_n(&m->owner, __ATOMIC_RELAXED) == thread_self();
+}
+
+unsigned mutex_owner_id(const mutex_t *m)
+{
+  const thread_t *o = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
+
+  return o != NULL ? o->id : 0u;
+}
+
+void mutex_check_none(const char *where)
+{
+  thread_t *self = thread_self();
+
+  if (self == NULL || self->mutexes_held == 0)
+    return;
+  klog("mutex: thread &%X %s %s holding %u kernel mutex%s: whoever wants %s next waits for "
+       "ever", self->id, self->name, where, self->mutexes_held,
+       self->mutexes_held == 1 ? "" : "es", self->mutexes_held == 1 ? "it" : "them");
+  self->mutexes_held = 0;                 /* said once */
 }
