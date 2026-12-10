@@ -14,6 +14,7 @@ RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd,
 
 - [Highlights](#highlights)
 - [Screenshots](#screenshots)
+- [Search](#search)
 - [Platforms](#platforms)
 - [Improvements over RISC OS 5](#improvements-over-risc-os-5)
 - [Architecture](#architecture) and [Classic RISC OS compatibility](#classic-risc-os-compatibility)
@@ -33,11 +34,12 @@ RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd,
 - **SMP and pre-emptive.** All cores run threads at the core of the kernel. RISC OS programs keep their single-threaded behaviour inside a compatibility domain; native programs use `OS_Thread` and `OS_Futex` directly.
 - **The RISC OS 5.30 interface.** SWIs, vectors, services, Wimp messages, module titles and file formats keep their published meanings, so existing knowledge and software carry over.
 - **Old programs just run.** A translator runs 26-bit (RISC OS 3 and 4) and 32-bit (RISC OS 5) applications, command-line tools and modules unchanged, on every machine.
+- **Search from anywhere.** Press Ctrl-Space (or click the magnifier on the icon bar) and type: applications, Configure pages, folders, files (by name and by contents) and recent files appear as you type, with a calculator and unit converter on top. A search window in every Filer (F3) filters by kind, date and place. See [Search](#search).
 - **Linux programs run natively** through the LinuxSubsystem module, with our own Wayland server and Xwayland: GIMP, Inkscape, LibreOffice, Firefox, mpv, Audacity and more, side by side with RISC OS windows.
 - **Windows programs** (ARM64) run through Wine, started by a double-click on an `.exe` or `.msi`.
 - **3D acceleration.** OpenGL and OpenGL ES through Mesa on the GPU: Panfrost on the Pinebook Pro, vc4/V3D on the Pi.
 - **A modern desktop.** The Paper theme in light and dark, the Classic 5.30 look when you want it, a tabbed task window, a Filer with a Bin and undo, notifications, a lock screen, multi-user accounts, search, casting, screen recording and about 40 Configure pages.
-- **A real storage stack.** One VFS with POSIX and RISC OS names on one tree; ADFS (including the new G format), FAT/exFAT, NTFS, ext2/3/4, software RAID that interoperates with Linux `mdadm`, and network filing from ShareFS, NFS, SMB, SFTP, WebDAV and cloud drives.
+- **A real storage stack.** One VFS with POSIX and RISC OS names on one tree; ADFS (including the new G format), FAT/exFAT, NTFS, ext2/3/4, UFS1 and UFS2, software RAID that interoperates with Linux `mdadm`, and network filing from ShareFS, NFS, SMB, SFTP, WebDAV and cloud drives.
 - **Phones integrate.** KDE Connect compatible notifications, clipboard, files and SMS; phone storage as a disc; the phone's screen in a window.
 - **A developer SDK that makes porting easy:** GCC 16, a musl-based C library with a RISC OS layer, OSLib and RISC_OSLib, `!Studio` (an IDE written for RISC OS), examples, and tools such as `portcheck` and `asmport` for bringing old programs across.
 
@@ -82,6 +84,32 @@ The images below are real screens from the Pinebook Pro, the Raspberry Pi 3 and 
 
 ---
 
+## Search
+
+Two things find files and settings: the **desktop search panel**, reached from anywhere, and **search in a Filer window**. Both read the same index, which a module called `FileIndex` keeps for each account (`Sources/FileSys/FileIndex`, design in [`Doc/Plans/FileSearch`](Doc/Plans/FileSearch), reference in [`Doc/PRM/3-Desktop/06-Filer.md`](Doc/PRM/3-Desktop/06-Filer.md)).
+
+### The desktop search panel
+
+- **Open it** with Ctrl-Space, with the magnifier at the right of the icon bar, or with `*Search`. Ctrl-F11 also works, and the hot key can be changed.
+- **Results as you type**, grouped: a calculator answer first when the words are a sum or a conversion (`15% of 80`, `2^10`, `5 miles in km`, `70 kg`, with UK pints and gallons), then the top hit, **Applications** (the ROM's, `$.Apps`, Linux programs in `$.AppsUnix` and Windows programs in `$.AppsWin`), **Settings** (every Configure page, found by its name, its help and the words on it), **Recent files**, **Folders** and **Files**. Chips narrow it to Everything, Apps, Files or Settings.
+- **Keyboard first.** Up and Down move through the rows, Tab jumps to the next group or takes the grey completion, Return opens (a Configure page opens on that page), Ctrl-Return shows the file in its folder, Escape closes. Rows can be dragged into a window like any Filer object.
+- **A details pane** shows a large icon or thumbnail, kind, size, where, and the modified and created dates.
+- **Beyond files:** Ctrl-. opens an emoji and symbol picker, and Super-V a clipboard history, which is **off until you turn it on** in Configure.
+
+### Search in a Filer window
+
+- **F3** in a Filer window, or **Search...** on its menu, opens "Search in *folder*": a field and filters for Kind (applications, folders, images, documents, music, videos, archives or a file type), Date, Location (this folder and below, your home, the whole disc) and Names or Names and contents. Results are listed with their folder, kind, size and date; click a column head to sort; double-click opens; the menu shows the file in its folder.
+- **Space** on a selected file opens a quick preview (pictures, a video frame, a PDF's first page, the start of a text file); Space or Escape closes it.
+- The Filer menu's **Find** (a wildcard search of one tree, as in RISC OS 5.30) is still there.
+
+### How it works
+
+- **An index per account.** An Indexer program runs with the person's own user and group ids, so it can only read what that person can read; other accounts' private files are never listed. It reads names, types, sizes and dates, and the distinct words of the first 256 KB of text-like files (this can be turned off). It starts from a saved copy, keeps up to date from the changes FileSwitch reports every few seconds, walks everything again each hour, runs at the lowest priority and pauses on battery.
+- **Scope** is the disc your home is on by default, or your home alone ("Scope home"); you can add folders and leave folders out. Settings are on the Configure **Files** page and in `Choices:FileIndex`.
+- **From the command line:** `*Find [-names] [-max <n>] <words>`, `*FileIndex` (state of your index), `*FileIndexRebuild`, and a `locate` program for Linux shells. The same search is available to programs as `FileIndex_Search` (SWI chunk `&82700`).
+
+---
+
 ## Platforms
 
 | Platform | Status |
@@ -108,7 +136,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 | Threads and POSIX | Not at the core | `OS_Thread`, `OS_Futex`, signals, job control, descriptors and POSIX paths as kernel services |
 | Old software | Native | 26-bit and 32-bit programs and modules run through a translator on every machine |
 | Memory | Limited by 32-bit addressing | 64-bit address space, virtual memory with a page cache |
-| Storage | FileCore-based ADFS | A VFS core with filing systems as modules: ADFS (L, D, E, F, E+, F+, and G), FAT12/16/32/exFAT, NTFS, ext2/3/4 with journalling, archives, RAM discs |
+| Storage | FileCore-based ADFS | A VFS core with filing systems as modules: ADFS (L, D, E, F, E+, F+, and G), FAT12/16/32/exFAT, NTFS, ext2/3/4 with journalling, UFS1 and UFS2 <!-- UFS: confirm finished before the repository goes public -->, archives, RAM discs |
 | RAID | None | RAID 0, 1, 5 and 10, Linux `mdadm`-compatible (md v1.2) |
 | Networking | IPv4 stack | IPv4 and IPv6, firewall with NAT, WireGuard VPN, SSH and VNC servers, host Wi-Fi supplicant, Bluetooth |
 | Network files | Third-party | ShareFS, NFS, SMB, SFTP, WebDAV and cloud drives built in |
@@ -158,6 +186,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
   - **FatFS**: FAT12, FAT16, FAT32 and exFAT.
   - **NTFS** (MultiFS-derived, Apache 2.0; no `ntfs-3g` code).
   - **ExtFS**: ext2, ext3 and ext4 read and write, with journal (jbd2) support.
+  - **UFSFS**: UFS1 and UFS2. Reads the main variants (FreeBSD, NetBSD, OpenBSD, 4.4BSD, Solaris on SPARC and x86, NeXTSTEP, Apple UFS) and writes FreeBSD and NetBSD UFS1 and UFS2; understands BSD disklabels, GPT and Sun labels; the Discs page can format a disc as UFS2. <!-- UFS: confirm finished before the repository goes public -->
   - **ArchiveFS**: archives as folders. **RAMFS**: RAM discs. **ResourceFS**: modules carry their own files. **ProcFS**, **PipeFS** and **MTPFS** (phone storage).
   - **FileIndex** for search.
 - **Software RAID** (`Sources/HWSupport/RAID`): levels 0, 1, 5 and 10, md v1.2 superblocks and write-intent bitmaps, assembly of arrays made by Linux `mdadm` and the reverse, spares, rebuild and scrub, with a `!RAIDSetup` page under Configure.
