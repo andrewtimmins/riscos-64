@@ -24,7 +24,7 @@
 HOSTCC   ?= cc
 WORK     := work
 INC      := $(WORK)/inc
-SOURCES  := $(addprefix ../c/,crc volume journal alloc inode map file dir xattr riscos) c/host
+SOURCES  := $(addprefix ../c/,crc volume journal alloc inode map file dir xattr riscos mkfs) c/host
 CFLAGS   := -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=all -I$(INC)
 
