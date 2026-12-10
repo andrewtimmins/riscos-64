@@ -1,0 +1,563 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ufsfs: the ExtFS driver on the host (c.volume and the files beside it,
+ * and c.riscos' operations as the VFS core calls them), reading and
+ * changing an image file, so that what it makes of a volume can be compared
+ * with what e2fsprogs makes of it (test.ufsfstest).
+ *
+ *   ufsfs <image> info          the volume's geometry, features and state
+ *   ufsfs <image> walk          every object: path, kind, size, load, exec,
+ *                               mode, owner, links, times, contents' CRC-32,
+ *                               link target and attributes
+ *   ufsfs <image> cat <path>    one file's contents, by RISC OS path
+ *   ufsfs <image> free          free and total bytes
+ *   ufsfs <image> replay        mount it for writing (replaying its journal) and dismount
+ *   ufsfs <image> do            commands from standard input, which change
+ *                               the volume: the lines are listed below
+ *
+ * Paths are RISC OS paths from the root, "a.b.c".  Commands:
+ *   mkdir P | create P TYPE | write P OFFSET FILE | rm P | rmdir P
+ *   mv FROM TO | ln EXISTING NEW | symlink P TARGET | truncate P SIZE
+ *   chmod P OCTAL | chown P UID GID | utimes P SECONDS | type P HEX
+ *   setx P NAME VALUE | rmx P NAME | getx P NAME | listx P | fifo P
+ *   crash          (the next commit stops after the journal's commit block)
+ *   sync | open P (kept open: its removal waits) | forget P
+ *
+ * Errors in one object are reported and the walk goes on, which is how a
+ * damaged image is read: the test damages images on purpose and expects
+ * errors, never a fault (built with the address and undefined behaviour
+ * sanitisers for that). */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ufs.h"
+#include "riscos.h"
+#include "vfs.h"
+
+static int      image = -1;
+static uint64_t image_sectors;
+static unsigned image_sector = 512;
+static unsigned long errors_seen;
+static bool     writing;
+static unsigned long writes_allowed = ~0ul;      /* UFS_WRITE_LIMIT: stop writing after this many sectors */
+static unsigned long sectors_written;
+static uint64_t slice_start;                   /* UFS_START: the volume starts this many sectors in */          /* and how many there were */
+
+_kernel_oserror *ufs_block_read(void *device, uint64_t sector, uint32_t count, void *to)
+{
+  static _kernel_oserror failed = { 1, "read failed" };
+  size_t   want = (size_t)count * image_sector;
+  ssize_t  got;
+
+  (void)device;
+  if (sector >= image_sectors || count > image_sectors - sector)
+    return &failed;
+  got = pread(image, to, want, (off_t)((sector + slice_start) * image_sector));
+  return got == (ssize_t)want ? NULL : &failed;
+}
+
+_kernel_oserror *ufs_block_write(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  static _kernel_oserror failed = { 2, "write failed" };
+  size_t   want = (size_t)count * image_sector;
+
+  (void)device;
+  if (!writing || sector >= image_sectors || count > image_sectors - sector)
+    return &failed;
+  if (writes_allowed < count) {
+    writes_allowed = 0;
+    return &failed;                       /* the power fails here */
+  }
+  if (writes_allowed != ~0ul)
+    writes_allowed -= count;
+  sectors_written += count;
+  return pwrite(image, from, want, (off_t)((sector + slice_start) * image_sector)) == (ssize_t)want ? NULL : &failed;
+}
+
+_kernel_oserror *ufs_block_flush(void *device)
+{
+  (void)device;                          /* nothing is lost on the host, and an fsync is slow */
+  return NULL;
+}
+
+int64_t ufs_now_ns(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+void ufs_lock(ufs_volume_t *v) { (void)v; }
+void ufs_unlock(ufs_volume_t *v) { (void)v; }
+_kernel_oserror *ufs_module_dismount(void *disc) { (void)disc; return NULL; }
+_kernel_oserror *ufs_module_check(void *d, uint32_t f, char *r, size_t n) { (void)d; (void)f; (void)r; (void)n; return NULL; }
+_kernel_oserror *ufs_module_format(void *d, const char *name, uint32_t f, char *r, size_t n) { (void)d; (void)name; (void)f; (void)r; (void)n; return NULL; }
+
+static uint32_t crc_table[256];
+
+static void crc_init(void)
+{
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+
+    for (int k = 0; k < 8; k++)
+      c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    crc_table[i] = c;
+  }
+}
+
+static uint32_t crc_more(uint32_t crc, const uint8_t *p, size_t n)
+{
+  crc = ~crc;
+  while (n-- != 0)
+    crc = crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+  return ~crc;
+}
+
+static void report(const char *path, _kernel_oserror *e)
+{
+  errors_seen++;
+  printf("ERROR\t%s\t%x %s\n", path, (unsigned)e->errnum, e->errmess);
+}
+
+static ufs_volume_t vol;
+static const vfs_driver_t *drv = &ufs_driver;
+
+/* The contents of ino, read in pieces of an awkward size. */
+static _kernel_oserror *contents(uint64_t ino, uint64_t size, FILE *out, uint32_t *crc)
+{
+  uint8_t         *buf = malloc(70001);
+  uint64_t         at = 0;
+  _kernel_oserror *e = NULL;
+
+  *crc = 0;
+  if (size > (64ull << 20) && getenv("UFS_FULL") == NULL)
+    size = 64ull << 20;                    /* a damaged size field: the first 64 MB is enough to show it reads */
+  while (at < size) {
+    uint64_t done = 0;
+
+    if ((e = drv->read(&vol, ino, NULL, at, buf, 70001, &done)) != NULL)
+      break;
+    if (done == 0)
+      break;
+    *crc = crc_more(*crc, buf, (size_t)done);
+    if (out != NULL)
+      fwrite(buf, 1, (size_t)done, out);
+    at += done;
+  }
+  if (e == NULL && at != size) {
+    static _kernel_oserror shortread = { 3, "file shorter than its size" };
+
+    e = &shortread;
+  }
+  free(buf);
+  return e;
+}
+
+static void walk(uint64_t dir, const char *path, unsigned depth)
+{
+  uint64_t         cookie = 0;
+  bool             end = false;
+  vfs_entry_t      entry;
+  _kernel_oserror *e;
+
+  if (depth > 64)
+    return;
+  for (;;) {
+    char     child[8192];
+    uint64_t ino = 0;
+    vfs_attr_t *a;
+
+    if ((e = drv->read_dir(&vol, dir, &cookie, &entry, &end)) != NULL) {
+      report(path, e);
+      return;
+    }
+    if (end)
+      return;
+    a = &entry.attr;
+    snprintf(child, sizeof child, "%s.%s", path, entry.name);
+    if ((e = drv->lookup(&vol, dir, entry.name, &ino)) != NULL) {
+      report(child, e);
+      continue;
+    }
+    if (ino == 0) {
+      static _kernel_oserror lost = { 4, "listed but not found by its name" };
+
+      report(child, &lost);
+      continue;
+    }
+    {
+      vfs_attr_t again;
+
+      if ((e = drv->get_attr(&vol, ino, &again)) != NULL) {
+        report(child, e);
+        continue;
+      }
+      if (again.load != a->load || again.exec != a->exec || again.size != a->size ||
+          again.mode != a->mode) {
+        static _kernel_oserror differ = { 5, "get_attr differs from read_dir" };
+
+        report(child, &differ);
+      }
+    }
+    {
+      char kind = a->kind == VFS_DIRECTORY ? 'D' : a->kind == VFS_SYMLINK ? 'L'
+                : a->kind == VFS_FIFO ? 'P' : a->kind == VFS_SOCKET ? 'S' : 'F';
+      char extras[2048] = "";
+      uint64_t xl = 0;
+      char *xbuf = malloc(65536);
+
+      if (xbuf != NULL && drv->list_xattr(&vol, ino, xbuf, 65536, &xl) == NULL && xl != 0) {
+        size_t at = 0;
+
+        for (const char *p = xbuf; p < xbuf + xl && at < sizeof extras - 600; p += strlen(p) + 1) {
+          uint8_t  val[4096];
+          uint64_t vl = 0;
+          bool     found = false;
+          uint32_t c;
+
+          if (drv->get_xattr(&vol, ino, p, val, sizeof val, &vl, &found) != NULL || !found)
+            continue;
+          c = crc_more(0, val, vl < sizeof val ? vl : sizeof val);
+          at += (size_t)snprintf(extras + at, sizeof extras - at, "%s=%" PRIu64 ":%08X;", p, vl, c);
+        }
+      }
+      free(xbuf);
+      printf("%c\t%s\t%" PRIu64 "\t%08X\t%08X\t%o\t%u\t%u\t%u\t%" PRId64 "\t%" PRId64 "\t", kind, child,
+             a->size, (unsigned)a->load, (unsigned)a->exec, (unsigned)a->mode, (unsigned)a->uid,
+             (unsigned)a->gid, (unsigned)a->links, a->mtime, a->ctime);
+      if (a->kind == VFS_DIRECTORY) {
+        printf("-\t-\t%s\n", extras);
+      } else if (a->kind == VFS_SYMLINK) {
+        char     target[4200];
+        uint64_t length = 0;
+
+        if ((e = drv->read_link(&vol, ino, target, sizeof target - 1, &length)) != NULL) {
+          printf("-\t-\t%s\n", extras);
+          report(child, e);
+          continue;
+        }
+        target[length < sizeof target ? length : sizeof target - 1] = 0;
+        printf("-\t%s\t%s\n", target, extras);
+      } else if (a->kind == VFS_FILE) {
+        uint32_t crc = 0;
+
+        if ((e = contents(ino, a->size, NULL, &crc)) != NULL) {
+          printf("-\t-\t%s\n", extras);
+          report(child, e);
+          continue;
+        }
+        printf("%08X\t-\t%s\n", (unsigned)crc, extras);
+      } else {
+        printf("-\t-\t%s\n", extras);
+      }
+    }
+    if (a->kind == VFS_DIRECTORY)
+      walk(ino, child, depth + 1);
+  }
+}
+
+/* A RISC OS path from the root, "a.b.c", to an ino; its parent and leaf too. */
+static _kernel_oserror *resolve(const char *path, uint64_t *ino, uint64_t *parent, char *leaf)
+{
+  char  copy[4096];
+  char *p = copy, *dot;
+
+  *ino = UFS_ROOT_INO;
+  *parent = 0;
+  leaf[0] = 0;
+  snprintf(copy, sizeof copy, "%s", path);
+  if (*p == '$')
+    p += p[1] == '.' ? 2 : 1;
+  while (*p != 0) {
+    _kernel_oserror *e;
+    uint64_t         next = 0;
+
+    if ((dot = strchr(p, '.')) != NULL)
+      *dot = 0;
+    *parent = *ino;
+    snprintf(leaf, 256, "%.255s", p);
+    if ((e = drv->lookup(&vol, *ino, p, &next)) != NULL)
+      return e;
+    if (next == 0) {
+      static _kernel_oserror none = { 0xD6, "not found" };
+
+      *ino = 0;
+      if (dot != NULL)
+        return &none;
+      return NULL;
+    }
+    *ino = next;
+    if (dot == NULL)
+      break;
+    p = dot + 1;
+  }
+  return NULL;
+}
+
+static void fail(const char *what, _kernel_oserror *e)
+{
+  errors_seen++;
+  printf("FAIL\t%s\t%x %s\n", what, (unsigned)e->errnum, e->errmess);
+}
+
+static uint32_t hex(const char *s) { return (uint32_t)strtoul(s, NULL, 16); }
+
+static _kernel_oserror err_usage = { 9, "need a path" }, err_open = { 9, "cannot open the host file" },
+                       err_none = { 0xD6, "not found" }, err_unknown = { 9, "unknown command" };
+
+static void command(char *line)
+{
+  char            *argv[8];
+  int              argc = 0;
+  _kernel_oserror *e = NULL;
+  uint64_t         ino = 0, parent = 0, ino2 = 0, parent2 = 0;
+  char             leaf[256], leaf2[256];
+
+  for (char *p = strtok(line, "\t \n"); p != NULL && argc < 8; p = strtok(NULL, "\t \n"))
+    argv[argc++] = p;
+  if (argc == 0)
+    return;
+  if (strcmp(argv[0], "sync") == 0) {
+    (void)ufs_sync(&vol);
+    return;
+  }
+  if (argc < 2) {
+    fail("usage", &err_usage);
+    return;
+  }
+  if ((e = resolve(argv[1], &ino, &parent, leaf)) != NULL) {
+    fail(argv[1], e);
+    return;
+  }
+  if (strcmp(argv[0], "mkdir") == 0 || strcmp(argv[0], "create") == 0 || strcmp(argv[0], "fifo") == 0) {
+    vfs_attr_t a;
+    uint64_t   made;
+
+    memset(&a, 0, sizeof a);
+    a.kind = argv[0][0] == 'm' ? VFS_DIRECTORY : argv[0][0] == 'f' ? VFS_FIFO : VFS_FILE;
+    a.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ;
+    if (a.kind == VFS_FILE && argc > 2)
+      a.load = 0xFFF00000u | (hex(argv[2]) << 8);
+    if (ino != 0)
+      e = &ufs_err_exists;
+    else
+      e = drv->create(&vol, parent, leaf, &a, &made);
+  } else if (strcmp(argv[0], "write") == 0 && argc >= 4) {
+    FILE    *f = fopen(argv[3], "rb");
+    uint8_t *buf;
+    long     n;
+
+    if (f == NULL) {
+      fail(argv[3], &err_open);
+      return;
+    }
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf = malloc((size_t)n + 1);
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n)
+      n = 0;
+    fclose(f);
+    if (ino == 0) {
+      vfs_attr_t a;
+      uint64_t   made;
+
+      memset(&a, 0, sizeof a);
+      a.kind = VFS_FILE;
+      a.access = VFS_ACCESS_READ | VFS_ACCESS_WRITE;
+      e = drv->create(&vol, parent, leaf, &a, &made);
+      ino = made;
+    }
+    if (e == NULL)
+      e = drv->write(&vol, ino, NULL, strtoull(argv[2], NULL, 0), buf, (uint64_t)n);
+    free(buf);
+  } else if (strcmp(argv[0], "rm") == 0 || strcmp(argv[0], "rmdir") == 0) {
+    e = ino == 0 ? &err_none : drv->remove(&vol, parent, leaf, ino);
+    if (e == NULL && getenv("UFS_NOFORGET") == NULL)
+      drv->forget(&vol, ino);                /* nothing has it open: the VFS core says so at once */
+  } else if (strcmp(argv[0], "mv") == 0 && argc >= 3) {
+    if ((e = resolve(argv[2], &ino2, &parent2, leaf2)) == NULL) {
+      if (ino == 0)
+        e = &err_none;
+      else if (ino2 != 0)
+        e = &ufs_err_exists;
+      else
+        e = drv->rename(&vol, ino, parent, leaf, parent2, leaf2);
+    }
+  } else if (strcmp(argv[0], "ln") == 0 && argc >= 3) {
+    if ((e = resolve(argv[2], &ino2, &parent2, leaf2)) == NULL)
+      e = ino == 0 ? &err_none : drv->link(&vol, parent2, leaf2, ino);
+  } else if (strcmp(argv[0], "symlink") == 0 && argc >= 3) {
+    uint64_t made;
+
+    e = drv->symlink(&vol, parent, leaf, argv[2], &made);
+  } else if (strcmp(argv[0], "truncate") == 0 && argc >= 3) {
+    e = drv->truncate(&vol, ino, strtoull(argv[2], NULL, 0));
+  } else if (strcmp(argv[0], "chmod") == 0 && argc >= 3) {
+    vfs_attr_t a;
+
+    if ((e = drv->get_attr(&vol, ino, &a)) == NULL) {
+      a.have = VFS_ATTR_MODE;
+      a.mode = (uint32_t)strtoul(argv[2], NULL, 8);
+      e = drv->set_attr(&vol, ino, &a);
+    }
+  } else if (strcmp(argv[0], "chown") == 0 && argc >= 4) {
+    vfs_attr_t a;
+
+    if ((e = drv->get_attr(&vol, ino, &a)) == NULL) {
+      a.have = VFS_ATTR_OWNER;
+      a.uid = (uint32_t)strtoul(argv[2], NULL, 0);
+      a.gid = (uint32_t)strtoul(argv[3], NULL, 0);
+      e = drv->set_attr(&vol, ino, &a);
+    }
+  } else if (strcmp(argv[0], "utimes") == 0 && argc >= 3) {
+    vfs_attr_t a;
+
+    if ((e = drv->get_attr(&vol, ino, &a)) == NULL) {
+      a.have = VFS_ATTR_TIMES;
+      a.mtime = a.atime = (int64_t)strtoll(argv[2], NULL, 0) * 1000000000ll + 123456789;
+      e = drv->set_attr(&vol, ino, &a);
+    }
+  } else if (strcmp(argv[0], "type") == 0 && argc >= 3) {
+    vfs_attr_t a;
+
+    if ((e = drv->get_attr(&vol, ino, &a)) == NULL) {
+      a.have = 0;
+      a.load = 0xFFF00000u | (hex(argv[2]) << 8) | (a.load & 0xFFu);   /* the stamp is kept */
+      e = drv->set_attr(&vol, ino, &a);
+    }
+  } else if (strcmp(argv[0], "setx") == 0 && argc >= 4) {
+    e = drv->set_xattr(&vol, ino, argv[2], argv[3], strlen(argv[3]));
+  } else if (strcmp(argv[0], "rmx") == 0 && argc >= 3) {
+    e = drv->remove_xattr(&vol, ino, argv[2]);
+  } else if (strcmp(argv[0], "getx") == 0 && argc >= 3) {
+    char     val[70000];
+    uint64_t len = 0;
+    bool     found = false;
+
+    if ((e = drv->get_xattr(&vol, ino, argv[2], val, sizeof val - 1, &len, &found)) == NULL) {
+      val[len < sizeof val ? len : sizeof val - 1] = 0;
+      printf("X\t%s\t%s\t%s\n", argv[1], argv[2], found ? val : "(none)");
+    }
+  } else if (strcmp(argv[0], "forget") == 0) {
+    drv->forget(&vol, ino);
+  } else {
+    fail(argv[0], &err_unknown);
+    return;
+  }
+  if (e != NULL)
+    printf("ERR\t%s %s\t%x %s\n", argv[0], argv[1], (unsigned)e->errnum, e->errmess);
+}
+
+int main(int argc, char **argv)
+{
+  struct stat      st;
+  _kernel_oserror *e;
+  const char      *mode;
+
+  if (argc < 3) {
+    fprintf(stderr, "usage: ufsfs <image> info|walk|cat <path>|free|do\n");
+    return 2;
+  }
+  crc_init();
+  mode = argv[2];
+  writing = strcmp(mode, "do") == 0 || strcmp(mode, "replay") == 0 || strcmp(mode, "mkfs") == 0 || getenv("UFS_RW") != NULL;
+  if (getenv("UFS_SECTOR") != NULL)
+    image_sector = (unsigned)atoi(getenv("UFS_SECTOR"));
+  if (getenv("UFS_WRITE_LIMIT") != NULL)
+    writes_allowed = strtoul(getenv("UFS_WRITE_LIMIT"), NULL, 0);
+  if ((image = open(argv[1], writing ? O_RDWR : O_RDONLY)) < 0 || fstat(image, &st) != 0) {
+    perror(argv[1]);
+    return 2;
+  }
+  image_sectors = (uint64_t)st.st_size / image_sector;
+  if (getenv("UFS_START") != NULL) {
+    slice_start = strtoull(getenv("UFS_START"), NULL, 0);
+    image_sectors = strtoull(getenv("UFS_SECTORS"), NULL, 0);
+  }
+  if (strcmp(mode, "mkfs") == 0) {                     /* ufsfs IMAGE mkfs [LABEL] */
+    char report[300] = "";
+
+    writing = true;
+    e = ufs_mkfs(NULL, image_sector, image_sectors, argc > 3 ? argv[3] : "", report, sizeof report);
+    printf("MKFS\t%s\t%s\n", e != NULL ? e->errmess : "ok", report);
+    return e != NULL ? 1 : 0;
+  }
+  if ((e = ufs_mount(NULL, image_sector, image_sectors, !writing, &vol)) != NULL) {
+    printf("MOUNT\t%x %s\n", (unsigned)e->errnum, e->errmess);
+    return 1;
+  }
+
+  if (strcmp(mode, "info") == 0) {
+    printf("label\t%s\nvariant\t%s\nbsize\t%u\nfsize\t%u\nncg\t%u\nipg\t%u\nfpg\t%u\nufs2\t%d\nbe\t%d\n"
+           "flavour\t%d\nwritable\t%d\nreason\t%s\nflags\t%x\nclean\t%d\n",
+           vol.label, vol.variant, vol.bsize, vol.fsize, vol.ncg, vol.ipg, vol.fpg, vol.ufs2, vol.be,
+           (int)vol.flavour, vol.writable, vol.ro_reason, vol.flags, vol.clean);
+  } else if (strcmp(mode, "check") == 0) {
+    char report[2000] = "";
+
+    (void)ufs_check(&vol, report, sizeof report);
+    printf("%s", report);
+  } else if (strcmp(mode, "free") == 0) {
+    uint64_t fr, total;
+
+    drv->space(&vol, &fr, &total);
+    printf("free\t%" PRIu64 "\ntotal\t%" PRIu64 "\n", fr, total);
+  } else if (strcmp(mode, "walk") == 0) {
+    walk(UFS_ROOT_INO, "$", 0);
+  } else if (strcmp(mode, "cat") == 0 && argc > 3) {
+    uint64_t   ino = 0, parent;
+    char       leaf[256];
+    vfs_attr_t attr;
+    uint32_t   crc;
+
+    if ((e = resolve(argv[3], &ino, &parent, leaf)) != NULL || (e = drv->get_attr(&vol, ino, &attr)) != NULL ||
+        (e = contents(ino, attr.size, stdout, &crc)) != NULL)
+      report(argv[3], e);
+  } else if (strcmp(mode, "replay") == 0) {
+    /* mounting did it: the journal was replayed and the flags put right */
+    if ((e = ufs_unmount(&vol)) != NULL)
+      report("unmount", e);
+    return errors_seen != 0 ? 1 : 0;
+  } else if (writing) {
+    char line[16384];
+
+    while (fgets(line, sizeof line, stdin) != NULL)
+      command(line);
+    printf("SECTORS\t%lu\n", sectors_written);
+    if (writes_allowed == 0)
+      return 0;                              /* the machine has stopped: no dismount */
+    if ((e = ufs_unmount(&vol)) != NULL)
+      report("unmount", e);
+    return errors_seen != 0 ? 1 : 0;
+  } else {
+    fprintf(stderr, "ufsfs: what is '%s'?\n", mode);
+    return 2;
+  }
+  ufs_free_volume(&vol);
+  return errors_seen != 0 ? 1 : 0;
+}

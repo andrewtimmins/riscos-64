@@ -1,0 +1,442 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A file's blocks: twelve direct pointers, then single, double and triple
+ * indirect blocks; a hole is a pointer of 0.  Only the last block of a
+ * file, and only if it is one of the direct ones, may be less than a whole
+ * block: it holds as many fragments as the file's size needs, which is the
+ * invariant every function here keeps (a file of N bytes has, for each
+ * direct lbn, exactly ufs_blksize(N, lbn) bytes allocated). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "ufs.h"
+
+uint32_t ufs_blksize(const ufs_volume_t *v, uint64_t size, uint64_t lbn)
+{
+  uint64_t start;
+
+  if (lbn >= UFS_NDADDR || (lbn + 1) * v->bsize <= size)
+    return v->bsize;
+  start = lbn * v->bsize;
+  if (size <= start)
+    return v->fsize;
+  return (uint32_t)((size - start + v->fsize - 1) / v->fsize * v->fsize);
+}
+
+/* Only these have block pointers (a device's inode keeps its number there,
+ * a fast symbolic link its text). */
+bool ufs_has_blocks(const ufs_volume_t *v, const ufs_inode_t *in)
+{
+  uint32_t m = ufs_i_mode(v, in) & UFS_S_IFMT;
+
+  if (m == UFS_S_IFREG || m == UFS_S_IFDIR)
+    return true;
+  if (m == UFS_S_IFLNK)
+    return ufs_i_blocks512(v, in) != 0 || ufs_i_size(v, in) == 0;   /* a new link has neither yet */
+  return false;
+}
+
+static bool addr_ok(const ufs_volume_t *v, uint64_t a)
+{
+  return a < v->size_frags && a % v->frag == 0;
+}
+
+/* The path to lbn through the indirect blocks: how many levels (0: direct)
+ * and the index at each. */
+static _kernel_oserror *path(const ufs_volume_t *v, uint64_t lbn, unsigned *levels, uint64_t idx[3])
+{
+  uint64_t n = v->nindir, l;
+
+  if (lbn < UFS_NDADDR) {
+    *levels = 0;
+    return NULL;
+  }
+  l = lbn - UFS_NDADDR;
+  if (l < n) {
+    *levels = 1;
+    idx[0] = l;
+    return NULL;
+  }
+  l -= n;
+  if (l < n * n) {
+    *levels = 2;
+    idx[0] = l / n;
+    idx[1] = l % n;
+    return NULL;
+  }
+  l -= n * n;
+  if (l < n * n * n) {
+    *levels = 3;
+    idx[0] = l / (n * n);
+    idx[1] = (l / n) % n;
+    idx[2] = l % n;
+    return NULL;
+  }
+  return &ufs_err_big;
+}
+
+static uint64_t entry(const ufs_volume_t *v, const uint8_t *blk, uint64_t i)
+{
+  return v->ufs2 ? ufs_rd64(v, blk + 8 * i) : ufs_rd32(v, blk + 4 * i);
+}
+
+static void set_entry(const ufs_volume_t *v, uint8_t *blk, uint64_t i, uint64_t a)
+{
+  if (v->ufs2)
+    ufs_wr64(v, blk + 8 * i, a);
+  else
+    ufs_wr32(v, blk + 4 * i, (uint32_t)a);
+}
+
+_kernel_oserror *ufs_bmap(ufs_volume_t *v, const ufs_inode_t *in, uint64_t lbn, uint64_t *frag)
+{
+  unsigned         levels;
+  uint64_t         idx[3], a;
+  _kernel_oserror *e;
+
+  *frag = 0;
+  if ((e = path(v, lbn, &levels, idx)) != NULL)
+    return e;
+  if (levels == 0) {
+    a = ufs_i_db(v, in, (unsigned)lbn);
+  } else {
+    a = ufs_i_ib(v, in, levels - 1);
+    for (unsigned d = 0; d < levels; d++) {
+      const uint8_t *blk;
+
+      if (a == 0)
+        break;
+      if (!addr_ok(v, a))
+        return &ufs_err_corrupt;
+      if ((e = ufs_get(v, a / v->frag, &blk)) != NULL)
+        return e;
+      a = entry(v, blk, idx[d]);
+    }
+  }
+  if (a != 0 && (a >= v->size_frags))
+    return &ufs_err_corrupt;
+  *frag = a;
+  return NULL;
+}
+
+/* --- allocation -------------------------------------------------------------------- */
+
+static uint64_t goal_for(ufs_volume_t *v, const ufs_inode_t *in, uint64_t lbn)
+{
+  uint64_t prev = 0;
+
+  if (lbn > 0 && ufs_bmap(v, in, lbn - 1, &prev) == NULL && prev != 0)
+    return prev + v->frag;
+  return ufs_cgbase(v, (in->ino / v->ipg) % v->ncg) + v->dblkno;
+}
+
+/* Fragments of a block, moved from one place to another (contents kept in
+ * the cache for meta, on the disc for data). */
+static _kernel_oserror *move_contents(ufs_volume_t *v, uint64_t from, uint64_t to, uint32_t n, bool meta)
+{
+  _kernel_oserror *e;
+
+  if (meta) {
+    const uint8_t *src;
+    uint8_t       *dst;
+    uint8_t       *copy = malloc((size_t)n * v->fsize);
+
+    if (copy == NULL)
+      return &ufs_err_memory;
+    if ((e = ufs_get(v, from / v->frag, &src)) != NULL) {
+      free(copy);
+      return e;
+    }
+    memcpy(copy, src + (from % v->frag) * v->fsize, (size_t)n * v->fsize);
+    if ((e = ufs_stage(v, to / v->frag, &dst)) == NULL)
+      memcpy(dst + (to % v->frag) * v->fsize, copy, (size_t)n * v->fsize);
+    free(copy);
+    return e;
+  } else {
+    uint8_t *buf = malloc((size_t)n * v->fsize);
+
+    if (buf == NULL)
+      return &ufs_err_memory;
+    if ((e = ufs_read_frags(v, from, n, buf)) == NULL)
+      e = ufs_write_frags(v, to, n, buf);
+    free(buf);
+    return e;
+  }
+}
+
+static _kernel_oserror *zero_frags_meta(ufs_volume_t *v, uint64_t frag, uint32_t n)
+{
+  uint8_t         *p;
+  _kernel_oserror *e = ufs_stage(v, frag / v->frag, &p);
+
+  if (e == NULL)
+    memset(p + (frag % v->frag) * v->fsize, 0, (size_t)n * v->fsize);
+  return e;
+}
+
+_kernel_oserror *ufs_balloc(ufs_volume_t *v, ufs_inode_t *in, uint64_t lbn, uint32_t old_n,
+                            uint32_t new_n, bool meta, uint64_t *out)
+{
+  unsigned         levels;
+  uint64_t         idx[3], cur = 0;
+  _kernel_oserror *e;
+  uint8_t         *parent = NULL;           /* the block holding the pointer, staged */
+  uint64_t         parent_i = 0;
+  uint64_t         got = 0;
+
+  if ((e = path(v, lbn, &levels, idx)) != NULL)
+    return e;
+  if (lbn * v->bsize >= v->maxfilesize && v->maxfilesize != 0)
+    return &ufs_err_big;
+  /* find the pointer, making the indirect blocks it hangs from */
+  if (levels == 0) {
+    cur = ufs_i_db(v, in, (unsigned)lbn);
+  } else {
+    uint64_t a = ufs_i_ib(v, in, levels - 1);
+
+    for (unsigned d = 0; d < levels; d++) {
+      uint8_t *blk;
+
+      if (a == 0) {
+        uint64_t nb;
+
+        if ((e = ufs_alloc_frags(v, goal_for(v, in, lbn), v->frag, &nb)) != NULL)
+          return e;
+        if ((e = ufs_stage_zero(v, nb / v->frag, &blk)) != NULL)
+          return e;
+        ufs_i_add_frags(v, in, v->frag);
+        if (parent == NULL)
+          ufs_i_set_ib(v, in, levels - 1, nb);
+        else
+          set_entry(v, parent, parent_i, nb);
+        a = nb;
+      } else if (!addr_ok(v, a)) {
+        return &ufs_err_corrupt;
+      }
+      if ((e = ufs_stage(v, a / v->frag, &blk)) != NULL)
+        return e;
+      parent = blk;
+      parent_i = idx[d];
+      a = entry(v, blk, idx[d]);
+    }
+    cur = a;
+  }
+  if (cur != 0 && !(cur < v->size_frags))
+    return &ufs_err_corrupt;
+  if (cur == 0) {
+    if ((e = ufs_alloc_frags(v, goal_for(v, in, lbn), new_n, &got)) != NULL)
+      return e;
+    if (meta && (e = zero_frags_meta(v, got, new_n)) != NULL)
+      return e;
+    ufs_i_add_frags(v, in, new_n);
+  } else if (new_n > old_n) {
+    /* a tail grown: in place if the fragments after it are free and in the same block */
+    bool    inplace = false;
+    _kernel_oserror *fe = NULL;
+
+    if (cur % v->frag + new_n <= v->frag && ufs_frags_free(v, cur + old_n, new_n - old_n, &fe)) {
+      if ((e = ufs_claim_frags(v, cur + old_n, new_n - old_n)) != NULL)
+        return e;
+      inplace = true;
+      got = cur;
+    }
+    if (fe != NULL)
+      return fe;
+    if (!inplace) {
+      if ((e = ufs_alloc_frags(v, cur, new_n, &got)) != NULL)
+        return e;
+      if ((e = move_contents(v, cur, got, old_n, meta)) != NULL)
+        return e;
+      if ((e = ufs_free_frags(v, cur, old_n)) != NULL)
+        return e;
+    }
+    if (meta && (e = zero_frags_meta(v, got + old_n, new_n - old_n)) != NULL)
+      return e;
+    ufs_i_add_frags(v, in, (int64_t)new_n - old_n);
+  } else {
+    got = cur;
+  }
+  if (got != cur) {
+    if (levels == 0)
+      ufs_i_set_db(v, in, (unsigned)lbn, got);
+    else
+      set_entry(v, parent, parent_i, got);
+  }
+  *out = got;
+  return NULL;
+}
+
+/* --- freeing ------------------------------------------------------------------------ */
+
+static uint64_t span(const ufs_volume_t *v, unsigned level)    /* blocks under one pointer of level+1... */
+{
+  uint64_t s = 1;
+
+  for (unsigned i = 0; i < level; i++)
+    s *= v->nindir;
+  return s;
+}
+
+/* Frees what an indirect block of the given level (1: it points at data)
+ * holds from lbn keep on; base is the first lbn it covers.  *empty says
+ * every pointer is now 0. */
+static _kernel_oserror *free_ind(ufs_volume_t *v, ufs_inode_t *in, uint64_t a, unsigned level,
+                                 uint64_t base, uint64_t keep, bool *empty)
+{
+  uint8_t         *blk;
+  uint64_t         cspan = span(v, level - 1);
+  bool             all = true;
+  _kernel_oserror *e;
+
+  if (!addr_ok(v, a))
+    return &ufs_err_corrupt;
+  if ((e = ufs_stage(v, a / v->frag, &blk)) != NULL)
+    return e;
+  for (uint64_t i = 0; i < v->nindir; i++) {
+    uint64_t p = entry(v, blk, i);
+    uint64_t cb = base + i * cspan;
+
+    if (p == 0)
+      continue;
+    if (cb + cspan <= keep) {
+      all = false;
+      continue;
+    }
+    if (level == 1) {
+      if (!addr_ok(v, p))
+        return &ufs_err_corrupt;
+      if ((e = ufs_free_frags(v, p, v->frag)) != NULL)
+        return e;
+      ufs_i_add_frags(v, in, -(int64_t)v->frag);
+      set_entry(v, blk, i, 0);
+    } else {
+      bool child_empty = false;
+
+      if ((e = free_ind(v, in, p, level - 1, cb, keep, &child_empty)) != NULL)
+        return e;
+      if (child_empty) {
+        if ((e = ufs_free_frags(v, p, v->frag)) != NULL)
+          return e;
+        ufs_i_add_frags(v, in, -(int64_t)v->frag);
+        set_entry(v, blk, i, 0);
+      } else {
+        all = false;
+      }
+    }
+  }
+  *empty = all && base >= keep;
+  return NULL;
+}
+
+/* The file cut back to size bytes' worth of blocks: the inode's size is
+ * still the old one (the allocation follows it); the caller then sets the
+ * new size. */
+_kernel_oserror *ufs_truncate_blocks(ufs_volume_t *v, ufs_inode_t *in, uint64_t size, bool meta)
+{
+  uint64_t         old = ufs_i_size(v, in);
+  uint64_t         keep = (size + v->bsize - 1) / v->bsize;     /* lbns below this stay */
+  _kernel_oserror *e;
+
+  (void)meta;
+  if (!ufs_has_blocks(v, in))
+    return NULL;
+  /* the direct blocks */
+  for (uint64_t lbn = 0; lbn < UFS_NDADDR; lbn++) {
+    uint64_t a = ufs_i_db(v, in, (unsigned)lbn);
+
+    if (a == 0)
+      continue;
+    if (a >= v->size_frags)                      /* a tail is on a fragment, not a block */
+      return &ufs_err_corrupt;
+    if (lbn >= keep) {
+      uint32_t n = ufs_blksize(v, old, lbn) / v->fsize;
+
+      if ((e = ufs_free_frags(v, a, n)) != NULL)
+        return e;
+      ufs_i_add_frags(v, in, -(int64_t)n);
+      ufs_i_set_db(v, in, (unsigned)lbn, 0);
+    } else if (lbn + 1 == keep) {
+      uint32_t oldn = ufs_blksize(v, old, lbn) / v->fsize;
+      uint32_t newn = ufs_blksize(v, size, lbn) / v->fsize;
+
+      if (newn < oldn) {
+        if ((e = ufs_free_frags(v, a + newn, oldn - newn)) != NULL)
+          return e;
+        ufs_i_add_frags(v, in, -(int64_t)(oldn - newn));
+      }
+    }
+  }
+  /* the indirect ones */
+  {
+    uint64_t base = UFS_NDADDR;
+
+    for (unsigned lvl = 1; lvl <= 3; lvl++) {
+      uint64_t a = ufs_i_ib(v, in, lvl - 1);
+      uint64_t covers = span(v, lvl);
+
+      if (a != 0 && base + covers > keep) {
+        bool empty = false;
+
+        if ((e = free_ind(v, in, a, lvl, base, keep, &empty)) != NULL)
+          return e;
+        if (empty) {
+          if ((e = ufs_free_frags(v, a, v->frag)) != NULL)
+            return e;
+          ufs_i_add_frags(v, in, -(int64_t)v->frag);
+          ufs_i_set_ib(v, in, lvl - 1, 0);
+        }
+      }
+      base += covers;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *ufs_free_all(ufs_volume_t *v, ufs_inode_t *in)
+{
+  _kernel_oserror *e;
+
+  if (ufs_has_blocks(v, in)) {
+    if ((e = ufs_truncate_blocks(v, in, 0, false)) != NULL)
+      return e;
+    ufs_i_set_size(v, in, 0);
+  }
+  if (v->ufs2 && ufs_rd32(v, in->raw + 92) != 0) {            /* the extended attributes' blocks */
+    uint32_t extsize = ufs_rd32(v, in->raw + 92);
+
+    for (unsigned i = 0; i < 2; i++) {
+      uint64_t a = ufs_rd64(v, in->raw + 96 + 8 * i);
+      uint64_t have = extsize > i * v->bsize ? extsize - i * (uint64_t)v->bsize : 0;
+      uint32_t n = have >= v->bsize ? v->frag : (uint32_t)((have + v->fsize - 1) / v->fsize);
+
+      if (a == 0 || n == 0)
+        continue;
+      if (a >= v->size_frags)
+        return &ufs_err_corrupt;
+      if ((e = ufs_free_frags(v, a, n)) != NULL)
+        return e;
+      ufs_i_add_frags(v, in, -(int64_t)n);
+      ufs_wr64(v, in->raw + 96 + 8 * i, 0);
+    }
+    ufs_wr32(v, in->raw + 92, 0);
+  }
+  return NULL;
+}

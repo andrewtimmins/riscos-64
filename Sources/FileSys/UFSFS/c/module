@@ -1,0 +1,419 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* UFSFS (cmhg.UFSFSHdr): UFS1 and UFS2 volumes, read and (where the layout is known well) written, as
+ * a format driver on the kernel's VFS core (Doc.Kernel.Architecture,
+ * "Storage"; Doc.Plans.UFSFS), made the way NTFS and FatFS are (NTFS
+ * c.module).
+ *
+ * When the module starts it looks at every block device the kernel has and
+ * mounts each partition that turns out to be ext; a disc put in later is
+ * mounted when the block layer says so, and one taken out is dismounted
+ * the same way.  A disc is named by its volume label, or the device it is
+ * on if it has none.  A volume UFSFS cannot write (a device that is read
+ * only, a feature it does not keep up, a journal it cannot use) is mounted
+ * read only, and the log says why; one it cannot read is not mounted, and
+ * the log says that too.
+ *
+ * The format is read and written by c.volume and the files beside it; the
+ * VFS operations are c.riscos; the host test (test.c.host) runs the same
+ * files against images made by e2fsprogs.
+ *
+ * Every operation holds its volume's lock: a module has no way to run
+ * two operations on one volume at once, as the cache and the
+ * transaction are the volume's. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ufs.h"
+#include "kernel.h"
+#include "riscos.h"
+#include "runtime.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "modlog.h"
+#include "vfs.h"
+
+#include "UFSFSHdr.h"
+
+#define VOLUMES 8u
+
+static ufs_volume_t volumes[VOLUMES];
+static char         names[VOLUMES][24];
+static bool         in_use[VOLUMES];
+
+/* --- what c.volume needs ------------------------------------------------------------ */
+
+_kernel_oserror *ufs_block_read(void *device, uint64_t sector, uint32_t count, void *to)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, device, (long)sector, (long)count, to);
+}
+
+_kernel_oserror *ufs_block_write(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, device, (long)sector, (long)count, from);
+}
+
+_kernel_oserror *ufs_block_flush(void *device)
+{
+  return _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, device);
+}
+
+int64_t ufs_now_ns(void)
+{
+  long ns = 0;
+
+  if (_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns) != NULL)
+    return 0;
+  return ns;
+}
+
+/* A sleeping ticket lock (ADFS's dirs lock, ADFS c.module): fair, and a
+ * waiter sleeps on a futex rather than spinning. */
+void ufs_lock(ufs_volume_t *v)
+{
+  uint32_t mine = __atomic_fetch_add(&v->lock_next, 1u, __ATOMIC_ACQ_REL);
+
+  for (;;) {
+    uint32_t now = __atomic_load_n(&v->lock_serving, __ATOMIC_ACQUIRE);
+
+    if (now == mine)
+      return;
+    (void)runtime_futex_wait(&v->lock_serving, now, -1);
+  }
+}
+
+void ufs_unlock(ufs_volume_t *v)
+{
+  uint32_t now = __atomic_add_fetch(&v->lock_serving, 1u, __ATOMIC_ACQ_REL);
+
+  if (__atomic_load_n(&v->lock_next, __ATOMIC_ACQUIRE) != now)
+    runtime_futex_wake(&v->lock_serving, UINT32_MAX);
+}
+
+/* The table of volumes, held while a slot is chosen and filled (NTFS
+ * c.module, volumes_lock). */
+static volatile int volumes_held;
+
+static void volumes_lock(void)
+{
+  while (__atomic_exchange_n(&volumes_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void volumes_unlock(void)
+{
+  __atomic_store_n(&volumes_held, 0, __ATOMIC_RELEASE);
+}
+
+/* The variant of each disc, for the Discs page to say (Disc$Variant$UFSFS$name). */
+static void set_variant(const char *name, const char *text)
+{
+  char var[80];
+
+  snprintf(var, sizeof var, "Disc$Variant$UFSFS$%s", name);
+  if (text != NULL)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), var, text, (long)strlen(text), 0L, 4L);
+  else
+    (void)_swix(OS_SetVarVal, _INR(0, 4), var, 0L, -1L, 0L, 4L);
+}
+
+static void say(const char *line)
+{
+  modlog_say(line);                   /* the VDU in a command, else the log (KernelLib h.modlog) */
+}
+
+/* --- mounting what is there ---------------------------------------------------------- */
+
+/* One device, tried as ext and mounted if it is; true if it was.  With the
+ * table held. */
+static bool mount_device(long device)
+{
+  block_info_t     info;
+  ufs_volume_t    *v = NULL;
+  char            *name = NULL;
+  unsigned         slot = 0;
+  long             mount = 0;
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i] && volumes[i].device == (void *)(uintptr_t)device)
+      return false;
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, device, &info) != NULL)
+    return false;
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (!in_use[i]) {
+      v = &volumes[i];
+      name = names[i];
+      slot = i;
+      break;
+    }
+  if (v == NULL)
+    return false;
+
+  if ((e = ufs_mount((void *)(uintptr_t)device, info.sector_size, info.sectors,
+                     (info.flags & BLOCK_READ_ONLY) != 0, v)) != NULL) {
+    if (e != &ufs_err_not_ufs) {
+      char line[300];
+
+      snprintf(line, sizeof line, "UFSFS: %s is not mounted: %s", info.name, e->errmess);
+      say(line);
+    }
+    return false;
+  }
+
+  snprintf(name, sizeof names[0], "%s", v->label[0] != 0 ? v->label : info.name);
+  for (char *p = name; *p != 0; p++)
+    if (*p == ' ' || *p == '.' || *p == ':' || *p == '$' || *p == '/' || *p == '#' || *p == '*')
+      *p = '_';
+
+  e = _swix(OS_VFS, _INR(0, 8) | _OUT(0), (long)VFS_Mount, &ufs_driver, v, "UFSFS",
+            (long)UFS_NUMBER, name, (uint64_t)UFS_ROOT_INO,
+            (long)((v->writable ? 0 : VFS_MOUNT_READ_ONLY) | VFS_MOUNT_DEVICE), device, &mount);
+  if (e != NULL) {
+    char line[300];
+
+    snprintf(line, sizeof line, "UFSFS: %s could not be mounted as UFSFS::%s: %s", info.name,
+             name, e->errmess);
+    say(line);
+    (void)ufs_unmount(v);
+    return false;
+  }
+  v->mount = (void *)(uintptr_t)mount;
+  in_use[slot] = true;
+  set_variant(name, v->variant);
+  {
+    char line[400];
+
+    snprintf(line, sizeof line,
+             "UFSFS: %s is %s on %s, %u bytes a block, %llu fragments of %u, as UFSFS::%s, %s%s%s",
+             info.name, v->variant, info.kind, (unsigned)v->bsize,
+             (unsigned long long)v->size_frags, (unsigned)v->fsize, name,
+             v->writable ? "read and write" : "read only",
+             v->writable ? "" : " (", v->writable ? "" : v->ro_reason);
+    if (!v->writable) {
+      size_t n = strlen(line);
+
+      if (n + 2 < sizeof line)
+        strcpy(line + n, ")");
+    }
+    say(line);
+  }
+  return true;
+}
+
+static void mount_everything(void)
+{
+  long     device = 0;
+  unsigned there = 0;
+
+  volumes_lock();
+  for (;;) {
+    long next = 0;
+
+    if (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NextBlock, device, &next) != NULL ||
+        next == 0)
+      break;
+    device = next;
+    (void)mount_device(device);
+  }
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i])
+      there++;
+  volumes_unlock();
+  if (there == 0)
+    say("UFSFS: no UFS volumes were found");
+}
+
+/* A device has gone: every volume on it dismounted, in use or not, and
+ * Service_DiscDismounted issued (NTFS c.module, dismount_device). */
+static void dismount_device(long device)
+{
+  for (;;) {
+    int  slot = -1;
+    char disc[40];
+
+    volumes_lock();
+    for (unsigned i = 0; i < VOLUMES && slot < 0; i++)
+      if (in_use[i] && volumes[i].device == (void *)(uintptr_t)device) {
+        slot = (int)i;
+        snprintf(disc, sizeof disc, "UFSFS::%s", names[i]);
+        (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_DismountGone, volumes[i].mount);
+        set_variant(names[i], NULL);
+        in_use[i] = false;
+        /* The device is gone: nothing can be written to it. */
+        volumes[i].device = NULL;
+        ufs_free_volume(&volumes[i]);
+      }
+    volumes_unlock();
+    if (slot < 0)
+      return;
+    {
+      char line[80];
+
+      snprintf(line, sizeof line, "UFSFS: %s dismounted: its disc has gone", disc);
+      say(line);
+    }
+    (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, disc);
+  }
+}
+
+/* Dismount (OS_VFS 52): VFS_Dismount, refused while the disc is in use;
+ * then what the volume keeps is written back and Service_DiscDismounted
+ * issued. */
+_kernel_oserror *ufs_module_dismount(void *disc)
+{
+  ufs_volume_t    *v = disc;
+  _kernel_oserror *e = NULL;
+  char             name[40] = "";
+  int              slot = -1;
+
+  volumes_lock();
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i] && &volumes[i] == v)
+      slot = (int)i;
+  if (slot >= 0 && (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, v->mount)) == NULL) {
+    snprintf(name, sizeof name, "UFSFS::%s", names[slot]);
+    set_variant(names[slot], NULL);
+    in_use[slot] = false;
+    e = ufs_unmount(v);
+  }
+  volumes_unlock();
+  if (slot < 0)
+    return e;
+  {
+    char line[100];
+
+    snprintf(line, sizeof line, "UFSFS: %s dismounted%s", name, e != NULL ? " (with an error)" : "");
+    say(line);
+  }
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, name);
+  return e;
+}
+
+/* Check (OS_VFS 54): read only; a repair is a BSD's fsck_ffs's. */
+_kernel_oserror *ufs_module_check(void *disc, uint32_t flags, char *report, size_t size)
+{
+  ufs_volume_t    *v = disc;
+  _kernel_oserror *e;
+
+  if ((flags & VFS_CHECK_REPAIR) != 0) {
+    snprintf(report, size, "UFSFS does not repair volumes: run fsck_ffs on a BSD or Solaris computer");
+    return &ufs_err_unsupported;
+  }
+  ufs_lock(v);
+  e = ufs_check(v, report, size);
+  ufs_unlock(v);
+  return e;
+}
+
+/* Format (OS_VFS 55): a new UFS2 volume (variant 0), then mounted as any disc that comes is. */
+_kernel_oserror *ufs_module_format(void *device, const char *name, uint32_t flags, char *report,
+                                   size_t size)
+{
+  block_info_t     info;
+  _kernel_oserror *e;
+
+  (void)flags;
+  if ((e = _swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, (long)(uintptr_t)device, &info)) != NULL)
+    return e;
+  if ((e = ufs_mkfs(device, info.sector_size, info.sectors, name, report, size)) != NULL)
+    return e;
+  volumes_lock();
+  (void)mount_device((long)(uintptr_t)device);
+  volumes_unlock();
+  return NULL;
+}
+
+void ufs_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == (int)Service_BlockDeviceAdded) {
+    volumes_lock();
+    (void)mount_device((long)r->r[2]);
+    volumes_unlock();
+  } else if (service_number == (int)Service_BlockDeviceRemoved) {
+    dismount_device((long)r->r[2]);
+  }
+}
+
+/* --- the module ---------------------------------------------------------------------- */
+
+_kernel_oserror *ufs_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &ufs_driver);
+  if (e != NULL)
+    return e;
+  mount_everything();
+  (void)_swix(Free_Register, _INR(0, 2), (long)UFS_NUMBER, ufs_free_entry, pw);
+  return NULL;
+}
+
+static bool mounted_at_directory(void *mount)
+{
+  long flags = 0, root = 0;
+
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(3) | _OUT(4), (long)VFS_MountInfo, mount, &root,
+            &flags) != NULL)
+    return false;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, root);
+  return (flags & VFS_MOUNT_AT_DIRECTORY) != 0;
+}
+
+/* A volume still in use cannot be dismounted (VFS_Dismount refuses), and
+ * then the module refuses to go, since the kernel would call into it. */
+_kernel_oserror *ufs_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  for (unsigned pass = 0; pass < 2; pass++)
+    for (unsigned i = 0; i < VOLUMES; i++)
+      if (in_use[i] && (pass == 1 || mounted_at_directory(volumes[i].mount))) {
+        if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, volumes[i].mount)) != NULL)
+          return e;
+        set_variant(names[i], NULL);
+        in_use[i] = false;
+        (void)ufs_unmount(&volumes[i]);
+      }
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &ufs_driver)) != NULL)
+    return e;
+  (void)_swix(Free_DeRegister, _INR(0, 2), (long)UFS_NUMBER, ufs_free_entry, pw);
+  return NULL;
+}
+
+/* *UFSFS makes it the current filing system; *UFSFSMount looks for ext
+ * volumes again. */
+_kernel_oserror *ufs_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  (void)arg_string;
+  (void)argc;
+  (void)pw;
+  if (cmd_no == 0)
+    return _swix(OS_FSControl, _INR(0, 1), 14, "UFSFS");
+  mount_everything();
+  return NULL;
+}
