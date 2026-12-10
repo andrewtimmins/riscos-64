@@ -26,12 +26,13 @@
 #   hibtest     c.hiblz: the hibernation image's page compressor
 #   lz4test     c.lz4: compressed memory's compressor, round trips of pages
 #   hyptest     c.hypdecode and c.stage2: the hypervisor's syndrome decoding and its tables
+#   lsesstest   h.loginrule: where a task's login session comes from, who sets it
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -50,6 +51,7 @@ work/inc:
 	@ln -sf $(KH)/lz4 work/inc/lz4.h
 	@ln -sf $(KH)/hypdecode work/inc/hypdecode.h
 	@ln -sf $(KH)/stage2 work/inc/stage2.h
+	@ln -sf $(KH)/loginrule work/inc/loginrule.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -79,6 +81,10 @@ work/ticktest: ticktest.c ../c/tick ../h/tick $(wildcard ticks/*.h) | work/inc
 
 work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 | work/inc
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ hyptest.c -x c ../c/hypdecode ../c/stage2 -x none
+
+work/lsesstest: lsesstest.c ../h/loginrule | work/inc
+	@ln -sf $(KH)/loginrule work/inc/loginrule.h
+	$(CC) $(CFLAGS) -o $@ lsesstest.c
 
 clean:
 	rm -rf work
