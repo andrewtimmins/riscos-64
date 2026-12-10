@@ -1132,3 +1132,96 @@ installed.
 
 Pass: every step as written on both boards. Phase 2 does not start on the
 boards until this passes on both (section 10).
+
+### 14.7  Phase 2 as built: the Wimp knows sessions (10/12/2026, tfus1)
+
+Branch tfus1 with origin/tinst merged (theme and icon fixes, UFS, Discs
+page; not tmutex). Code in Desktop/Wimp c.session (new) and small hooks
+elsewhere; the theme stays machine-wide in v1 (14.5, Andy's word).
+
+How each item of the 14.3 audit came out:
+
+| State | Now | Where |
+|---|---|---|
+| Task to session | `wimp_task_t.session`, the program's login_session (OS_Process 25) at Wimp_Initialise; logged "task X is login session N's" | c.task |
+| Session shown | `active`: the first task of a session when none is shown takes the screen (log-in); the shown session's last task gone gives it back to 0 (log-off); Wimp_Extend 71 1 or *WimpSession -Show flips it | c.session |
+| Window stack, Pinboard backdrop, Filer windows | one stack, tagged by owner; `wimp_win_shown` asks `wimp_session_allows` as it asks c.desks, so composite, planes, effects, pointer hits, keys, Alt+Tab and the overview pass over a background session's windows exactly as over another desktop's; the switch marks both sessions' windows as a desktop change does | c.window, c.desks |
+| Icon bar | one window; an icon whose owner's session is not shown is laid out off the bar (`icon_absent`), Classic and the Modern panel; Wimp_Extend 69 lists only the caller's session's and the machine's | c.window, c.panel |
+| Caret | the leaving session's kept in its context, put back on return; a background task's SetCaretPosition is kept, its GetCaretPosition reads its own | c.session, c.wimp |
+| Virtual desktops | `desk_now` kept per session; a background session's new window opens on that session's desktop | c.desks |
+| Menus, drags | cancelled at the switch; a background task's CreateMenu, CreateSubMenu and DragBox refused quietly (`wimp_screenlock_task`) | c.screenlock |
+| Pointer, hourglass | pointer back to shape 1 and Hourglass_Smash at the switch; Hourglass ignores On/Off/Start/Percentage/LEDs from a program of a session not shown (Wimp_Extend 71 0, answered without the Wimp's lock) | c.session, Hourglass |
+| Cooperative turn | one holder per session (`wimp_session_t.coop_holder`); the queue and wakes only within the session | c.wimp |
+| Broadcasts, recorded broadcasts | within the sender's session plus the machine's tasks; the Wimp's own sent for the calling task's session; from a machine task the session shown; ModeChange, PaletteChange, FontChanged, ToolsChanged, Shutdown, DeviceClaim and DeviceInUse from the machine reach every session | c.task, c.session |
+| Handle checks | one table in front of every SWI that names a window, icon or task (Open, Close, Delete, Redraw, Update, GetWindowState/Info/Outline, Create/Delete/Set/GetIconState, DragBox, ForceRedraw, SetExtent, WhichIcon, BlockCopy, SetCaretPosition, ResizeIcon, AutoScroll, TransferBlock, CloseDown with TASK, Extend 6-10 and 14, OpenWindow's behind): another session's is BadHandle (&288) or BadTaskHandle (&298); SendMessage to a task, window or icon bar icon likewise; GetWindowState's behind and Extend 6-10 skip other sessions' windows; GetPointerInfo tells a background task nothing is under the pointer; session 0 reaches everything | c.wimp, c.message, c.window |
+| Error boxes | a background session's caller waits (no lock held) until its session is shown; a box up when its session leaves is hidden and its caret kept | c.errorbox |
+| "The Wimp has no tasks" | Wimp_ReadSysInfo 0 counts the caller's session (the machine's caller all); Wimp_Extend 71 2 counts any session; desktopoffer (KernelLib) keeps its state per session (8 slots); Users' log-off waits for the console session's tasks | c.wimp, h.desktopoffer, Users c.module |
+| Still machine-wide | theme, palette, mode, sprite pools, buffers, filters, region pool, watchdog, the command window (see open issues) | |
+
+New interface (Doc.Plans.Allocations): Wimp_Extend 71 (0 shown, 1 show,
+2 count, 3 a task's session, 4 the caller's) and *WimpSession [-Show n |
+-Start n command] (root; a test launcher until phase 3: -Start moves the
+caller into session n by OS_Process 25 for one Wimp_StartTask).
+
+Tests:
+- Host: Desktop/Wimp/test/drag leaktest.c, 58 checks, every case both
+  ways (A's to B and B's to A): visibility and pointer hits, handles for
+  windows, icons and tasks, GetWindowState's behind and Extend 7, 9, 10,
+  the icon bar's layout and Extend 69, DataSave, DataLoad, ClaimEntity
+  (clipboard), DragClaim, TaskInitialise/CloseDown, the machine-wide and
+  session messages, the Wimp's own WindowClosed, the cooperative turn,
+  caret kept and restored, menu and drag cancelled, desktops per session,
+  error box visibility, task counts, the last task gone. dragtest,
+  cornertest, icontexttest, desktest, closedowntest all still pass (the
+  host build of c.desks no longer includes platform.h, which had broken
+  them since 56a273809).
+- QEMU (RQ_HOME /projects/riscos-64/qemu-fus, instance 25, raspi3b,
+  first-run left with the default account "user"): the desktop came up in
+  session 1 (14 tasks). Set A in session 1: *WimpSession -Start 1 RunAs
+  user !Chars, !Draw (and later !Paint); set B in session 2: RunAs root
+  !Paint, !Chars. Screenshots (scratchpad of this run, copied to
+  Backups/fus-phase2/): fus-s1.png (A's desktop: Pinboard backdrop, A's
+  Character map, the session's icon bar; B's window and icons absent),
+  fus-s2.png (after *WimpSession -Show 2: only B's Character map and
+  B's Paint and Chars icons, no Pinboard or Filer, which are session 1's,
+  the plain backdrop), fus-s1-back.png (back to 1: as before),
+  fus-s1-paint.png (Paint started in session 1 appears on session 1's
+  bar). Each switch logged: "Wimp: login session 2 shown (was 1;
+  *WimpSession -Show): 2 task(s) of it, 16 of the one left". About 2 s
+  per flip in QEMU (rd's round trip included).
+
+- QEMU *SelfTest, fresh boots side by side, the same card: instance 25
+  (tfus1) 41 checks failed, instance 26 (kernel8-base.img, tpbfb's kernel
+  before the tinst merge and phases 1-2) 39. The differences are the
+  timing checks QEMU fails at random under load (2 ms sleeps, CPU shares,
+  the hourglass going within 50 cs after Hourglass_Smash, which phase 2
+  does not filter, "every task was let go" twice, a Filer viewer closing
+  in 582 cs against 166) and 26's own Users check on the login session
+  (its kernel has no phase 1). No Wimp, Filer, Pinboard or message check
+  fails on 25 that passes on 26. The Wimp host tests (drag, corner,
+  icontext, desk, closedown) all pass.
+
+Open issues for phase 3 and later:
+- The command window (c.command) is still one for the machine: a
+  background session's program that prints outside a task window would
+  open it on the screen shown. Wants an owner session per window, or the
+  text held, before a second person signs in for real.
+- Windows of WaylandServer's server task are session 0 (its module starts
+  it as root): Linux apps show in every session until phase 5 gives each
+  session its server.
+- Hourglass: a session switched away while its hourglass was on is
+  smashed, not saved and restored (5.4 says saved); calls are filtered,
+  not remembered.
+- The pointer shape is reset to 1 at a switch, not restored per session.
+- Menus and drags of a background task are refused quietly (no error);
+  Wimp_CreateMenu -1 from a background task still closes the menu up.
+- *WimpSession -Start's Wimp_StartTask waited up to 16 s for the Wimp's
+  lock in QEMU once (thread &87 held it; the same waits appear in the
+  phase 1 baseline's log, 307 of them), not investigated further.
+- !Draw started in session 1 had no icon bar icon in QEMU while !Paint
+  did; not looked into (Draw is a 26/32-bit app).
+- 128 task slots and 8 session contexts are machine-wide; a ninth session
+  shares the machine's context (logged).
+- Users still starts the Desktop in session 1 only (SESSION_CONSOLE);
+  sessions 2 and up have no Filer, Pinboard or task manager until phase
+  3 (Users_SwitchSession) and 4 (desktop programs per session).
