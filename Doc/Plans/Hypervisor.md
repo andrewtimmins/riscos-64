@@ -844,6 +844,32 @@ What was built, and how it differs from 3 to 5 above:
   modules are missing: Phase 1's), so `rqv ... --append selftest=off` and
   `*VMTest` is how it is run.
 
+* **The Phase 1 image as a guest (this table's Phase 3, first step) works in QEMU.**
+  `*VMBoot <file>` (kernel `c.vmboot`, a test tool: an in-kernel VMM, not
+  `vmrun`) runs `Images/Virt` `work/Image` as a guest of the hypervisor on one
+  vCPU with 128 MB: it builds a device tree (memory, a CPU with PSCI by HVC, the
+  GICv3, the four timer PPIs, a PL011), loads the image at `RAM + 0x80000` with the
+  tree in X0, and emulates the PL011 (output to the log as `guest: ...`), the
+  GICv3's registers (as registers that read back, with their identification
+  words and a redistributor that wakes), the `ICC_*` registers and `CNTP_*` (by
+  system register trap) and the timers' interrupts through the virtual IRQ line
+  (a one-source GIC: `ICC_IAR1_EL1` gives PPI 27 or 30 when its timer is
+  due).  Result, on QEMU 11.1 `-M virt,virtualization=on -cpu cortex-a72`, the
+  hypervisor nested in TCG: the guest's HAL prints at once, the kernel starts its
+  milestones 4, 5 (interrupts, the tick and preemptive threads, so the timer
+  interrupt path works), 6, 8, 9 and the `*` prompt ("Supervisor") after about 25 s
+  of the host's time, 510 console lines in 90 s, then idles in `WFI` (177147 `WFI`
+  exits, 2394 host interrupts taken while it ran).  Run it with
+  `Tools/qemu/hyptest vmboot`.  Not built: more than one vCPU, virtio devices, the
+  GIC for any other interrupt, `vmrun`.
+* **Found by it**: `HCR_EL2.DC` makes the guest's own stage 1 never come on
+  (above); the first debugging hint was the guest's `ESR_EL1` (a data abort
+  with `DFSC` 0, address size fault, at a virtual address used as physical).
+* **Open**: the boot-time self-test run does not work on the `virt` image (it
+  stops in `c.testmodules`, where TestSMP and TestLegacy are not in the image):
+  Phase 1's.  The Pi image (QEMU `raspi3b`, EL2 at entry, no GICv3 system
+  registers) is the one that runs the boot-time pass.
+
 What needs a board is in Doc.Interface.Hypervisor.  One correction to 2: the
 RK3399's interrupt controller is a GIC-500 (GICv3), which is what 2 says; it
 is not a GIC-400, which has the GICv2 `GICH`/`GICV` interface.
