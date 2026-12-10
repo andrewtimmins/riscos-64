@@ -929,10 +929,88 @@ Branch `tvms` (from `thyp2`); `Sources/Apps/VMs` and `Doc/Interface/VMs` describ
   shared folders, RISC OS 5 and the old machines; the Linux guest's display (a `simple-framebuffer`
   node for ramfb is not made, so Linux has the console only).
 
+### 12.5 Interrupts, timers and pinning as built (thyp3, 10/12/2026)
+
+Branch `thyp3` (from `tpbfb`); QEMU only (`-M virt,virtualization=on`, nested in TCG); no board touched.
+Doc.Interface.Hypervisor has the calls.
+
+* **GICv3 virtual CPU interface (4.3, hardware back end).**  The stub (`s.hyp`) loads and saves
+  `ICH_VMCR_EL2`, `ICH_AP0R/AP1R<n>_EL2` (as many as `ICH_VTR_EL2.PRIbits` has) and the list registers
+  (`ListRegs + 1`) with the vCPU, takes `MISR`, `EISR` and `ELRSR` on the way out, and switches the
+  interface off for the host.  `hyp_vcpu_t` grew by 208 bytes (`h.hyp`, offsets and static assertions).
+  With option 1 the guest's `ICC_*` are the hardware's virtual ones: no `TALL0/TALL1/TC` traps, so
+  `ICC_IAR1_EL1`, `ICC_EOIR1_EL1`, `ICC_PMR_EL1` and the rest cause **no exit** (`ICC_SGI1R_EL1` still
+  traps, as `HCR_EL2.IMO` makes it).  The kernel keeps what is waiting for a free list register (32,
+  highest priority first), refills at every entry, asks for a maintenance interrupt (`UIE`) when it has
+  more than the registers hold, drops a list register's stale EOI bit after reporting it (a list register
+  that is invalid but has EOI set keeps the maintenance interrupt asserted: found by the first test run,
+  which hung), and decides for a WFI whether anything is pending (PMR, group enable, priority) before it
+  exits.  The `HW` bit is always cleared: a guest's end of interrupt never deactivates a physical one.
+  The maintenance interrupt is PPI 25; the HALs enable it (and PPI 26) in every redistributor.
+  The old `HCR_EL2.VI` route is the fallback and is unchanged (no option 1, or a CPU without it).
+* **Host deadline on CNTHP (4.2).**  The stub arms `CNTHP_CVAL/CTL_EL2` with the host's saved
+  `CNTV_CVAL/CTL` on entry if it is enabled and not masked, and disables it on exit before the
+  host's `CNTV` is put back.  `*VMTest` sets kernel timers while a guest spins on CPU 0: 0.3 ms
+  mean, 0.4 ms worst in QEMU (unloaded host) where waiting for the tick averages 5 ms.  The check
+  is a median because a loaded host delays single samples.  **Not done for the Pi 3:** its
+  `CNTHPIRQ` is a bit of the BCM2836 local timer interrupt control (`IDEV_CNTHP` in `h.bcm2837`)
+  and enabling it unclaimed risks an unhandled device; HAL_BCM2837 needs it enabled (with a handler or an
+  ignore) and *VMTest on the board before it is turned on.
+* **WFI timer.**  Options 2 and 3: Run waits in the kernel when the guest sleeps in WFI, with a
+  `ktimer_t` for the guest's virtual timer as host time, woken by an interrupt, Stop or Destroy
+  (futex on a kernel word), and injects vINTID 27 itself when it is due (or returns with cause 1).
+  `*VMTest`: 5 ms asked, 5.7 to 6.2 ms taken, the interrupt taken, no exit for the monitor.  vmrun
+  still sleeps by its own futex timeout (it also owns the emulated CNTP), so it does not use these.
+* **Pinning (5).**  `OS_Hypervisor 24, MapMemory` maps the caller's own pages: touched, held
+  (`mmu_space_page_hold`), mapped page by page, held until Unmap, Destroy or the task ends.  `vmrun
+  -pintest`: 12 checks, a write by the program is at once visible to the guest and the reverse.
+  Not yet used by `vmrun` for guest RAM (its RAM stays `AllocMemory`, contiguous and in 2 MB blocks,
+  which the TLB prefers; pinning is for sharing, as virtio-fs DAX will).
+* **GICv2.**  HAL_Virt drives a GICv2 as well as a GICv3 (`c.gic`, `s.start`), chosen from the device
+  tree: boots on QEMU `gic-version=2` to the `*` prompt on 4 CPUs, every CPU ticking, IPIs, the UART
+  and virtio SPIs and IPv6 router advertisements received.  vmrun has a GICv2 for guests (`-gic2`):
+  distributor (ITARGETSR, SGIR, banked first words) and CPU interface (IAR, EOIR, PMR, BPR, RPR,
+  HPPIR) emulated by MMIO exits, interrupts by `HCR_EL2.VI`: the Pi 3's path.
+* **Lazy FP: not done.**  The FP and SIMD registers are saved and loaded eagerly on every entry and
+  exit.  `CPTR_EL2.TFP` laziness needs a trap handler for the guest and for the host (the host's
+  FP state is live in the kernel's threads), and the exit count the guests take, not the register
+  copy, is what the numbers say to attack first.
+
+Numbers (QEMU 11.1.2 TCG, nested, host load 20 to 40 from other agents, so wall times mean nothing and
+the exit counts are what is repeatable):
+
+RESULTS_TABLE
+
+What the QEMU runs cannot show: the cost of an exit (TCG's, not an A53's or an A72's), the Pi's
+EL2 entry, the BCM2836, and the GIC-500's behaviour with `ICH_HCR_EL2.En` while a physical interrupt
+is pending (QEMU models it, a GIC-500's list registers and maintenance interrupt are the
+RK3399's to prove).
+
+TryBoot plan for the Pinebook (not run: the board was another agent's):
+
+1. Take `/projects/riscos-64/boardlock.sh` (read it first); release between steps; never hold 20 minutes.
+2. Build the Pinebook image from `thyp3` merged with `tpbfb` (the merge is the coordinator's; `thyp3` only
+   touches `Sources.Arch.AArch64 s.hyp h.hyp`, `Sources.HAL.HAL_RK3399 c.gic` (PPI 25 and 26 on), the
+   kernel's hypervisor files and `Sources.Apps.VMs c.vmm c.vmrun h.vmint h.vmm`).
+3. `Tools/pi/rd kernel` is not allowed; use TryBoot with that image (Backups/scripts, memory
+   notes), serial at `/dev/ttyUSB0` 1500000 baud as the first thing to watch.
+4. On the serial log: "hypervisor: the GICv3 virtual CPU interface has N list registers" (the GIC-500's is 4,
+   priority bits 5), then `*VMTest`: 73 checks; the CNTHP check is the one to read (0.3 ms
+   mean in QEMU; on the A53s and the A72s alike, and with the vCPU moved between the clusters).
+5. `*Run <vmrun> Test` with the RiscOS-64 guest on one vCPU, then Debian's netboot kernel: look for
+   `vgic-hw` in the `-debug` line (`vmrun <machine> -debug`), `sysreg` near zero, and the guest reaching its
+   prompt.  `-sw` for the same machine is the comparison.  If the board hangs on the first run, boot
+   again and run with `-sw` first: that isolates the list registers from the rest.
+6. Things to watch for on the real GIC-500: the guest taking a maintenance interrupt storm (a stale list
+   register: `*VMTest` would hang there), PPI 25/26 priority and group (the HAL gives them its one
+   priority and Group 1), `ICC_SRE_EL2.Enable` (the HAL's `drop_to_el1` sets it), and TF-A's view of
+   `ICH_*` (it does not trap them).
+7. `*VMTest` twice more, then leave the board booted on its installed kernel.
+
 ## 13 Open points
 
-1. **GICv2 in HAL_Virt** is needed by the Pi back end of the hypervisor and by
-   QEMU's default machine; Phase 1 has GICv3 only.
+1. **GICv2 in HAL_Virt**: done in thyp3 (12.5); the Pi's own back end (a guest GICv2 from vmrun on a
+   Pi 3) is built and proved in QEMU only.
 2. **EL2 on the Pi** is assumed from the HAL's `drop_to_el1` which handles EL3 and
    EL2; to be confirmed on the board (the stub's first job, `STUB_VERSION`, logs it).
 3. **Number allocations**: the SWI is `OS_Hypervisor` `&91` (12.3; `&82840` was
