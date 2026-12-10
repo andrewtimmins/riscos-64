@@ -68,6 +68,10 @@ RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5; the number is RiscOS-6
 | &4D5 | DiscNotPresent | ENODEV | Disc not present |
 | &44E | NotPrivileged | EPERM | OS_VFS is for modules, not programs |
 | &44F | BadReason | EINVAL | Bad OS_VFS call |
+| &52E | BadBlockDriver | EINVAL | Not a block driver this kernel knows, or not a block device |
+| &52F | BadBlockRange | EIO | The device could not be read |
+| &530 | BlockReadOnly | EROFS | That device is read only |
+| &531 | TooManyBlocks | ENOMEM | Too many block devices of that kind |
 | &46F | NotAdministrator | EPERM | Only an administrator can do that |
 | &50D | NoDiscOp | ENOTSUP | &lt;fs&gt; cannot do that to a disc |
 | &510 | Running | ETXTBSY | That file is code a running program is using: write a new file and rename it over this one |
@@ -2861,11 +2865,11 @@ Both halves are set: RISC OS's access bits, which every format keeps, and the mo
 | On entry | R6 (X6) | int64 | the directory, or -1 |
 | On entry | R7 (X7) | bits32 | AT_SYMLINK_NOFOLLOW &100 |
 
-A disc whose format has nowhere to keep an owner gives &449, which carries EPERM, rather than saying it did something it did not do.  ADFS G keeps one; nothing else here does.
+A disc whose format has nowhere to keep an owner gives &532, which carries EPERM, rather than saying it did something it did not do.  ADFS G keeps one; nothing else here does.
 
 | Error | Name | errno | Message |
 |---|---|---|---|
-| &449 | NoOwners | EPERM | This disc has nowhere to keep an owner |
+| &532 | NoOwners | EPERM | This disc has nowhere to keep an owner |
 
 #### OS_Path &10: SetTimes
 
