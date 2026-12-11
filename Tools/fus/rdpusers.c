@@ -40,13 +40,17 @@
  *   -signin <name> <password> <address> <seat> <token>   the check, then AttachSession
  *   -detach <seat> <token> <0|1>                DetachSession (1: sign out)
  *   -switch <name> <password>       Users_SwitchSession (the screen)
- *   -end <session>                  Users_LogOff 8 (signed out from outside) */
+ *   -end <session>                  Users_LogOff 8 (signed out from outside)
+ *   -chmod <path> <octal mode>      chmod, for an /etc copied to a RAM disc whose
+ *                                   shadow must be private before passwords
+ *                                   can be set (the R5 test, Doc.Plans.RDPServer 17) */
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "kernel.h"
 #include "swis.h"
@@ -146,7 +150,10 @@ int main(int argc, char *argv[])
     (void)_swix(OS_ReadMonotonicTime, _OUT(0), &cs);
     seed = 0x9E3779B97F4A7C15ull ^ (uint64_t)cs;
   }
-  if (strcmp(argv[1], "-create") == 0 && argc == 6)
+  if (strcmp(argv[1], "-chmod") == 0 && argc == 5) {
+    rc = chmod(argv[2], (mode_t)strtoul(argv[3], NULL, 8)) != 0;
+    fprintf(out, "chmod %s %s: %s\n", argv[2], argv[3], rc ? "failed" : "ok");
+  } else if (strcmp(argv[1], "-create") == 0 && argc == 6)
     rc = said(_swix(0x81E05 /* Users_Create */, _INR(0, 3), argv[2], argv[2], atol(argv[4]),
                     argv[3]), "create");
   else if (strcmp(argv[1], "-smb") == 0 && argc == 5)
