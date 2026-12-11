@@ -567,7 +567,7 @@ look; Classic must not be second class (modern-theme-decisions).
    1b), as GNOME and Windows put it.
 3. The lock screen itself lists everyone (6.2): it is the place to switch.
 4. Commands: `*SwitchUser [<user>]` (locks, then shows the lock screen with
-   the person chosen) for Key$n; SWI Users_SwitchSession (&81E14). There is
+   the person chosen) for Key$n; SWI Users_SwitchSession (&81E15; &81E14 went to AdminFileOp first, 14.8). There is
    no Alt in the Wimp's key codes (LockScreen 4), so no default hot key.
 5. "Users icon-bar menu": none exists today; none is added.
 
@@ -759,7 +759,7 @@ Sizes are rough agent-time (days of one agent): S 1 to 2, M 3 to 5, L 6 to
 | 0 | Measure: free memory and processes for one and two signed-in people on both boards; audit every list and singleton the Wimp walks (the nine in 4.4); decide section 12 | S | board numbers recorded in this document; the audit list becomes the leak test's cases |
 | 1 | Kernel: `login_session` field, OS_Process attribute bit 10 and reasons 24, 25; inherited by fork, chain, start; Start with ids+vars+session used by every module start | M | kernel self-test beside testcreds: set, inherit, setsid and su cannot change it, non-root refused; boards: TryBoot, `*SelfTest` twice (self-tests-run-twice) |
 | 2 | Wimp contexts: task to session, per-session lists, visibility (generalising screenlock), broadcast scope and message classes, handle checks, cooperative turn per session, switch flip; no UI | L | host leak test with two sessions (4.5); two RunAs task sets on a board: A's windows, icons, messages and clipboard never appear in B; a log of every switch |
-| 3 | Users module: session table, Users_LogOn beside, Users_SwitchSession (&81E14), Users_Enumerate sessions, session-scoped log-off, `*SwitchUser`, Service_UserSessionSwitched, `su_stack` per session; overlay extended (Wayland vars) | L | host tests on a RAMFS /etc (as selftest); board: log in two accounts, switch, log off one while the other runs; the * prompt follows the active session |
+| 3 | Users module: session table, Users_LogOn beside, Users_SwitchSession (&81E15), Users_Enumerate sessions, session-scoped log-off, `*SwitchUser`, Service_UserSessionSwitched, `su_stack` per session; overlay extended (Wayland vars) | L | host tests on a RAMFS /etc (as selftest); board: log in two accounts, switch, log off one while the other runs; the * prompt follows the active session |
 | 4 | Desktop programs per session: Filer, Pinboard, Switcher, Notifications and TaskWindow started per session with ids; module tables keyed by session; Notify split by person; Filer commands route by caller | M | host: Filer started for B while A active has B's ids; board screenshots: separate icon bars, Pinboards and Filer windows; A's notice never shown to B |
 | 5 | Linux apps and services: WaylandServer per session (no kill-restart), frame callbacks withheld from hidden sessions, SoundStream session tag and mute, microphone and camera owned by the active session, power override per session | L | board: Chromium in A keeps loading while B is active, no sound, then resumes; Wayland clipboard A to B refused; audio and camera checks by ear and indicator |
 | 6 | UX: Switch user menu, lock screen list, quick settings row, password prompt, shutdown warning, Configure page (Paper and Classic), `*Key` support, cut transition | L | built from the mock-ups, then compared pixel for pixel by screenshot on both boards (drive-the-ui-before-handing-it-over); Andy looks at the monitor (the-monitor-is-the-truth) |
@@ -1236,3 +1236,149 @@ Open issues for phase 3 and later:
   the board has no serial line here, so which check is the extra one is
   not known (the TryBoot kernel also carries the tinst merge and phase 1).
   The board was left on its installed kernel.
+
+### 14.8  Phase 3 as built: the Users module's sessions (10-11/12/2026, tfus1)
+
+Tested in QEMU raspi3b (boards offline that night), RQ_HOME /projects/
+riscos-64/qemu-tfus1, the card of qemu-fus/base.qcow2 with this branch's
+kernel, instances 41 to 44. Evidence in Backups/fus-phase3 (screenshots and
+instance 43's serial log).
+
+As built:
+- Programmer/Users h.sesstable, c.sesstable: the table alone (no SWIs), so
+  the host test and the module's self-test check the same code. Up to 8
+  sessions (the Wimp's contexts), ids 1 to 65535 never given twice until a
+  restart, one per account, a *Su stack each, "global" for the session
+  that holds the machine's variables (the first signed in when nobody
+  was), the task of its Desktop, and when it was last shown, so that the
+  active one's log-off goes back to the person who was at the screen
+  before (6.5). h.account split out of h.users for the host build.
+- c.session: the active session is the console's: its person (or the top
+  of its *Su stack) has the kernel's console ids, its id is the kernel's
+  console login session (OS_Process 25 -1). `session_read` gives a task of
+  a signed-in session its own session's person (Sam's task manager logs
+  Sam off, not whoever is at the screen); the * prompt and the machine's
+  tasks get the active one. With nobody signed in, *Su keeps a stack of
+  its own at root's prompt, as before sessions.
+- Signing in beside (`session_log_on_beside`): a session that is not
+  global; their Desktop started by OS_Process Start with their ids, their
+  own variables (Users_RunAs's overlay plus Boot$ToBeLoaded,
+  Boot$ToBeTasks, Desktop$File, PosixEnv$XDG_RUNTIME_DIR and
+  PosixEnv$WAYLAND_DISPLAY for their uid, and Users$Session) and their
+  login session (bit 10); the screen and the console become theirs first.
+  The Desktop module, seeing Users$Session, leaves the machine's look,
+  font, first run and splash alone and goes straight to offering the
+  tasks; everything it starts is in the session (14.4).
+- SWIs: Users_SwitchSession is &81E15, not the &81E14 of section 6 and 10
+  (AdminFileOp had taken &81E14 on tfprop): R0 bit 0 R1 an id, else a
+  name; R2 the password (the person's or an administrator's own; root and
+  accounts with none need none) -> R0 the session. Someone signed in: their
+  session is made active; someone not: signed in beside. Users_Enumerate
+  R0 bit 30: the sessions (id, uid, flags active / caller's / global, name,
+  since, Wimp tasks); accounts' flags bit 5 is "signed in". Users_ReadConsole
+  R3 bit 2 more than one signed in, bit 3 a log-off of the caller's session
+  pending. Users_LogOff bit 2: the caller's session's desktop has ended (the
+  task manager says so itself); bit 3: end session R1 now, its tasks killed
+  (root, an administrator or its person; decision 11, for a session in the
+  background). Service_UserSessionSwitched &81C4A (R2 now, R3 before, R4
+  uid) after every change of the active session.
+- *SwitchUser [<name> [<password>]]: with no name the sessions (* the
+  active one); with one, as SwitchSession, asking for the password at the
+  prompt. *Users lists the sessions when there is more than one.
+- Log-off by session, not uid (14.5): the task manager's Log off with
+  someone else signed in sends PreQuit and Quit to its own session only
+  (the Wimp's delivery rule for session-0 tasks now excludes them for that
+  broadcast, leaktest case), skips Service_ShutDown, *ShutDown and
+  Service_ShutDownComplete (Switcher c.shutdown, `session_only`), and calls
+  Users_LogOff 4; Users waits for the session's tasks to be gone, ends the
+  rest by login session, takes the session out and gives the console and
+  the screen to the one shown before. The log-in window comes back only
+  when the last person leaves. *Logoff of the active session with others
+  signed in ends its programs too; *Logon with others signed in signs in
+  beside them. The session's own Desktop task is left to end by itself.
+- Users' self-test: the console's ids are the active session's person (or
+  *Su's), the console's login session the active one's, and the table's
+  cases on a table of its own. Host test test/sesstable: 25 checks (ids
+  never reused, one per account, global and not, *Su per session, the
+  active one's log-off goes back to the last shown, full table, last one
+  out). `gmake test-host` in Programmer/Users runs it with sudoers' 45.
+
+Found and fixed on the way:
+- Deadlock (phase 2): KernelLib h.desktopoffer's Service_WimpCloseDown
+  handler asked the Wimp (Wimp_Extend 71 3 and 2, which take the Wimp's
+  lock) from a service call the kernel ran holding the RISC OS lock, while
+  the Wimp's lock holder (NotifyApp, in c.planes read_limits) waited for
+  the RISC OS lock. Seen in QEMU when a session's ten tasks were ended at
+  once (instance 43, first run): the desktop stopped for good. The Wimp
+  now reads the session and its count under its lock and passes them in
+  R3, R4 with WimpCloseDown_Sessions in R5 (KernelLib h.services);
+  desktopoffer uses those (commit aa310984e). The same sign-out after the
+  fix: no stall.
+- The one more *SelfTest failure on the Pinebook's TryBoot of phase 2
+  (14.7, 17 against 16): most likely Kernel c.testlsess's last check,
+  "every task was let go" (line 186 before the fix), which compared the
+  machine's task count at once after *Kill -Force of its sleeper; a killed
+  task is let go only when its threads have left their SWIs (c.process),
+  and from *SelfTest the desktop's tasks start and end meanwhile. It
+  failed at random in QEMU in 14.7. Now it waits up to 3 s and checks
+  "no more than before", as c.testprogthreads does (commit aaa6ac0e9).
+  Not proven on the board (no serial line there): the next TryBoot's
+  *SelfTest should show the same count as the installed kernel.
+- Draw's missing icon bar icon (14.7): not reproduced. On instance 43 !Draw
+  started by *Filer_Run and a second by *WimpSession -Start 1 RunAs user
+  both had their icons on session 1's bar, beside Paint's.
+
+QEMU results (instance 43, kernel of commit 9813cb451's tree):
+- Default account "user" signed in at first run: session 1, 14 tasks.
+- `*SwitchUser sam` (no password, rd's root): "users: sam signed in beside
+  the others: login session 2"; the Wimp showed session 2; sam's desktop
+  came up with its own icon bar (HardDisc, Apps, Bin, Display, Configure,
+  the status area), no Pinboard backdrop (p3c-sam.png; the Pinboard is
+  one workspace for the machine until phase 4). *Tasks: session 1's 15
+  tasks and session 2's 10 to 11 tasks, all named with their session.
+- `*SwitchUser user`: back to user's desktop with its backdrop, Search and
+  Printers (p3c-user.png); about 2 s.
+- The * prompt follows the active session: fusmem -console read the
+  kernel's console as uid 1001, login session 3 while sam was active, and
+  uid 1000, session 1 after `*SwitchUser user`.
+- Log off one while the other runs, both ways: sam's session ended from
+  the background by Users_LogOff 8 (fusmem -end 2): 10 tasks of session 2
+  killed, 0 left, user's 15 untouched and on the screen (p3c-after-end2.png).
+  The active person's own log-off (Users_LogOff 1 then TaskManager_Shutdown
+  9, the task manager's Log off): session 3's tasks quit, "1 other
+  session(s) still signed in: the desktop goes on", the console and the
+  screen back to session 1 (p3c-after-logoff3.png). On the first run (before
+  the deadlock fix) the same was done for session 1 with sam's in the
+  background: sam's desktop stayed and took the screen (p3-after-logoff1.png).
+- Users_Enumerate's sessions: "session 3 uid 1000 flags 0 name user tasks
+  14 / session 2 uid 1001 flags 1 name sam tasks 10".
+
+Open (phase 4 and later):
+- The Pinboard (one `ws`), Free, WindowScroll and the Indexer started no
+  task for session 2 (one workspace or one task each per machine); the
+  Switcher module's shutdown state is one for the machine although each
+  session now has its own Task Manager task (TaskManager_Shutdown worked
+  for the active session, by luck of which task took it). Phase 4.
+- *Filer_Run requests are one queue for the machine: session 2's boot
+  items were run by session 1's Filer (*Tasks showed session 1's
+  Filer_Boot while sam's desktop started). Phase 4: route by caller.
+- A session signed in beside leaves the machine's variables to the first;
+  when the first logs off, nobody holds them (the next to sign in beside
+  does not take them over); the clock on the bar went from local time to
+  the machine's after the first person's log-off.
+- `logoff_pending` is one for the module: two sessions logging off at the
+  same moment would race.
+- Ending a session kills its Wimp tasks with *Kill -Force; they end
+  "without Wimp_CloseDown". A Message_Quit to the session first would be
+  kinder to unsaved work (decision 11 wants the warning; phase 6's UI).
+- rd's *Logoff is refused (a task); the * prompt's own *Logoff with two
+  signed in is untested.
+- Once, on the first boot of instance 43, an rd *Users during the first
+  run's account creation was followed by "OS_Module 7 ... Not a heap
+  block" from FileSwitch and a kernel data abort in the RMA heap
+  (c.heap:176, from RemoteDebug's malloc): not seen again in four boots;
+  not known to be this branch's.
+- Not done on a board: everything above (boards offline). Board test: as
+  14.6 with, for phase 3, two accounts signed in by *SwitchUser over rd,
+  the switch both ways, a background sign-out, the task manager's Log off
+  of the active one, and *SelfTest twice; Users changes by TryBoot only.
