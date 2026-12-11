@@ -235,6 +235,9 @@ WIFI     := ../../Sources/Networking/WiFi
 INTERNET := ../../Sources/Networking/Internet
 DHCP     := ../../Sources/Networking/DHCP
 RESOLVER := ../../Sources/Networking/Resolver
+# DNSSD (Doc.Plans.DNSSD): the one Multicast DNS responder and querier,
+# DNS-SD for the servers and the browsers, .local names for the Resolver.
+DNSSD    := ../../Sources/Networking/DNSSD
 # DrawFile, before the network as in 32-bit RISC OS's ROM (BuildSys
 # Components.ROOL.BCM2835:139, after ColourPicker and before BootCommands
 # and Internet): it needs the Draw module, the Font Manager and
@@ -310,7 +313,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
-            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(DNSSD)/$(WORK)/DNSSD $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(UFS)/$(WORK)/UFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
@@ -392,6 +395,7 @@ components:
 	@$(MAKE) -s -C $(INTERNET)
 	@$(MAKE) -s -C $(DHCP)
 	@$(MAKE) -s -C $(RESOLVER)
+	@$(MAKE) -s -C $(DNSSD)
 	@$(MAKE) -s -C $(MIMEMAP)
 	@$(MAKE) -s -C $(NETTIME)
 	@$(MAKE) -s -C $(VNCSERVER)

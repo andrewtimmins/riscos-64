@@ -235,7 +235,8 @@ $(WORK)/inc/usbpointer.h: ../../../HWSupport/USB/h/usbpointer
 
 # The Network page's headers, and the modules' it reads: DHCP_Status's
 # record and the Internet module's Socket_Sysctl records.
-NET_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h
+NET_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h \
+               $(WORK)/inc/dnssd.h
 
 $(WORK)/inc/netfiles.h: h/netfiles
 	@mkdir -p $(WORK)/inc
@@ -250,6 +251,10 @@ $(WORK)/inc/dhcpstatus.h: ../../../Networking/DHCP/h/dhcpstatus
 	cp $< $@
 
 $(WORK)/inc/inetstat.h: ../../../Lib/KernelLib/h/inetstat
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/dnssd.h: ../../../Lib/KernelLib/h/dnssd
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
