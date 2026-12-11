@@ -189,7 +189,9 @@ jump.  Four rules:
   kernel's tick uses the physical EL1 timer (`CNTP`), which is untouched by a
   guest and exits it as an IRQ as above.
 * The **guest's** `CNTV` runs in hardware while the vCPU is inside the guest.
-  Its interrupt (PPI 27) is a physical interrupt, so it exits the guest; the
+  Its interrupt (PPI 27; on the Pi the BCM2836's CNTV line) is a physical
+  interrupt, so it exits the guest (the kernel turns it on in every CPU for
+  this: 12.5); the
   module sees `GUEST_VTIMER`, masks the guest timer, and injects the guest's
   virtual interrupt (the same as KVM's arch timer, with the GIC's "hardware"
   bit on the RK3399 so that the guest's end-of-interrupt deactivates the
@@ -226,10 +228,13 @@ Two back ends behind one module interface (`vgic_t`): **hardware** and
   kicks it with an IPI (the stub then reloads the list registers: this is the
   one case where the guest exits just to be given an interrupt).
 * **Pi 3 (BCM2836): software.**  There is nothing to virtualise, so the guest's
-  controller is a **GICv2-style device emulated entirely in the module**
-  (distributor at `0x08000000`, CPU interface at `0x08010000`, the QEMU `virt`
-  layout, so the guest HAL needs one more driver: HAL_Virt's GICv2, needed for
-  QEMU's default machine too).  A pending, enabled, highest-priority interrupt
+  controller is a **GICv2-style device emulated entirely in the monitor**
+  (`vmrun`'s `c.vmm`, not the kernel: 12.5; distributor at `0x08000000`, CPU
+  interface at `0x08010000`, the QEMU `virt` layout, so the guest HAL needs one
+  more driver: HAL_Virt's GICv2, built, and QEMU's default machine's too).
+  `vmrun` chooses it by itself on any host without GICv3 system registers
+  (`OS_Hypervisor 0` bit 1 clear), since a guest's `ICC_*` accesses cannot be
+  trapped there.  A pending, enabled, highest-priority interrupt
   for a vCPU is delivered by setting `HCR_EL2.VI` (or `VF`), which makes the
   guest take a virtual IRQ at its own vector when it unmasks; the guest's
   acknowledge and EOI are accesses to the emulated CPU interface and therefore
@@ -952,10 +957,13 @@ Doc.Interface.Hypervisor has the calls.
   `CNTV_CVAL/CTL` on entry if it is enabled and not masked, and disables it on exit before the
   host's `CNTV` is put back.  `*VMTest` sets kernel timers while a guest spins on CPU 0: 0.3 ms
   mean, 0.4 ms worst in QEMU (unloaded host) where waiting for the tick averages 5 ms.  The check
-  is a median because a loaded host delays single samples.  **Not done for the Pi 3:** its
-  `CNTHPIRQ` is a bit of the BCM2836 local timer interrupt control (`IDEV_CNTHP` in `h.bcm2837`)
-  and enabling it unclaimed risks an unhandled device; HAL_BCM2837 needs it enabled (with a handler or an
-  ignore) and *VMTest on the board before it is turned on.
+  is a median because a loaded host delays single samples.  **Pi 3 (11/12/2026):** its `CNTHPIRQ`
+  is bit 2 of the BCM2836 local timer interrupt control; HAL_BCM2837's `HAL_Init` sets it on every
+  core when EL2 is the stub's, and `HAL_IRQSource` never reports it (the stub stops CNTHP before the
+  host runs, so the host cannot see it pending).  QEMU raspi3b: 0.47 ms late in the middle against a
+  0.20 ms control.  **GICv2 hosts** (HAL_Virt on `gic-version=2`): PPI 26 is banked in the
+  distributor, and was off; now on in each CPU's bank (`v2_banked_init`): 6 to 8 ms late before,
+  0.59 ms against a 0.45 ms control after.
 * **WFI timer.**  Options 2 and 3: Run waits in the kernel when the guest sleeps in WFI, with a
   `ktimer_t` for the guest's virtual timer as host time, woken by an interrupt, Stop or Destroy
   (futex on a kernel word), and injects vINTID 27 itself when it is due (or returns with cause 1).
@@ -971,6 +979,35 @@ Doc.Interface.Hypervisor has the calls.
   and virtio SPIs and IPv6 router advertisements received.  vmrun has a GICv2 for guests (`-gic2`):
   distributor (ITARGETSR, SGIR, banked first words) and CPU interface (IAR, EOIR, PMR, BPR, RPR,
   HPPIR) emulated by MMIO exits, interrupts by `HCR_EL2.VI`: the Pi 3's path.
+* **Robustness pass (11/12/2026, thyp3).**  Every host QEMU can give, booted with the self-tests on,
+  then `*VMTest` twice at the prompt, all clean: virt `gic-version=3,virtualization=on` (77 checks),
+  virt `gic-version=2,virtualization=on` (62: no list registers), raspi3b (62; QEMU enters it at EL2,
+  as the Pi's firmware does).  Found and fixed on the way: HAL_Virt's `drop_to_el1` wrote `ICC_SRE_EL2`
+  on a CPU without GICv3 system registers, so a GICv2 host with EL2 stopped with nothing on the serial
+  line (it now reads `ID_AA64PFR0_EL1.GIC` first); the GICv2 bank had PPI 26 off, so the host's
+  deadline waited for the tick there (above); `vmrun` gave a GICv3 to guests of hosts that cannot trap
+  one (it now picks the GICv2 itself where `Info` bit 1 is clear: every Pi 3); the kernel's module
+  self-test read the word before a module it had not found (Images.Virt has no test modules), a data
+  abort that stopped the boot-time self-tests and restarted the machine (fixed, and Images.Virt now
+  carries TestLegacy and TestSMP).  `*VMTest` gained a check that runs on every host: option 2 alone
+  (guest mode 12 sleeps in WFI until its virtual timer; Run returns cause 1 after 5 to 9 ms).
+  **Guests** (the table below): RiscOS-64 to its prompt and Debian's installer to its first screen
+  under the virtual CPU interface, the software GICv3 and the GICv2, on GICv3 and GICv2 hosts; and on
+  the **raspi3b host (the Pi 3's route: no GIC, vmrun's GICv2, the virtual IRQ line, CNTHP through the
+  BCM2836)**: RiscOS-64 to its prompt in about 70 s of guest time (181592 exits, 179579 of them MMIO),
+  typed input reaching it through the PL011's interrupt, its tick running in WFI exits; and Debian's
+  installer to its first screen (41956 exits, 384 MB).
+* **The guest's CNTV on every CPU (4.2, second rule).**  The rule says the guest's timer interrupt is a
+  physical one that takes it out; it was, on CPU 0 only, whose CNTV interrupt is on as the kernel's
+  deadline timer.  On the other CPUs nothing had turned it on, so a running guest heard its timer at
+  the host's next tick.  The kernel now enables each CPU's CNTV device (`hal_timer_device(cpus + n)`)
+  when it first prepares that CPU's stub.  `*VMTest` measures it with a guest spinning on CPU 1 (mode 13):
+  0.15 to 0.19 ms late on virt, 0.06 to 0.12 ms on raspi3b; with the enable taken out, 6.5 ms (QEMU virt).
+  Final counts: 77 checks on a GICv3 host, 62 on a GICv2 host and on raspi3b.  Guests again after it:
+  Debian's installer under the virtual CPU interface (44636 exits; 56 s against 178 s before, though
+  the host's load differs), and RiscOS-64 on the raspi3b host to its prompt (227399 exits).
+* **Stale "running" files.**  `vmrun` refused a machine whose `R_` file a reset had left behind
+  ("running already", for ever); `vmrun_list` now removes them when the hypervisor has no machine.
 * **Lazy FP: not done.**  The FP and SIMD registers are saved and loaded eagerly on every entry and
   exit.  `CPTR_EL2.TFP` laziness needs a trap handler for the guest and for the host (the host's
   FP state is live in the kernel's threads), and the exit count the guests take, not the register
@@ -979,7 +1016,31 @@ Doc.Interface.Hypervisor has the calls.
 Numbers (QEMU 11.1.2 TCG, nested, host load 20 to 40 from other agents, so wall times mean nothing and
 the exit counts are what is repeatable):
 
-RESULTS_TABLE
+Each row is one `Tools/qemu/vmbench` run on a host booted with `selftest=off` (4 CPUs, 2 GB), the guest on
+the vCPUs shown, to a marker on the guest's console: RiscOS-64 (Images.Virt, 256 MB, a 1024 x 768 ramfb
+display, a virtio-blk disc, NAT) to "the \* prompt follows"; Debian 13's netboot installer (Linux
+6.12.117, 512 MB, console only) to its `screen` status line ("1*installer").  The counts are those of the
+`-debug` line after the marker (up to 5 s later).  Measured 11/12/2026, host load about 15.
+
+| Guest | Host GIC | Guest's GIC (vmrun) | vCPUs | Exits | MMIO | System register | WFI | Wall clock |
+|---|---|---|---|---|---|---|---|---|
+| RiscOS-64 | v3 | v3, virtual CPU interface (default) | 1 | 251116 | 242127 | 987 | 0 | 242 s |
+| RiscOS-64 | v3 | v3, software (`-sw`) | 1 | 245721 | 234521 | 4038 | 0 | 214 s |
+| RiscOS-64 | v3 | v2 (`-gic2`) | 1 | 421535 | 406885 | 1638 | 0 | 572 s |
+| RiscOS-64 | v2 | v2 (chosen by vmrun) | 1 | 241694 | 234781 | 938 | 0 | 204 s |
+| RiscOS-64 | v3 | v3, virtual CPU interface | 4 | 362336 | 283650 | 5186 | 43581 | 244 s |
+| Debian installer | v3 | v3, virtual CPU interface | 1 | 34998 | 18541 | 24 | 0 | 178 s |
+| Debian installer | v3 | v2 (`-gic2`) | 1 | 210345 | 167442 | 24 | 0 | 631 s |
+| Debian installer | v2 | v2 (chosen by vmrun) | 1 | 201165 | 160367 | 24 | 0 | 599 s |
+
+What they say: the RiscOS-64 guest's exits are MMIO either way (its boot log goes to the PL011, a byte
+an exit, and its drivers touch virtio's registers), so the virtual CPU interface only takes its system register
+exits from about 4000 to about 1000 (what is left is its CNTP tick, emulated); Linux, which takes many
+more interrupts than it prints, makes about six times the exits with the GICv2 (its acknowledge and end
+of interrupt are each an MMIO exit) as with the virtual CPU interface.  The GICv2 rows are the Pi 3's
+route.  The 4-vCPU guest brought all four CPUs up by PSCI, each taking exits; under nested TCG each took
+more than the guest kernel's second to come online, so its boot log says "did not come online within a
+second" for each before "online" (a TCG artefact: a vCPU is a host thread competing with QEMU's).
 
 What the QEMU runs cannot show: the cost of an exit (TCG's, not an A53's or an A72's), the Pi's
 EL2 entry, the BCM2836, and the GIC-500's behaviour with `ICH_HCR_EL2.En` while a physical interrupt
@@ -990,12 +1051,13 @@ TryBoot plan for the Pinebook (not run: the board was another agent's):
 
 1. Take `/projects/riscos-64/boardlock.sh` (read it first); release between steps; never hold 20 minutes.
 2. Build the Pinebook image from `thyp3` merged with `tpbfb` (the merge is the coordinator's; `thyp3` only
-   touches `Sources.Arch.AArch64 s.hyp h.hyp`, `Sources.HAL.HAL_RK3399 c.gic` (PPI 25 and 26 on), the
-   kernel's hypervisor files and `Sources.Apps.VMs c.vmm c.vmrun h.vmint h.vmm`).
+   touches `Sources.Arch.AArch64 s.hyp h.hyp`, `Sources.HAL.HAL_RK3399 c.gic` (PPI 25 and 26 on),
+   HAL_Virt (`s.start`, `c.gic`), HAL_BCM2837 (`c.init`, `c.irq`, `h.bcm2837`: CNTHPIRQ), the kernel's
+   hypervisor files and `c.testmodules`, `Images.Virt`, and `Sources.Apps.VMs c.vmm c.vmrun h.vmint h.vmm`).
 3. `Tools/pi/rd kernel` is not allowed; use TryBoot with that image (Backups/scripts, memory
    notes), serial at `/dev/ttyUSB0` 1500000 baud as the first thing to watch.
 4. On the serial log: "hypervisor: the GICv3 virtual CPU interface has N list registers" (the GIC-500's is 4,
-   priority bits 5), then `*VMTest`: 73 checks; the CNTHP check is the one to read (0.3 ms
+   priority bits 5), then `*VMTest`: 77 checks; the CNTHP check is the one to read (0.3 ms
    mean in QEMU; on the A53s and the A72s alike, and with the vCPU moved between the clusters).
 5. `*Run <vmrun> Test` with the RiscOS-64 guest on one vCPU, then Debian's netboot kernel: look for
    `vgic-hw` in the `-debug` line (`vmrun <machine> -debug`), `sysreg` near zero, and the guest reaching its
@@ -1007,12 +1069,25 @@ TryBoot plan for the Pinebook (not run: the board was another agent's):
    `ICH_*` (it does not trap them).
 7. `*VMTest` twice more, then leave the board booted on its installed kernel.
 
+TryBoot plan for the Pi 3 (not run: boards offline 11/12/2026): the same steps with the Pi's image, `rd`
+at 192.168.0.76, and these to read: "HAL: HAL_Init: CNTHPIRQ enabled on every core" and "hypervisor:
+available ... GICv3 system registers absent"; `*VMTest` 62 checks with the deadline and guest timer checks under 1 ms
+(it was up to a tick before CNTHPIRQ); then vmrun with the RiscOS-64 guest (`gicv2-sw` in the `-debug`
+line, chosen by vmrun) to its prompt, and typing at it.  A hang at the first guest entry would point at
+the firmware's EL2 state (`HCR_EL2`, `CNTHCTL_EL2`) rather than at the GIC, which is not involved.
+
 ## 13 Open points
 
 1. **GICv2 in HAL_Virt**: done in thyp3 (12.5); the Pi's own back end (a guest GICv2 from vmrun on a
-   Pi 3) is built and proved in QEMU only.
+   Pi 3) is built and proved in QEMU raspi3b only (11/12/2026: *VMTest and a RiscOS-64 guest to its
+   prompt).  The Pi 3 has no GIC at all: its guests' GICv2 is wholly vmrun's, two MMIO exits for each
+   interrupt, and that is the honest ceiling of a Pi guest (no list registers, no direct timer
+   interrupt: the guest's CNTV firing is a physical interrupt that takes the vCPU out, and vmrun latches
+   it).
 2. **EL2 on the Pi** is assumed from the HAL's `drop_to_el1` which handles EL3 and
-   EL2; to be confirmed on the board (the stub's first job, `STUB_VERSION`, logs it).
+   EL2; QEMU raspi3b enters at EL2 and the stub works there; the real firmware's entry (armstub8) is to be
+   confirmed on the board (the boot line "hypervisor: available"), with the BCM2836's CNTHPIRQ and
+   `HCR_EL2.IMO` behaviour (physical IRQs to EL2 while a guest runs).
 3. **Number allocations**: the SWI is `OS_Hypervisor` `&91` (12.3; `&82840` was
    taken by ToolboxTestSWI) and the file type for VM definitions is ours
    until ROOL's list is asked (Doc.Plans.Allocations).
@@ -1067,8 +1142,8 @@ machines, not a promise (QEMU's timing is not the board's).
 
 ### 14.1 What the next agents need to know
 
-* HAL_Virt supports GICv3 only: start QEMU with `gic-version=3` (rqv's
-  default).  Add GICv2 before Phase 3's Pi back end.
+* HAL_Virt supports GICv3 and (thyp3) GICv2, with or without EL2
+  (`gic-version=3` is rqv's default).
 * Stub installation (Phase 2) goes in `Sources/HAL/HAL_Virt/s/start`
   `drop_to_el1` (and the board HALs'), after the point it reads
   `CurrentEL`; today it enters EL1 and abandons EL2.
