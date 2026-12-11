@@ -66,6 +66,15 @@ static void as(wimp_task_t *t)            /* the calling task from here */
   wimp_session_test_caller = t != NULL ? t->session : 0;
 }
 
+/* As a SWI of t's (or of no task) under the lock: the lock let go and
+ * taken again, which loads the context of t's session (c.task, R2). */
+static void in(wimp_task_t *t)
+{
+  wimp_ctx_unlocking();
+  as(t);
+  wimp_ctx_locked();
+}
+
 static wimp_win_t *make(wimp_task_t *t, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
 {
   wimp_window_t d;
@@ -152,14 +161,18 @@ static bool reaches(wimp_task_t *from, uint32_t action, wimp_task_t *to)
 
 int main(void)
 {
-  wimp_task_t *mach = task("TaskManager-system", 0x0400, 0, false);
-  wimp_task_t *a = task("Edit A", 0x0800, 1, false);
-  wimp_task_t *a2 = task("Translated A", 0x0C00, 1, true);
-  wimp_task_t *b = task("Edit B", 0x1000, 2, false);
-  wimp_task_t *b2 = task("Translated B", 0x1400, 2, true);
+  wimp_task_t *mach;
+  wimp_task_t *a, *a2, *b, *b2;
   wimp_win_t  *wa, *wb, *wm, *wa_back;
   int32_t      ia, ib, im, out;
   char         line[160];
+
+  wimp_ctx_init();                        /* as the module's start does: the seats' template */
+  mach = task("TaskManager-system", 0x0400, 0, false);
+  a = task("Edit A", 0x0800, 1, false);
+  a2 = task("Translated A", 0x0C00, 1, true);
+  b = task("Edit B", 0x1000, 2, false);
+  b2 = task("Translated B", 0x1400, 2, true);
 
   /* 3.2, 4.4: tasks map to their sessions; the first session's first
    * task puts it on the screen. */
@@ -385,6 +398,206 @@ int main(void)
   check(wimp_session_ctx(2)->caret[0] == wb->handle && wimp_session_ctx(2)->desk == 1,
         "B's caret and desktop kept");
   check(on_bar(ia) && !on_bar(ib), "A's icon bar again");
+
+  /* Seats (Doc.Plans.RDPServer 5.2, phase R2): with A at the console
+   * (seat 0) and B in the background, C (session 3) and D (session 4)
+   * are each on a remote seat of their own, all three live at once.
+   * Everything above is checked again across the seats, plus each seat's
+   * own menu, drag, caret, icon bar and screen damage. */
+  {
+    wimp_box_t   s1 = { 0, 0, 2048, 1536 }, s2 = { 0, 0, 1600, 1200 }, dmg;
+    wimp_task_t *c, *c2, *d;
+    wimp_win_t  *wc, *wd, *cbar, *dbar, *abar = wimp_iconbar(), *box;
+    int32_t      ic, idd, icon, caret_a[6] = { 0 };
+    unsigned     cc, cd, abar_icons = abar->icon_count;
+
+    cc = wimp_ctx_attach(1, 3, &s1);
+    cd = wimp_ctx_attach(2, 4, &s2);
+    check(cc != 0 && cd != 0 && cc != cd && wimp_ctx_count() == 2,
+          "seats 1 and 2 give sessions 3 and 4 a context each");
+    c = task("Filer C", 0x1800, 3, false);
+    c2 = task("Translated C", 0x1C00, 3, true);
+    d = task("Filer D", 0x2000, 4, false);
+    in(NULL);
+    check(wimp_session_active() == 1,
+          "a remote session's first task does not take the console (seat 0 still shows A)");
+    check(wimp_session_remote(3) && wimp_session_remote(4) && !wimp_session_remote(1) &&
+          !wimp_session_remote(2), "C and D are remote; A and B are not");
+    check(wimp_session_live_id(1) && wimp_session_live_id(3) && wimp_session_live_id(4) &&
+          !wimp_session_live_id(2), "A, C and D are live on a seat each; B is on none");
+
+    /* Windows in the same place on three screens. */
+    in(c);
+    wc = make(c, 400, 400, 1400, 1400);
+    open_front(wc);
+    in(d);
+    wd = make(d, 400, 400, 1400, 1400);
+    open_front(wd);
+    in(NULL);
+    check(wimp_win_shown(wa) && !wimp_win_shown(wc) && !wimp_win_shown(wd) && wimp_win_shown(wm),
+          "seat 0 (the console): A's and the machine's windows only, as before seats");
+    {
+      wimp_win_t *at = wimp_win_at(800, 800, &icon);
+
+      check(at != NULL && at->owner != NULL && at->owner->session == 1,
+            "seat 0: the pointer over C's and D's windows (in front) finds A's");
+      if (at == NULL || at->owner == NULL || at->owner->session != 1)
+        printf("  (found &%X: A's &%X, C's &%X, D's &%X)\n", at ? (unsigned)at->handle : 0,
+               (unsigned)wa->handle, (unsigned)wc->handle, (unsigned)wd->handle);
+    }
+    check(wimp_win_live(wc) && wimp_win_live(wd) && !wimp_win_live(wb),
+          "C's and D's windows are kept drawn (live); B's background one is not");
+    in(c);
+    check(wimp_ctx_remote() && wimp_ctx_seat() == 1 && wimp_ctx_session() == 3,
+          "C's task works in seat 1's context");
+    check(wimp_win_shown(wc) && !wimp_win_shown(wa) && !wimp_win_shown(wd) &&
+            !wimp_win_shown(wb) && !wimp_win_shown(wm),
+          "seat 1: C's window only, not A's, B's, D's or the machine's");
+    check(wimp_win_at(800, 800, &icon) == wc, "seat 1: the pointer finds C's window");
+    check(wimp_win_at(2200, 1700, &icon) != wm, "seat 1: the machine's window takes no click there");
+    in(d);
+    check(wimp_win_shown(wd) && !wimp_win_shown(wc) && !wimp_win_shown(wa),
+          "seat 2: D's window only");
+    check(wimp_win_at(800, 800, &icon) == wd, "seat 2: the pointer finds D's window");
+
+    /* Handles: C names its own only, from any context. */
+    as(c);
+    check(!wimp_session_may_use(wa, -1) && !wimp_session_may_use(wd, -1) &&
+            wimp_session_may_use(wc, -1), "C may name its own window, not A's or D's");
+    check(!wimp_session_may_task(a) && !wimp_session_may_task(d) && wimp_session_may_task(c2),
+          "C may name its own tasks, not A's or D's");
+
+    /* The icon bar: one window per session (5.2). */
+    in(c);
+    check(wimp_iconbar() == NULL, "seat 1's context starts with no icon bar of its own");
+    (void)wimp_iconbar_start();
+    cbar = wimp_iconbar();
+    ic = bar_icon(c);
+    check(cbar != NULL && cbar != abar && cbar->ctx_session == 3 && ic >= 0 && on_bar(ic),
+          "C's icon goes on C's own bar, laid out there");
+    check(wimp_win_find(-2) == cbar && wimp_win_shown(cbar), "-2 is C's bar to C, and seat 1 shows it");
+    in(d);
+    (void)wimp_iconbar_start();
+    dbar = wimp_iconbar();
+    idd = bar_icon(d);
+    check(dbar != cbar && dbar != abar && idd >= 0 && on_bar(idd) && !wimp_win_shown(cbar),
+          "D's icon on D's own bar; seat 2 does not show C's");
+    in(NULL);
+    check(wimp_iconbar() == abar && abar->icon_count == abar_icons && on_bar(ia) && on_bar(im),
+          "the console's bar is as it was: A's and the machine's icons, nothing of C's or D's");
+    check(!wimp_win_shown(cbar) && !wimp_win_shown(dbar) && wimp_win_find(-2) == abar,
+          "seat 0 shows neither remote bar; -2 is still the console's to its tasks");
+    as(a);
+    check(!wimp_session_may_use(cbar, -1), "A may not name C's bar");
+
+    /* Menus, drags and the caret: each seat its own. */
+    in(a);
+    stub_menu_up = false;
+    stub_drag_cancels = 7;                /* seat 0's drag, going on */
+    memcpy(caret_a, wimp_caretdata, sizeof caret_a);
+    in(c);
+    check(!stub_menu_up && stub_drag_cancels == 0 && wimp_caretdata[0] == -1,
+          "seat 1 starts with no menu, drag or caret of its own");
+    stub_menu_up = true;                  /* a menu opened on seat 1 */
+    wimp_caretdata[0] = wc->handle;       /* and the caret put in C's window */
+    in(a);
+    check(!stub_menu_up, "a menu open on seat 1 is not up on seat 0 (never takes its clicks)");
+    check(stub_drag_cancels == 7, "a drag on seat 0 goes on while seat 1 works");
+    check(memcmp(wimp_caretdata, caret_a, sizeof caret_a) == 0,
+          "seat 0's caret is where it was; C's caret is seat 1's");
+    in(d);
+    check(!stub_menu_up && wimp_caretdata[0] == -1, "seat 2 has neither seat 1's menu nor its caret");
+    in(c);
+    check(stub_menu_up && wimp_caretdata[0] == wc->handle, "seat 1's menu and caret are still there");
+    in(NULL);
+
+    /* Messages: C's broadcasts stay in C. */
+    check(!reaches(c, Message_DataSave, a) && !reaches(c, Message_DataSave, d) &&
+            reaches(c, Message_DataSave, c2) && reaches(c, Message_DataSave, mach),
+          "C's DataSave reaches C and the machine, not A or D");
+    check(!reaches(c, 0x0Fu, a) && !reaches(d, 0x0Fu, c), "the clipboard stays per session across seats");
+    check(reaches(NULL, Message_ModeChange, c) && reaches(NULL, Message_ModeChange, d),
+          "the machine's ModeChange still reaches every session");
+
+    /* Error boxes: shown on the seat of the caller's session. */
+    box = make(NULL, 100, 100, 600, 300);
+    box->own_data = true;
+    open_front(box);
+    stub_errorbox_session = 3;
+    in(NULL);
+    check(!wimp_session_allows(box), "C's error box is not on seat 0");
+    in(c);
+    check(wimp_session_allows(box), "C's error box is on seat 1");
+    in(d);
+    check(!wimp_session_allows(box), "nor on seat 2");
+    check(wimp_session_live_id(3), "C's box is not held: its session is on a seat");
+    stub_errorbox_session = 0;
+    in(c);
+    check(!wimp_session_allows(box), "a machine's error box is not on a remote seat");
+    in(NULL);
+
+    /* Damage: a seat's screen marked from its context or by its window. */
+    (void)wimp_ctx_take_damage(cc, &dmg);
+    (void)wimp_ctx_take_damage(cd, &dmg);
+    in(c);
+    {
+      wimp_box_t b = { 100, 100, 300, 300 };
+
+      wimp_ctx_mark(&b);
+    }
+    in(NULL);
+    {
+      wimp_box_t b = { 4000, 0, 5000, 100 };   /* off seat 2's screen */
+
+      wimp_ctx_mark_session(4, &b);
+    }
+    check(wimp_ctx_take_damage(cc, &dmg) && dmg.x0 == 100 && dmg.x1 == 300,
+          "seat 1's damage is what its context marked");
+    check(!wimp_ctx_take_damage(cd, &dmg), "seat 2 has none (what was marked is off its screen)");
+
+    /* The console switching never shows a remote session there. */
+    as(mach);
+    (void)wimp_session_switch(3, "leaktest: to a remote session");
+    in(NULL);
+    check(!wimp_win_shown(wc) && !wimp_win_shown(wa), "the console asked for C shows nobody's (C is seat 1's)");
+    in(c);
+    check(stub_menu_up && wimp_win_shown(wc), "and seat 1 is untouched by the console's switch");
+    as(mach);
+    (void)wimp_session_switch(1, "leaktest: back");
+    in(NULL);
+    check(wimp_win_shown(wa) && wimp_session_active() == 1, "back to A on the console");
+
+    /* Seat 1 lets C go (a disconnect): parked, its bar kept. */
+    in(NULL);
+    wimp_ctx_detach(1);
+    check(!wimp_session_live_id(3) && wimp_session_remote(3) && !wimp_win_live(wc),
+          "C on no seat: not live, still its own context");
+    in(c);
+    check(!stub_menu_up && wimp_iconbar() == cbar, "its menu went with the seat; its bar is kept");
+    in(NULL);
+    cc = wimp_ctx_attach(3, 3, &s2);
+    in(c);
+    check(wimp_ctx_seat() == 3 && wimp_iconbar() == cbar && wimp_win_shown(wc),
+          "C reconnected on seat 3: the same bar, its window shown there");
+
+    /* The last task of a remote session gone while it is on no seat: its
+     * context and bar go. */
+    in(NULL);
+    wimp_ctx_detach(3);
+    for (wimp_task_t **at = &stub_tasks; *at != NULL;)
+      if ((*at)->session == 3) {
+        wimp_task_t *gone = *at;
+
+        wimp_session_task_gone(gone);
+        *at = gone->next;
+      } else
+        at = &(*at)->next;
+    check(!wimp_session_remote(3) && wimp_ctx_count() == 1, "C's last task gone: its context with it");
+    in(d);
+    check(wimp_iconbar() == dbar && wimp_win_shown(wd), "D's seat goes on");
+    in(NULL);
+    check(wimp_iconbar() == abar && wimp_win_shown(wa), "and the console's");
+  }
 
   /* A session's last task gone: the machine's windows only. */
   for (wimp_task_t **at = &stub_tasks; *at != NULL;)
