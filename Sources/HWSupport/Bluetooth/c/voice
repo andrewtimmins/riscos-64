@@ -1,0 +1,824 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The voice link's audio and the calls (h.voice; Doc.Plans.
+ * BluetoothVoice 2.5, 2.7).
+ *
+ * Two rings between two threads, each with one writer and one reader:
+ *   - rx: what the device says, 16-bit mono at the codec's rate (8000
+ *     CVSD, 16000 mSBC), written by the pump as SCO packets come
+ *     (decoded there for mSBC: msbc_feed, then sbc_decode_frame) and read
+ *     by the audio worker;
+ *   - tx: what we say, written by the worker and read by the pump, which
+ *     sends one SCO packet of the same length for each that comes (the
+ *     controller's clock paces both ways; an mSBC packet's frames are
+ *     encoded there, silence when the worker is short, so the device
+ *     always gets whole frames with the H2 sequence running on).
+ *
+ * The worker (the module's audio worker, while voice_wanted):
+ *   - Audio Gateway (a headset): what comes is the headset's microphone,
+ *     pushed to SoundStream as an input device registered while the
+ *     link is up ("Bluetooth: <name>"); what goes is SoundDMA's output,
+ *     through a sound controller device added and chosen while the link
+ *     is up (as c.a2dp's), its stereo buffers averaged to mono.  Its
+ *     buffers are asked for when the tx ring falls below 40 ms, so
+ *     SoundDMA runs at the controller's pace.
+ *   - Hands-Free unit (a phone): what comes is written to a SoundStream
+ *     output stream ("Phone call"); what goes is read from a SoundStream
+ *     input stream on the default microphone, both at the codec's rate
+ *     (SoundStream resamples).
+ *
+ * Calls: an incoming call on the phone puts up a notification with
+ * Answer and Decline (Notify_Send, critical); the choice is polled
+ * (Notify_State) and becomes ATA or AT+CHUP; the notification goes when
+ * the call is answered, ends or is taken on the phone. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "hfp.h"
+#include "kernel.h"
+#include "msbc.h"
+#include "sbc.h"
+#include "sco.h"
+#include "soundinput.h"
+#include "soundsys.h"
+#include "stdio.h"
+#include "store.h"
+#include "string.h"
+#include "swis.h"
+#include "voice.h"
+
+#define HALDeviceID_AudC_BluetoothHFP 11u   /* after A2DP's 10 */
+#define LOCATION (HALDeviceBus_Sys + HALDeviceSysBus_AHB + 0x101u)
+
+#define SoundStream_Open  0x81EC0
+#define SoundStream_Close 0x81EC1
+#define SoundStream_Write 0x81EC2
+#define Notify_Send       0x82800
+#define Notify_Close      0x82801
+#define Notify_State      0x82809
+
+/* --- the rings ----------------------------------------------------------- */
+
+#define RING 8192u                          /* samples: 0.5 s at 16 kHz */
+
+typedef struct {
+  int16_t           s[RING];
+  volatile uint32_t head, tail;             /* head written by the writer, tail by the reader */
+} ring_t;
+
+static unsigned ring_level(const ring_t *r)
+{
+  return (__atomic_load_n(&r->head, __ATOMIC_ACQUIRE) - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE)) &
+         (RING - 1u);
+}
+
+static unsigned ring_put(ring_t *r, const int16_t *s, unsigned n)
+{
+  uint32_t h = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+  unsigned room = RING - 1u - ring_level(r), i;
+
+  if (n > room)
+    n = room;
+  for (i = 0; i < n; i++)
+    r->s[(h + i) & (RING - 1u)] = s[i];
+  __atomic_store_n(&r->head, (h + n) & (RING - 1u), __ATOMIC_RELEASE);
+  return n;
+}
+
+static unsigned ring_get(ring_t *r, int16_t *s, unsigned n)
+{
+  uint32_t t = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+  unsigned have = ring_level(r), i;
+
+  if (n > have)
+    n = have;
+  for (i = 0; i < n; i++)
+    s[i] = r->s[(t + i) & (RING - 1u)];
+  __atomic_store_n(&r->tail, (t + n) & (RING - 1u), __ATOMIC_RELEASE);
+  return n;
+}
+
+static ring_t rx, tx;
+
+/* --- state ----------------------------------------------------------------- */
+
+static struct {
+  volatile int up;                          /* the link is up: the worker runs */
+  bdaddr_t     addr;
+  uint16_t     handle;
+  unsigned     codec, packet, rate;
+  int          role;                        /* ROLE_*, the SLC's on this device */
+  /* the pump's side */
+  msbc_rx_t    mrx;
+  sbc_dec_t    dec;
+  sbc_enc_t    enc;
+  uint8_t      out[2 * MSBC_PACKET];        /* encoded, waiting to go */
+  unsigned     out_n, seq;
+  uint64_t     packets_in, packets_out, frames_bad, tx_short;
+} v;
+
+static volatile bool muted;
+static bool          wideband_choice = true;
+static bdaddr_t      chosen[2];
+static bool          chosen_set[2];
+static unsigned long worker_id;
+static void         *pw_saved;
+static char          headset_name[64];
+
+/* SoundDMA's device (AG role). */
+static audio_device_t        audio;
+static audio_rate_t          rate_table[1];
+static char                  device_id[40];
+static bool                  device_added;
+static uint8_t              *buffers[2];
+static uint32_t              buff_size;
+static void                 *dma_param;
+static audio_dma_callback_fn *dma_callback;
+static volatile uint32_t     running, in_callback;
+
+/* SoundStream's input device (AG role). */
+static soundstream_input_t     input;
+static uint32_t                input_number;
+static soundstream_push_fn    *push;
+static volatile bool           input_started;
+static bool                    input_registered;
+
+/* The HF role's streams. */
+static uint32_t out_stream, in_stream;
+
+/* The call notification. */
+static uint32_t note_id;
+static int      noted_call = CALL_NONE;
+static uint64_t polled;
+
+static uint64_t worker_runs, pushed, played, mic_read, dma_buffers;
+
+static void wake_worker(void)
+{
+  if (worker_id != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker_id);
+}
+
+/* --- the pump's side ------------------------------------------------------- */
+
+static void decoded(void *ctx, const uint8_t frame[57])
+{
+  int16_t  pcm[MSBC_FRAME_SAMPLES];
+  unsigned samples = 0;
+
+  (void)ctx;
+  if (sbc_decode_frame(&v.dec, frame, MSBC_FRAME_BYTES, pcm, &samples) == 0 || samples == 0) {
+    v.frames_bad++;
+    return;
+  }
+  (void)ring_put(&rx, pcm, samples);
+}
+
+void voice_sco_in(const uint8_t *p, size_t n)
+{
+  uint8_t pkt[255];
+  size_t  want = n;
+
+  if (!v.up)
+    return;
+  v.packets_in++;
+  if (v.codec == VOICE_MSBC) {
+    msbc_feed(&v.mrx, p, n, decoded, NULL);
+  } else {
+    int16_t pcm[128];
+    size_t  k = n / 2 < 128 ? n / 2 : 128;
+    for (size_t i = 0; i < k; i++)
+      pcm[i] = (int16_t)(p[2 * i] | p[2 * i + 1] << 8);     /* 16-bit linear, little-endian */
+    (void)ring_put(&rx, pcm, (unsigned)k);
+  }
+  /* as much back */
+  if (want == 0 || want > sizeof pkt)
+    want = v.packet != 0 && v.packet <= sizeof pkt ? v.packet : 48;
+  if (v.codec == VOICE_MSBC) {
+    while (v.out_n < want) {
+      int16_t pcm[MSBC_FRAME_SAMPLES];
+      uint8_t frame[MSBC_FRAME_BYTES];
+      unsigned got = ring_get(&tx, pcm, MSBC_FRAME_SAMPLES);
+      if (got < MSBC_FRAME_SAMPLES) {
+        v.tx_short++;
+        memset(pcm + got, 0, (MSBC_FRAME_SAMPLES - got) * sizeof pcm[0]);
+      }
+      if (muted)
+        memset(pcm, 0, sizeof pcm);
+      (void)sbc_encode_frame(&v.enc, pcm, frame);
+      msbc_pack(v.seq++, frame, v.out + v.out_n);
+      v.out_n += MSBC_PACKET;
+    }
+    memcpy(pkt, v.out, want);
+    memmove(v.out, v.out + want, v.out_n - want);
+    v.out_n -= (unsigned)want;
+  } else {
+    int16_t  pcm[128];
+    unsigned k = (unsigned)(want / 2), got = ring_get(&tx, pcm, k);
+    if (got < k) {
+      v.tx_short++;
+      memset(pcm + got, 0, (k - got) * sizeof pcm[0]);
+    }
+    for (unsigned i = 0; i < k; i++) {
+      int16_t s = muted ? 0 : pcm[i];
+      pkt[2 * i] = (uint8_t)s;
+      pkt[2 * i + 1] = (uint8_t)((uint16_t)s >> 8);
+    }
+  }
+  if (hci_sco(v.handle, pkt, want)) {
+    v.packets_out++;
+    sco_counted_out();
+  }
+}
+
+void voice_link_up(const bdaddr_t *a, uint16_t handle, unsigned codec, unsigned packet)
+{
+  hfp_link_t *l;
+
+  memset(&v.mrx, 0, sizeof v.mrx);
+  v.addr = *a;
+  v.handle = handle;
+  v.codec = codec;
+  v.packet = packet;
+  v.rate = codec == VOICE_MSBC ? 16000u : 8000u;
+  v.out_n = 0;
+  v.seq = 0;
+  v.role = ROLE_NONE;
+  for (unsigned i = 0; (l = hfp_index(i)) != NULL; i++)
+    if (l->used && bt_addr_equal(&l->addr, a))
+      v.role = l->role;
+  if (codec == VOICE_MSBC) {
+    sbc_dec_init(&v.dec, 1);
+    sbc_msbc_init(&v.enc);
+  }
+  __atomic_store_n(&rx.head, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&rx.tail, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&tx.head, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&tx.tail, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&v.up, 1, __ATOMIC_RELEASE);
+  wake_worker();
+  voice_changed();
+}
+
+void voice_link_down(const bdaddr_t *a)
+{
+  (void)a;
+  __atomic_store_n(&v.up, 0, __ATOMIC_RELEASE);
+  voice_changed();
+}
+
+bool voice_wanted(void)
+{
+  return __atomic_load_n(&v.up, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* --- SoundDMA's device (the headset's earpiece) ------------------------------ */
+
+static int  audio_activate(hal_device_t *d) { (void)d; return voice_wanted(); }
+static void audio_null_dev(hal_device_t *d) { (void)d; }
+static int  audio_sleep(hal_device_t *d, int state) { (void)d; (void)state; return 0; }
+static void audio_null(audio_device_t *d) { (void)d; }
+static void audio_set_rate(audio_device_t *d, uint32_t index) { (void)d; (void)index; }
+
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&in_callback, __ATOMIC_SEQ_CST))
+    bt_sleep_us(1000);
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param, audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size & ~3u;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  wake_worker();
+  return NULL;
+}
+
+static void device_add(void)
+{
+  _kernel_oserror *e;
+
+  if (device_added)
+    return;
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_BluetoothHFP;
+  audio.dev.location = LOCATION;
+  audio.dev.version = 3u << 16;
+  audio.dev.description = "Bluetooth hands-free audio controller";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_null_dev;
+  audio.dev.reset = audio_null_dev;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  rate_table[0].frequency = v.rate * 1024u;
+  rate_table[0].period = (uint8_t)((1000000u + v.rate / 2u) / v.rate);
+  audio.num_rates = 1;
+  audio.rate_table = rate_table;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_StereoReverse | AudioFlag_Synchronous;
+  audio.min_buff_size = 128 * 4;
+  if (_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd) != NULL) {
+    bt_log("voice: the sound device could not be added");
+    return;
+  }
+  device_added = true;
+  snprintf(device_id, sizeof device_id, "SoundDMA#HAL_%04X_%08X", HALDeviceID_AudC_BluetoothHFP, LOCATION);
+  if ((e = _swix(Sound_SelectDefaultController, _IN(0), device_id)) != NULL)
+    bt_log("voice: Sound_SelectDefaultController: %s", e->errmess);
+  bt_log("voice: sound device %s added and chosen, %u Hz", device_id, v.rate);
+}
+
+static void device_remove(void)
+{
+  if (!device_added)
+    return;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  device_added = false;
+  dma_callback = NULL;
+  bt_log("voice: sound device removed");
+}
+
+/* --- SoundStream's input device (the headset's microphone) ------------------- */
+
+static bool input_start(void *ctx) { (void)ctx; input_started = true; return true; }
+static void input_stop(void *ctx) { (void)ctx; input_started = false; }
+static void input_set_level(void *ctx, int32_t gain, bool mute) { (void)ctx; (void)gain; (void)mute; }
+static void input_get_level(void *ctx, int32_t *gain, bool *mute) { (void)ctx; *gain = 0; *mute = false; }
+
+static void input_register(void)
+{
+  long number = 0, fn = 0;
+
+  if (input_registered)
+    return;
+  memset(&input, 0, sizeof input);
+  input.version = SOUNDINPUT_VERSION;
+  input.rate = v.rate;
+  input.channels = 1;
+  input.name = headset_name;
+  input.start = input_start;
+  input.stop = input_stop;
+  input.set_level = input_set_level;
+  input.get_level = input_get_level;
+  if (_swix(SoundStream_Register, _IN(0) | _OUTR(0, 1), &input, &number, &fn) != NULL || fn == 0) {
+    bt_log("voice: SoundStream_Register refused the headset's microphone");
+    return;
+  }
+  input_number = (uint32_t)number;
+  push = (soundstream_push_fn *)(uintptr_t)fn;
+  input_registered = true;
+  /* the headset chosen for calls is the default microphone while it is up */
+  if (chosen_set[0] && bt_addr_equal(&chosen[0], &v.addr))
+    (void)_swix(SoundStream_Input, _INR(0, 1), 4L, (long)input_number);
+  bt_log("voice: SoundStream input %u \"%s\", %u Hz mono", input_number, headset_name, v.rate);
+}
+
+static void input_deregister(void)
+{
+  if (!input_registered)
+    return;
+  (void)_swix(SoundStream_Deregister, _IN(0), (long)input_number);
+  input_registered = false;
+  input_started = false;
+  push = NULL;
+}
+
+/* --- the worker -------------------------------------------------------------- */
+
+static void ag_work(void)
+{
+  int16_t  pcm[512];
+  unsigned n, idx = 0;
+
+  {
+    paired_t *p = store_find(&v.addr);
+    snprintf(headset_name, sizeof headset_name, "Bluetooth: %s", p != NULL && p->name[0] ? p->name : "headset");
+  }
+  input_register();
+  device_add();
+  while (voice_wanted()) {
+    /* the microphone */
+    while ((n = ring_get(&rx, pcm, 512)) > 0) {
+      if (input_started && push != NULL) {
+        push(input_number, pcm, n);
+        pushed += n;
+      }
+    }
+    /* the earpiece: SoundDMA's next buffer when the tx ring is low */
+    while (__atomic_load_n(&running, __ATOMIC_SEQ_CST) && dma_callback != NULL && buff_size >= 4 &&
+           ring_level(&tx) < v.rate / 25u) {
+      const int16_t *b;
+      unsigned       frames = buff_size / 4;
+      __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+      if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+        break;
+      }
+      dma_callback(idx, dma_param);
+      b = (const int16_t *)buffers[idx];
+      for (unsigned i = 0; i < frames; ) {
+        unsigned k = frames - i < 512 ? frames - i : 512;
+        for (unsigned j = 0; j < k; j++)
+          pcm[j] = voice_mix(b[2 * (i + j)], b[2 * (i + j) + 1]);
+        (void)ring_put(&tx, pcm, k);
+        i += k;
+      }
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      idx ^= 1u;
+      dma_buffers++;
+    }
+    bt_sleep_us(4000);
+  }
+  device_remove();
+  input_deregister();
+}
+
+static void hf_work(void)
+{
+  int16_t  st[2 * 256], mono[256];
+  long     handle = 0;
+  unsigned n;
+
+  if (_swix(SoundStream_Open, _INR(0, 3) | _OUT(0), 0L, (long)v.rate, "Phone call", 0L, &handle) == NULL)
+    out_stream = (uint32_t)handle;
+  if (_swix(SoundStream_OpenInput, _INR(0, 3) | _OUT(0), 0L, (long)v.rate, "Phone call", 0L, &handle) == NULL)
+    in_stream = (uint32_t)handle;
+  bt_log("voice: the phone's audio here: output stream %u, microphone stream %u, %u Hz", out_stream, in_stream,
+         v.rate);
+  while (voice_wanted()) {
+    while ((n = ring_get(&rx, mono, 256)) > 0) {
+      for (unsigned i = 0; i < n; i++)
+        st[2 * i] = st[2 * i + 1] = mono[i];
+      if (out_stream != 0)
+        (void)_swix(SoundStream_Write, _INR(0, 3), (long)out_stream, st, (long)n * 4, 0L);
+      played += n;
+    }
+    if (in_stream != 0 && ring_level(&tx) < v.rate / 10u) {
+      long got = 0;
+      if (_swix(SoundStream_Read, _INR(0, 3) | _OUT(2), (long)in_stream, st, (long)sizeof st, 0L, &got) == NULL &&
+          got > 0) {
+        n = (unsigned)got / 4u;
+        for (unsigned i = 0; i < n; i++)
+          mono[i] = voice_mix(st[2 * i], st[2 * i + 1]);
+        (void)ring_put(&tx, mono, n);
+        mic_read += n;
+      }
+    }
+    /* far ahead of the controller (the microphone's clock is faster): drop */
+    if (ring_level(&tx) > v.rate / 4u) {
+      int16_t drop[256];
+      (void)ring_get(&tx, drop, 256);
+    }
+    bt_sleep_us(4000);
+  }
+  if (out_stream != 0)
+    (void)_swix(SoundStream_Close, _INR(0, 1), (long)out_stream, 1L);
+  if (in_stream != 0)
+    (void)_swix(SoundStream_Close, _INR(0, 1), (long)in_stream, 1L);
+  out_stream = in_stream = 0;
+}
+
+void voice_work(void)
+{
+  worker_runs++;
+  if (!voice_wanted())
+    return;
+  if (v.role == ROLE_HF)
+    hf_work();
+  else
+    ag_work();
+  bt_log("voice: audio stopped: %llu packets in, %llu out, %llu short, %llu bad frames", 
+         (unsigned long long)v.packets_in, (unsigned long long)v.packets_out, (unsigned long long)v.tx_short,
+         (unsigned long long)v.frames_bad);
+}
+
+/* --- calls ------------------------------------------------------------------- */
+
+static void note_close(void)
+{
+  if (note_id != 0)
+    (void)_swix(Notify_Close, _IN(0), (long)note_id);
+  note_id = 0;
+}
+
+static void note_call(const hfp_link_t *l)
+{
+  char body[96];
+  long id = 0;
+  static const char actions[] = "answer\0Answer\0decline\0Decline\0";
+
+  snprintf(body, sizeof body, "%s", l->number[0] ? l->number : "Unknown number");
+  if (_swix(Notify_Send, _INR(0, 7) | _OUT(0), 2L | (note_id != 0 ? 4L : 0L), "Phone calls", "Incoming call",
+            body, 0L, -1L, actions, (long)note_id, &id) == NULL)
+    note_id = (uint32_t)id;
+}
+
+void voice_changed(void)
+{
+  hfp_link_t *l = hfp_phone();
+  int         call = l != NULL ? l->call_state : CALL_NONE;
+
+  bt_wake();                                /* the worker's watch digest (c.watch) sees it */
+  if (call == CALL_INCOMING && (noted_call != CALL_INCOMING || (l->number[0] && note_id != 0)))
+    note_call(l);
+  else if (call != CALL_INCOMING && noted_call == CALL_INCOMING)
+    note_close();
+  noted_call = call;
+}
+
+/* The chosen headset and phone are connected for voice whenever their
+ * link is up: secured first, then SDP and RFCOMM (c.hfp); tried every
+ * 5 s, so a busy SDP client or a device still busy with its other
+ * profiles is tried again. */
+static void connect_chosen(void)
+{
+  static uint64_t tried;
+
+  if (bt_now_us() - tried < 5000000u)
+    return;
+  tried = bt_now_us();
+  for (int i = 0; i < 2; i++) {
+    conn_t     *c;
+    hfp_link_t *l;
+    bool        have = false;
+    if (!chosen_set[i] || (c = conn_by_addr(&chosen[i])) == NULL || c->state != CONN_UP)
+      continue;
+    for (unsigned k = 0; (l = hfp_index(k)) != NULL; k++)
+      have |= l->used && bt_addr_equal(&l->addr, &c->addr);
+    if (have)
+      continue;
+    if (!c->encrypted) {
+      conn_secure(c);
+      continue;
+    }
+    voice_connected(c);
+  }
+}
+
+void voice_after_pump(void)
+{
+  char chosen_action[24];
+  long state = 0;
+
+  connect_chosen();
+  if (note_id == 0 || bt_now_us() - polled < 250000u)
+    return;
+  polled = bt_now_us();
+  chosen_action[0] = '\0';
+  if (_swix(Notify_State, _INR(0, 2) | _OUT(0), (long)note_id, chosen_action, (long)sizeof chosen_action,
+            &state) != NULL)
+    return;
+  if (state == 2) {
+    note_id = 0;
+    if (strcmp(chosen_action, "answer") == 0) {
+      bt_log("voice: the call answered here");
+      (void)hfp_answer();
+    } else if (strcmp(chosen_action, "decline") == 0) {
+      bt_log("voice: the call declined");
+      (void)hfp_hangup();
+    }
+  } else if (state == 1) {
+    note_id = 0;                            /* closed by the person: the phone keeps ringing */
+  }
+}
+
+/* --- Bluetooth_Voice ---------------------------------------------------------- */
+
+void voice_state(voice_state_t *s)
+{
+  hfp_link_t *p = hfp_phone(), *h = hfp_headset();
+  int         x;
+
+  memset(s, 0, sizeof *s);
+  memset(s->ind, 0xFF, sizeof s->ind);
+  s->number = "";
+  s->why = sco_why();
+  if (!sco_available())
+    s->flags |= VF_NO_VOICE;
+  if (hfp_wideband())
+    s->flags |= VF_WIDEBAND;
+  if (muted)
+    s->flags |= VF_MUTED;
+  if (voice_wanted())
+    s->flags |= VF_AUDIO | VF_HERE;
+  if (p != NULL) {
+    s->flags |= VF_PHONE;
+    s->call = p->call_state;
+    s->number = p->number;
+    if ((x = hfp_indicator(p, "signal")) >= 0) s->ind[0] = (uint8_t)x;
+    if ((x = hfp_indicator(p, "battchg")) >= 0) s->ind[1] = (uint8_t)x;
+    if ((x = hfp_indicator(p, "service")) >= 0) s->ind[2] = (uint8_t)x;
+    if ((x = hfp_indicator(p, "roam")) >= 0) s->ind[3] = (uint8_t)x;
+    snprintf(s->operator_name, sizeof s->operator_name, "%s", p->operator_name);
+  }
+  if (h != NULL) {
+    s->flags |= VF_HEADSET;
+    if (h->peer_battery >= 0)
+      s->ind[4] = (uint8_t)h->peer_battery;
+  }
+}
+
+void voice_mute(bool on)
+{
+  muted = on;
+  voice_changed();
+}
+
+/* --- choices ------------------------------------------------------------------ */
+
+/* Choices:Bluetooth.Voice, lines "headset <address>", "phone <address>",
+ * "wideband on|off". */
+static void save_choices(void)
+{
+  char  dir[200], file[220], line[64];
+  long  length = 0, h = 0;
+  char  t[BDADDR_TEXT];
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Choices$Write", dir, (long)sizeof dir - 12, 0L, 3L,
+            &length) != NULL || length <= 0)
+    return;
+  dir[length] = '\0';
+  strcat(dir, ".Bluetooth");
+  snprintf(file, sizeof file, "%s.Voice", dir);
+  if (_swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L) != NULL)
+    return;
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, file, &h) != NULL || h == 0)
+    return;
+  for (int i = 0; i < 2; i++)
+    if (chosen_set[i]) {
+      bt_addr_text(&chosen[i], t);
+      snprintf(line, sizeof line, "%s %s\n", i == 0 ? "headset" : "phone", t);
+      (void)_swix(OS_GBPB, _INR(0, 3), 2L, h, line, (long)strlen(line));
+    }
+  snprintf(line, sizeof line, "wideband %s\n", wideband_choice ? "on" : "off");
+  (void)_swix(OS_GBPB, _INR(0, 3), 2L, h, line, (long)strlen(line));
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+}
+
+void voice_load_choices(void)
+{
+  char buf[256];
+  long h = 0, unread = 0;
+
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, "Choices:Bluetooth.Voice", &h) != NULL || h == 0)
+    return;
+  memset(buf, 0, sizeof buf);
+  (void)_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, h, buf, (long)sizeof buf - 1, &unread);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+  for (char *p = buf; *p; ) {
+    char *e = strchr(p, '\n');
+    if (e != NULL)
+      *e = '\0';
+    if (strncmp(p, "headset ", 8) == 0)
+      chosen_set[0] = bt_addr_parse(p + 8, &chosen[0]);
+    else if (strncmp(p, "phone ", 6) == 0)
+      chosen_set[1] = bt_addr_parse(p + 6, &chosen[1]);
+    else if (strncmp(p, "wideband ", 9) == 0)
+      wideband_choice = strncmp(p + 9, "off", 3) != 0;
+    if (e == NULL)
+      break;
+    p = e + 1;
+  }
+  hfp_set_wideband(wideband_choice);
+  bt_log("Choices:Bluetooth.Voice: headset %s, phone %s, wideband %s", chosen_set[0] ? "chosen" : "none",
+         chosen_set[1] ? "chosen" : "none", wideband_choice ? "on" : "off");
+}
+
+bool voice_chosen(int which, bdaddr_t *a)
+{
+  if (which < 0 || which > 1 || !chosen_set[which])
+    return false;
+  if (a != NULL)
+    *a = chosen[which];
+  return true;
+}
+
+void voice_choose(int which, const bdaddr_t *a, bool keep)
+{
+  if (which < 0 || which > 1)
+    return;
+  chosen_set[which] = a != NULL;
+  if (a != NULL)
+    chosen[which] = *a;
+  if (keep)
+    save_choices();
+  if (a != NULL) {
+    conn_t *c = conn_by_addr(a);
+    if (c != NULL && c->state == CONN_UP)
+      voice_connected(c);
+  }
+}
+
+void voice_set_wideband(bool on, bool keep)
+{
+  wideband_choice = on;
+  hfp_set_wideband(on);
+  if (keep)
+    save_choices();
+}
+
+void voice_connected(conn_t *c)
+{
+  if (c == NULL || c->state != CONN_UP)
+    return;
+  if (chosen_set[0] && bt_addr_equal(&chosen[0], &c->addr))
+    (void)hfp_connect_headset(c);
+  else if (chosen_set[1] && bt_addr_equal(&chosen[1], &c->addr))
+    (void)hfp_connect_phone(c);
+}
+
+void voice_slc(const bdaddr_t *a, int role, bool up)
+{
+  char t[BDADDR_TEXT];
+
+  bt_addr_text(a, t);
+  bt_log("voice: %s %s %s", role == ROLE_HF ? "phone" : "headset", t, up ? "ready" : "gone");
+  if (!up && voice_wanted() && bt_addr_equal(&v.addr, a))
+    voice_link_down(a);
+}
+
+/* --- the module ---------------------------------------------------------------- */
+
+void voice_start(void *pw, unsigned long worker)
+{
+  pw_saved = pw;
+  worker_id = worker;
+}
+
+void voice_stop(void)
+{
+  __atomic_store_n(&v.up, 0, __ATOMIC_RELEASE);
+  note_close();
+  device_remove();
+  input_deregister();
+  worker_id = 0;
+}
+
+uint32_t voice_digest(void)
+{
+  voice_state_t s;
+  uint32_t      h = 2166136261u;
+
+  voice_state(&s);
+  h = (h ^ (uint32_t)s.call) * 16777619u;
+  h = (h ^ s.flags) * 16777619u;
+  for (const char *p = s.number; *p; p++)
+    h = (h ^ (uint8_t)*p) * 16777619u;
+  for (unsigned i = 0; i < 5; i++)
+    h = (h ^ s.ind[i]) * 16777619u;
+  return h;
+}
+
+void voice_info(void (*out)(const char *format, ...))
+{
+  char t[BDADDR_TEXT] = "-";
+
+  if (voice_wanted())
+    bt_addr_text(&v.addr, t);
+  out("  Voice audio: %s with %s, %s %u Hz, packets of %u; in %llu out %llu, tx short %llu, bad frames %llu, "
+      "worker runs %llu, mic pushed %llu, played %llu, mic read %llu, SoundDMA buffers %llu; rings rx %u tx %u%s",
+      voice_wanted() ? "up" : "down", t, v.codec == VOICE_MSBC ? "mSBC" : "CVSD", v.rate, v.packet,
+      (unsigned long long)v.packets_in, (unsigned long long)v.packets_out, (unsigned long long)v.tx_short,
+      (unsigned long long)v.frames_bad, (unsigned long long)worker_runs, (unsigned long long)pushed,
+      (unsigned long long)played, (unsigned long long)mic_read, (unsigned long long)dma_buffers,
+      ring_level(&rx), ring_level(&tx), muted ? "; muted" : "");
+  for (int i = 0; i < 2; i++) {
+    char c[BDADDR_TEXT] = "none";
+    if (chosen_set[i])
+      bt_addr_text(&chosen[i], c);
+    out("  Chosen %s: %s", i == 0 ? "headset (calls and microphone)" : "phone (its calls here)", c);
+  }
+}
