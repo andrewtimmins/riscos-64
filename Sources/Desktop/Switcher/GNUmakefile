@@ -73,7 +73,19 @@ $(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBS) | headers
 # interactive help and the shutdown sequence each in a file of its own.
 TASK_OBJS := $(OBJ)/sdk/switcher.o $(OBJ)/sdk/display.o $(OBJ)/sdk/menus.o $(OBJ)/sdk/help.o \
              $(OBJ)/sdk/savebox.o $(OBJ)/sdk/usage.o \
-             $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o $(OBJ)/sdk/hardware.o $(OBJ)/sdk/altswitch.o
+             $(OBJ)/sdk/shutdown.o $(OBJ)/sdk/info.o $(OBJ)/sdk/hardware.o $(OBJ)/sdk/altswitch.o \
+             $(OBJ)/sdk/fuswarn.o $(OBJ)/sdk/paper.o
+
+# The Users module's Paper drawing (Programmer.Users c.paper), for the
+# shutdown warning's circles and text (c.fuswarn).
+USERS := ../../Programmer/Users
+$(WORK)/inc/paper.h: $(USERS)/h/paper
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(OBJ)/sdk/paper.o: $(USERS)/c/paper $(WORK)/inc/paper.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/fuswarn.o: $(WORK)/inc/paper.h
 
 $(WORK)/SwitcherTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
