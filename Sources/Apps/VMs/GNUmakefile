@@ -26,7 +26,9 @@ WORK    := work
 OBJ     := $(WORK)/o
 APP     := $(WORK)/!VMs
 CFG     := ../../SystemRes/DesktopBoot/Configure
-VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o
+TW      := ../../Desktop/TaskWindow
+VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o $(OBJ)/qcow2.o $(OBJ)/vgpu.o $(OBJ)/v9p.o $(OBJ)/vshare.o \
+           $(OBJ)/vdisc.o $(OBJ)/vmterm.o $(OBJ)/vt.o
 CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I$(WORK)/inc -I../../Lib/CLib/riscos64/h
 
 .PHONY: all clean headers
@@ -42,10 +44,16 @@ headers:
 	$(call link_headers,$(WORK)/inc)
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath $(TW)/h/vt) $(WORK)/inc/vt.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -x c -c -o $@ $<
+
+# TaskWindow's VT engine (xterm subset, 256 colours), for the console terminal (c.vmterm).
+$(OBJ)/vt.o: $(TW)/c/vt $(TW)/h/vt $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 # Configure's plug-in protocol and the Network page's helpers, as !Printers takes them.
 $(OBJ)/plugin.o: $(CFG)/c/plugin $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) | headers

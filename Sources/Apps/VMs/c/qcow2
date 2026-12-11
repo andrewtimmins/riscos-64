@@ -1,0 +1,1502 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* qcow2.c: h.qcow2.  The qcow2 layout is the format's own (qemu's docs/interop/qcow2.txt): a header in
+ * cluster 0, an L1 table of L2 table offsets, L2 tables of data cluster offsets (bit 63 COPIED when the
+ * cluster's refcount is exactly one, bit 62 compressed, bit 0 reads as zeros in version 3), a refcount
+ * table and blocks, and the snapshot table.  Every metadata change is written through at once (no
+ * dirty cache), so an image is the same on disc as in memory after each call.
+ *
+ * A refcount counts, for a cluster, the tables that reach it by a path from an L1 table (the active
+ * one and each snapshot's): a snapshot adds one to everything the active table reaches, and an L2
+ * table copied for a write adds nothing to the data under it.  The COPIED flags in the active L1 and
+ * L2 tables must be exactly "refcount is one" (qemu-img check says so if not). */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "qcow2.h"
+
+#define QCOW_MAGIC 0x514649fbu
+#define OFLAG_COPIED     (1ull << 63)
+#define OFLAG_COMPRESSED (1ull << 62)
+#define OFLAG_ZERO       1ull
+#define OFFSET_MASK      0x00fffffffffffe00ull
+#define L2C_N 8
+#define RBC_N 4
+#define MAX_L1_BYTES (32u << 20)
+
+typedef struct { uint64_t off; uint32_t age; uint8_t *buf; } cache_t;
+
+typedef struct {
+  qdisk_t   d;
+  qfile_t   f;
+  qdisk_t  *backing;
+  char      backing_name[256];
+  bool      writable;
+  uint32_t  version, cluster_bits, cluster_size, l2_bits, refcount_order;
+  uint64_t  l1_off;
+  uint32_t  l1_size;
+  uint64_t *l1;
+  uint64_t  rt_off;
+  uint32_t  rt_clusters;
+  uint64_t *rt;
+  uint32_t  rt_entries;
+  uint32_t  nb_snap;
+  uint64_t  snap_off;
+  uint64_t  free_idx;
+  cache_t   l2c[L2C_N], rbc[RBC_N];
+  uint8_t  *tmp, *tmp2, *ctmp;
+  uint32_t  tick;
+  uint64_t  coff_cache;                        /* the compressed cluster held in tmp2 (+1), 0 for none */
+} qc_t;
+
+/* --- bytes ---------------------------------------------------------------------------------------- */
+
+static uint64_t be64(const uint8_t *p)
+{
+  uint64_t x = 0;
+
+  for (int i = 0; i < 8; i++)
+    x = x << 8 | p[i];
+  return x;
+}
+
+static uint32_t be32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+static uint16_t be16(const uint8_t *p)
+{
+  return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+static void put64(uint8_t *p, uint64_t x)
+{
+  for (int i = 7; i >= 0; i--) {
+    p[i] = (uint8_t)x;
+    x >>= 8;
+  }
+}
+
+static void put32(uint8_t *p, uint32_t x)
+{
+  p[0] = (uint8_t)(x >> 24);
+  p[1] = (uint8_t)(x >> 16);
+  p[2] = (uint8_t)(x >> 8);
+  p[3] = (uint8_t)x;
+}
+
+static void put16(uint8_t *p, uint16_t x)
+{
+  p[0] = (uint8_t)(x >> 8);
+  p[1] = (uint8_t)x;
+}
+
+static int frd(qc_t *q, void *buf, size_t n, uint64_t off)
+{
+  return q->f.ops->pread(q->f.ctx, buf, n, off);
+}
+
+static int fwr(qc_t *q, const void *buf, size_t n, uint64_t off)
+{
+  return q->f.ops->pwrite(q->f.ctx, buf, n, off);
+}
+
+/* --- raw ----------------------------------------------------------------------------------------- */
+
+typedef struct {
+  qdisk_t d;
+  qfile_t f;
+} raw_t;
+
+static int raw_read(qdisk_t *d, uint64_t off, void *buf, size_t n)
+{
+  raw_t *r = (raw_t *)d;
+
+  if (off + n > d->size)
+    return -1;
+  return r->f.ops->pread(r->f.ctx, buf, n, off);
+}
+
+static int raw_write(qdisk_t *d, uint64_t off, const void *buf, size_t n)
+{
+  raw_t *r = (raw_t *)d;
+
+  if (d->readonly || off + n > d->size)
+    return -1;
+  return r->f.ops->pwrite(r->f.ctx, buf, n, off);
+}
+
+static int raw_flush(qdisk_t *d)
+{
+  raw_t *r = (raw_t *)d;
+
+  return r->f.ops->sync != NULL ? r->f.ops->sync(r->f.ctx) : 0;
+}
+
+static void raw_close(qdisk_t *d)
+{
+  raw_t *r = (raw_t *)d;
+
+  if (r->f.ops->close != NULL)
+    r->f.ops->close(r->f.ctx);
+  free(r);
+}
+
+qdisk_t *qraw_open(qfile_t f, bool writable)
+{
+  raw_t *r = calloc(1, sizeof *r);
+
+  if (r == NULL)
+    return NULL;
+  r->f = f;
+  r->d.kind = QD_RAW;
+  r->d.size = f.ops->size(f.ctx);
+  r->d.readonly = !writable;
+  r->d.read = raw_read;
+  r->d.write = raw_write;
+  r->d.flush = raw_flush;
+  r->d.close = raw_close;
+  return &r->d;
+}
+
+bool qc_is_qcow2(const uint8_t *head, size_t n)
+{
+  return n >= 4 && be32(head) == QCOW_MAGIC;
+}
+
+/* --- refcounts -------------------------------------------------------------------------------------- */
+
+static uint64_t rc_per_block(const qc_t *q)
+{
+  return ((uint64_t)q->cluster_size * 8) >> q->refcount_order;
+}
+
+static cache_t *cache_find(cache_t *c, unsigned n, uint64_t off)
+{
+  for (unsigned i = 0; i < n; i++)
+    if (c[i].off == off && off != 0)
+      return &c[i];
+  return NULL;
+}
+
+static cache_t *cache_victim(qc_t *q, cache_t *c, unsigned n)
+{
+  cache_t *v = &c[0];
+
+  (void)q;
+  for (unsigned i = 0; i < n; i++) {
+    if (c[i].off == 0)
+      return &c[i];
+    if (c[i].age < v->age)
+      v = &c[i];
+  }
+  return v;
+}
+
+/* The refcount block at host offset off, in the cache. */
+static cache_t *rb_get(qc_t *q, uint64_t off)
+{
+  cache_t *c = cache_find(q->rbc, RBC_N, off);
+
+  if (c == NULL) {
+    c = cache_victim(q, q->rbc, RBC_N);
+    c->off = 0;
+    if (frd(q, c->buf, q->cluster_size, off) != 0)
+      return NULL;
+    c->off = off;
+  }
+  c->age = ++q->tick;
+  return c;
+}
+
+static uint64_t rb_entry_get(const qc_t *q, const uint8_t *blk, uint64_t i)
+{
+  unsigned order = q->refcount_order;
+
+  switch (order) {
+  case 0: case 1: case 2: {
+    unsigned bits = 1u << order;
+    return (blk[i * bits / 8] >> (i * bits % 8)) & ((1u << bits) - 1);
+  }
+  case 3: return blk[i];
+  case 4: return be16(blk + 2 * i);
+  case 5: return be32(blk + 4 * i);
+  default: return be64(blk + 8 * i);
+  }
+}
+
+/* Sets entry i and writes the bytes it changed. */
+static int rb_entry_set(qc_t *q, cache_t *c, uint64_t i, uint64_t val)
+{
+  unsigned order = q->refcount_order;
+  uint8_t *blk = c->buf;
+  size_t   at, n;
+
+  switch (order) {
+  case 0: case 1: case 2: {
+    unsigned bits = 1u << order, sh = (unsigned)(i * bits % 8);
+
+    at = (size_t)(i * bits / 8);
+    blk[at] = (uint8_t)((blk[at] & ~(((1u << bits) - 1) << sh)) | ((val & ((1u << bits) - 1)) << sh));
+    n = 1;
+    break;
+  }
+  case 3: at = (size_t)i; blk[at] = (uint8_t)val; n = 1; break;
+  case 4: at = (size_t)(2 * i); put16(blk + at, (uint16_t)val); n = 2; break;
+  case 5: at = (size_t)(4 * i); put32(blk + at, (uint32_t)val); n = 4; break;
+  default: at = (size_t)(8 * i); put64(blk + at, val); n = 8; break;
+  }
+  return fwr(q, blk + at, n, c->off + at);
+}
+
+static int64_t rc_get(qc_t *q, uint64_t cidx)
+{
+  uint64_t per = rc_per_block(q), rbi = cidx / per;
+  cache_t *c;
+
+  if (rbi >= q->rt_entries || (q->rt[rbi] & OFFSET_MASK) == 0)
+    return 0;
+  c = rb_get(q, q->rt[rbi] & OFFSET_MASK);
+  return c == NULL ? -1 : (int64_t)rb_entry_get(q, c->buf, cidx % per);
+}
+
+static int rc_set(qc_t *q, uint64_t cidx, uint64_t val)
+{
+  uint64_t per = rc_per_block(q), rbi = cidx / per;
+  cache_t *c;
+
+  if (rbi >= q->rt_entries || (q->rt[rbi] & OFFSET_MASK) == 0)
+    return -1;
+  c = rb_get(q, q->rt[rbi] & OFFSET_MASK);
+  return c == NULL ? -1 : rb_entry_set(q, c, cidx % per, val);
+}
+
+/* Cluster cidx becomes the refcount block for rbi. */
+static int make_refblock(qc_t *q, uint64_t rbi, uint64_t cidx)
+{
+  uint8_t e[8];
+
+  memset(q->ctmp, 0, q->cluster_size);
+  if (fwr(q, q->ctmp, q->cluster_size, cidx << q->cluster_bits) != 0)
+    return -1;
+  q->rt[rbi] = cidx << q->cluster_bits;
+  put64(e, q->rt[rbi]);
+  if (fwr(q, e, 8, q->rt_off + rbi * 8) != 0)
+    return -1;
+  return rc_set(q, cidx, 1);
+}
+
+/* n contiguous free clusters, refcount one each: the first one's index, or -1. */
+static int64_t alloc_clusters(qc_t *q, uint32_t n)
+{
+  uint64_t per = rc_per_block(q), s = q->free_idx;
+
+  for (;;) {
+    uint32_t k;
+
+    for (k = 0; k < n; k++) {
+      uint64_t c = s + k, rbi = c / per;
+      int64_t  r;
+
+      if (rbi >= q->rt_entries)
+        return -1;
+      if ((q->rt[rbi] & OFFSET_MASK) == 0) {
+        if (make_refblock(q, rbi, c) != 0)
+          return -1;
+        s = c + 1;
+        break;
+      }
+      r = rc_get(q, c);
+      if (r < 0)
+        return -1;
+      if (r != 0) {
+        s = c + 1;
+        break;
+      }
+    }
+    if (k == n)
+      break;
+  }
+  for (uint32_t k = 0; k < n; k++)
+    if (rc_set(q, s + k, 1) != 0)
+      return -1;
+  if (s == q->free_idx)
+    q->free_idx = s + n;
+  return (int64_t)s;
+}
+
+/* Adds delta to a cluster's refcount: the new value, or -1. */
+static int64_t rc_adjust(qc_t *q, uint64_t cidx, int delta)
+{
+  int64_t r = rc_get(q, cidx);
+
+  if (r < 0)
+    return -1;
+  if (delta < 0 && r < -delta)
+    r = 0;
+  else
+    r += delta;
+  if (delta != 0 && rc_set(q, cidx, (uint64_t)r) != 0)
+    return -1;
+  if (r == 0 && cidx < q->free_idx)
+    q->free_idx = cidx;
+  return r;
+}
+
+static void cache_drop(qc_t *q)
+{
+  for (unsigned i = 0; i < L2C_N; i++)
+    q->l2c[i].off = 0;
+  for (unsigned i = 0; i < RBC_N; i++)
+    q->rbc[i].off = 0;
+  q->coff_cache = 0;
+}
+
+/* --- L2 tables ------------------------------------------------------------------------------------------ */
+
+static cache_t *l2_get(qc_t *q, uint32_t l1i, bool alloc)
+{
+  uint64_t e = q->l1[l1i], off = e & OFFSET_MASK;
+  cache_t *c;
+  uint8_t  w[8];
+
+  if (off == 0) {
+    int64_t n;
+
+    if (!alloc)
+      return NULL;
+    if ((n = alloc_clusters(q, 1)) < 0)
+      return NULL;
+    c = cache_victim(q, q->l2c, L2C_N);
+    c->off = 0;
+    memset(c->buf, 0, q->cluster_size);
+    if (fwr(q, c->buf, q->cluster_size, (uint64_t)n << q->cluster_bits) != 0)
+      return NULL;
+    c->off = (uint64_t)n << q->cluster_bits;
+    q->l1[l1i] = c->off | OFLAG_COPIED;
+    put64(w, q->l1[l1i]);
+    if (fwr(q, w, 8, q->l1_off + (uint64_t)l1i * 8) != 0)
+      return NULL;
+    c->age = ++q->tick;
+    return c;
+  }
+  c = cache_find(q->l2c, L2C_N, off);
+  if (c == NULL) {
+    c = cache_victim(q, q->l2c, L2C_N);
+    c->off = 0;
+    if (frd(q, c->buf, q->cluster_size, off) != 0)
+      return NULL;
+    c->off = off;
+  }
+  if (alloc && (e & OFLAG_COPIED) == 0) {                   /* shared with a snapshot: write a copy */
+    int64_t n = alloc_clusters(q, 1);
+
+    if (n < 0)
+      return NULL;
+    if (fwr(q, c->buf, q->cluster_size, (uint64_t)n << q->cluster_bits) != 0)
+      return NULL;
+    (void)rc_adjust(q, off >> q->cluster_bits, -1);
+    c->off = (uint64_t)n << q->cluster_bits;
+    q->l1[l1i] = c->off | OFLAG_COPIED;
+    put64(w, q->l1[l1i]);
+    if (fwr(q, w, 8, q->l1_off + (uint64_t)l1i * 8) != 0)
+      return NULL;
+  }
+  c->age = ++q->tick;
+  return c;
+}
+
+/* --- reading ----------------------------------------------------------------------------------------------- */
+
+static int backing_read(qc_t *q, uint64_t off, void *buf, size_t n)
+{
+  size_t from_b = 0;
+
+  if (q->backing != NULL && off < q->backing->size) {
+    from_b = n;
+    if (off + n > q->backing->size)
+      from_b = (size_t)(q->backing->size - off);
+    if (q->backing->read(q->backing, off, buf, from_b) != 0)
+      return -1;
+  }
+  if (from_b < n)
+    memset((uint8_t *)buf + from_b, 0, n - from_b);
+  return 0;
+}
+
+/* The compressed cluster described by e, decompressed into q->tmp2. */
+static int read_compressed(qc_t *q, uint64_t e)
+{
+  unsigned x = 62 - (q->cluster_bits - 8);
+  uint64_t coff = e & ((1ull << x) - 1);
+  uint64_t nsect = ((e >> x) & ((1ull << (q->cluster_bits - 8)) - 1)) + 1;
+  size_t   csize = (size_t)(nsect * 512 - (coff & 511));
+
+  if (q->coff_cache == coff + 1)
+    return 0;
+  if (csize > q->cluster_size * 2u || frd(q, q->ctmp, csize, coff) != 0)
+    return -1;
+  if (qc_inflate(q->ctmp, csize, q->tmp2, q->cluster_size) != 0)
+    return -1;
+  q->coff_cache = coff + 1;
+  return 0;
+}
+
+static int qc_read(qdisk_t *d, uint64_t off, void *buf, size_t n)
+{
+  qc_t    *q = (qc_t *)d;
+  uint8_t *out = buf;
+
+  if (off + n > d->size)
+    return -1;
+  while (n > 0) {
+    uint64_t cl = off >> q->cluster_bits;
+    size_t   co = (size_t)(off & (q->cluster_size - 1)), m = q->cluster_size - co;
+    uint32_t l1i = (uint32_t)(cl >> q->l2_bits);
+    uint64_t e = 0;
+    cache_t *c;
+
+    if (m > n)
+      m = n;
+    if (l1i >= q->l1_size)
+      return -1;
+    c = l2_get(q, l1i, false);
+    if (c != NULL)
+      e = be64(c->buf + 8 * (cl & ((1u << q->l2_bits) - 1)));
+    if ((e & OFLAG_COMPRESSED) != 0) {
+      if (read_compressed(q, e) != 0)
+        return -1;
+      memcpy(out, q->tmp2 + co, m);
+    } else if ((e & OFFSET_MASK) == 0 && (e & OFLAG_ZERO) == 0) {
+      if (backing_read(q, off, out, m) != 0)
+        return -1;
+    } else if ((e & OFLAG_ZERO) != 0 || (e & OFFSET_MASK) == 0) {
+      memset(out, 0, m);
+    } else if (frd(q, out, m, (e & OFFSET_MASK) + co) != 0) {
+      return -1;
+    }
+    out += m;
+    off += m;
+    n -= m;
+  }
+  return 0;
+}
+
+/* --- writing ----------------------------------------------------------------------------------------------- */
+
+/* The whole of cluster cl as the guest sees it now, in dst. */
+static int cluster_contents(qc_t *q, uint64_t cl, uint64_t e, uint8_t *dst)
+{
+  if ((e & OFLAG_COMPRESSED) != 0) {
+    if (read_compressed(q, e) != 0)
+      return -1;
+    memcpy(dst, q->tmp2, q->cluster_size);
+    return 0;
+  }
+  if ((e & OFLAG_ZERO) != 0) {
+    memset(dst, 0, q->cluster_size);
+    return 0;
+  }
+  if ((e & OFFSET_MASK) != 0)
+    return frd(q, dst, q->cluster_size, e & OFFSET_MASK);
+  return backing_read(q, cl << q->cluster_bits, dst,
+                      (cl << q->cluster_bits) + q->cluster_size <= q->d.size ? q->cluster_size
+                      : (size_t)(q->d.size - (cl << q->cluster_bits)));
+}
+
+static void release_cluster_entry(qc_t *q, uint64_t e)
+{
+  if ((e & OFLAG_COMPRESSED) != 0) {
+    unsigned x = 62 - (q->cluster_bits - 8);
+    uint64_t coff = e & ((1ull << x) - 1);
+    uint64_t nsect = ((e >> x) & ((1ull << (q->cluster_bits - 8)) - 1)) + 1;
+    uint64_t last = (coff + nsect * 512 - (coff & 511) - 1) >> q->cluster_bits;
+
+    for (uint64_t c = coff >> q->cluster_bits; c <= last; c++)
+      (void)rc_adjust(q, c, -1);
+  } else if ((e & OFFSET_MASK) != 0) {
+    (void)rc_adjust(q, (e & OFFSET_MASK) >> q->cluster_bits, -1);
+  }
+}
+
+static int qc_write(qdisk_t *d, uint64_t off, const void *buf, size_t n)
+{
+  qc_t          *q = (qc_t *)d;
+  const uint8_t *in = buf;
+
+  if (d->readonly || off + n > d->size)
+    return -1;
+  while (n > 0) {
+    uint64_t cl = off >> q->cluster_bits;
+    size_t   co = (size_t)(off & (q->cluster_size - 1)), m = q->cluster_size - co;
+    uint32_t l1i = (uint32_t)(cl >> q->l2_bits), l2i = (uint32_t)(cl & ((1u << q->l2_bits) - 1));
+    uint64_t e;
+    cache_t *c;
+    uint8_t  w[8];
+
+    if (m > n)
+      m = n;
+    if (l1i >= q->l1_size)
+      return -1;
+    c = l2_get(q, l1i, true);
+    if (c == NULL)
+      return -1;
+    e = be64(c->buf + 8 * l2i);
+    if ((e & OFLAG_COPIED) != 0 && (e & OFLAG_COMPRESSED) == 0 && (e & OFFSET_MASK) != 0) {
+      if ((e & OFLAG_ZERO) != 0) {                          /* reads as zeros: zero it, drop the flag */
+        memset(q->tmp, 0, q->cluster_size);
+        memcpy(q->tmp + co, in, m);
+        if (fwr(q, q->tmp, q->cluster_size, e & OFFSET_MASK) != 0)
+          return -1;
+        put64(w, e & ~OFLAG_ZERO);
+        memcpy(c->buf + 8 * l2i, w, 8);
+        if (fwr(q, w, 8, c->off + 8ull * l2i) != 0)
+          return -1;
+      } else if (fwr(q, in, m, (e & OFFSET_MASK) + co) != 0) {
+        return -1;
+      }
+    } else {
+      int64_t  nc;
+      uint8_t *cl_buf = q->tmp;
+
+      if (m == q->cluster_size) {
+        cl_buf = (uint8_t *)(uintptr_t)in;                  /* a whole cluster: no merge */
+      } else {
+        if (cluster_contents(q, cl, e, cl_buf) != 0)
+          return -1;
+        memcpy(cl_buf + co, in, m);
+      }
+      nc = alloc_clusters(q, 1);
+      if (nc < 0)
+        return -1;
+      if (fwr(q, cl_buf, q->cluster_size, (uint64_t)nc << q->cluster_bits) != 0)
+        return -1;
+      put64(w, ((uint64_t)nc << q->cluster_bits) | OFLAG_COPIED);
+      if (fwr(q, w, 8, c->off + 8ull * l2i) != 0)
+        return -1;
+      memcpy(c->buf + 8 * l2i, w, 8);
+      release_cluster_entry(q, e);
+      q->coff_cache = 0;
+    }
+    in += m;
+    off += m;
+    n -= m;
+  }
+  return 0;
+}
+
+static int qc_flush(qdisk_t *d)
+{
+  qc_t *q = (qc_t *)d;
+
+  return q->f.ops->sync != NULL ? q->f.ops->sync(q->f.ctx) : 0;
+}
+
+/* --- open and close ------------------------------------------------------------------------------------------ */
+
+static void qc_free(qc_t *q)
+{
+  if (q->backing != NULL)
+    q->backing->close(q->backing);
+  for (unsigned i = 0; i < L2C_N; i++)
+    free(q->l2c[i].buf);
+  for (unsigned i = 0; i < RBC_N; i++)
+    free(q->rbc[i].buf);
+  free(q->l1);
+  free(q->rt);
+  free(q->tmp);
+  free(q->tmp2);
+  free(q->ctmp);
+  free(q);
+}
+
+static void qc_close(qdisk_t *d)
+{
+  qc_t *q = (qc_t *)d;
+
+  if (q->f.ops->close != NULL)
+    q->f.ops->close(q->f.ctx);
+  qc_free(q);
+}
+
+#define FAIL(msg) do { *err = (msg); goto fail; } while (0)
+
+qdisk_t *qc_open(qfile_t f, bool writable, qc_opener_t opener, void *user, const char **err)
+{
+  uint8_t   h[112];
+  qc_t     *q;
+  uint64_t  fsize = f.ops->size(f.ctx), incompat = 0;
+  uint32_t  hlen;
+  const char *dummy;
+
+  if (err == NULL)
+    err = &dummy;
+  *err = NULL;
+  if (fsize < 72 || f.ops->pread(f.ctx, h, sizeof h < fsize ? sizeof h : (size_t)fsize, 0) != 0) {
+    *err = "The image is too short to be a qcow2 file";
+    return NULL;
+  }
+  if (be32(h) != QCOW_MAGIC) {
+    *err = "That is not a qcow2 image";
+    return NULL;
+  }
+  if ((q = calloc(1, sizeof *q)) == NULL) {
+    *err = "No memory";
+    return NULL;
+  }
+  q->f = f;
+  q->version = be32(h + 4);
+  if (q->version != 2 && q->version != 3)
+    FAIL("Only qcow2 versions 2 and 3 are supported");
+  q->cluster_bits = be32(h + 20);
+  if (q->cluster_bits < 9 || q->cluster_bits > 21)
+    FAIL("The cluster size is not one this monitor supports");
+  q->cluster_size = 1u << q->cluster_bits;
+  q->l2_bits = q->cluster_bits - 3;
+  if (be32(h + 32) != 0)
+    FAIL("The image is encrypted");
+  q->refcount_order = 4;
+  hlen = 72;
+  if (q->version == 3) {
+    incompat = be64(h + 72);
+    q->refcount_order = be32(h + 96);
+    hlen = be32(h + 100);
+    if ((incompat & ~3ull) != 0)
+      FAIL("The image uses a qcow2 feature this monitor does not support (external data file, zstd or extended L2)");
+    if (q->refcount_order > 6)
+      FAIL("The image's refcount width is not supported");
+    (void)hlen;
+  }
+  q->d.kind = QD_QCOW2;
+  q->d.size = be64(h + 24);
+  q->d.readonly = !writable;
+  q->writable = writable;
+  q->d.read = qc_read;
+  q->d.write = qc_write;
+  q->d.flush = qc_flush;
+  q->d.close = qc_close;
+  q->l1_size = be32(h + 36);
+  q->l1_off = be64(h + 40) & OFFSET_MASK;
+  q->rt_off = be64(h + 48) & OFFSET_MASK;
+  q->rt_clusters = be32(h + 56);
+  q->nb_snap = be32(h + 60);
+  q->snap_off = be64(h + 64);
+  if ((uint64_t)q->l1_size * 8 > MAX_L1_BYTES || q->l1_size == 0 || q->rt_clusters == 0 || q->rt_clusters > 1024)
+    FAIL("The image's tables are damaged or too large");
+  if (((q->d.size + ((uint64_t)q->cluster_size << q->l2_bits) - 1) >> (q->cluster_bits + q->l2_bits)) > q->l1_size)
+    FAIL("The image's L1 table is too small for its size");
+  q->l1 = calloc(q->l1_size, 8);
+  q->rt_entries = (uint32_t)(((uint64_t)q->rt_clusters * q->cluster_size) / 8);
+  q->rt = calloc(q->rt_entries, 8);
+  q->tmp = malloc(q->cluster_size);
+  q->tmp2 = malloc(q->cluster_size);
+  q->ctmp = malloc(q->cluster_size * 2u);
+  if (q->l1 == NULL || q->rt == NULL || q->tmp == NULL || q->tmp2 == NULL || q->ctmp == NULL)
+    FAIL("No memory");
+  for (unsigned i = 0; i < L2C_N; i++)
+    if ((q->l2c[i].buf = malloc(q->cluster_size)) == NULL)
+      FAIL("No memory");
+  for (unsigned i = 0; i < RBC_N; i++)
+    if ((q->rbc[i].buf = malloc(q->cluster_size)) == NULL)
+      FAIL("No memory");
+  {
+    uint8_t *raw = malloc((size_t)q->l1_size * 8 > (size_t)q->rt_entries * 8 ? (size_t)q->l1_size * 8 : (size_t)q->rt_entries * 8);
+
+    if (raw == NULL)
+      FAIL("No memory");
+    if (frd(q, raw, (size_t)q->l1_size * 8, q->l1_off) != 0) {
+      free(raw);
+      FAIL("The L1 table could not be read");
+    }
+    for (uint32_t i = 0; i < q->l1_size; i++)
+      q->l1[i] = be64(raw + 8 * i);
+    if (frd(q, raw, (size_t)q->rt_entries * 8, q->rt_off) != 0) {
+      free(raw);
+      FAIL("The refcount table could not be read");
+    }
+    for (uint32_t i = 0; i < q->rt_entries; i++)
+      q->rt[i] = be64(raw + 8 * i);
+    free(raw);
+  }
+  {
+    uint64_t bo = be64(h + 8);
+    uint32_t bs = be32(h + 16);
+
+    if (bo != 0 && bs != 0) {
+      char     fmt[16] = "";
+      uint64_t xo = hlen;
+
+      if (bs >= sizeof q->backing_name)
+        FAIL("The backing file's name is too long");
+      if (frd(q, q->backing_name, bs, bo) != 0)
+        FAIL("The backing file's name could not be read");
+      q->backing_name[bs] = 0;
+      if (q->version == 3 || hlen > 72) {                   /* header extensions: the backing format's */
+        uint8_t eh[8];
+
+        for (int guard = 0; guard < 16 && xo + 8 <= (1ull << q->cluster_bits); guard++) {
+          uint32_t type, len;
+
+          if (frd(q, eh, 8, xo) != 0)
+            break;
+          type = be32(eh);
+          len = be32(eh + 4);
+          if (type == 0)
+            break;
+          if (type == 0xE2792ACAu && len < sizeof fmt) {
+            if (frd(q, fmt, len, xo + 8) == 0)
+              fmt[len] = 0;
+          }
+          xo += 8 + (((uint64_t)len + 7) & ~7ull);
+        }
+      }
+      if (opener == NULL)
+        FAIL("The image has a backing file and no way to open it was given");
+      q->backing = opener(user, q->backing_name, fmt[0] != 0 ? fmt : NULL);
+      if (q->backing == NULL)
+        FAIL("The backing file could not be opened");
+    }
+  }
+  /* The first free cluster: the scan starts at the beginning. */
+  q->free_idx = 0;
+  return &q->d;
+fail:
+  qc_free(q);
+  return NULL;
+}
+
+/* --- create ------------------------------------------------------------------------------------------------- */
+
+int qc_create(qfile_t f, uint64_t size, unsigned cb, const char *backing, const char *bfmt)
+{
+  uint32_t cs, l1_size, l1_clusters, nmeta;
+  uint8_t *buf;
+  uint64_t l2_cover, per;
+  size_t   at = 112;
+
+  if (cb < 12 || cb > 21)
+    return -1;
+  cs = 1u << cb;
+  l2_cover = (uint64_t)cs << (cb - 3);
+  l1_size = (uint32_t)((size + l2_cover - 1) / l2_cover);
+  if (l1_size == 0)
+    l1_size = 1;
+  l1_clusters = (uint32_t)(((uint64_t)l1_size * 8 + cs - 1) / cs);
+  nmeta = 3 + l1_clusters;
+  per = ((uint64_t)cs * 8) >> 4;
+  if (nmeta > per || (uint64_t)l1_size * 8 > MAX_L1_BYTES)
+    return -1;
+  buf = calloc(1, cs);
+  if (buf == NULL)
+    return -1;
+  put32(buf, QCOW_MAGIC);
+  put32(buf + 4, 3);
+  put32(buf + 20, cb);
+  put64(buf + 24, size);
+  put32(buf + 36, l1_size);
+  put64(buf + 40, 3ull * cs);
+  put64(buf + 48, 1ull * cs);
+  put32(buf + 56, 1);
+  put32(buf + 96, 4);
+  put32(buf + 100, 104);
+  if (backing != NULL && backing[0] != 0) {
+    size_t bl = strlen(backing), fl = bfmt != NULL ? strlen(bfmt) : 0;
+
+    at = 104;
+    if (fl != 0) {
+      put32(buf + at, 0xE2792ACAu);
+      put32(buf + at + 4, (uint32_t)fl);
+      memcpy(buf + at + 8, bfmt, fl);
+      at += 8 + ((fl + 7) & ~(size_t)7);
+    }
+    at += 8;                                                /* the end of the extensions */
+    if (at + bl > cs) {
+      free(buf);
+      return -1;
+    }
+    put64(buf + 8, at);
+    put32(buf + 16, (uint32_t)bl);
+    memcpy(buf + at, backing, bl);
+  }
+  if (f.ops->pwrite(f.ctx, buf, cs, 0) != 0)
+    goto fail;
+  memset(buf, 0, cs);
+  put64(buf, 2ull * cs);                                    /* refcount table: block 0 at cluster 2 */
+  if (f.ops->pwrite(f.ctx, buf, cs, 1ull * cs) != 0)
+    goto fail;
+  memset(buf, 0, cs);
+  for (uint32_t i = 0; i < nmeta; i++)
+    put16(buf + 2 * i, 1);
+  if (f.ops->pwrite(f.ctx, buf, cs, 2ull * cs) != 0)
+    goto fail;
+  memset(buf, 0, cs);
+  for (uint32_t i = 0; i < l1_clusters; i++)
+    if (f.ops->pwrite(f.ctx, buf, cs, (3ull + i) * cs) != 0)
+      goto fail;
+  free(buf);
+  return 0;
+fail:
+  free(buf);
+  return -1;
+}
+
+const char *qc_backing_name(qdisk_t *d)
+{
+  return d->kind == QD_QCOW2 ? ((qc_t *)d)->backing_name : "";
+}
+
+/* --- walks over an L1 table: refcounts for snapshots -------------------------------------------------------------- */
+
+/* One count more or less (addend) on everything l1 reaches: its L2 tables and the clusters they
+ * name.  With active set, l1 is the live table: each COPIED flag is made to say "refcount one", in
+ * the L2 tables on disc and in l1 (the caller writes l1). */
+static int walk(qc_t *q, uint64_t *l1, uint32_t n, int addend, bool active)
+{
+  uint32_t entries = 1u << q->l2_bits;
+  uint8_t *l2 = malloc(q->cluster_size);
+  bool     l1_changed = false;
+
+  if (l2 == NULL)
+    return -1;
+  cache_drop(q);
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t l2off = l1[i] & OFFSET_MASK;
+    bool     dirty = false;
+    int64_t  r;
+
+    if (l2off == 0)
+      continue;
+    if (frd(q, l2, q->cluster_size, l2off) != 0)
+      goto fail;
+    for (uint32_t j = 0; j < entries; j++) {
+      uint64_t e = be64(l2 + 8 * j), ne = e;
+
+      if ((e & OFLAG_COMPRESSED) != 0) {
+        unsigned x = 62 - (q->cluster_bits - 8);
+        uint64_t coff = e & ((1ull << x) - 1);
+        uint64_t nsect = ((e >> x) & ((1ull << (q->cluster_bits - 8)) - 1)) + 1;
+        uint64_t last = (coff + nsect * 512 - (coff & 511) - 1) >> q->cluster_bits;
+
+        if (addend != 0)
+          for (uint64_t c = coff >> q->cluster_bits; c <= last; c++)
+            if (rc_adjust(q, c, addend) < 0)
+              goto fail;
+        continue;
+      }
+      if ((e & OFFSET_MASK) == 0)
+        continue;
+      r = rc_adjust(q, (e & OFFSET_MASK) >> q->cluster_bits, addend);
+      if (r < 0)
+        goto fail;
+      if (active)
+        ne = (e & ~OFLAG_COPIED) | (r == 1 ? OFLAG_COPIED : 0);
+      if (ne != e) {
+        put64(l2 + 8 * j, ne);
+        dirty = true;
+      }
+    }
+    r = rc_adjust(q, l2off >> q->cluster_bits, addend);
+    if (r < 0)
+      goto fail;
+    if (active) {
+      uint64_t ne = (l1[i] & ~OFLAG_COPIED) | (r == 1 ? OFLAG_COPIED : 0);
+
+      if (ne != l1[i]) {
+        l1[i] = ne;
+        l1_changed = true;
+      }
+    }
+    if (dirty && fwr(q, l2, q->cluster_size, l2off) != 0)
+      goto fail;
+  }
+  free(l2);
+  if (l1_changed || active) {
+    uint8_t *raw = malloc((size_t)n * 8);
+
+    if (raw == NULL)
+      return -1;
+    if (l1 == q->l1) {
+      for (uint32_t i = 0; i < n; i++)
+        put64(raw + 8 * i, l1[i]);
+      if (fwr(q, raw, (size_t)n * 8, q->l1_off) != 0) {
+        free(raw);
+        return -1;
+      }
+    }
+    free(raw);
+  }
+  cache_drop(q);
+  return 0;
+fail:
+  free(l2);
+  return -1;
+}
+
+/* --- the snapshot table --------------------------------------------------------------------------------------------- */
+
+typedef struct {
+  uint64_t l1_off;
+  uint32_t l1_size;
+  char     id[16], name[QC_SNAP_NAME];
+  uint32_t date, date_nsec;
+  uint64_t vm_clock;
+  uint32_t vm_state_size;
+  uint32_t extra_size;
+  uint8_t  extra[64];
+} snap_t;
+
+static size_t snap_entry_size(const snap_t *s)
+{
+  return (40 + (size_t)s->extra_size + strlen(s->id) + strlen(s->name) + 7) & ~(size_t)7;
+}
+
+/* Reads the table: a malloc'd array of nb snap_t (NULL with nb 0 when there are none), and its byte size. */
+static snap_t *snaps_read(qc_t *q, size_t *bytes)
+{
+  snap_t  *s;
+  uint8_t  eh[40];
+  uint64_t at = q->snap_off;
+
+  *bytes = 0;
+  if (q->nb_snap == 0)
+    return NULL;
+  if ((s = calloc(q->nb_snap, sizeof *s)) == NULL)
+    return NULL;
+  for (uint32_t i = 0; i < q->nb_snap; i++) {
+    uint32_t idl, nl;
+    uint8_t  tmp[QC_SNAP_NAME + 16];
+
+    if (frd(q, eh, 40, at) != 0)
+      goto fail;
+    s[i].l1_off = be64(eh);
+    s[i].l1_size = be32(eh + 8);
+    idl = be16(eh + 12);
+    nl = be16(eh + 14);
+    s[i].date = be32(eh + 16);
+    s[i].date_nsec = be32(eh + 20);
+    s[i].vm_clock = be64(eh + 24);
+    s[i].vm_state_size = be32(eh + 32);
+    s[i].extra_size = be32(eh + 36);
+    if (idl >= sizeof s[i].id || nl >= sizeof s[i].name)
+      goto fail;
+    if (s[i].extra_size > 0) {
+      uint32_t keep = s[i].extra_size < sizeof s[i].extra ? s[i].extra_size : (uint32_t)sizeof s[i].extra;
+
+      if (frd(q, s[i].extra, keep, at + 40) != 0)
+        goto fail;
+      if (keep < s[i].extra_size)
+        s[i].extra_size = keep;                              /* the tail past 64 bytes is dropped */
+    }
+    {
+      uint32_t full = be32(eh + 36);
+
+      if (idl != 0 && frd(q, tmp, idl, at + 40 + full) != 0)
+        goto fail;
+      memcpy(s[i].id, tmp, idl);
+      s[i].id[idl] = 0;
+      if (nl != 0 && frd(q, tmp, nl, at + 40 + full + idl) != 0)
+        goto fail;
+      memcpy(s[i].name, tmp, nl);
+      s[i].name[nl] = 0;
+      at += (40 + (uint64_t)full + idl + nl + 7) & ~7ull;
+    }
+  }
+  *bytes = (size_t)(at - q->snap_off);
+  return s;
+fail:
+  free(s);
+  return NULL;
+}
+
+/* Writes the table in new clusters, points the header at it and frees the old ones. */
+static int snaps_write(qc_t *q, snap_t *s, uint32_t n, size_t old_bytes)
+{
+  size_t   total = 0, at = 0;
+  uint8_t *buf;
+  int64_t  c = 0;
+  uint64_t old_off = q->snap_off;
+  uint8_t  w[12];
+
+  for (uint32_t i = 0; i < n; i++)
+    total += snap_entry_size(&s[i]);
+  if (n != 0) {
+    uint32_t ncl = (uint32_t)((total + q->cluster_size - 1) / q->cluster_size);
+
+    if ((buf = calloc(1, (size_t)ncl * q->cluster_size)) == NULL)
+      return -1;
+    for (uint32_t i = 0; i < n; i++) {
+      size_t idl = strlen(s[i].id), nl = strlen(s[i].name);
+      uint8_t *p = buf + at;
+
+      put64(p, s[i].l1_off);
+      put32(p + 8, s[i].l1_size);
+      put16(p + 12, (uint16_t)idl);
+      put16(p + 14, (uint16_t)nl);
+      put32(p + 16, s[i].date);
+      put32(p + 20, s[i].date_nsec);
+      put64(p + 24, s[i].vm_clock);
+      put32(p + 32, s[i].vm_state_size);
+      put32(p + 36, s[i].extra_size);
+      memcpy(p + 40, s[i].extra, s[i].extra_size);
+      memcpy(p + 40 + s[i].extra_size, s[i].id, idl);
+      memcpy(p + 40 + s[i].extra_size + idl, s[i].name, nl);
+      at += snap_entry_size(&s[i]);
+    }
+    if ((c = alloc_clusters(q, ncl)) < 0 || fwr(q, buf, (size_t)ncl * q->cluster_size, (uint64_t)c << q->cluster_bits) != 0) {
+      free(buf);
+      return -1;
+    }
+    free(buf);
+  }
+  q->snap_off = n != 0 ? (uint64_t)c << q->cluster_bits : 0;
+  q->nb_snap = n;
+  put32(w, n);
+  if (fwr(q, w, 4, 60) != 0)
+    return -1;
+  put64(w, q->snap_off);
+  if (fwr(q, w, 8, 64) != 0)
+    return -1;
+  if (old_bytes != 0 && old_off != 0) {
+    uint64_t first = old_off >> q->cluster_bits, last = (old_off + old_bytes - 1) >> q->cluster_bits;
+
+    for (uint64_t k = first; k <= last; k++)
+      (void)rc_adjust(q, k, -1);
+  }
+  return 0;
+}
+
+int qc_snap_list(qdisk_t *d, qc_snapshot_t *out, int max)
+{
+  qc_t   *q = (qc_t *)d;
+  snap_t *s;
+  size_t  bytes;
+
+  if (d->kind != QD_QCOW2)
+    return -1;
+  s = snaps_read(q, &bytes);
+  if (q->nb_snap != 0 && s == NULL)
+    return -1;
+  for (uint32_t i = 0; i < q->nb_snap && (int)i < max; i++) {
+    memset(&out[i], 0, sizeof out[i]);
+    snprintf(out[i].id, sizeof out[i].id, "%s", s[i].id);
+    snprintf(out[i].name, sizeof out[i].name, "%s", s[i].name);
+    out[i].date = s[i].date;
+    out[i].vm_state_size = s[i].vm_state_size;
+  }
+  free(s);
+  return (int)q->nb_snap;
+}
+
+static int snap_find(snap_t *s, uint32_t n, const char *key)
+{
+  for (uint32_t i = 0; i < n; i++)
+    if (strcmp(s[i].id, key) == 0)
+      return (int)i;
+  for (uint32_t i = 0; i < n; i++)
+    if (strcmp(s[i].name, key) == 0)
+      return (int)i;
+  return -1;
+}
+
+static uint64_t *snap_l1_read(qc_t *q, const snap_t *s)
+{
+  uint64_t *l1 = calloc(s->l1_size ? s->l1_size : 1, 8);
+  uint8_t  *raw = malloc((size_t)s->l1_size * 8 + 8);
+
+  if (l1 == NULL || raw == NULL || frd(q, raw, (size_t)s->l1_size * 8, s->l1_off) != 0) {
+    free(l1);
+    free(raw);
+    return NULL;
+  }
+  for (uint32_t i = 0; i < s->l1_size; i++)
+    l1[i] = be64(raw + 8 * i);
+  free(raw);
+  return l1;
+}
+
+static void free_run(qc_t *q, uint64_t off, size_t bytes)
+{
+  uint64_t first = off >> q->cluster_bits, last = (off + bytes - 1) >> q->cluster_bits;
+
+  for (uint64_t k = first; k <= last; k++)
+    (void)rc_adjust(q, k, -1);
+}
+
+int qc_snap_create(qdisk_t *d, const char *name, uint32_t date)
+{
+  qc_t     *q = (qc_t *)d;
+  snap_t   *s, *n;
+  size_t    bytes;
+  uint32_t  count, maxid = 0;
+  uint8_t  *raw;
+  int64_t   c;
+  uint32_t  l1c;
+
+  if (d->kind != QD_QCOW2 || d->readonly || name == NULL || name[0] == 0 || strlen(name) >= QC_SNAP_NAME)
+    return -1;
+  s = snaps_read(q, &bytes);
+  if (q->nb_snap != 0 && s == NULL)
+    return -1;
+  count = q->nb_snap;
+  if (snap_find(s, count, name) >= 0) {
+    free(s);
+    return -1;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t id = (uint32_t)strtoul(s[i].id, NULL, 10);
+
+    if (id > maxid)
+      maxid = id;
+  }
+  n = realloc(s, (count + 1) * sizeof *n);
+  if (n == NULL) {
+    free(s);
+    return -1;
+  }
+  s = n;
+  memset(&s[count], 0, sizeof s[count]);
+  snprintf(s[count].id, sizeof s[count].id, "%u", maxid + 1);
+  snprintf(s[count].name, sizeof s[count].name, "%s", name);
+  s[count].date = date;
+  s[count].l1_size = q->l1_size;
+  if (q->version == 3) {
+    s[count].extra_size = 16;
+    put64(s[count].extra + 8, d->size);
+  }
+  l1c = (uint32_t)(((uint64_t)q->l1_size * 8 + q->cluster_size - 1) / q->cluster_size);
+  raw = calloc(1, (size_t)l1c * q->cluster_size);
+  if (raw == NULL)
+    goto fail;
+  for (uint32_t i = 0; i < q->l1_size; i++)
+    put64(raw + 8 * i, q->l1[i] & ~OFLAG_COPIED);
+  if ((c = alloc_clusters(q, l1c)) < 0 || fwr(q, raw, (size_t)l1c * q->cluster_size, (uint64_t)c << q->cluster_bits) != 0) {
+    free(raw);
+    goto fail;
+  }
+  free(raw);
+  s[count].l1_off = (uint64_t)c << q->cluster_bits;
+  if (walk(q, q->l1, q->l1_size, 1, true) != 0)
+    goto fail;
+  if (snaps_write(q, s, count + 1, bytes) != 0)
+    goto fail;
+  free(s);
+  return 0;
+fail:
+  free(s);
+  return -1;
+}
+
+int qc_snap_goto(qdisk_t *d, const char *key)
+{
+  qc_t     *q = (qc_t *)d;
+  snap_t   *s;
+  size_t    bytes;
+  int       i, rc = -1;
+  uint64_t *sl1 = NULL, *old = NULL;
+  uint8_t  *raw = NULL;
+
+  if (d->kind != QD_QCOW2 || d->readonly)
+    return -1;
+  s = snaps_read(q, &bytes);
+  if (s == NULL || (i = snap_find(s, q->nb_snap, key)) < 0)
+    goto out;
+  if (s[i].l1_size > q->l1_size)
+    goto out;
+  if ((sl1 = snap_l1_read(q, &s[i])) == NULL)
+    goto out;
+  if ((old = malloc((size_t)q->l1_size * 8)) == NULL || (raw = calloc(q->l1_size, 8)) == NULL)
+    goto out;
+  memcpy(old, q->l1, (size_t)q->l1_size * 8);
+  if (walk(q, sl1, s[i].l1_size, 1, false) != 0)
+    goto out;
+  for (uint32_t k = 0; k < q->l1_size; k++) {
+    q->l1[k] = k < s[i].l1_size ? sl1[k] & ~OFLAG_COPIED : 0;
+    put64(raw + 8 * k, q->l1[k]);
+  }
+  if (fwr(q, raw, (size_t)q->l1_size * 8, q->l1_off) != 0)
+    goto out;
+  if (walk(q, old, q->l1_size, -1, false) != 0)
+    goto out;
+  if (walk(q, q->l1, q->l1_size, 0, true) != 0)
+    goto out;
+  rc = 0;
+out:
+  free(s);
+  free(sl1);
+  free(old);
+  free(raw);
+  cache_drop(q);
+  return rc;
+}
+
+int qc_snap_delete(qdisk_t *d, const char *key)
+{
+  qc_t     *q = (qc_t *)d;
+  snap_t   *s;
+  size_t    bytes;
+  int       i, rc = -1;
+  uint64_t *sl1 = NULL;
+  snap_t    gone;
+
+  if (d->kind != QD_QCOW2 || d->readonly)
+    return -1;
+  s = snaps_read(q, &bytes);
+  if (s == NULL || (i = snap_find(s, q->nb_snap, key)) < 0)
+    goto out;
+  if ((sl1 = snap_l1_read(q, &s[i])) == NULL)
+    goto out;
+  gone = s[i];
+  if (walk(q, sl1, gone.l1_size, -1, false) != 0)
+    goto out;
+  free_run(q, gone.l1_off, (size_t)gone.l1_size * 8);
+  for (uint32_t k = (uint32_t)i; k + 1 < q->nb_snap; k++)
+    s[k] = s[k + 1];
+  if (snaps_write(q, s, q->nb_snap - 1, bytes) != 0)
+    goto out;
+  if (walk(q, q->l1, q->l1_size, 0, true) != 0)
+    goto out;
+  rc = 0;
+out:
+  free(s);
+  free(sl1);
+  cache_drop(q);
+  return rc;
+}
+
+/* --- inflate ------------------------------------------------------------------------------------------------------ */
+
+typedef struct {
+  const uint8_t *src, *end;
+  uint32_t       bits;
+  int            nbits;
+  uint8_t       *out;
+  size_t         outpos, outlen;
+  int            err;
+} infl_t;
+
+typedef struct {
+  uint16_t count[16];
+  uint16_t sym[320];
+} huff_t;
+
+static int need(infl_t *s, int n)
+{
+  while (s->nbits < n) {
+    if (s->src >= s->end) {
+      s->err = 1;
+      return -1;
+    }
+    s->bits |= (uint32_t)*s->src++ << s->nbits;
+    s->nbits += 8;
+  }
+  return 0;
+}
+
+static unsigned getbits(infl_t *s, int n)
+{
+  unsigned v;
+
+  if (n == 0)
+    return 0;
+  if (need(s, n) != 0)
+    return 0;
+  v = s->bits & ((1u << n) - 1);
+  s->bits >>= n;
+  s->nbits -= n;
+  return v;
+}
+
+static void huff_build(huff_t *h, const uint8_t *len, int n)
+{
+  uint16_t offs[16];
+
+  memset(h->count, 0, sizeof h->count);
+  for (int i = 0; i < n; i++)
+    h->count[len[i]]++;
+  offs[1] = 0;
+  for (int l = 1; l < 15; l++)
+    offs[l + 1] = (uint16_t)(offs[l] + h->count[l]);
+  for (int i = 0; i < n; i++)
+    if (len[i] != 0)
+      h->sym[offs[len[i]]++] = (uint16_t)i;
+}
+
+static int huff_decode(infl_t *s, const huff_t *h)
+{
+  int code = 0, first = 0, index = 0;
+
+  for (int l = 1; l <= 15; l++) {
+    int count;
+
+    code |= (int)getbits(s, 1);
+    if (s->err)
+      return -1;
+    count = h->count[l];
+    if (code - count < first)
+      return h->sym[index + (code - first)];
+    index += count;
+    first += count;
+    first <<= 1;
+    code <<= 1;
+  }
+  s->err = 1;
+  return -1;
+}
+
+static const uint16_t len_base[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+                                       131, 163, 195, 227, 258 };
+static const uint8_t len_extra[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const uint16_t dist_base[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+                                        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+static const uint8_t dist_extra[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+                                        13, 13 };
+
+static int inflate_codes(infl_t *s, const huff_t *lit, const huff_t *dist)
+{
+  for (;;) {
+    int sym = huff_decode(s, lit);
+
+    if (sym < 0)
+      return -1;
+    if (sym < 256) {
+      if (s->outpos >= s->outlen)
+        return -1;
+      s->out[s->outpos++] = (uint8_t)sym;
+    } else if (sym == 256) {
+      return 0;
+    } else {
+      unsigned len, d;
+      int      ds;
+
+      sym -= 257;
+      if (sym >= 29)
+        return -1;
+      len = len_base[sym] + getbits(s, len_extra[sym]);
+      ds = huff_decode(s, dist);
+      if (ds < 0 || ds >= 30)
+        return -1;
+      d = dist_base[ds] + getbits(s, dist_extra[ds]);
+      if (s->err || d > s->outpos || s->outpos + len > s->outlen)
+        return -1;
+      for (unsigned i = 0; i < len; i++, s->outpos++)
+        s->out[s->outpos] = s->out[s->outpos - d];
+    }
+  }
+}
+
+int qc_inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen)
+{
+  infl_t s;
+  int    last;
+
+  memset(&s, 0, sizeof s);
+  s.src = in;
+  s.end = in + inlen;
+  s.out = out;
+  s.outlen = outlen;
+  do {
+    unsigned type;
+
+    last = (int)getbits(&s, 1);
+    type = getbits(&s, 2);
+    if (s.err)
+      return -1;
+    if (type == 0) {
+      unsigned len;
+
+      s.bits = 0;
+      s.nbits = 0;
+      if (s.src + 4 > s.end)
+        return -1;
+      len = (unsigned)s.src[0] | (unsigned)s.src[1] << 8;
+      s.src += 4;
+      if (s.src + len > s.end || s.outpos + len > outlen)
+        return -1;
+      memcpy(out + s.outpos, s.src, len);
+      s.src += len;
+      s.outpos += len;
+    } else if (type == 1) {
+      huff_t   lit, dist;
+      uint8_t  l[288];
+
+      for (int i = 0; i < 144; i++) l[i] = 8;
+      for (int i = 144; i < 256; i++) l[i] = 9;
+      for (int i = 256; i < 280; i++) l[i] = 7;
+      for (int i = 280; i < 288; i++) l[i] = 8;
+      huff_build(&lit, l, 288);
+      for (int i = 0; i < 30; i++) l[i] = 5;
+      huff_build(&dist, l, 30);
+      if (inflate_codes(&s, &lit, &dist) != 0)
+        return -1;
+    } else if (type == 2) {
+      static const uint8_t order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+      huff_t   lit, dist, lencode;
+      uint8_t  lens[320];
+      unsigned nlit = getbits(&s, 5) + 257, ndist = getbits(&s, 5) + 1, nlen = getbits(&s, 4) + 4;
+      unsigned idx = 0;
+
+      if (s.err || nlit > 286 || ndist > 30)
+        return -1;
+      memset(lens, 0, sizeof lens);
+      for (unsigned i = 0; i < nlen; i++)
+        lens[order[i]] = (uint8_t)getbits(&s, 3);
+      huff_build(&lencode, lens, 19);
+      memset(lens, 0, sizeof lens);
+      while (idx < nlit + ndist) {
+        int sym = huff_decode(&s, &lencode);
+
+        if (sym < 0)
+          return -1;
+        if (sym < 16) {
+          lens[idx++] = (uint8_t)sym;
+        } else {
+          uint8_t  prev = 0;
+          unsigned rep;
+
+          if (sym == 16) {
+            if (idx == 0)
+              return -1;
+            prev = lens[idx - 1];
+            rep = 3 + getbits(&s, 2);
+          } else if (sym == 17) {
+            rep = 3 + getbits(&s, 3);
+          } else {
+            rep = 11 + getbits(&s, 7);
+          }
+          if (idx + rep > nlit + ndist)
+            return -1;
+          while (rep--)
+            lens[idx++] = prev;
+        }
+      }
+      if (s.err)
+        return -1;
+      huff_build(&lit, lens, (int)nlit);
+      huff_build(&dist, lens + nlit, (int)ndist);
+      if (inflate_codes(&s, &lit, &dist) != 0)
+        return -1;
+    } else {
+      return -1;
+    }
+  } while (!last);
+  return s.outpos == outlen ? 0 : -1;
+}
