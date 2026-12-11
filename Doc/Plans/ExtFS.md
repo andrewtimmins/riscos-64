@@ -160,5 +160,18 @@ discs4, discs9).
 * Lookup in a big directory is a linear scan (an htree is read as a list).
 * Deleting a block-mapped file of more than about 16 GB needs more blocks
   of change than one transaction holds (4096).
-* "Format as ext4" in the Discs page, a `check` operation: not done.
+* A `check` operation: not done (the Check button says so and points at e2fsck).
 * e2fsck's orphan_file feature: mounted if empty, read only if not.
+
+## Format as ext4 (10/12/2026, branch tufs)
+
+ExtFS gained `c.mkfs` (`ext_mkfs`), the driver's `format` operation and a
+`check` operation that says there is no checker; the Discs page offers
+"ext4" beside FAT32, exFAT and ADFS G.  What it makes: see Doc.Plans.UFS,
+"Format as ext4".  Tested on the host: `gmake -C Sources/FileSys/ExtFS/test
+test` runs `extfstest work mkfs`, which makes volumes of 16, 300 and 700 MB
+(1 KiB and 4 KiB blocks) with the driver's own mkfs, checks them with
+`e2fsck -fn`, mounts them, runs a random workload (120 operations), checks
+again, reads sixty files back with debugfs, and remounts: 24 checks, 0
+failures.  The module sets `Disc$Variant$ExtFS$<disc>` (ext2, ext3 or ext4,
+from the features) for the Discs page.

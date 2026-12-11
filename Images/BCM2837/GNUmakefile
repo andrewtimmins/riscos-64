@@ -214,6 +214,8 @@ FatFS    := ../../Sources/FileSys/FatFS
 NTFS     := ../../Sources/FileSys/NTFS
 # ExtFS, ext2, ext3 and ext4 (Doc.Plans.ExtFS), beside FatFS and NTFS.
 EXTFS    := ../../Sources/FileSys/ExtFS
+# UFS, UFS1 and UFS2 (Doc.Plans.UFS), beside ExtFS.
+UFS    := ../../Sources/FileSys/UFS
 # ArchiveFS: archives opened as folders (Doc.Plans.Archives), after FileSwitch
 # and MimeMap, which it uses.
 ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
@@ -311,7 +313,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(UFS)/$(WORK)/UFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
@@ -412,6 +414,7 @@ components:
 	@$(MAKE) -s -C $(FatFS)
 	@$(MAKE) -s -C $(NTFS)
 	@$(MAKE) -s -C $(EXTFS)
+	@$(MAKE) -s -C $(UFS)
 	@$(MAKE) -s -C $(ARCHIVEFS)
 	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(RAID)
