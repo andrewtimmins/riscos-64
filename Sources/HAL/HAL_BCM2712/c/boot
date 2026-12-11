@@ -1,0 +1,282 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The HAL's boot sequence (h.boot): say everything on the debug UART, read
+ * the device tree the firmware passed, then hand over to the kernel through
+ * RISC OS 5's sequence (Kernel Docs.HAL.Entries): RISCOS_InitARM,
+ * RISCOS_AddRAM for each piece of RAM, RISCOS_Start.  HAL_Virt's c.boot for
+ * the Raspberry Pi 5 (Doc.Plans.RaspberryPi5 2).
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "boot.h"
+#include "cpuid.h"
+#include "exception.h"
+#include "halapi.h"
+#include "image.h"
+#include "init.h"
+#include "log.h"
+#include "psci.h"
+#include "timer.h"
+#include "uart.h"
+#include "bcm2712.h"
+
+extern const hal_descriptor_t hal_descriptor;
+
+board_t board;
+bool    psci_hvc;
+
+#define PIECES 24
+
+static char *volatile linked_start = __image_start;   /* volatile: never folded */
+
+void hal_halt(void)
+{
+  __asm__ volatile("msr daifset, #0xf");
+  for (;;)
+    __asm__ volatile("wfe");
+}
+
+static const char *core_name(uint64_t midr)
+{
+  switch ((midr >> 4) & 0xFFFu) {
+    case 0xD03: return "Cortex-A53";
+    case 0xD07: return "Cortex-A57";
+    case 0xD08: return "Cortex-A72";
+    case 0xD0B: return "Cortex-A76";
+    default:    return "an unknown core";
+  }
+}
+
+bool soc_bootarg(const char *word)
+{
+  for (const char *a = board.bootargs; *a != 0; a++) {
+    unsigned i = 0;
+    if (a != board.bootargs && a[-1] != ' ')
+      continue;
+    while (word[i] != 0 && a[i] == word[i])
+      i++;
+    if (word[i] == 0 && (a[i] == 0 || a[i] == ' '))
+      return true;
+  }
+  return false;
+}
+
+/* "cpus=N" in bootargs: how many CPUs this boot starts. */
+static unsigned cpus_from(const char *args, unsigned have)
+{
+  for (const char *a = args; *a != 0; a++) {
+    if ((a == args || a[-1] == ' ') && a[0] == 'c' && a[1] == 'p' && a[2] == 'u' &&
+        a[3] == 's' && a[4] == '=' && a[5] >= '1' && a[5] <= '9') {
+      unsigned n = (unsigned)(a[5] - '0');
+      return n > have ? have : n;
+    }
+  }
+  return have;
+}
+
+static unsigned ram_pieces(const board_t *b, soc_range_t *out)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < b->banks; i++) {
+    uint64_t s = b->bank[i].start, e = b->bank[i].end;
+    if (s < e && n < PIECES) {
+      out[n].start = s;
+      out[n].end = e;
+      n++;
+    }
+  }
+  for (unsigned r = 0; r < b->reserved; r++) {
+    uint64_t rs = b->reserve[r].start, re = b->reserve[r].end;
+    for (unsigned i = 0; i < n; i++) {
+      uint64_t s = out[i].start, e = out[i].end;
+      if (re <= s || rs >= e)
+        continue;
+      if (rs > s && re < e && n < PIECES) {          /* split in two */
+        out[n].start = re;
+        out[n].end = e;
+        n++;
+        out[i].end = rs;
+      } else if (rs <= s && re >= e) {               /* all of it */
+        out[i].start = out[i].end = 0;
+      } else if (rs <= s) {
+        out[i].start = re;
+      } else {
+        out[i].end = rs;
+      }
+    }
+  }
+  return n;
+}
+
+
+/* The exception level the HAL was entered at (hal_start), for HAL_Hypervisor. */
+static unsigned entered_at_el;
+
+/* HAL_Hypervisor (h.halapi): the EL2 stub is in place if EL2 was ours: s.start's
+ * drop_to_el1 installs it on every CPU that leaves EL2. */
+hal_hypervisor_fn HAL_Hypervisor;
+
+int HAL_Hypervisor(void)
+{
+  return entered_at_el >= 2 ? 2 : 0;
+}
+
+void hal_start(unsigned entry_el, uint64_t devicetree)
+{
+  entered_at_el = entry_el;
+  const os_header_t *os;
+  void              *ref = NULL;
+  uintptr_t          base = (uintptr_t)__image_start;
+  uintptr_t          vectors;
+  soc_range_t       piece[PIECES];
+  unsigned           pieces, declared = 0;
+
+  /* The debug UART is at a fixed address on every BCM2712 (h.bcm2712); the
+   * vectors first, so that any fault from here on is reported. */
+  vectors = exception_vectors_install();
+  init_record_load_address();
+  board.uart = HAL_EARLY_UART;
+  uart_start();
+  log_start();
+
+  hlog("HAL_BCM2712: the RiscOS-64 HAL for the Raspberry Pi 5");
+  hlog("console: the PL011 at &%lX (uart10, the 3-pin debug header): %s; UARTCR &%X, IBRD %u, "
+       "FBRD %u, LCRH &%X as found", (unsigned long)board.uart,
+       uart_programmed ? "it was off, so the HAL set 115200 8N1 from the device tree's 9216000 Hz"
+                       : "on, as the firmware left it, and kept",
+       (unsigned)uart_found_cr, (unsigned)uart_found_ibrd, (unsigned)uart_found_fbrd,
+       (unsigned)uart_found_lcrh);
+  hlog("console: the UART's clock is %lu Hz (%s); bcm2712.dtsi's clk_uart says 9216000",
+       (unsigned long)board.uart_clock,
+       uart_programmed ? "the device tree's" : "measured from the firmware's divisor for 115200");
+  hlog("image at &%lX, &%lX bytes; entered at EL%u, running at EL%u", (unsigned long)base,
+       (unsigned long)((uintptr_t)__image_end - base), entry_el, cpuid_current_el());
+  if ((uintptr_t)linked_start != base) {
+    hlog("NOTICE: the image is at &%lX but was built to run at &%lX: config.txt's [pi5] section "
+         "must say kernel_address=0x80000 (Doc.Plans.RaspberryPi5 2.1); stopping",
+         (unsigned long)base, (unsigned long)(uintptr_t)linked_start);
+    hal_halt();
+  }
+  hlog("CPU 0 booting: MPIDR &%lX, MIDR &%lX (%s)", (unsigned long)cpuid_mpidr(),
+       (unsigned long)cpuid_midr(), core_name(cpuid_midr()));
+  hlog("MMU and caches off; interrupts masked");
+  hlog("exceptions: vectors at &%lX (VBAR_EL1), installed first; any exception is "
+       "reported, and stops the CPU", (unsigned long)vectors);
+  if (timer_frequency() != 0)
+    hlog("generic timer: %lu Hz", (unsigned long)timer_frequency());
+
+  if (!fdt_read(devicetree, &board)) {
+    hlog("device tree: none at &%lX (no FDT magic); stopping: the card needs "
+         "bcm2712-rpi-5-b.dtb and bcm2712d0-rpi-5-b.dtb beside kernel_2712.img",
+         (unsigned long)devicetree);
+    hal_halt();
+  }
+  psci_hvc = board.psci_hvc;
+  {
+    /* The whole image (HAL, kernel, ROM modules): the header's image_size,
+     * which Tools.rk3399.imagesize wrote (s.start). */
+    uint64_t whole = *(const volatile uint64_t *)(base + 16u);
+    if (devicetree >= (uint64_t)base && devicetree < (uint64_t)base + whole)
+      hlog("board NOTICE: the device tree at &%lX is inside this image (&%lX, &%lX bytes): the "
+           "firmware put it on top of the OS; device_tree_address in config.txt can move it",
+           (unsigned long)devicetree, (unsigned long)base, (unsigned long)whole);
+  }
+  hlog("device tree at &%lX: model \"%s\", compatible \"%s\"", (unsigned long)devicetree,
+       board.model, board.compatible);
+  hlog("device tree: bootargs \"%s\"", board.bootargs);
+  for (unsigned i = 0; i < board.banks; i++)
+    hlog("device tree: memory &%09lX to &%09lX (%lu MB)", (unsigned long)board.bank[i].start,
+         (unsigned long)board.bank[i].end,
+         (unsigned long)((board.bank[i].end - board.bank[i].start) >> 20));
+  for (unsigned i = 0; i < board.reserved; i++)
+    hlog("device tree: reserved &%09lX to &%09lX", (unsigned long)board.reserve[i].start,
+         (unsigned long)board.reserve[i].end);
+  if (board.banks == 0) {
+    hlog("NOTICE: no memory in the device tree; stopping");
+    hal_halt();
+  }
+  if (board.cpus == 0) {
+    board.cpus = 1;
+    board.cpu_mpidr[0] = cpuid_mpidr() & 0xFFFFu;
+  }
+  board.cpus = cpus_from(board.bootargs, board.cpus);
+  hlog("device tree: %u CPU%s; PSCI by %s", board.cpus, board.cpus == 1 ? "" : "s",
+       board.psci_hvc ? "HVC" : "SMC");
+  if (board.uart_in_tree)
+    hlog("device tree: the console's PL011 at &%lX is there, interrupt INTID %u (SPI %u); "
+         "%u PL011%s at CPU addresses in all", (unsigned long)board.uart,
+         (unsigned)board.uart_intid, (unsigned)board.uart_intid - 32u, board.pl011s,
+         board.pl011s == 1 ? "" : "s");
+  else
+    hlog("board NOTICE: the device tree has no enabled PL011 at &%lX (%u at CPU addresses); "
+         "the console is used without its interrupt, polled", (unsigned long)board.uart,
+         board.pl011s);
+  hlog("device tree: RP1 (the southbridge on PCIe x4) %s", board.rp1_seen
+       ? "is described; it has no driver in this milestone" : "is not described");
+  hlog("device tree: GIC version %u: distributor &%lX, %s &%lX; timers: physical INTID %u, "
+       "virtual INTID %u", board.gic_version, (unsigned long)board.gicd,
+       board.gic_version == 3 ? "redistributors" : "CPU interface",
+       (unsigned long)board.gicr_or_gicc, board.ppi_cntp, board.ppi_cntv);
+  if (board.gic_version != 3 && board.gic_version != 2) {
+    hlog("NOTICE: the device tree has no GIC-400 (\"arm,gic-400\") the CPU can reach; stopping");
+    hal_halt();
+  }
+  {
+    const char *n = board.model[0] != 0 ? board.model : "Raspberry Pi 5";
+    size_t      i;
+    for (i = 0; i + 1 < sizeof board.name && n[i] != 0; i++)
+      board.name[i] = n[i];
+    board.name[i] = 0;
+  }
+  hlog("the kernel never takes RAM below the HAL, so TF-A's BL31 below &%lX (reserved-memory "
+       "atf@0) is left alone", (unsigned long)base);
+
+  os = (const os_header_t *)(base + OS_IMAGE_OFFSET);
+  if (os->magic != OS_IMAGE_MAGIC) {
+    hlog("no OS image at &%lX (found &%08X, not \"OSIm\"); stopping", (unsigned long)(uintptr_t)os,
+         (unsigned)os->magic);
+    hal_halt();
+  }
+  hlog("OS image at &%lX: \"OSIm\", &%X bytes, %u entries", (unsigned long)(uintptr_t)os,
+       (unsigned)os->image_size, (unsigned)os->entry_count);
+
+  hlog("calling RISCOS_InitARM");
+  ((os_init_arm_fn *)os_entry(os, OSEntry_InitARM))(0);
+
+  pieces = ram_pieces(&board, piece);
+  for (unsigned i = 0; i < pieces; i++) {
+    if (piece[i].end <= piece[i].start)
+      continue;
+    hlog("calling RISCOS_AddRAM: &%09lX to &%09lX", (unsigned long)piece[i].start,
+         (unsigned long)piece[i].end);
+    ref = ((os_add_ram_fn *)os_entry(os, OSEntry_AddRAM))(0, piece[i].start, piece[i].end,
+                                                         ~(uint64_t)0, ref);
+    declared++;
+  }
+  if (declared == 0)
+    hlog("no RAM left to declare; the kernel will stop");
+
+  hlog("calling RISCOS_Start with the HAL descriptor at &%lX",
+       (unsigned long)(uintptr_t)&hal_descriptor);
+  ((os_start_fn *)os_entry(os, OSEntry_Start))(OSStartFlag_PowerOn, os, &hal_descriptor, ref);
+  hlog("RISCOS_Start returned, which it must not; stopping");
+  hal_halt();
+}

@@ -91,7 +91,7 @@ endef
 $(foreach s,$(VENEER_SWIS),$(eval $(call VENEER_RULE,$(s))))
 
 # The six veneers written by hand replace DefMod's for the same SWIs.
-$(WORK)/exceptions.o: $(RS)/veneers/exceptions.c $(INC)/os.h $(INC)/osheap.h $(INC)/types.h
+$(WORK)/exceptions.o: $(RS)/veneers/exceptions.c $(INC)/os.h $(INC)/osheap.h $(INC)/types.h $(HANDHDRS)
 	$(CC) -O2 -Wall -fPIC -ffreestanding -fno-builtin -I$(WORK)/include -c -o $@ $<
 
 HANDWRITTEN := xos_read_var_val_size os_read_var_val_size xos_change_dynamic_area_no_fail \
