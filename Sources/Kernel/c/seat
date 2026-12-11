@@ -1,0 +1,489 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Seats (h.seat; OS_Seat; Doc.Plans.RDPServer 3.1, 4.1 and 4.2;
+ * Doc.Interface.Seats).
+ *
+ * RiscOS-64's own, with no 32-bit original: RISC OS has one screen.  The
+ * table is eight seats.  Seat 0 is the console and always exists; it has
+ * no entry of its own here beyond its number, because everything that is
+ * the console's (KeyV, PointerV, the keyboard buffer, the mouse, the
+ * VDU's screen) stays where it was.  Seats 1 to 7 are made by a module
+ * (OS_Seat 0; RDPServer, one for each connection that has signed in),
+ * with a screen of its own that has no scan-out, and they get their input
+ * only from that module (OS_Seat 2), which proves itself with the token
+ * Create gave it.
+ *
+ * A login session is attached to at most one remote seat and a seat
+ * shows at most one session (OS_Seat 4; Doc.Plans.RDPServer 3.3, rule 2).
+ * The readers of input (h.input, h.mousebuf) and the VDU (Video.Render.VDU
+ * c.seat) ask seat_caller which seat the calling thread is on.
+ *
+ * The state words (OS_Seat 10): three words a module may read without a
+ * SWI, the mask of remote seats with a session attached, a count that
+ * moves on at every change of a seat's screen or session, and how many
+ * threads have been told to use a seat.  While the first and the third
+ * are 0, which they are unless a module has attached a session or named
+ * a seat, every caller is on seat 0 and nothing anywhere does anything
+ * but what it did before. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "input.h"
+#include "inputword.h"
+#include "kmessages.h"
+#include "log.h"
+#include "loginsession.h"
+#include "mousebuf.h"
+#include "process.h"
+#include "random.h"
+#include "seat.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+#define SEAT_RING      64u                /* events kept for OS_Seat 3 */
+#define SEAT_LEAST     64u                /* pixels, either way */
+#define SEAT_MOST      8192u
+#define SEAT_EIG       1u                 /* the desktop's: two OS units a pixel */
+
+typedef struct {
+  uint32_t kind, a, b, time;
+} seat_event_t;
+
+typedef struct {
+  bool         exists;
+  uint32_t     session;                   /* attached, 0 for none (atomic) */
+  uint64_t     token;
+  uint32_t     width, height, pitch;      /* pixels, bytes */
+  uint64_t     base;                      /* the owner's framestore, or 0 */
+  seat_event_t ring[SEAT_RING];
+  unsigned     ring_in, ring_out;
+  uint32_t     lost;                      /* events dropped while the ring was full */
+} seat_t;
+
+static spinlock_t lock = SPINLOCK_INIT;
+static seat_t     seats[SEAT_MAX];
+
+/* OS_Seat 10's words (KernelLib h.seats, seat_state_t): the mask of
+ * seats 1 to 7 with a session attached, the count of changes, and how
+ * many threads have been told to use a seat (OS_Seat 8). */
+static struct {
+  uint32_t attached;
+  uint32_t generation;
+  uint32_t using;
+} state_word;
+
+static const os_error_t *bad_reason(void)
+{
+  return kernel_error(0x560, "SeatBadReason:Bad OS_Seat call");
+}
+
+static const os_error_t *not_permitted(void)
+{
+  return kernel_error(0x561, "SeatNotPermitted:OS_Seat's changing reasons are for modules");
+}
+
+static const os_error_t *no_seat(void)
+{
+  return kernel_error(0x562, "SeatNone:There is no such seat");
+}
+
+static const os_error_t *bad_token(void)
+{
+  return kernel_error(0x563, "SeatToken:That seat is another module's");
+}
+
+/* With the lock held: the state word made again from the table. */
+static void republish(void)
+{
+  uint32_t mask = 0;
+
+  for (unsigned i = 1; i < SEAT_MAX; i++)
+    if (seats[i].exists && seats[i].session != 0)
+      mask |= 1u << i;
+  __atomic_store_n(&state_word.attached, mask, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&state_word.generation, 1u, __ATOMIC_ACQ_REL);
+}
+
+bool seat_exists(unsigned seat)
+{
+  return seat < SEAT_MAX && (seat == 0 || __atomic_load_n(&seats[seat].exists, __ATOMIC_ACQUIRE));
+}
+
+unsigned seat_of_session(uint32_t session)
+{
+  if (session == 0 || __atomic_load_n(&state_word.attached, __ATOMIC_ACQUIRE) == 0)
+    return 0;
+  for (unsigned i = 1; i < SEAT_MAX; i++)
+    if (__atomic_load_n(&seats[i].session, __ATOMIC_ACQUIRE) == session &&
+        __atomic_load_n(&seats[i].exists, __ATOMIC_ACQUIRE))
+      return i;
+  return 0;
+}
+
+unsigned seat_caller(void)
+{
+  thread_t  *t = thread_self();
+  process_t *p;
+
+  /* Told which (OS_Seat 8): the Wimp reading one seat's input for it,
+   * the self-test. */
+  if (t != NULL && t->seat_use != 0)
+    return (unsigned)t->seat_use - 1u;
+  if (__atomic_load_n(&state_word.attached, __ATOMIC_ACQUIRE) == 0)
+    return 0;
+  /* A thread with no task is the kernel's or the * prompt's: the
+   * console's, always (Doc.Plans.RDPServer 3.3, rule 6). */
+  if ((p = process_self()) == NULL)
+    return 0;
+  return seat_of_session(login_session_of(p));
+}
+
+void seat_start(void)
+{
+  klog("seats: seat 0 is the console; up to %u remote seats, each with a screen of its "
+       "own and input only from the module that made it (OS_Seat)", SEAT_MAX - 1u);
+}
+
+/* With the lock held: an event onto the seat's ring, for OS_Seat 3. */
+static void ring_put(seat_t *st, uint32_t kind, uint32_t a, uint32_t b)
+{
+  unsigned next = (st->ring_in + 1u) % SEAT_RING;
+
+  if (next == st->ring_out) {
+    st->lost++;
+    return;
+  }
+  st->ring[st->ring_in].kind = kind;
+  st->ring[st->ring_in].a = a;
+  st->ring[st->ring_in].b = b;
+  st->ring[st->ring_in].time = (uint32_t)clock_centiseconds();
+  st->ring_in = next;
+}
+
+static bool size_ok(uint64_t width, uint64_t height)
+{
+  return width >= SEAT_LEAST && width <= SEAT_MOST && height >= SEAT_LEAST &&
+         height <= SEAT_MOST;
+}
+
+/* The seat named in R1 and proved by the token in R2, for its owner's
+ * reasons; with the lock NOT held: the answer may be stale by the time it
+ * is used, which matters only to the owner, who is the one changing it. */
+static const os_error_t *owned(const swi_t *s, unsigned *seat)
+{
+  uint64_t n = s->r[1];
+
+  if (n == 0 || n >= SEAT_MAX || !__atomic_load_n(&seats[n].exists, __ATOMIC_ACQUIRE))
+    return no_seat();
+  if (seats[n].token != s->r[2])
+    return bad_token();
+  *seat = (unsigned)n;
+  return NULL;
+}
+
+static void forget_session(unsigned seat, uint32_t was)
+{
+  if (was != 0)
+    klog("seats: seat %u: login session %u is no longer shown on it", seat, (unsigned)was);
+}
+
+const os_error_t *swi_seat(swi_t *s)
+{
+  bool              privileged = s->frame == NULL || (s->frame->spsr & 0xFu) != 0;
+  unsigned          reason = (uint32_t)s->r[0], seat;
+  uint64_t          state;
+  const os_error_t *e;
+
+  switch (reason) {
+  case 0: {                               /* Create */
+    uint64_t token = 0;
+
+    if (!privileged)
+      return not_permitted();
+    if (s->r[1] != 0 || !size_ok(s->r[2], s->r[3]))
+      return bad_reason();
+    (void)random_bytes(&token, sizeof token);
+    if (token == 0)
+      token = clock_centiseconds() | 1u;
+    state = spinlock_acquire(&lock);
+    for (seat = 1; seat < SEAT_MAX && seats[seat].exists; seat++)
+      ;
+    if (seat == SEAT_MAX) {
+      spinlock_release(&lock, state);
+      return kernel_error(0x564, "SeatFull:Every seat is in use");
+    }
+    memset(&seats[seat], 0, sizeof seats[seat]);
+    seats[seat].token = token;
+    seats[seat].width = (uint32_t)s->r[2];
+    seats[seat].height = (uint32_t)s->r[3];
+    seats[seat].base = s->r[4];
+    seats[seat].pitch = s->r[5] != 0 ? (uint32_t)s->r[5] : (uint32_t)s->r[2] * 4u;
+    __atomic_store_n(&seats[seat].exists, true, __ATOMIC_RELEASE);
+    republish();
+    spinlock_release(&lock, state);
+    mouse_seat_reset(seat, (int32_t)(s->r[2] << SEAT_EIG), (int32_t)(s->r[3] << SEAT_EIG),
+                     true);
+    input_seat_reset(seat);
+    klog("seats: seat %u made, %u by %u", seat, (unsigned)s->r[2], (unsigned)s->r[3]);
+    s->r[0] = seat;
+    s->r[1] = token;
+    return NULL;
+  }
+
+  case 1: {                               /* Destroy */
+    uint32_t was;
+
+    if (!privileged)
+      return not_permitted();
+    if ((e = owned(s, &seat)) != NULL)
+      return e;
+    state = spinlock_acquire(&lock);
+    was = seats[seat].session;
+    __atomic_store_n(&seats[seat].session, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&seats[seat].exists, false, __ATOMIC_RELEASE);
+    seats[seat].token = 0;
+    republish();
+    spinlock_release(&lock, state);
+    input_seat_reset(seat);
+    forget_session(seat, was);
+    klog("seats: seat %u ended", seat);
+    return NULL;
+  }
+
+  case 2: {                               /* Input */
+    uint32_t kind = (uint32_t)s->r[3], a = (uint32_t)s->r[4], b = (uint32_t)s->r[5];
+
+    if (!privileged)
+      return not_permitted();
+    if ((e = owned(s, &seat)) != NULL)
+      return e;
+    switch (kind) {
+    case SEAT_INPUT_KEY:
+      mouse_seat_key(seat, a, b != 0);
+      break;
+    case SEAT_INPUT_CHAR:
+      (void)input_seat_insert(seat, (int)(a & 0xFFu));
+      break;
+    case SEAT_INPUT_POINTER:
+      mouse_seat_move(seat, (int32_t)a, (int32_t)b);
+      break;
+    case SEAT_INPUT_BUTTONS:
+      mouse_seat_buttons(seat, a & 7u);
+      break;
+    case SEAT_INPUT_WHEEL:
+      mouse_seat_wheel(seat, (int32_t)a, (int32_t)b);
+      break;
+    default:
+      return bad_reason();
+    }
+    state = spinlock_acquire(&lock);
+    ring_put(&seats[seat], kind, a, b);
+    spinlock_release(&lock, state);
+    input_word_wake();                    /* the desktop looks at every seat */
+    return NULL;
+  }
+
+  case 3: {                               /* ReadInput */
+    seat_t *st;
+
+    if (!privileged)
+      return not_permitted();
+    if (s->r[1] == 0 || s->r[1] >= SEAT_MAX)
+      return no_seat();
+    st = &seats[s->r[1]];
+    state = spinlock_acquire(&lock);
+    if (!st->exists) {
+      spinlock_release(&lock, state);
+      return no_seat();
+    }
+    if (st->ring_out == st->ring_in) {
+      s->r[0] = (uint64_t)-1;
+      s->r[1] = s->r[2] = s->r[3] = 0;
+    } else {
+      const seat_event_t *ev = &st->ring[st->ring_out];
+
+      s->r[0] = ev->kind;
+      s->r[1] = ev->a;
+      s->r[2] = ev->b;
+      s->r[3] = ev->time;
+      st->ring_out = (st->ring_out + 1u) % SEAT_RING;
+    }
+    s->r[4] = st->lost;
+    spinlock_release(&lock, state);
+    return NULL;
+  }
+
+  case 4: {                               /* Attach */
+    uint64_t n = s->r[1], session = s->r[2];
+    uint32_t was = 0, moved_from = 0;
+
+    if (!privileged)
+      return not_permitted();
+    if (n >= SEAT_MAX || session > LOGIN_SESSION_MAX)
+      return n >= SEAT_MAX ? no_seat() : bad_reason();
+    state = spinlock_acquire(&lock);
+    if (n != 0 && !seats[n].exists) {
+      spinlock_release(&lock, state);
+      return no_seat();
+    }
+    /* Off any seat it was on: a session is shown on one seat at most. */
+    if (session != 0)
+      for (unsigned i = 1; i < SEAT_MAX; i++)
+        if (seats[i].exists && seats[i].session == (uint32_t)session && i != n) {
+          __atomic_store_n(&seats[i].session, 0u, __ATOMIC_RELEASE);
+          moved_from = i;
+        }
+    if (n != 0) {
+      was = seats[n].session;
+      __atomic_store_n(&seats[n].session, (uint32_t)session, __ATOMIC_RELEASE);
+    }
+    republish();
+    spinlock_release(&lock, state);
+    /* Whoever waits for a key looks again at which seat it reads. */
+    input_interrupt();
+    if (n != 0)
+      input_seat_reset((unsigned)n);
+    if (moved_from != 0)
+      input_seat_reset(moved_from);
+    if (n != 0 && was != (uint32_t)session)
+      forget_session((unsigned)n, was);
+    if (session != 0)
+      klog("seats: login session %u is shown on seat %u%s", (unsigned)session, (unsigned)n,
+           n == 0 ? " (the console)" : "");
+    s->r[0] = moved_from;
+    s->r[1] = was;
+    return NULL;
+  }
+
+  case 5: {                               /* Which */
+    process_t *me = process_self(), *p;
+    uint64_t   which = s->r[1];
+
+    if (which == 0 || (me != NULL && which == me->id)) {
+      s->r[0] = seat_caller();
+      return NULL;
+    }
+    if ((p = process_pin((unsigned)which)) == NULL) {
+      char number[16];
+
+      snprintf(number, sizeof number, "%u", (unsigned)which);
+      return kernel_error(0x455, "NoTask:There is no task %0", number);
+    }
+    s->r[0] = seat_of_session(login_session_of(p));
+    process_unpin(p);
+    return NULL;
+  }
+
+  case 6: {                               /* Info */
+    uint64_t n = s->r[1];
+
+    if (n >= SEAT_MAX)
+      return no_seat();
+    if (n == 0) {
+      /* The console: its screen is the VDU's to describe. */
+      s->r[0] = 1u | 2u;
+      s->r[1] = login_session_console();
+      s->r[2] = s->r[3] = s->r[4] = s->r[5] = 0;
+      s->r[6] = s->r[7] = 0;
+      s->r[8] = __atomic_load_n(&state_word.generation, __ATOMIC_ACQUIRE);
+      return NULL;
+    }
+    state = spinlock_acquire(&lock);
+    if (!seats[n].exists) {
+      spinlock_release(&lock, state);
+      s->r[0] = 0;
+      s->r[1] = s->r[2] = s->r[3] = s->r[4] = s->r[5] = s->r[6] = s->r[7] = 0;
+      s->r[8] = __atomic_load_n(&state_word.generation, __ATOMIC_ACQUIRE);
+      return NULL;
+    }
+    s->r[0] = 1u | (seats[n].session != 0 ? 4u : 0u);
+    s->r[1] = seats[n].session;
+    s->r[2] = seats[n].width;
+    s->r[3] = seats[n].height;
+    s->r[4] = privileged ? seats[n].base : 0;
+    s->r[5] = seats[n].pitch;
+    s->r[6] = SEAT_EIG;
+    s->r[7] = SEAT_EIG;
+    s->r[8] = __atomic_load_n(&state_word.generation, __ATOMIC_ACQUIRE);
+    spinlock_release(&lock, state);
+    return NULL;
+  }
+
+  case 7: {                               /* SetMode */
+    if (!privileged)
+      return not_permitted();
+    if ((e = owned(s, &seat)) != NULL)
+      return e;
+    if (!size_ok(s->r[3], s->r[4]))
+      return bad_reason();
+    state = spinlock_acquire(&lock);
+    seats[seat].width = (uint32_t)s->r[3];
+    seats[seat].height = (uint32_t)s->r[4];
+    seats[seat].base = s->r[5];
+    seats[seat].pitch = s->r[6] != 0 ? (uint32_t)s->r[6] : (uint32_t)s->r[3] * 4u;
+    republish();
+    spinlock_release(&lock, state);
+    mouse_seat_reset(seat, (int32_t)(s->r[3] << SEAT_EIG), (int32_t)(s->r[4] << SEAT_EIG),
+                     false);
+    klog("seats: seat %u's screen is now %u by %u", seat, (unsigned)s->r[3],
+         (unsigned)s->r[4]);
+    return NULL;
+  }
+
+  case 8: {                               /* Use */
+    thread_t *t = thread_self();
+    int64_t   n = (int64_t)s->r[1];
+    int64_t   was;
+
+    if (!privileged)
+      return not_permitted();
+    if (t == NULL)
+      return bad_reason();
+    if (n != -1 && (n < 0 || n >= (int64_t)SEAT_MAX))
+      return no_seat();
+    was = t->seat_use == 0 ? -1 : (int64_t)t->seat_use - 1;
+    t->seat_use = n == -1 ? 0 : (uint8_t)(n + 1);
+    if (was == -1 && n != -1)
+      __atomic_fetch_add(&state_word.using, 1u, __ATOMIC_ACQ_REL);
+    else if (was != -1 && n == -1)
+      __atomic_fetch_sub(&state_word.using, 1u, __ATOMIC_ACQ_REL);
+    s->r[0] = (uint64_t)was;
+    return NULL;
+  }
+
+  case 9:                                 /* SessionSeat */
+    if (s->r[1] > LOGIN_SESSION_MAX)
+      return bad_reason();
+    s->r[0] = seat_of_session((uint32_t)s->r[1]);
+    return NULL;
+
+  case 10:                                /* StateWord */
+    if (!privileged)
+      return not_permitted();
+    s->r[0] = (uint64_t)(uintptr_t)&state_word;
+    return NULL;
+
+  default:
+    return bad_reason();
+  }
+}
