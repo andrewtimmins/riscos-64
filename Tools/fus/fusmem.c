@@ -18,6 +18,7 @@
  * session (OS_Process 4, 20, 25), to a file: the phase 0 and 1 measurements of
  * Doc.Plans.FastUserSwitching 14.  Build with the SDK: riscos64-cc -O1 -o fusmem
  * fusmem.c; run with *WimpTask <path>.fusmem <file>. */
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -60,7 +61,8 @@ int main(int argc, char *argv[])
   }
   /* Phase 4: -notify <title> (Notify_Send, from the caller's login
    * session), -notices <file> (Notify_Read: the caller's session's list),
-   * -run <path> (*Filer_Run, routed to the caller's session's Filer). */
+   * -run <path> (*Filer_Run, routed to the caller's session's Filer), -cli <command>
+   * (any * command, in the caller's session). */
   if (argc > 2 && strcmp(argv[1], "-notify") == 0)
     return _swix(0x82800 /* Notify_Send */, _INR(0, 7), 0x10L /* silent */, "fusmem", argv[2],
                  "phase 4", 0L, 0L, 0L, 0L) != NULL ? 3 : 0;
@@ -79,6 +81,17 @@ int main(int argc, char *argv[])
     }
     fclose(o);
     return 0;
+  }
+  if (argc > 2 && strcmp(argv[1], "-cli") == 0) {      /* the rest as one * command */
+    char line[300] = "";
+    for (int i = 2; i < argc; i++) {          /* quoted again where it had spaces */
+      bool q = strchr(argv[i], ' ') != NULL;
+      if (strlen(line) + strlen(argv[i]) + 4 >= sizeof line) break;
+      if (q) strcat(line, "\"");
+      strcat(line, argv[i]);
+      strcat(line, q ? "\" " : " ");
+    }
+    return _swix(OS_CLI, _IN(0), line) != NULL ? 3 : 0;
   }
   if (argc > 2 && strcmp(argv[1], "-run") == 0) {
     char line[300];
