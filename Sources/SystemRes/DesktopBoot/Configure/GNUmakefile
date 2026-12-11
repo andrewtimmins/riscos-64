@@ -82,7 +82,7 @@ $(WORK)/inc/themefiles.h: h/themefiles
 UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/raidpage.h $(WORK)/inc/raid.h $(WORK)/inc/firepage.h $(WORK)/inc/deskpage.h \
               $(WORK)/inc/filerpage.h $(WORK)/inc/proppage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
               $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
-              $(WORK)/inc/binpage.h $(WORK)/inc/vmcfgpage.h $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/castpage.h $(WORK)/inc/barpage.h $(WORK)/inc/weather.h
+              $(WORK)/inc/binpage.h $(WORK)/inc/vmcfgpage.h $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/qcow2.h $(WORK)/inc/vmcat.h $(WORK)/inc/vmget.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/castpage.h $(WORK)/inc/barpage.h $(WORK)/inc/weather.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/uipage.h: h/uipage
@@ -391,10 +391,25 @@ $(WORK)/inc/vmdef.h: $(VMS)/h/vmdef
 $(WORK)/inc/vmm.h: $(VMS)/h/vmm
 	@mkdir -p $(WORK)/inc
 	cp $< $@
-$(OBJ)/vmdef.o: $(VMS)/c/vmdef $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(SDK_LIBS)
+$(WORK)/inc/qcow2.h: $(VMS)/h/qcow2
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(OBJ)/vmdef.o: $(VMS)/c/vmdef $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/qcow2.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
-EXTRA_VMSetup := $(OBJ)/vmcfglayout.o $(OBJ)/vmdef.o $(UI_OBJS)
+$(WORK)/inc/vmcat.h: $(VMS)/h/vmcat
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(WORK)/inc/vmget.h: $(VMS)/h/vmget
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+$(OBJ)/vmcat.o: $(VMS)/c/vmcat $(WORK)/inc/vmcat.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/vmget.o: $(VMS)/c/vmget $(WORK)/inc/vmget.h $(WORK)/inc/vmcat.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+EXTRA_VMSetup := $(OBJ)/vmcfglayout.o $(OBJ)/vmdef.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(UI_OBJS)
 $(eval $(call page,VMSetup,vmsetup,VMSetup))
 
 # Desktops (c.desksetup, c.desklayout; Doc.Plans.VirtualDesktops), its own

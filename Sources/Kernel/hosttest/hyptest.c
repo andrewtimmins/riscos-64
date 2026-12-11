@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hyp.h"
 #include "hypdecode.h"
 #include "stage2.h"
 
@@ -264,8 +265,26 @@ static void stage2_tests(void)
   CHECK(pages_out == 0);
 }
 
+/* --- the GICv3 virtual interface's structures (h.hyp) -------------------- */
+
+static void vgic_tests(void)
+{
+  uint64_t lr = 40u | HYP_LR_PENDING | HYP_LR_GROUP1 | HYP_LR_PRIO(0x40) | HYP_LR_EOI;
+
+  CHECK(HYP_LR_STATE(lr) == 1 && HYP_LR_VINTID(lr) == 40 && ((lr >> 48) & 0xFF) == 0x40);
+  CHECK((lr & HYP_LR_HW) == 0 && (lr & HYP_LR_EOI) == (1ull << 41));
+  CHECK(HYP_LR_PRIO(0xFF) == (0xF8ull << 48));                /* the low three bits are not implemented */
+  CHECK(HYP_LR_STATE(HYP_LR_ACTIVE) == 2 && HYP_LR_STATE(HYP_LR_ACTIVE | HYP_LR_PENDING) == 3);
+  CHECK(HYP_LR_PINTID(27) == (27ull << 32) && HYP_LR_PINTID(0xFFFFF) == (0x1FFFull << 32));
+  CHECK((HYP_ICH_HCR_EN & HYP_ICH_HCR_GUEST) == 0);          /* the two modes do not mix: En clear means traps */
+  CHECK(offsetof(hyp_vcpu_t, ich_lr) == HV_ICH_LR && offsetof(hyp_vcpu_t, v) == HV_V);
+  CHECK(sizeof(hyp_vcpu_t) == HV_SIZE && HYP_EXIT_VGIC == 9);
+  CHECK(sizeof(((hyp_vcpu_t *)0)->ich_lr) / 8 == 16 && sizeof(((hyp_vcpu_t *)0)->ich_ap0r) / 8 == 4);
+}
+
 int main(void)
 {
+  vgic_tests();
   decode_tests();
   stage2_tests();
   printf("hyptest: %u checks, %u failed\n", checks, failures);

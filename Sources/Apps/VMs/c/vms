@@ -34,20 +34,31 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
+#include "filenames.h"
 #include "kernel.h"
 #include "swis.h"
 
 #include "plugin.h"
 #include "uipage.h"
+#include "vmcat.h"
 #include "vmdef.h"
+#include "vmget.h"
 #include "vmkeys.h"
 #include "vmm.h"
 #include "vmpage.h"
 
+/* Index pages and checksum files are read into memory: Debian's netboot
+ * SHA256SUMS is 184 KB (65000 bytes refused it: "The reply is bigger than
+ * expected"), Ubuntu's directory listings are larger still. */
+#define VMS_INDEX_MAX (4u * 1024u * 1024u)
+
 #define ID_BAR  1
 #define ID_ROW  2
 #define ID_DISP 3
+#define ID_SNAP 4
 #define NINST   8
 #define CON_LINES 300
 #define CON_COLS  128
@@ -75,6 +86,22 @@ typedef struct {
   bool       console_dirty;
   char       dtitle[96];
   bool       want_display;
+  int32_t    ow, oh;                  /* the display window's visible size, OS units, when last opened */
+  unsigned   want_w, want_h;          /* a resize to offer the guest (virtio-gpu) once the window stops changing */
+  uint64_t   resize_at;
+  uint8_t   *shot[2];                 /* the guest's last two pictures as read, to see whether it changed */
+  size_t     shot_size;
+  int        shot_cur;
+  bool       shot_valid;
+  bool       fit;                     /* scaled to the window (filtered); off: one guest pixel to one screen pixel */
+  uint8_t   *farea;                   /* the picture scaled to the window, when fit */
+  unsigned   fw, fh;
+  bool       fstale;                  /* the picture changed since farea was made */
+  uint64_t   started_ms;              /* when it was started (now_ms) */
+  uint64_t   opened_ms;               /* when its display window was opened */
+  int        told;                    /* the state the status line last gave it: -1 starting, else vm_state_t */
+  int32_t    cap_x, cap_y;            /* captured: where the mouse is put back to (the window's middle, OS units) */
+  int32_t    cap_box[4];              /* captured: the box the mouse is kept in (the visible area) */
 } inst_t;
 
 static vp_model_t m;
@@ -95,6 +122,9 @@ static void say(const char *fmt, ...)
   vsnprintf(m.said, sizeof m.said, fmt, ap);
   va_end(ap);
 }
+
+static void refresh(void);
+static void start_machine(int idx);
 
 /* --- instances ---------------------------------------------------------------------------------- */
 
@@ -157,6 +187,331 @@ static void screen_size(int32_t *w, int32_t *h)
   *h = (int32_t)(y + 1) << ye;
 }
 
+/* --- the catalogue and the downloads ------------------------------------------------------------------------- */
+
+static vcat_t cat[VCAT_MAX];
+static int    ncat;
+static char   downloads_dir[320];            /* <folder>.Downloads */
+
+static void catalogue_load(void)
+{
+  char  *text = vmdef_read_text("<Choices$Write>.VMs.Catalogue", NULL);
+
+  if (text == NULL)
+    text = vmdef_read_text("<VMs$Dir>.Catalogue", NULL);
+  ncat = text != NULL ? (int)vcat_parse(text, cat, VCAT_MAX) : 0;
+  free(text);
+}
+
+static const vcat_t *cat_find(const char *id)
+{
+  for (int i = 0; i < ncat; i++)
+    if (strcmp(cat[i].id, id) == 0)
+      return &cat[i];
+  return NULL;
+}
+
+/* A job: one machine's image being fetched, official URLs, checked against the project's checksum file. */
+enum { J_INDEX, J_SUMS, J_FILE, J_FILE2, J_DONE };
+#define NJOBS 3
+
+typedef struct {
+  bool       used;
+  char       vm[40], vmfile[300];
+  vcat_t     c;
+  int        stage;
+  vget_t    *g;
+  char       file[160], file2[160], sums[160];       /* the names the globs came to */
+  char       sumtext_hash[65], hash1[65], hash2[65];
+  char       dest1[360], dest2[360], verified[360];
+  bool       start_after, started;
+  uint64_t   expect;                                  /* the bytes the stage should bring, for the percentage */
+  char       err[200];
+} job_t;
+
+static job_t jobs[NJOBS];
+
+static job_t *job_of(const char *vm)
+{
+  for (int i = 0; i < NJOBS; i++)
+    if (jobs[i].used && strcmp(jobs[i].vm, vm) == 0)
+      return &jobs[i];
+  return NULL;
+}
+
+static bool any_job(void)
+{
+  for (int i = 0; i < NJOBS; i++)
+    if (jobs[i].used && jobs[i].err[0] == 0)
+      return true;
+  return false;
+}
+
+static int job_percent(const job_t *j)
+{
+  uint64_t total, got;
+
+  if (j->stage < J_FILE || j->g == NULL)
+    return 0;
+  total = vget_total(j->g) != 0 ? vget_total(j->g) : j->expect;
+  got = vget_bytes(j->g);
+  return total != 0 ? (int)(got * 100 / total > 99 ? 99 : got * 100 / total) : 0;
+}
+
+static void job_free(job_t *j)
+{
+  if (j->g != NULL)
+    vget_free(j->g);
+  memset(j, 0, sizeof *j);
+}
+
+static void job_fail(job_t *j, const char *why)
+{
+  snprintf(j->err, sizeof j->err, "%s", why);
+  if (j->g != NULL)
+    vget_cancel(j->g);
+  say(plugin_message("DlFailed"), j->vm, why);
+}
+
+/* Whether the file named in the Verified list is already there with this checksum. */
+static bool already_verified(const job_t *j, const char *hash, const char *dest)
+{
+  char *t = vmdef_read_text(j->verified, NULL);
+  bool  ok = t != NULL && strstr(t, hash) != NULL && vmdef_exists(dest);
+
+  free(t);
+  return ok;
+}
+
+static void note_verified(const job_t *j, const char *hash, const char *leaf)
+{
+  FILE *f = plugin_fopen(j->verified, "a");
+
+  if (f != NULL) {
+    fprintf(f, "%s  %s\n", hash, leaf);
+    fclose(f);
+  }
+}
+
+static void job_url(const job_t *j, const char *rel, char *out, size_t size)
+{
+  vcat_join(j->c.base, rel, out, size);
+}
+
+static bool has_glob(const char *s)
+{
+  return strpbrk(s, "*?#") != NULL;
+}
+
+/* Start fetching whatever is next for the job: the index, the checksum file, the image, the initrd. */
+static void job_begin_stage(job_t *j)
+{
+  char url[500], leaf[160];
+
+  if (j->g == NULL)
+    j->g = vget_new();
+  switch (j->stage) {
+  case J_INDEX:
+    if (!has_glob(j->c.file) && !has_glob(j->c.sums)) {
+      snprintf(j->file, sizeof j->file, "%s", j->c.file);
+      snprintf(j->sums, sizeof j->sums, "%s", j->c.sums);
+      j->stage = J_SUMS;
+      job_begin_stage(j);
+      return;
+    }
+    job_url(j, j->c.index[0] && strcmp(j->c.index, ".") != 0 ? j->c.index : "", url, sizeof url);
+    if (!vget_start(j->g, url, NULL, VMS_INDEX_MAX))
+      job_fail(j, vget_error(j->g));
+    break;
+  case J_SUMS:
+    if (j->c.sumsuffix[0] != 0) {
+      char full[300];
+
+      job_url(j, j->file, full, sizeof full);
+      snprintf(url, sizeof url, "%s%s", full, j->c.sumsuffix);
+    } else if (j->c.sums[0] != 0) {
+      job_url(j, j->sums, url, sizeof url);
+    } else {
+      j->stage = J_FILE;
+      job_begin_stage(j);
+      return;
+    }
+    if (!vget_start(j->g, url, NULL, VMS_INDEX_MAX))
+      job_fail(j, vget_error(j->g));
+    break;
+  case J_FILE:
+  case J_FILE2: {
+    const char *name = j->stage == J_FILE ? j->file : j->file2;
+    char       *dest = j->stage == J_FILE ? j->dest1 : j->dest2;
+    const char *hash = j->stage == J_FILE ? j->hash1 : j->hash2;
+
+    if (name[0] == 0) {
+      j->stage = J_DONE;
+      return;
+    }
+    vcat_leaf(name, leaf, sizeof leaf);
+    snprintf(dest, 360, "%s.%s.%s", downloads_dir, j->c.id, leaf);
+    snprintf(j->verified, sizeof j->verified, "%s.%s.Verified", downloads_dir, j->c.id);
+    if (hash[0] != 0 && already_verified(j, hash, dest)) {
+      say(plugin_message("DlHave"), leaf);
+      j->stage++;
+      job_begin_stage(j);
+      return;
+    }
+    job_url(j, name, url, sizeof url);
+    j->expect = (uint64_t)j->c.size_mb << 20;
+    if (!vget_start(j->g, url, dest, 0))
+      job_fail(j, vget_error(j->g));
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+static void job_finish(job_t *j)
+{
+  vmdef_t d;
+
+  if (!vmdef_load(j->vmfile, &d)) {
+    job_fail(j, plugin_message("CannotSave"));
+    return;
+  }
+  if (strcmp(j->c.boot, "kernel") == 0) {
+    snprintf(d.kernel, sizeof d.kernel, "%s", j->dest1);
+    snprintf(d.initrd, sizeof d.initrd, "%s", j->dest2[0] ? j->dest2 : "");
+    if (j->c.cmdline[0])
+      snprintf(d.cmdline, sizeof d.cmdline, "%s", j->c.cmdline);
+  } else {
+    snprintf(d.disc2, sizeof d.disc2, "%s", j->dest1);
+  }
+  if (!vmdef_save(j->vmfile, &d)) {
+    job_fail(j, plugin_message("CannotSave"));
+    return;
+  }
+  (void)_swix(OS_File, _INR(0, 2), 18L, j->vmfile, (long)VM_FILETYPE);
+  say(plugin_message("DlDone"), j->vm);
+  j->stage = J_DONE;
+}
+
+static void start_machine_by_name(const char *name);
+
+/* A bounded piece of work on every job. */
+static void jobs_step(void)
+{
+  for (int i = 0; i < NJOBS; i++) {
+    job_t *j = &jobs[i];
+    int    st;
+
+    if (!j->used || j->err[0] != 0)
+      continue;
+    if (!j->started) {
+      j->started = true;
+      j->stage = J_INDEX;
+      job_begin_stage(j);
+      continue;
+    }
+    if (j->g == NULL || j->stage == J_DONE)
+      continue;
+    st = vget_step(j->g, 40);
+    if (st == VG_BUSY)
+      continue;
+    if (st == VG_FAILED || st == VG_CANCELLED) {
+      if (st == VG_FAILED)
+        job_fail(j, vget_error(j->g));
+      continue;
+    }
+    /* a stage is done */
+    switch (j->stage) {
+    case J_INDEX: {
+      size_t      n;
+      const char *text = vget_text(j->g, &n);
+      char        found[160];
+
+      if (has_glob(j->c.file)) {
+        if (!vcat_pick(j->c.file, text, found, sizeof found)) {
+          job_fail(j, plugin_message("DlNoFile"));
+          continue;
+        }
+        snprintf(j->file, sizeof j->file, "%s", found);
+      } else {
+        snprintf(j->file, sizeof j->file, "%s", j->c.file);
+      }
+      if (has_glob(j->c.sums)) {
+        if (!vcat_pick(j->c.sums, text, found, sizeof found)) {
+          job_fail(j, plugin_message("DlNoFile"));
+          continue;
+        }
+        snprintf(j->sums, sizeof j->sums, "%s", found);
+      } else {
+        snprintf(j->sums, sizeof j->sums, "%s", j->c.sums);
+      }
+      if (j->c.file2[0] != 0)
+        snprintf(j->file2, sizeof j->file2, "%s", j->c.file2);
+      j->stage = J_SUMS;
+      job_begin_stage(j);
+      break;
+    }
+    case J_SUMS: {
+      size_t      n;
+      const char *text = vget_text(j->g, &n);
+      char        base1[160];
+      const char *slash = strrchr(j->file, '/');
+
+      snprintf(base1, sizeof base1, "%s", slash != NULL && j->c.sumsuffix[0] ? slash + 1 : j->file);
+      if (j->c.file2[0] != 0 && j->file2[0] == 0)
+        snprintf(j->file2, sizeof j->file2, "%s", j->c.file2);
+      if (!vcat_find_hash(text, j->c.sumsuffix[0] ? base1 : j->file, j->c.sumsuffix[0] != 0, j->hash1)) {
+        job_fail(j, plugin_message("DlNoSum"));
+        continue;
+      }
+      if (j->file2[0] != 0 && !vcat_find_hash(text, j->file2, false, j->hash2)) {
+        job_fail(j, plugin_message("DlNoSum"));
+        continue;
+      }
+      j->stage = J_FILE;
+      job_begin_stage(j);
+      break;
+    }
+    case J_FILE:
+    case J_FILE2: {
+      char got[65];
+      const char *want = j->stage == J_FILE ? j->hash1 : j->hash2;
+      char        leaf[160];
+
+      vget_sha256(j->g, got);
+      vcat_leaf(j->stage == J_FILE ? j->file : j->file2, leaf, sizeof leaf);
+      if (strcmp(got, want) != 0) {
+        char p[400];
+
+        job_fail(j, plugin_message("DlBadSum"));
+        (void)_swix(OS_File, _INR(0, 1), 6L, j->stage == J_FILE ? j->dest1 : j->dest2);
+        (void)p;
+        continue;
+      }
+      note_verified(j, got, leaf);
+      j->stage++;
+      job_begin_stage(j);
+      break;
+    }
+    default:
+      break;
+    }
+    if (j->stage == J_DONE && j->err[0] == 0) {
+      job_finish(j);
+      if (j->err[0] == 0) {
+        bool go = j->start_after;
+        char name[40];
+
+        snprintf(name, sizeof name, "%s", j->vm);
+        job_free(j);
+        if (go)
+          start_machine_by_name(name);
+      }
+    }
+  }
+}
+
 /* --- the machines ---------------------------------------------------------------------------------- */
 
 static void refresh(void)
@@ -168,7 +523,24 @@ static void refresh(void)
   if (m.selected >= 0 && m.selected < m.nrows)
     snprintf(keep, sizeof keep, "%s", m.rows[m.selected].name);
   vmcfg_load(&cfg);
+  snprintf(m.folder, sizeof m.folder, "%s", cfg.folder);
+  snprintf(downloads_dir, sizeof downloads_dir, "%s.Downloads", cfg.folder);
   nentries = (int)vmdef_list(cfg.folder, entries, VP_ROWS);
+  /* and the machine files opened or dropped from elsewhere */
+  {
+    static vmentry_t more[16];
+    size_t           k = vmdef_known(more, 16);
+
+    for (size_t i = 0; i < k && nentries < VP_ROWS; i++) {
+      bool have = false;
+
+      for (int e = 0; e < nentries; e++)
+        if (strcmp(entries[e].file, more[i].file) == 0)
+          have = true;
+      if (!have)
+        entries[nentries++] = more[i];
+    }
+  }
   nrun = vmrun_list(run, 16);
   m.nrows = nentries;
   m.mem_cap = cfg.mem_cap_mb;
@@ -181,16 +553,34 @@ static void refresh(void)
   for (int i = 0; i < nentries; i++) {
     vp_row_t *r = &m.rows[i];
     inst_t   *in = inst_of(entries[i].def.name);
+    job_t    *j = job_of(entries[i].def.name);
 
     memset(r, 0, sizeof *r);
     snprintf(r->name, sizeof r->name, "%s", entries[i].def.name);
     r->kind = entries[i].def.kind;
     r->cpus = entries[i].def.cpus;
     r->memory_mb = entries[i].def.memory_mb;
+    snprintf(r->os, sizeof r->os, "%s", entries[i].def.os[0] ? entries[i].def.os : "other");
     snprintf(r->disc, sizeof r->disc, "%s", entries[i].def.disc);
     r->net = entries[i].def.net;
     r->display = entries[i].def.display;
     r->state = VM_OFF;
+    r->download = -1;
+    if (j != NULL) {
+      if (j->err[0] != 0)
+        snprintf(r->problem, sizeof r->problem, "%s", j->err);
+      else
+      {
+        r->download = j->stage >= J_FILE ? job_percent(j) : 0;
+        r->dl_parts = j->c.file2[0] != 0 ? 2 : 1;               /* a kernel and its initrd come one after the other */
+        r->dl_part = j->stage == J_FILE2 ? 2 : 1;
+      }
+    } else if (entries[i].def.image[0] != 0 && entries[i].def.kernel[0] == 0 && entries[i].def.disc2[0] == 0 &&
+               !entries[i].def.uefi) {
+      snprintf(r->problem, sizeof r->problem, "%s", plugin_message("NotDownloaded"));
+    } else if (entries[i].def.image[0] != 0 && entries[i].def.disc2[0] == 0 && entries[i].def.uefi) {
+      snprintf(r->problem, sizeof r->problem, "%s", plugin_message("NotDownloaded"));
+    }
     if (in != NULL && in->vm != NULL) {
       vm_state_t st = vm_state(in->vm, NULL, 0);
 
@@ -254,6 +644,50 @@ static void start_machine(int idx)
   if (idx < 0 || idx >= nentries)
     return;
   d = entries[idx].def;
+  {
+    job_t *old = job_of(d.name);
+
+    if (old != NULL && old->err[0] != 0)          /* a download that failed: start again */
+      job_free(old);
+  }
+  /* an image still to fetch: fetch it first (and start when it is here) */
+  if (d.image[0] != 0 && job_of(d.name) == NULL &&
+      ((d.uefi && d.disc2[0] == 0) || (!d.uefi && d.kernel[0] == 0))) {
+    const vcat_t *img = cat_find(d.image);
+
+    if (img == NULL) {
+      catalogue_load();
+      img = cat_find(d.image);
+    }
+    if (img == NULL) {
+      say(plugin_message("NoSuchImage"), d.image);
+      return;
+    }
+    for (int i = 0; i < NJOBS; i++)
+      if (!jobs[i].used) {
+        memset(&jobs[i], 0, sizeof jobs[i]);
+        jobs[i].used = true;
+        snprintf(jobs[i].vm, sizeof jobs[i].vm, "%s", d.name);
+        snprintf(jobs[i].vmfile, sizeof jobs[i].vmfile, "%s", entries[idx].file);
+        jobs[i].c = *img;
+        jobs[i].start_after = true;
+        say(plugin_message("DlStarted"), d.name);
+        return;
+      }
+    say("%s", plugin_message("TooMany"));
+    return;
+  }
+  if (job_of(d.name) != NULL) {
+    say(plugin_message("DlBusy"), d.name);
+    return;
+  }
+  if (d.uefi) {
+    if (!vmdef_exists("<VMs$Dir>.Guests.UEFI")) {
+      say("%s", plugin_message("NoUefi"));
+      return;
+    }
+    snprintf(d.kernel, sizeof d.kernel, "%s", "<VMs$Dir>.Guests.UEFI");
+  }
   if ((e = vmcfg_allows(&cfg, &d)) != NULL) {
     say("%s", e);
     return;
@@ -271,12 +705,18 @@ static void start_machine(int idx)
     vm_free(in->vm);
     in->vm = NULL;
   }
+  free(in->shot[0]);                                    /* a slot used before: its pictures go */
+  free(in->shot[1]);
+  free(in->area);
+  free(in->farea);
   memset(in, 0, sizeof *in);
   in->used = true;
   in->def = d;
   in->vm = vm_new(&d);
   in->dwin = in->cwin = -1;
   in->want_display = d.display;
+  in->started_ms = now_ms();
+  in->told = -1;
   if (in->vm == NULL || (e = vm_start(in->vm)) != NULL) {
     say(plugin_message("StartFailed"), d.name, in->vm == NULL ? "no memory" : e);
     if (in->vm != NULL)
@@ -295,6 +735,13 @@ static void stop_machine(int idx)
 {
   if (idx >= 0 && idx < nentries) {
     inst_t *in = inst_of(entries[idx].def.name);
+    job_t  *j = job_of(entries[idx].def.name);
+
+    if (j != NULL) {
+      job_free(j);
+      say(plugin_message("DlCancelled"), entries[idx].def.name);
+      return;
+    }
 
     if (in != NULL && in->vm != NULL)
       vm_stop(in->vm);
@@ -302,6 +749,16 @@ static void stop_machine(int idx)
       (void)vmrun_ask_stop(entries[idx].def.name);
     say(plugin_message("Stopping"), entries[idx].def.name);
   }
+}
+
+static void start_machine_by_name(const char *name)
+{
+  refresh();
+  for (int i = 0; i < nentries; i++)
+    if (strcmp(entries[i].def.name, name) == 0) {
+      start_machine(i);
+      return;
+    }
 }
 
 static void pause_machine(int idx)
@@ -327,25 +784,27 @@ static void delete_machine(int idx)
 
 /* --- the display window ----------------------------------------------------------------------------------- */
 
-static void make_area(inst_t *in, unsigned w, unsigned h)
+/* A sprite area of one 32 bpp sprite, w x h, in the screen's pixel size (one sprite pixel to one screen pixel
+ * when plotted unscaled). */
+static void sprite_area(uint8_t **area, unsigned *aw, unsigned *ah, unsigned w, unsigned h)
 {
   size_t   bytes = 16 + 44 + (size_t)w * h * 4;
   int32_t *s;
 
-  if (in->area != NULL && in->aw == w && in->ah == h)
+  if (*area != NULL && *aw == w && *ah == h)
     return;
-  free(in->area);
-  in->area = malloc(bytes);
-  if (in->area == NULL) {
-    in->aw = in->ah = 0;
+  free(*area);
+  *area = malloc(bytes);
+  if (*area == NULL) {
+    *aw = *ah = 0;
     return;
   }
-  s = (int32_t *)in->area;
+  s = (int32_t *)*area;
   s[0] = (int32_t)bytes;
   s[1] = 1;
   s[2] = 16;
   s[3] = (int32_t)bytes;
-  s = (int32_t *)(in->area + 16);
+  s = (int32_t *)(*area + 16);
   s[0] = (int32_t)(44 + w * h * 4);
   memset(&s[1], 0, 12);
   memcpy(&s[1], "vm", 2);
@@ -356,8 +815,207 @@ static void make_area(inst_t *in, unsigned w, unsigned h)
   s[8] = 44;
   s[9] = 44;
   s[10] = (int32_t)((6u << 27) | ((unsigned)(180 >> yeig) << 14) | ((unsigned)(180 >> xeig) << 1) | 1u);
-  in->aw = w;
-  in->ah = h;
+  *aw = w;
+  *ah = h;
+}
+
+static void make_area(inst_t *in, unsigned w, unsigned h)
+{
+  sprite_area(&in->area, &in->aw, &in->ah, w, h);
+}
+
+/* The picture scaled to dw x dh into farea.  Smaller: each pixel the average of the guest pixels it covers (a
+ * box filter), so a one-pixel stroke is kept as a lighter one; scaling by dropping columns lost the l, i and t of
+ * text (the Debian installer's "Se_ect a _anguage", 11/12/2026).  Larger: the nearest pixel. */
+static void scale_picture(inst_t *in, unsigned dw, unsigned dh)
+{
+  const uint32_t *src;
+  uint32_t       *dst;
+  unsigned        sw = in->aw, sh = in->ah;
+
+  if (in->area == NULL || dw == 0 || dh == 0)
+    return;
+  if (in->farea != NULL && in->fw == dw && in->fh == dh && !in->fstale)
+    return;
+  sprite_area(&in->farea, &in->fw, &in->fh, dw, dh);
+  if (in->farea == NULL)
+    return;
+  src = (const uint32_t *)(in->area + 16 + 44);
+  dst = (uint32_t *)(in->farea + 16 + 44);
+  for (unsigned y = 0; y < dh; y++) {
+    unsigned y0 = (unsigned)((uint64_t)y * sh / dh), y1 = (unsigned)((uint64_t)(y + 1) * sh / dh);
+
+    if (y1 <= y0)
+      y1 = y0 + 1;
+    for (unsigned x = 0; x < dw; x++) {
+      unsigned x0 = (unsigned)((uint64_t)x * sw / dw), x1 = (unsigned)((uint64_t)(x + 1) * sw / dw);
+      uint32_t r = 0, g = 0, b = 0, n = 0;
+
+      if (x1 <= x0)
+        x1 = x0 + 1;
+      for (unsigned yy = y0; yy < y1 && yy < sh; yy++)
+        for (unsigned xx = x0; xx < x1 && xx < sw; xx++) {
+          uint32_t p = src[(size_t)yy * sw + xx];
+
+          r += p & 0xFF;
+          g += (p >> 8) & 0xFF;
+          b += (p >> 16) & 0xFF;
+          n++;
+        }
+      dst[(size_t)y * dw + x] = n == 0 ? 0 : (r / n) | ((g / n) << 8) | ((b / n) << 16);
+    }
+  }
+  in->fstale = false;
+}
+
+/* The picture into one rectangle of the display window being redrawn or updated (r: the Wimp's block, s: the
+ * window's state), unscaled with black beyond it, or scaled to the visible area when fit. */
+static void plot_picture(inst_t *in, const int32_t *r, const int32_t *s)
+{
+  int32_t ox = r[1] - r[5], oy = r[4] - r[6];
+
+  if (in->fit) {
+    int32_t vw = s[3] - s[1], vh = s[4] - s[2];
+
+    scale_picture(in, (unsigned)(vw >> xeig), (unsigned)(vh >> yeig));
+    if (in->farea != NULL) {
+      /* the visible area's top left in work coordinates is (scroll x, scroll y) */
+      (void)_swix(OS_SpriteOp, _INR(0, 7), 512L + 34L, in->farea, in->farea + 16, (long)(ox + s[5]),
+                  (long)(oy + s[6] - ((int32_t)in->fh << yeig)), 0L, 0L, 0L);
+      return;
+    }
+  }
+  if ((int32_t)(in->aw << xeig) < r[9] - ox || (int32_t)(in->ah << yeig) < oy - r[8]) {
+    (void)_swix(Wimp_SetColour, _IN(0), 7L);                /* black where the picture does not reach */
+    (void)_swix(OS_Plot, _INR(0, 2), 4L, (long)r[7], (long)r[8]);
+    (void)_swix(OS_Plot, _INR(0, 2), 101L, (long)(r[9] - 1), (long)(r[10] - 1));
+  }
+  (void)_swix(OS_SpriteOp, _INR(0, 7), 512L + 34L, in->area, in->area + 16, (long)ox,
+              (long)(oy - ((int32_t)in->ah << yeig)), 0L, 0L, 0L);
+}
+
+/* The work area: the picture's size, or for a machine whose display follows the window (virtio-gpu) at least the
+ * screen, so that the window can be made bigger and the guest offered the new size. */
+static void display_extent(inst_t *in, unsigned gw, unsigned gh)
+{
+  int32_t sw, sh, ex[4];
+
+  screen_size(&sw, &sh);
+  ex[0] = 0;
+  ex[3] = 0;
+  ex[2] = (int32_t)gw << xeig;
+  ex[1] = -((int32_t)gh << yeig);
+  if (in->fit || (in->vm != NULL && vm_has_gpu(in->vm))) {
+    if (ex[2] < sw) ex[2] = sw;
+    if (-ex[1] < sh) ex[1] = -sh;
+  }
+  (void)_swix(Wimp_SetExtent, _INR(0, 1), in->dwin, ex);
+}
+
+/* OS_Word 21's mouse calls (PRM 1-713): 1 the box the mouse is kept in, 3 put it somewhere, 4 where it is (not the
+ * buffer's reading, which is the Wimp's: OS_Mouse takes the buffer's button changes from it). */
+static void mouse_box_set(int32_t l, int32_t b, int32_t r, int32_t t)
+{
+  uint8_t w[9];
+
+  w[0] = 1;
+  w[1] = (uint8_t)l; w[2] = (uint8_t)(l >> 8);
+  w[3] = (uint8_t)b; w[4] = (uint8_t)(b >> 8);
+  w[5] = (uint8_t)r; w[6] = (uint8_t)(r >> 8);
+  w[7] = (uint8_t)t; w[8] = (uint8_t)(t >> 8);
+  (void)_swix(OS_Word, _INR(0, 1), 21L, w);
+}
+
+static void mouse_put(int32_t x, int32_t y)
+{
+  uint8_t w[5];
+
+  w[0] = 3;
+  w[1] = (uint8_t)x; w[2] = (uint8_t)(x >> 8);
+  w[3] = (uint8_t)y; w[4] = (uint8_t)(y >> 8);
+  (void)_swix(OS_Word, _INR(0, 1), 21L, w);
+}
+
+static bool mouse_at(int32_t *x, int32_t *y)
+{
+  uint8_t w[5] = { 4, 0, 0, 0, 0 };
+
+  if (_swix(OS_Word, _INR(0, 1), 21L, w) != NULL)
+    return false;
+  *x = (int16_t)(w[1] | w[2] << 8);
+  *y = (int16_t)(w[3] | w[4] << 8);
+  return true;
+}
+
+/* The box the mouse is kept in while captured: the display window's visible area, less a margin; and its middle. */
+static void capture_box(inst_t *in)
+{
+  int32_t s[9];
+
+  s[0] = (int32_t)in->dwin;
+  if (_swix(Wimp_GetWindowState, _IN(1), s) != NULL || s[3] - s[1] <= 16 || s[4] - s[2] <= 16)
+    return;
+  in->cap_box[0] = s[1] + 8;
+  in->cap_box[1] = s[2] + 8;
+  in->cap_box[2] = s[3] - 8;
+  in->cap_box[3] = s[4] - 8;
+  in->cap_x = (s[1] + s[3]) / 2;
+  in->cap_y = (s[2] + s[4]) / 2;
+  mouse_box_set(in->cap_box[0], in->cap_box[1], in->cap_box[2], in->cap_box[3]);
+}
+
+/* The window's visible area for a guest screen of gw x gh: one guest pixel to one screen pixel, or as much of it
+ * as the screen has room for, with scroll bars for the rest (scaled down, by dropping columns, text lost its thin
+ * strokes). */
+static void display_size(unsigned gw, unsigned gh, int32_t *w, int32_t *h)
+{
+  int32_t sw, sh;
+
+  screen_size(&sw, &sh);
+  *w = (int32_t)gw << xeig;
+  *h = (int32_t)gh << yeig;
+  if (*w > sw - 120)
+    *w = sw - 120;
+  if (*h > sh - 260)                                      /* the title bar, a scroll bar and the icon bar */
+    *h = sh - 260;
+  *w = *w >> xeig << xeig;
+  *h = *h >> yeig << yeig;
+}
+
+/* The guest's screen changed size (its first picture, or a mode change): the window made that size, its top left
+ * where it is, unless the picture is scaled to the window.  The window opened at the machine's 1024 x 768 before
+ * the guest drew, and stayed so, mostly black, round a RiscOS-64 guest's 640 x 480 (Andy, Pinebook,
+ * 11/12/2026). */
+static void display_follow(inst_t *in, unsigned gw, unsigned gh)
+{
+  int32_t s[9], w, h, sw, sh;
+
+  if (in->dwin < 0 || in->fit)
+    return;
+  s[0] = (int32_t)in->dwin;
+  if (_swix(Wimp_GetWindowState, _IN(1), s) != NULL || (s[8] & (1 << 16)) == 0)
+    return;
+  display_size(gw, gh, &w, &h);
+  if (s[3] - s[1] == w && s[4] - s[2] == h)
+    return;
+  screen_size(&sw, &sh);
+  s[3] = s[1] + w;
+  s[2] = s[4] - h;
+  if (s[3] > sw) {                                        /* kept on the screen */
+    s[1] -= s[3] - sw;
+    s[3] = sw;
+  }
+  if (s[2] < 140) {                                       /* above the icon bar */
+    s[4] += 140 - s[2];
+    s[2] = 140;
+  }
+  s[5] = 0;
+  s[6] = 0;
+  in->ow = w;                                             /* not a resize to offer a virtio-gpu guest */
+  in->oh = h;
+  (void)_swix(Wimp_OpenWindow, _IN(1), s);
+  if (in->captured)                                       /* the mouse kept in the window as it is now */
+    capture_box(in);
 }
 
 static void display_open(inst_t *in)
@@ -370,31 +1028,24 @@ static void display_open(inst_t *in)
     in->dwin = disp_pool[in - inst];
     if (in->dwin < 0)
       return;
-    if (vm_display_info(in->vm, &gw, &gh, &st, &gen)) {
-      /* the guest's size, shrunk to three quarters of the screen at most */
+    if (!vm_display_info(in->vm, &gw, &gh, &st, &gen) && in->def.width != 0 && in->def.height != 0) {
+      gw = in->def.width;                                  /* not drawn yet: the size the machine asks for */
+      gh = in->def.height;                                 /* (display_follow puts it right when it draws) */
     }
     screen_size(&sw, &sh);
-    h = sh * 3 / 4;
-    w = (int32_t)((int64_t)h * gw / gh);
-    if (w > sw * 3 / 4) {
-      w = sw * 3 / 4;
-      h = (int32_t)((int64_t)w * gh / gw);
-    }
-    w = w >> xeig << xeig;
-    h = h >> yeig << yeig;
-    {
-      int32_t ex[4] = { 0, -h, w, 0 };
-
-      (void)_swix(Wimp_SetExtent, _INR(0, 1), in->dwin, ex);   /* the template's 800 x 600 would clamp the window */
-    }
+    display_size(gw, gh, &w, &h);
+    display_extent(in, gw, gh);                           /* the template's 800 x 600 would clamp the window */
     b[0] = (int32_t)in->dwin;
     b[1] = (sw - w) / 2 + 40 * (int32_t)(in - inst);
-    b[2] = (sh - h) / 2 - 40 * (int32_t)(in - inst);
+    b[2] = sh - 100 - h - 40 * (int32_t)(in - inst);
     b[3] = b[1] + w;
     b[4] = b[2] + h;
     b[5] = b[6] = 0;
     b[7] = -1;
     (void)_swix(Wimp_OpenWindow, _IN(1), b);
+    in->opened_ms = now_ms();
+    in->ow = w;
+    in->oh = h;
     snprintf(in->dtitle, sizeof in->dtitle, "%s", in->def.name);
     set_title(in->dwin, in->dtitle);
   } else {
@@ -413,6 +1064,11 @@ static void display_title(inst_t *in)
   set_title(in->dwin, in->dtitle);
 }
 
+/* Captured, the mouse is kept inside the window's visible area (OS_Word 21,1) and put back to its middle when it
+ * has gone a way from it, so that the host's pointer stays over the window and a movement is never stopped by the
+ * edge of the screen; pointer_poll sends each movement to the guest's relative mouse.  The host's pointer could
+ * leave the window, and OS_Mouse, which it was read with, takes button changes from the Wimp's buffer (Andy,
+ * Pinebook, 11/12/2026: the guest's pointer did not move there). */
 static void capture(inst_t *in, bool on)
 {
   if (in->captured == on)
@@ -420,8 +1076,15 @@ static void capture(inst_t *in, bool on)
   in->captured = on;
   in->last_buttons = 0;
   in->last_x = in->last_y = -1;
-  if (on)
+  if (on) {
+    capture_box(in);
     (void)_swix(Wimp_SetCaretPosition, _INR(0, 5), in->dwin, -1L, 0L, 0L, 1L << 25, 0L);
+  } else {
+    int32_t sw, sh;
+
+    screen_size(&sw, &sh);
+    mouse_box_set(0, 0, sw - 1, sh - 1);                  /* the whole screen again, as *Pointer 1 leaves it */
+  }
   display_title(in);
 }
 
@@ -437,16 +1100,52 @@ static void display_update(inst_t *in)
     return;
   if (w > 2048 || h > 1536 || st < w * 4)
     return;
-  make_area(in, w, h);
+  if (in->area == NULL || in->aw != w || in->ah != h) {
+    make_area(in, w, h);
+    if (in->area != NULL) {
+      display_extent(in, w, h);
+      display_follow(in, w, h);
+    }
+  }
   if (in->area == NULL)
     return;
   px = (uint32_t *)(in->area + 16 + 44);
-  for (unsigned y0 = 0; y0 < h; y0 += 32) {
-    unsigned n = h - y0 < 32 ? h - y0 : 32;
+  /* Read into a buffer of its own and compare with the last picture: an unchanged screen (most of the
+   * time) is not converted or plotted again.  The scaled plot is the dear part (hundreds of ms for a
+   * 1024 x 768 guest under emulation, once per rectangle of the window when another window overlaps
+   * it), and the Wimp's lock is held while it runs, so every other task's redraw waited for it: the
+   * wizard drew in pieces, seconds apart, while a machine ran. */
+  {
+    size_t   bytes = (size_t)w * h * 4;
+    uint8_t *cur;
 
-    if (st == w * 4) {
-      if (!vm_display_rows(in->vm, y0, n, (uint8_t *)&px[(size_t)y0 * w]))
+    if (in->shot_size != bytes) {
+      free(in->shot[0]);
+      free(in->shot[1]);
+      in->shot[0] = malloc(bytes);
+      in->shot[1] = malloc(bytes);
+      in->shot_size = bytes;
+      in->shot_valid = false;
+      if (in->shot[0] == NULL || in->shot[1] == NULL) {
+        free(in->shot[0]);
+        free(in->shot[1]);
+        in->shot[0] = in->shot[1] = NULL;
+        in->shot_size = 0;
+      }
+    }
+    cur = in->shot[in->shot_cur];
+    for (unsigned y0 = 0; y0 < h; y0 += 32) {
+      unsigned n = h - y0 < 32 ? h - y0 : 32;
+
+      if (st != w * 4 || !vm_display_rows(in->vm, y0, n, cur != NULL ? cur + (size_t)y0 * w * 4 : (uint8_t *)&px[(size_t)y0 * w]))
         return;
+    }
+    if (cur != NULL) {
+      if (in->shot_valid && memcmp(cur, in->shot[in->shot_cur ^ 1], bytes) == 0)
+        return;                                            /* the same picture: nothing to do */
+      memcpy(px, cur, bytes);
+      in->shot_cur ^= 1;
+      in->shot_valid = true;
     }
   }
   /* guest XRGB little-endian is B,G,R,X in memory; the sprite wants R,G,B in the low bytes of a word */
@@ -475,27 +1174,19 @@ static void display_update(inst_t *in)
     }
   }
   in->gen = gen;
+  in->fstale = true;
   s[0] = (int32_t)in->dwin;
   if (_swix(Wimp_GetWindowState, _IN(1), s) != NULL || (s[8] & (1 << 16)) == 0)
     return;
-  r[0] = (int32_t)in->dwin;
-  r[1] = 0;
-  r[2] = -(s[4] - s[2]);
-  r[3] = s[3] - s[1];
-  r[4] = 0;
+  r[0] = (int32_t)in->dwin;                               /* the visible area, in work area coordinates */
+  r[1] = s[5];
+  r[2] = s[6] - (s[4] - s[2]);
+  r[3] = s[5] + (s[3] - s[1]);
+  r[4] = s[6];
   if (_swix(Wimp_UpdateWindow, _IN(1) | _OUT(0), r, &more) != NULL)
     return;
   while (more) {
-    int32_t ox = r[1] - r[5], oy = r[4] - r[6];
-    int32_t pw = s[3] - s[1], ph = s[4] - s[2];
-    int32_t scale[4];
-
-    scale[0] = pw;
-    scale[1] = ph;
-    scale[2] = (int32_t)w << xeig;
-    scale[3] = (int32_t)h << yeig;
-    (void)_swix(OS_SpriteOp, _INR(0, 7), 512L + 52L, in->area, in->area + 16, (long)ox, (long)(oy - ph), 0L,
-                scale, 0L);
+    plot_picture(in, r, s);
     if (_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), r, &more) != NULL)
       break;
   }
@@ -510,17 +1201,20 @@ static void redraw(long window, const int32_t *r)
     return;
   if (window == in->dwin) {
     int32_t s[9];
-    int32_t scale[4];
 
     s[0] = (int32_t)window;
-    if (in->area == NULL || _swix(Wimp_GetWindowState, _IN(1), s) != NULL)
+    if (in->area == NULL) {                                 /* nothing from the guest yet: black, and a line saying so */
+      (void)_swix(Wimp_SetColour, _IN(0), 7L);
+      (void)_swix(OS_Plot, _INR(0, 2), 4L, (long)r[7], (long)r[8]);
+      (void)_swix(OS_Plot, _INR(0, 2), 101L, (long)(r[9] - 1), (long)(r[10] - 1));
+      (void)_swix(Wimp_TextOp, _INR(0, 2), 0L, 0xFFFFFF00L, 0L);   /* white on black */
+      (void)_swix(Wimp_TextOp, _INR(0, 1) | _INR(4, 5), 0x00000002L, plugin_message("DispWaiting"),
+                  (long)(r[1] - r[5] + 32), (long)(r[4] - r[6] - 64));
       return;
-    scale[0] = s[3] - s[1];
-    scale[1] = s[4] - s[2];
-    scale[2] = (int32_t)in->aw << xeig;
-    scale[3] = (int32_t)in->ah << yeig;
-    (void)_swix(OS_SpriteOp, _INR(0, 7), 512L + 52L, in->area, in->area + 16, (long)(r[1] - r[5]),
-                (long)(r[4] - r[6] - scale[1]), 0L, scale, 0L);
+    }
+    if (_swix(Wimp_GetWindowState, _IN(1), s) != NULL)
+      return;
+    plot_picture(in, r, s);
     return;
   }
   {
@@ -642,47 +1336,12 @@ static void console_open(inst_t *in)
 
 /* --- the dialogue: wizard and settings ---------------------------------------------------------------------- */
 
+static int sliding = UK_NONE;                /* the slider's role while SELECT is held on it */
+
 static void take_fields(void)
 {
   (void)up_take(VD_NAME, 0, m.name, sizeof m.name);
-  (void)up_take(VD_CPUS, 0, m.cpus, sizeof m.cpus);
-  (void)up_take(VD_MEMORY, 0, m.memory, sizeof m.memory);
-  (void)up_take(VD_KERNEL, 0, m.kernel, sizeof m.kernel);
-  (void)up_take(VD_DISC, 0, m.disc, sizeof m.disc);
-  (void)up_take(VD_DISC_MB, 0, m.disc_mb, sizeof m.disc_mb);
   (void)up_take(VD_CMDLINE, 0, m.cmdline, sizeof m.cmdline);
-}
-
-static void kind_defaults(unsigned kind)
-{
-  char path[260];
-  long type = 0, obj = 0;
-
-  vmdef_defaults(&m.d, kind);
-  snprintf(m.cpus, sizeof m.cpus, "%u", m.d.cpus);
-  snprintf(m.memory, sizeof m.memory, "%u", m.d.memory_mb);
-  snprintf(m.cmdline, sizeof m.cmdline, "%s", m.d.cmdline);
-  m.kernel[0] = 0;
-  snprintf(path, sizeof path, "<VMs$Dir>.Guests.%s", kind == VM_KIND_LINUX ? "Linux" : "RiscOS64");
-  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, path, &obj) == NULL && obj == 1)
-    snprintf(m.kernel, sizeof m.kernel, "%s", path);
-  (void)type;
-}
-
-static void wizard_open(void)
-{
-  memset(m.name, 0, sizeof m.name);
-  m.dialog = DLG_WIZARD;
-  m.step = WZ_KIND;
-  m.error[0] = 0;
-  kind_defaults(VM_KIND_RISCOS64);
-  snprintf(m.name, sizeof m.name, "%s", plugin_message("NewName"));
-  m.disc_mode = 0;
-  snprintf(m.disc_mb, sizeof m.disc_mb, "%u", 256u);
-  m.disc[0] = 0;
-  m.d.net = true;
-  up_dialogue(true, plugin_message("TWizard"));
-  up_show(true);
 }
 
 static bool name_ok(const char *n)
@@ -691,16 +1350,160 @@ static bool name_ok(const char *n)
     return false;
   for (const char *c = n; *c; c++)
     if (*c == '.' || *c == ':' || *c == '$' || *c == '&' || *c == '@' || *c == '^' || *c == '%' || *c == '\\' || *c == '*' ||
-        *c == '#' || *c == '"' || *c == '|' || *c <= 32)
+        *c == '#' || *c == '"' || *c == '|' || *c <= 32 || *c == 127)
       return false;
   return true;
 }
 
+/* A name for a new machine from what it runs, not one in use: Debian, Debian2, ... */
+static void default_name(char *out, size_t size, const char *base)
+{
+  for (int k = 1; k < 100; k++) {
+    bool used = false;
+
+    if (k == 1)
+      snprintf(out, size, "%s", base);
+    else if (base[0] != 0 && base[strlen(base) - 1] >= '0' && base[strlen(base) - 1] <= '9')
+      snprintf(out, size, "%s-%d", base, k);                /* RiscOS-64-2, not RiscOS-642 */
+    else
+      snprintf(out, size, "%s%d", base, k);
+    for (int i = 0; i < nentries; i++)
+      if (strcmp(entries[i].def.name, out) == 0)
+        used = true;
+    if (!used)
+      return;
+  }
+}
+
+static unsigned round_to(unsigned v, unsigned step)
+{
+  return v < step ? step : v / step * step;
+}
+
+/* The wizard's choices for the system now chosen: the images, the recommended machine. */
+static void wizard_system(int os)
+{
+  char key[40], state[48];
+  const char *base;
+
+  m.os = os;
+  m.nimg = 0;
+  m.img_sel = -1;
+  for (int i = 0; i < ncat && m.nimg < VP_IMAGES; i++)
+    if (strcmp(cat[i].os, vp_os[os].key) == 0) {
+      bool later = strcmp(cat[i].boot, "later") == 0 || (strcmp(cat[i].needs, "uefi") == 0 && !m.uefi_ok);
+
+      m.img[m.nimg] = &cat[i];
+      snprintf(key, sizeof key, "%s", cat[i].id);
+      if (cat[i].size_mb != 0)
+        snprintf(state, sizeof state, plugin_message("SizeAbout"), cat[i].size_mb);
+      else
+        state[0] = 0;
+      snprintf(m.img_state[m.nimg], sizeof m.img_state[0], "%s", state);
+      if (m.img_sel < 0 && !later)
+        m.img_sel = m.nimg;
+      m.nimg++;
+    }
+  m.rec_cpus = 2;
+  m.rec_mem_mb = 1024;
+  m.rec_disc_gb = 8;
+  if (os == OS_RISCOS) {
+    m.rec_cpus = 1;
+    m.rec_mem_mb = 512;
+    m.rec_disc_gb = 2;
+  } else if (m.img_sel >= 0) {
+    m.rec_cpus = m.img[m.img_sel]->cpus;
+    m.rec_mem_mb = m.img[m.img_sel]->mem_mb;
+    m.rec_disc_gb = (m.img[m.img_sel]->disc_mb + 1023) / 1024;
+  }
+  m.cpus = m.rec_cpus;
+  m.memory_mb = m.rec_mem_mb;
+  m.disc_gb = m.rec_disc_gb;
+  if (m.cpus > m.host_cpus)
+    m.cpus = m.host_cpus;
+  if (m.memory_mb > m.host_mem_mb)
+    m.memory_mb = round_to(m.host_mem_mb, 128);
+  base = os == OS_IMAGE || os == OS_OTHER ? plugin_message("NewName") : plugin_message(vp_os[os].token);
+  default_name(m.name, sizeof m.name, base);
+  for (char *c = m.name; *c; c++)
+    if (*c == ' ' || *c == '.')
+      *c = '-';
+}
+
+static void host_limits(void)
+{
+  long info[2] = { 0, 0 };
+  long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+  m.host_cpus = n < 1 ? 1 : n > VM_MAX_CPUS ? VM_MAX_CPUS : (unsigned)n;
+  m.host_mem_mb = 1024;
+  if (_swix(OS_ReadMemMapInfo, _OUT(0) | _OUT(1), &info[0], &info[1]) == NULL && info[0] > 0) {
+    unsigned total = (unsigned)((uint64_t)info[0] * (uint64_t)info[1] >> 20);
+
+    m.host_mem_mb = round_to(total * 3 / 4, 128);          /* the desktop keeps a quarter */
+  }
+}
+
+static void wizard_open(void)
+{
+  memset(m.name, 0, sizeof m.name);
+  m.dialog = DLG_WIZARD;
+  m.step = WZ_OS;
+  m.error[0] = 0;
+  m.drop_image[0] = m.drop_disc[0] = 0;
+  m.disc_mode = 0;
+  m.start_now = true;
+  m.uefi_ok = vmdef_exists("<VMs$Dir>.Guests.UEFI");
+  host_limits();
+  catalogue_load();
+  vmdef_defaults(&m.d, VM_KIND_LINUX);
+  m.d.net = true;
+  m.d.display = true;
+  m.cmdline[0] = 0;
+  wizard_system(OS_DEBIAN);
+  up_dialogue(true, plugin_message("TWizard"));
+  up_show(true);
+}
+
+/* A dragged file: what is it?  0 a disc image (raw or ISO), 1 a Linux kernel Image, 2 nothing we can use. */
+static int image_kind(const char *path)
+{
+  FILE *f;
+  char  p[1024];
+  uint8_t b[64];
+  int   kind = 0;
+
+  if (filename_to_posix(path, p, sizeof p) != 0 || (f = fopen(p, "rb")) == NULL)
+    return 2;
+  if (fread(b, 1, 64, f) == 64 && memcmp(b + 56, "ARM\x64", 4) == 0)
+    kind = 1;
+  else if ((b[0] == 0x1F && b[1] == 0x8B) || memcmp(b, "0707", 4) == 0 || memcmp(b, "\x28\xB5\x2F\xFD", 4) == 0 ||
+           memcmp(b, "\xFD" "7zXZ", 5) == 0)
+    kind = 3;                                             /* gzip, cpio, zstd or xz: a Linux initrd */
+  fclose(f);
+  return kind;
+}
+
+static void drop_into_wizard(const char *path)
+{
+  if (m.step == WZ_OS) {
+    snprintf(m.drop_image, sizeof m.drop_image, "%s", path);
+    if (m.os == OS_RISCOS || m.os == OS_OTHER || m.os == OS_ARCH)
+      wizard_system(OS_IMAGE);
+    m.img_sel = -1;
+  } else if (m.step == WZ_MACHINE) {
+    snprintf(m.drop_disc, sizeof m.drop_disc, "%s", path);
+    m.disc_mode = 1;
+  }
+  m.error[0] = 0;
+  up_show(true);
+}
+
 static bool wizard_create(void)
 {
-  vmdef_t d = m.d;
-  char    file[300], folder[300], disc[320];
-  unsigned mb = 0;
+  vmdef_t  d = m.d;
+  char     file[300], folder[300], disc[320];
+  const vcat_t *img = m.nimg > 0 && m.img_sel >= 0 && m.drop_image[0] == 0 ? m.img[m.img_sel] : NULL;
 
   if (!name_ok(m.name)) {
     snprintf(m.error, sizeof m.error, "%s", plugin_message("BadName"));
@@ -711,44 +1514,74 @@ static bool wizard_create(void)
       snprintf(m.error, sizeof m.error, "%s", plugin_message("NameUsed"));
       return false;
     }
+  vmdef_defaults(&d, vp_os[m.os].kind);
+  d.net = m.d.net;
+  d.display = true;
   snprintf(d.name, sizeof d.name, "%s", m.name);
-  d.cpus = (unsigned)atoi(m.cpus);
-  d.memory_mb = (unsigned)atoi(m.memory);
-  if (d.cpus < 1 || d.cpus > VM_MAX_CPUS || d.memory_mb < 64) {
-    snprintf(m.error, sizeof m.error, "%s", plugin_message("BadSize"));
-    return false;
-  }
-  if (m.kernel[0] == 0) {
-    snprintf(m.error, sizeof m.error, "%s", plugin_message("NoKernel"));
-    return false;
-  }
-  snprintf(d.kernel, sizeof d.kernel, "%s", m.kernel);
-  snprintf(d.cmdline, sizeof d.cmdline, "%s", m.cmdline);
+  snprintf(d.os, sizeof d.os, "%s", vp_os[m.os].key);
+  d.cpus = m.cpus;
+  d.memory_mb = m.memory_mb;
   snprintf(folder, sizeof folder, "%s.%s", cfg.folder, d.name);
   snprintf(file, sizeof file, "%s.%s", folder, d.name);
-  if (m.disc_mode == 0) {
-    mb = (unsigned)atoi(m.disc_mb);
-    if (mb == 0) {
-      snprintf(m.error, sizeof m.error, "%s", plugin_message("BadSize"));
+  if (m.os == OS_RISCOS) {
+    if (!vmdef_exists("<VMs$Dir>.Guests.RiscOS64")) {
+      snprintf(m.error, sizeof m.error, "%s", plugin_message("NoGuest"));
       return false;
     }
+    snprintf(d.kernel, sizeof d.kernel, "%s", "<VMs$Dir>.Guests.RiscOS64");
+  } else if (m.drop_image[0] != 0) {
+    if (image_kind(m.drop_image) == 1) {
+      snprintf(d.kernel, sizeof d.kernel, "%s", m.drop_image);
+    } else {
+      d.uefi = true;
+      snprintf(d.disc2, sizeof d.disc2, "%s", m.drop_image);
+    }
+  } else if (img != NULL) {
+    snprintf(d.image, sizeof d.image, "%s", img->id);
+    d.uefi = strcmp(img->boot, "uefi") == 0;
+    if (strcmp(img->boot, "kernel") == 0 && img->cmdline[0])
+      snprintf(d.cmdline, sizeof d.cmdline, "%s", img->cmdline);
+  } else if (m.os != OS_IMAGE) {
+    d.uefi = true;                                           /* Other: an empty machine for the firmware to find a disc on */
+  }
+  if (m.disc_mode == 0) {
     snprintf(disc, sizeof disc, "%s.Disc", folder);
     snprintf(d.disc, sizeof d.disc, "%s", disc);
+    d.disc_mb = m.disc_gb * 1024u;
   } else {
-    snprintf(d.disc, sizeof d.disc, "%s", m.disc);
+    if (m.drop_disc[0] == 0) {
+      snprintf(m.error, sizeof m.error, "%s", plugin_message("NeedDisc"));
+      return false;
+    }
+    snprintf(d.disc, sizeof d.disc, "%s", m.drop_disc);
     disc[0] = 0;
   }
-  /* the folder first: vmdef_save makes it */
+  vmdef_mkdirs(cfg.folder);
   if (!vmdef_save(file, &d)) {
     snprintf(m.error, sizeof m.error, "%s", plugin_message("CannotSave"));
     return false;
   }
-  if (m.disc_mode == 0 && !make_disc(disc, mb)) {
+  if (m.disc_mode == 0 && !make_disc(disc, 0)) {
     snprintf(m.error, sizeof m.error, "%s", plugin_message("CannotDisc"));
     return false;
   }
   (void)_swix(OS_File, _INR(0, 2), 18L, file, (long)VM_FILETYPE);
   say(plugin_message("Created"), d.name);
+  if (img != NULL) {
+    job_t *j = job_of(d.name);
+
+    for (int i = 0; i < NJOBS && j == NULL; i++)
+      if (!jobs[i].used)
+        j = &jobs[i];
+    if (j != NULL) {
+      memset(j, 0, sizeof *j);
+      j->used = true;
+      snprintf(j->vm, sizeof j->vm, "%s", d.name);
+      snprintf(j->vmfile, sizeof j->vmfile, "%s", file);
+      j->c = *img;
+      j->start_after = m.start_now;
+    }
+  }
   return true;
 }
 
@@ -765,11 +1598,12 @@ static void settings_open(void)
   m.d = e->def;
   m.error[0] = 0;
   m.running_edit = in != NULL && in->vm != NULL && vm_state(in->vm, NULL, 0) == VM_RUNNING;
+  host_limits();
   snprintf(m.name, sizeof m.name, "%s", e->def.name);
-  snprintf(m.cpus, sizeof m.cpus, "%u", e->def.cpus);
-  snprintf(m.memory, sizeof m.memory, "%u", e->def.memory_mb);
-  snprintf(m.kernel, sizeof m.kernel, "%s", e->def.kernel);
-  snprintf(m.disc, sizeof m.disc, "%s", e->def.disc);
+  m.cpus = e->def.cpus;
+  m.memory_mb = e->def.memory_mb;
+  m.rec_cpus = 2;
+  m.rec_mem_mb = 1024;
   snprintf(m.cmdline, sizeof m.cmdline, "%s", e->def.cmdline);
   {
     char t[100];
@@ -787,19 +1621,16 @@ static bool settings_set(void)
 
   if (e == NULL)
     return true;
-  d = e->def;
+  d = m.d;                                                  /* the discs dropped or ejected are in it */
   if (!m.running_edit) {
-    d.cpus = (unsigned)atoi(m.cpus);
-    d.memory_mb = (unsigned)atoi(m.memory);
-    if (d.cpus < 1 || d.cpus > VM_MAX_CPUS || d.memory_mb < 64) {
-      snprintf(m.error, sizeof m.error, "%s", plugin_message("BadSize"));
-      return false;
-    }
-    snprintf(d.kernel, sizeof d.kernel, "%s", m.kernel);
-    snprintf(d.disc, sizeof d.disc, "%s", m.disc);
+    d.cpus = m.cpus;
+    d.memory_mb = m.memory_mb;
     snprintf(d.cmdline, sizeof d.cmdline, "%s", m.cmdline);
-    d.net = m.d.net;
-    d.display = m.d.display;
+  } else {
+    d.cpus = e->def.cpus;
+    d.memory_mb = e->def.memory_mb;
+    d.net = e->def.net;
+    d.display = e->def.display;
   }
   if (!vmdef_save(e->file, &d)) {
     snprintf(m.error, sizeof m.error, "%s", plugin_message("CannotSave"));
@@ -809,7 +1640,56 @@ static bool settings_set(void)
   return true;
 }
 
-static void dialogue_click(long window, long icon, int role, int index)
+/* A file dropped on the settings window: a kernel Image becomes the boot image, a compressed or cpio file a
+ * Linux machine's initrd, an image or ISO the installer disc. */
+static void drop_into_settings(const char *path)
+{
+  if (m.running_edit) {
+    say(plugin_message("AttachLater"), path);
+    return;
+  }
+  int kind = image_kind(path);
+
+  if (kind == 1) {
+    snprintf(m.d.kernel, sizeof m.d.kernel, "%s", path);
+    m.d.uefi = false;
+    m.tab = ST_GENERAL;
+  } else if (kind == 3 && m.d.kind == VM_KIND_LINUX) {
+    snprintf(m.d.initrd, sizeof m.d.initrd, "%s", path);
+    m.tab = ST_GENERAL;
+  } else {
+    snprintf(m.d.disc2, sizeof m.d.disc2, "%s", path);
+    m.tab = ST_DISCS;
+  }
+  up_show(true);
+}
+
+/* The slider's value from the pointer: for the roles of the dialogue. */
+static bool slider_apply(int role, int pct)
+{
+  unsigned v = vp_slider_value(role, (unsigned)pct, &m);
+  unsigned *p = role == VD_CPUS ? &m.cpus : role == VD_MEMORY ? &m.memory_mb : &m.disc_gb;
+
+  if (*p == v)
+    return false;
+  *p = v;
+  return true;
+}
+
+static void slide_idle_step(void)
+{
+  long buttons = 0;
+  int  pct = sliding != UK_NONE ? up_slider_at(sliding, &buttons) : -1;
+
+  if (pct < 0 || (buttons & 4) == 0) {
+    sliding = UK_NONE;
+    return;
+  }
+  if (slider_apply(sliding, pct))
+    up_show(false);
+}
+
+static void dialogue_click(long window, long icon, int role, int index, long buttons)
 {
   (void)window;
   (void)icon;
@@ -820,42 +1700,70 @@ static void dialogue_click(long window, long icon, int role, int index)
     m.dialog = DLG_NONE;
     up_dialogue(false, NULL);
     return;
-  case VD_KIND:
-    if (index == VM_KIND_RISCOS64 || index == VM_KIND_LINUX) {
-      char name[40];
-
-      snprintf(name, sizeof name, "%s", m.name);
-      kind_defaults((unsigned)index);
-      snprintf(m.name, sizeof m.name, "%s", name);
+  case VD_OS:
+    if (index != m.os)
+      wizard_system(index);
+    break;
+  case VD_IMG:
+    m.img_sel = index;
+    m.drop_image[0] = 0;
+    if (m.img[index]->cpus != 0) {
+      m.rec_cpus = m.img[index]->cpus;
+      m.rec_mem_mb = m.img[index]->mem_mb;
+      m.rec_disc_gb = (m.img[index]->disc_mb + 1023) / 1024;
+      m.cpus = m.rec_cpus > m.host_cpus ? m.host_cpus : m.rec_cpus;
+      m.memory_mb = m.rec_mem_mb > m.host_mem_mb ? round_to(m.host_mem_mb, 128) : m.rec_mem_mb;
+      m.disc_gb = m.rec_disc_gb;
     }
     break;
+  case VD_CPUS:
+  case VD_MEMORY:
+  case VD_DISC_GB: {
+    int pct = up_slider_at(role, &buttons);
+
+    if (pct >= 0)
+      (void)slider_apply(role, pct);
+    if (pct >= 0 && !(buttons & 1))
+      sliding = role;
+    break;
+  }
   case VD_DISC_MODE: m.disc_mode = index; break;
   case VD_NET: if (index <= 1) m.d.net = index == 1; break;
   case VD_DISPLAY: m.d.display = index == 1; break;
   case VD_TAB: m.tab = index; break;
-  case VD_BACK: if (m.step > 0) m.step--; break;
-  case VD_SKIP:
-    /* the defaults for this kind, and the summary */
-    m.step = WZ_SUMMARY;
+  case VD_START_NOW: m.start_now = !m.start_now; break;
+  case VD_EJECT:
+    m.d.disc2[0] = 0;
     break;
+  case VD_BACK: if (m.step > 0) m.step--; break;
   case VD_NEXT:
     if (m.step == WZ_SUMMARY) {
       if (wizard_create()) {
+        char created[40];
+
+        snprintf(created, sizeof created, "%s", m.name);
         m.dialog = DLG_NONE;
         up_dialogue(false, NULL);
         refresh();
         for (int i = 0; i < nentries; i++)
-          if (strcmp(entries[i].def.name, m.name) == 0)
+          if (strcmp(entries[i].def.name, created) == 0)
             m.selected = i;
+        if (job_of(created) == NULL && m.start_now && m.selected >= 0)
+          start_machine(m.selected);
       }
     } else {
-      if (m.step == WZ_RESOURCES) {
-        int c = atoi(m.cpus), mem = atoi(m.memory);
-
-        if (c < 1 || c > VM_MAX_CPUS || mem < 64 || !name_ok(m.name)) {
-          snprintf(m.error, sizeof m.error, "%s", plugin_message(name_ok(m.name) ? "BadSize" : "BadName"));
-          break;
-        }
+      if (m.step == WZ_OS && m.nimg > 0 && m.img_sel < 0 && m.drop_image[0] == 0 && m.os != OS_IMAGE &&
+          m.os != OS_RISCOS && m.os != OS_OTHER) {
+        snprintf(m.error, sizeof m.error, "%s", plugin_message("NeedImage"));
+        break;
+      }
+      if (m.step == WZ_OS && m.os == OS_IMAGE && m.drop_image[0] == 0) {
+        snprintf(m.error, sizeof m.error, "%s", plugin_message("NeedImage"));
+        break;
+      }
+      if (m.step == WZ_MACHINE && !name_ok(m.name)) {
+        snprintf(m.error, sizeof m.error, "%s", plugin_message("BadName"));
+        break;
       }
       m.step++;
     }
@@ -868,8 +1776,8 @@ static void dialogue_click(long window, long icon, int role, int index)
     }
     break;
   case VD_DEFAULT:
-    snprintf(m.cpus, sizeof m.cpus, "%u", m.d.kind == VM_KIND_LINUX ? 2u : 1u);
-    snprintf(m.memory, sizeof m.memory, "%u", m.d.kind == VM_KIND_LINUX ? 512u : 256u);
+    m.cpus = m.rec_cpus > m.host_cpus ? m.host_cpus : m.rec_cpus;
+    m.memory_mb = m.rec_mem_mb > m.host_mem_mb ? round_to(m.host_mem_mb, 128) : m.rec_mem_mb;
     m.d.net = true;
     m.d.display = true;
     break;
@@ -882,6 +1790,7 @@ static void dialogue_click(long window, long icon, int role, int index)
 /* --- the save box ----------------------------------------------------------------------------------------------- */
 
 static int32_t drag_ref;
+static bool    drag_from_row;
 
 static void save_definition(const char *path)
 {
@@ -937,7 +1846,7 @@ static bool on_key(long window, long code)
     vm_console_type(in->vm, &c, 1);
     return true;
   }
-  if (!in->captured)
+  if (!in->captured && !(window == in->dwin && vm_has_tablet(in->vm)))
     return false;
   if (!vk_translate(code, &ev, &shift, &ctrl))
     return true;
@@ -956,7 +1865,7 @@ static bool on_key(long window, long code)
 
 static void pointer_poll(inst_t *in)
 {
-  long x = 0, y = 0, b = 0;
+  int32_t  x = 0, y = 0;
   unsigned buttons = 0;
 
   if (!in->captured || in->vm == NULL)
@@ -966,18 +1875,106 @@ static void pointer_poll(inst_t *in)
     capture(in, false);
     return;
   }
-  if (_swix(OS_Mouse, _OUT(0) | _OUT(1) | _OUT(2), &x, &y, &b) != NULL)
+  if (!mouse_at(&x, &y))
     return;
-  if (b & 4) buttons |= 1;
-  if (b & 1) buttons |= 2;
-  if (b & 2) buttons |= 4;
-  if (in->last_x >= 0 && (x != in->last_x || y != in->last_y || buttons != in->last_buttons))
-    vm_pointer(in->vm, (int)((x - in->last_x) >> xeig), (int)((in->last_y - y) >> yeig), 0, buttons);
-  else if (in->last_x < 0 && buttons != in->last_buttons)
-    vm_pointer(in->vm, 0, 0, 0, buttons);
+  /* the buttons as they are (INKEY -10 Select, -11 Menu, -12 Adjust), not from the mouse buffer, which is the
+   * Wimp's */
+  if (key_down(0x100 - 10)) buttons |= 1;
+  if (key_down(0x100 - 12)) buttons |= 2;
+  if (key_down(0x100 - 11)) buttons |= 4;
+  if (in->last_x == -1) {                                /* the first look: the click that captured is not the guest's */
+    in->last_x = (int)x;
+    in->last_y = (int)y;
+    in->last_buttons = buttons;
+  }
+  {
+    int dx = (int)((x >> xeig) - (in->last_x >> xeig)), dy = (int)((in->last_y >> yeig) - (y >> yeig));
+
+    if (dx != 0 || dy != 0 || buttons != in->last_buttons)
+      vm_pointer(in->vm, dx, dy, 0, buttons);
+  }
   in->last_x = (int)x;
   in->last_y = (int)y;
   in->last_buttons = buttons;
+  /* gone a quarter of the way to an edge: back to the middle, with no button held and nothing in the mouse buffer
+   * (putting the mouse somewhere empties the buffer, and a click the Wimp has not read yet would be lost) */
+  if (buttons == 0 && in->cap_box[2] > in->cap_box[0] &&
+      (abs(x - in->cap_x) > (in->cap_box[2] - in->cap_box[0]) / 4 ||
+       abs(y - in->cap_y) > (in->cap_box[3] - in->cap_box[1]) / 4)) {
+    long lo = 0, hi = 0;
+
+    if (_swix(OS_Byte, _INR(0, 1) | _OUTR(1, 2), 128L, 0xF6L, &lo, &hi) == NULL && ((lo & 0xFF) | (hi & 0xFF)) == 0) {
+      mouse_put(in->cap_x, in->cap_y);
+      in->last_x = in->cap_x;
+      in->last_y = in->cap_y;
+    }
+  }
+}
+
+/* A machine with a virtio tablet (Linux by default): the Wimp's pointer is the guest's, with no capture.  Every
+ * position over the window's visible area and the SELECT and ADJUST buttons go to the guest, 0 to 32767 across
+ * the picture as it is scaled into the window (Doc.Interface.VMs, Notes for !VMs' UI); MENU stays the window's. */
+static void tablet_poll(inst_t *in)
+{
+  int32_t  p[5], s[9];
+  unsigned buttons = 0;
+  int      x, y;
+
+  if (in->vm == NULL || !vm_has_tablet(in->vm))
+    return;
+  if (_swix(Wimp_GetPointerInfo, _IN(1), p) != NULL)
+    return;
+  s[0] = (int32_t)in->dwin;
+  if (p[3] != (int32_t)in->dwin || _swix(Wimp_GetWindowState, _IN(1), s) != NULL || s[3] <= s[1] || s[4] <= s[2]) {
+    if (in->last_buttons != 0) {                          /* left the window with a button held: let it go */
+      vm_pointer_abs(in->vm, (unsigned)(in->last_x < 0 ? 0 : in->last_x), (unsigned)(in->last_y < 0 ? 0 : in->last_y),
+                     0, 0);
+      in->last_buttons = 0;
+    }
+    return;
+  }
+  if (in->fit || in->aw < 2 || in->ah < 2) {               /* the picture fills the visible area */
+    x = (int)((int64_t)(p[0] - s[1]) * 32767 / (s[3] - s[1]));
+    y = (int)((int64_t)(s[4] - p[1]) * 32767 / (s[4] - s[2]));
+  } else {                                                /* one to one, from the work area's top left */
+    x = (int)((int64_t)((p[0] - (s[1] - s[5])) >> xeig) * 32767 / (int)(in->aw - 1));
+    y = (int)((int64_t)(((s[4] - s[6]) - p[1]) >> yeig) * 32767 / (int)(in->ah - 1));
+  }
+  x = x < 0 ? 0 : x > 32767 ? 32767 : x;
+  y = y < 0 ? 0 : y > 32767 ? 32767 : y;
+  if (p[2] & 4) buttons |= 1;
+  if (p[2] & 1) buttons |= 2;
+  if (x != in->last_x || y != in->last_y || buttons != in->last_buttons)
+    vm_pointer_abs(in->vm, (unsigned)x, (unsigned)y, 0, buttons);
+  in->last_x = x;
+  in->last_y = y;
+  in->last_buttons = buttons;
+}
+
+/* The display window resized (an Open_Window_Request of a new size): a virtio-gpu guest is offered the new size
+ * once the window has stopped changing for half a second (idle), not on every step of the drag. */
+static void display_resized(inst_t *in, const int32_t *b)
+{
+  int32_t w = b[3] - b[1], h = b[4] - b[2];
+
+  if (in->fit && (w != in->ow || h != in->oh)) {           /* scaled: the picture is made again for the new size */
+    in->ow = w;
+    in->oh = h;
+    in->fstale = true;
+    (void)_swix(Wimp_ForceRedraw, _INR(0, 4), in->dwin, -0x10000L, -0x10000L, 0x10000L, 0x10000L);
+    return;
+  }
+  if (in->vm == NULL || !vm_has_gpu(in->vm) || (w == in->ow && h == in->oh))
+    return;
+  in->ow = w;
+  in->oh = h;
+  in->want_w = (unsigned)(w >> xeig) & ~7u;
+  in->want_h = (unsigned)(h >> yeig) & ~1u;
+  if (in->want_w < 320) in->want_w = 320;
+  if (in->want_h < 200) in->want_h = 200;
+  if (in->want_w > 2048) in->want_w = 2048;
+  if (in->want_h > 1536) in->want_h = 1536;
+  in->resize_at = now_ms() + 500;
 }
 
 /* --- polling ------------------------------------------------------------------------------------------------------------ */
@@ -1004,6 +2001,12 @@ static void idle(void)
   for (int i = 0; i < NINST; i++)
     if (inst[i].used && inst[i].vm != NULL)
       slow_vm = inst[i].vm;
+  if (sliding != UK_NONE)
+    slide_idle_step();
+  if (any_job()) {
+    jobs_step();
+    changed = true;
+  }
 
   for (int i = 0; i < NINST; i++) {
     inst_t *in = &inst[i];
@@ -1030,6 +2033,20 @@ static void idle(void)
         changed = true;
         continue;
       }
+      /* The status line follows the machine: "is starting." until the guest has drawn or written something (or
+       * three seconds have gone), then "is running.", and "is paused." while paused.  It said "is starting." for
+       * minutes after the list said Running (Andy, Pinebook, 11/12/2026). */
+      {
+        int now_told = st == VM_PAUSED ? VM_PAUSED : st != VM_RUNNING ? in->told :
+                       (in->area != NULL || in->nlines != 0 || in->ncur != 0 || now - in->started_ms >= 3000) ?
+                       VM_RUNNING : in->told;
+
+        if (now_told != in->told) {
+          in->told = now_told;
+          say(plugin_message(now_told == VM_PAUSED ? "IsPaused" : "IsRunning"), in->def.name);
+          changed = true;
+        }
+      }
       if (now - in->last_poll > 1000) {
         in->last_poll = now;
         if (vmrun_stop_asked(in->def.name))
@@ -1042,21 +2059,26 @@ static void idle(void)
       console_feed(in);
       slow("console_feed", t0);
     }
-    if (in->want_display && in->dwin < 0) {
-      unsigned w, h, s, g;
-
-      if (vm_display_info(in->vm, &w, &h, &s, &g))
-        display_open(in);
-    }
+    if (in->want_display && in->dwin < 0)
+      display_open(in);                                     /* at once: it says it waits until the guest draws */
     if (in->dwin >= 0) {
       pointer_poll(in);
+      tablet_poll(in);
+      if (in->resize_at != 0 && now >= in->resize_at) {
+        unsigned w, h, st, g;
+
+        in->resize_at = 0;
+        if (vm_display_info(in->vm, &w, &h, &st, &g) && (w != in->want_w || h != in->want_h)) {
+          vm_display_resize(in->vm, in->want_w, in->want_h);
+          say(plugin_message("Resized"), in->def.name, in->want_w, in->want_h);
+        }
+      }
       if (now >= in->next_frame) {
         uint64_t took;
 
         display_update(in);
         took = now_ms() - now;
         slow("display_update", now);
-        say("Frame %llu ms", (unsigned long long)took);
         in->next_frame = now_ms() + (took * 4 < 200 ? 200 : took * 4);     /* never more than a fifth of the time */
       }
     }
@@ -1064,7 +2086,7 @@ static void idle(void)
   {
     static uint64_t last;
 
-    if (now - last > 2000 || changed) {
+    if (now - last > (any_job() ? 400 : 2000) || changed) {
       uint64_t t0 = now_ms();
 
       last = now;
@@ -1118,6 +2140,96 @@ static void bar_menu(void)
   plugin_iconbar_menu_full(ID_BAR, "VMs", items, n, n - 2, info_window, ticked, dotted);
 }
 
+/* Snapshots (the toolbar's button): a menu of Take a snapshot, Revert to > and Delete > (each the disc's
+ * snapshots, newest last).  Only a qcow2 disc has them; reverting needs the machine stopped
+ * (Doc.Interface.VMs). */
+static vm_snapshot_t snaps[16];
+static int           nsnaps;
+
+static inst_t *selected_inst(void)
+{
+  const vmentry_t *e = selected_entry();
+  inst_t          *in = e != NULL ? inst_of(e->def.name) : NULL;
+
+  return in != NULL && in->vm != NULL ? in : NULL;
+}
+
+static void snap_menu(long window)
+{
+  static char        names[16][80];
+  static const char *list[16];
+  const char        *items[3] = { plugin_message("MSnapTake"), plugin_message("MSnapRevert"),
+                                  plugin_message("MSnapDelete") };
+  plugin_submenu_t   subs[2];
+  const vmentry_t   *e = selected_entry();
+  inst_t            *in = selected_inst();
+  uint32_t           shaded = 0;
+
+  if (e == NULL)
+    return;
+  nsnaps = in != NULL ? vm_snapshots(in->vm, snaps, 16) : e->def.disc[0] != 0 ? vmdisc_snapshots(e->def.disc, snaps, 16) : -1;
+  if (nsnaps < 0) {
+    say("%s", plugin_message("SnapQcow2"));
+    return;
+  }
+  if (nsnaps > 16)
+    nsnaps = 16;
+  for (int i = 0; i < nsnaps; i++) {
+    time_t t = (time_t)snaps[i].date;
+    char   when[24];
+
+    strftime(when, sizeof when, "%d/%m/%Y %H:%M", gmtime(&t));
+    snprintf(names[i], sizeof names[i], "%.40s  %s", snaps[i].name, when);
+    list[i] = names[i];
+  }
+  memset(subs, 0, sizeof subs);
+  subs[0].item = 1;
+  subs[0].title = plugin_message("MSnapRevert");
+  subs[0].items = list;
+  subs[0].count = nsnaps;
+  subs[0].shaded = in != NULL ? 0xFFFFu : 0;                 /* a running machine's disc is not reverted under it */
+  subs[1].item = 2;
+  subs[1].title = plugin_message("MSnapDelete");
+  subs[1].items = list;
+  subs[1].count = nsnaps;
+  if (nsnaps == 0)
+    shaded |= 6;
+  plugin_menu_full(window, ID_SNAP, plugin_message("TSnap"), items, 3, shaded, 0, 0, subs, 2);
+}
+
+static void snap_chosen(int item)
+{
+  const vmentry_t *e = selected_entry();
+  inst_t          *in = selected_inst();
+  const char      *why = NULL;
+  char             name[40];
+
+  if (e == NULL)
+    return;
+  if (item == 0) {
+    time_t     t = time(NULL);
+    struct tm *tm = localtime(&t);
+
+    strftime(name, sizeof name, "%Y-%m-%d_%H.%M.%S", tm);
+    why = in != NULL ? vm_snapshot_create(in->vm, name) : vmdisc_snapshot_create(e->def.disc, name);
+    if (why == NULL)
+      say(plugin_message("SnapTaken"), name, e->def.name);
+  } else if (item >= PLUGIN_SUBMENU && item < PLUGIN_SUBMENU + nsnaps) {
+    snprintf(name, sizeof name, "%s", snaps[item - PLUGIN_SUBMENU].name);
+    if (in != NULL)
+      why = plugin_message("SnapStopFirst");
+    else if ((why = vmdisc_snapshot_revert(e->def.disc, name)) == NULL)
+      say(plugin_message("SnapReverted"), e->def.name, name);
+  } else if (item >= 2 * PLUGIN_SUBMENU && item < 2 * PLUGIN_SUBMENU + nsnaps) {
+    snprintf(name, sizeof name, "%s", snaps[item - 2 * PLUGIN_SUBMENU].name);
+    why = in != NULL ? vm_snapshot_delete(in->vm, name) : vmdisc_snapshot_delete(e->def.disc, name);
+    if (why == NULL)
+      say(plugin_message("SnapDeleted"), name);
+  }
+  if (why != NULL)
+    say(plugin_message("SnapFailed"), why);
+}
+
 static bool click(long window, long icon, long buttons)
 {
   int index = 0, role;
@@ -1138,12 +2250,19 @@ static bool click(long window, long icon, long buttons)
   if ((in = inst_window(window)) != NULL) {
     if (window == in->dwin) {
       if (buttons & 2) {
-        const char *items[4] = { plugin_message("MPause"), plugin_message("MConsole"), plugin_message("MStopVM"),
-                                 plugin_message("MRelease") };
+        const char *items[5] = { plugin_message("MPause"), plugin_message("MConsole"), plugin_message("MStopVM"),
+                                 plugin_message("MRelease"), plugin_message("MScaleFit") };
 
         if (!in->captured)
-          plugin_menu(window, ID_DISP, in->def.name, items, 4, in->captured ? 0u : 1u << 3);
-      } else if (!in->captured && (buttons & 0x444) && in->vm != NULL) {   /* Select: click, drag or double */
+          plugin_menu_full(window, ID_DISP, in->def.name, items, 5, in->captured ? 0u : 1u << 3,
+                           in->fit ? 1u << 4 : 0u, 1u << 3, NULL, 0);
+      } else if (in->vm != NULL && vm_has_tablet(in->vm)) {
+        /* the tablet: the pointer is the guest's already (tablet_poll); a click gives the window the keyboard */
+        (void)_swix(Wimp_SetCaretPosition, _INR(0, 5), window, -1L, 0L, 0L, 1L << 25, 0L);
+      } else if (!in->captured && (buttons & 0x404) && in->vm != NULL && now_ms() - in->opened_ms > 500) {
+        /* Select: a click or a double click, not a drag, and not in the first half second: Start pressed where
+         * the window then opened gave it a press it never had (the Wimp looks at a press again when what is
+         * under the pointer changes), and the mouse was captured with no click on the window. */
         capture(in, true);
       }
     } else if (window == in->cwin && (buttons & 0x444)) {
@@ -1192,24 +2311,112 @@ static bool click(long window, long icon, long buttons)
   }
   if (window == up_dialogue_window() && window >= 0) {
     if (icon == PLUGIN_RETURN)
-      dialogue_click(window, icon, m.dialog == DLG_SETTINGS ? VD_SET : VD_NEXT, 0);
+      dialogue_click(window, icon, m.dialog == DLG_SETTINGS ? VD_SET : VD_NEXT, 0, buttons);
     else {
       role = up_find(window, icon, &index);
-      dialogue_click(window, icon, role, index);
+      /* A drag is acted on only by a slider.  Every other cell is acted on when it is pressed, and a press that
+       * changes the layout (choosing a system folds its download rows away) makes the icons again: the Wimp
+       * then sees a different icon under the pointer and reports the press's pending drag at once, with the
+       * icon handle it had at the press, which now belongs to another row.  One click on RiscOS-64 chose
+       * "Other" (Andy, Pinebook, 11/12/2026; Desktop.Wimp c.input, "if icon changes while drag pending, do it
+       * now!"). */
+      if ((buttons & 0x50) != 0 && (buttons & 0x505) == 0 && role != VD_CPUS && role != VD_MEMORY &&
+          role != VD_DISC_GB)
+        return false;
+      dialogue_click(window, icon, role, index, buttons);
     }
     return false;
   }
   role = up_find(window, icon, &index);
-  if ((buttons & 2) && window == main_window && role == UK_NONE) {
-    const char *items[2] = { plugin_message("MSave"), plugin_message("MNewVM") };
-    plugin_submenu_t sub;
+  if ((buttons & 2) && window == main_window) {
+    /* Menu: on a row it is that machine's; elsewhere the same menu for the one chosen */
+    static char       titles[8][64];
+    const char       *items[7];
+    const vp_row_t   *r;
+    bool              on, dl;
+    uint32_t          shaded = 0;
+    plugin_submenu_t  sub;
 
+    if (role == VR_ROW) {
+      m.selected = index;
+      up_show(false);
+    }
+    r = m.selected >= 0 && m.selected < m.nrows ? &m.rows[m.selected] : NULL;
+    on = r != NULL && (r->state == VM_RUNNING || r->state == VM_PAUSED);
+    dl = r != NULL && r->download >= 0;
+    snprintf(titles[0], sizeof titles[0], "%s", plugin_message("MStart"));
+    snprintf(titles[1], sizeof titles[1], "%s", plugin_message(dl ? "TCancel" : "MStopVM"));
+    items[0] = titles[0];
+    items[1] = titles[1];
+    items[2] = plugin_message("TSettings");
+    items[3] = plugin_message("MShowFiler");
+    items[4] = plugin_message("TDelete");
+    items[5] = plugin_message("MSave");
+    items[6] = plugin_message("MNewVM");
+    if (r == NULL || on || dl || !m.available)
+      shaded |= 1u << 0;
+    if (r == NULL || !(on || dl))
+      shaded |= 1u << 1;
+    if (r == NULL || dl)
+      shaded |= 1u << 2;
+    if (r == NULL)
+      shaded |= (1u << 3) | (1u << 5);
+    if (r == NULL || on)
+      shaded |= 1u << 4;
+    if (!m.available)
+      shaded |= 1u << 6;
     /* Save > is the standard save box: the file icon to drag, the name, OK */
     memset(&sub, 0, sizeof sub);
-    sub.item = 0;
+    sub.item = 5;
     sub.window = save_window;
     save_open();
-    plugin_menu_full(window, ID_ROW, "VMs", items, 2, selected_entry() == NULL ? 1u : 0u, 0, 0, &sub, 1);
+    plugin_menu_full(window, ID_ROW, "VMs", items, 7, shaded, 0, 1u << 4, &sub, 1);
+    return false;
+  }
+  if (role == VR_ROW && (buttons & 0x40) && window == main_window) {
+    /* Select-drag a machine: its file, to a Filer window to copy it, to the Pinboard for a shortcut */
+    long w = -1;
+    int  box[4];
+
+    m.selected = index;
+    up_show(false);
+    if (up_box(VR_ROW, index, UI_CELL, &w, box)) {
+      int32_t b[9];
+
+      b[0] = (int32_t)w;
+      if (_swix(Wimp_GetWindowState, _IN(1), b) == NULL) {
+        int32_t d[14];
+
+        memset(d, 0, sizeof d);
+        d[0] = (int32_t)w;
+        d[1] = 5;
+        d[2] = box[0] + b[1] - b[5];
+        d[3] = box[1] + b[4] - b[6];
+        d[4] = d[2] + 160;
+        d[5] = box[3] + b[4] - b[6];
+        d[6] = d[2];
+        d[7] = d[3];
+        d[8] = d[4];
+        d[9] = d[5];
+        d[12] = 0x7FFFFFFF;
+        d[13] = 0x7FFFFFFF;
+        drag_from_row = true;
+        (void)_swix(Wimp_DragBox, _IN(1), &d[0]);
+      }
+    }
+    return false;
+  }
+  if (role == VR_ROW && (buttons & 0x400)) {                         /* double click: start it, or show it */
+    inst_t *dbl;
+
+    m.selected = index;
+    dbl = inst_of(m.rows[index].name);
+    if (dbl != NULL && dbl->vm != NULL && vm_state(dbl->vm, NULL, 0) == VM_RUNNING)
+      show_machine(index, false);
+    else
+      start_machine(index);
+    refresh();
+    up_show(false);
     return false;
   }
   switch (role) {
@@ -1224,6 +2431,7 @@ static bool click(long window, long icon, long buttons)
   case VR_PAUSE: pause_machine(m.selected); break;
   case VR_STOP: stop_machine(m.selected); break;
   case VR_SETTINGS: settings_open(); return false;
+  case VR_SNAP: snap_menu(window); return false;
   case VR_DELETE: delete_machine(m.selected); break;
   case VR_SHOW: show_machine(m.selected, false); break;
   case VR_CONSOLE: show_machine(m.selected, true); break;
@@ -1263,13 +2471,33 @@ static void chosen(long window, int id, int item)
     return;
   }
   if (id == ID_ROW) {
-    if (item == 0 && selected_entry() != NULL) {
-      /* Save >: the save box beside the menu */
-      (void)window;
-      save_open();
-    } else if (item == 1) {
-      wizard_open();
+    switch (item) {
+    case 0: start_machine(m.selected); break;
+    case 1: stop_machine(m.selected); break;
+    case 2: settings_open(); break;
+    case 3: {
+      const vmentry_t *e = selected_entry();
+      char             cmd[400];
+
+      if (e != NULL) {
+        snprintf(cmd, sizeof cmd, "Filer_OpenDir %s", e->def.folder);
+        (void)_swix(OS_CLI, _IN(0), cmd);
+      }
+      break;
     }
+    case 4: delete_machine(m.selected); break;
+    case 5: (void)window; save_open(); break;                    /* Save >: the save box beside the menu */
+    case 6: wizard_open(); break;
+    default: break;
+    }
+    refresh();
+    up_show(false);
+    return;
+  }
+  if (id == ID_SNAP) {
+    snap_chosen(item);
+    refresh();
+    up_show(false);
     return;
   }
   if (id == ID_DISP) {
@@ -1281,6 +2509,16 @@ static void chosen(long window, int id, int item)
     case 0: vm_pause(in->vm, vm_state(in->vm, NULL, 0) == VM_RUNNING); break;
     case 1: console_open(in); break;
     case 2: vm_stop(in->vm); break;
+    case 4: {                                             /* Scale to fit window: on or off */
+      unsigned gw, gh, st, gen;
+
+      in->fit = !in->fit;
+      in->fstale = true;
+      if (vm_display_info(in->vm, &gw, &gh, &st, &gen))
+        display_extent(in, gw, gh);
+      (void)_swix(Wimp_ForceRedraw, _INR(0, 4), in->dwin, -0x10000L, -0x10000L, 0x10000L, 0x10000L);
+      break;
+    }
     default: capture(in, false); break;
     }
   }
@@ -1298,10 +2536,11 @@ static void dragged(long window, const int32_t *box)
   memset(msg, 0, sizeof msg);
   {
     const vmentry_t *e = selected_entry();
-    const char      *name = plugin_get(save_window, 1);
+    const char      *name = drag_from_row && e != NULL ? e->def.name : plugin_get(save_window, 1);
     const char      *leaf = strrchr(name, '.');
 
     leaf = leaf != NULL ? leaf + 1 : name;
+    drag_from_row = false;
     msg[4] = Message_DataSave;
     msg[5] = (int32_t)save_window;
     msg[6] = p[2];
@@ -1377,25 +2616,93 @@ static bool message(long reason, int32_t *block)
   }
 }
 
-/* A disc image dropped on a machine's display window: attached (CD for an iso, disc for img). */
+/* A file dropped on the settings or the wizard, or on a machine's display window. */
 static void dropped_other(long window, long icon, const char *name)
 {
   inst_t *in = inst_window(window);
 
   (void)icon;
-  if (in == NULL || in->vm == NULL)
+  if (in != NULL) {
+    if (in->vm == NULL)
+      return;
+    const char *why = NULL;
+
+    if (vm_attach_disc(in->vm, name, &why))
+      say(plugin_message("Attached"), name, in->def.name);
+    else
+      say(plugin_message("AttachFailed"), name, why != NULL ? why : plugin_message("NoHotbay"));
     return;
-  if (vm_attach_disc2(in->vm, name))
-    say(plugin_message("Attached"), name, in->def.name);
-  else
-    say(plugin_message("AttachLater"), name);
+  }
+  if (window == up_dialogue_window() && m.dialog == DLG_WIZARD)
+    drop_into_wizard(name);
+  else if (window == up_dialogue_window() && m.dialog == DLG_SETTINGS)
+    drop_into_settings(name);
 }
 
+/* A file dropped on the manager: a machine file is added (and started by a double-click, not here); on a
+ * machine's row an image is attached to that machine; anywhere else an image begins a new machine. */
 static void dropped(long window, long icon, const char *name)
 {
-  (void)window;
-  (void)icon;
-  open_file(name);
+  long type = 0, obj = 0, load = 0;
+  int  index = 0;
+  int  role = up_find(window, icon, &index);
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(2), 17L, name, &obj, &load) == NULL && obj == 1 &&
+      ((unsigned long)load >> 20) == 0xFFFu)
+    type = (load >> 8) & 0xFFF;
+  if (type == VM_FILETYPE) {
+    vmdef_t d;
+
+    if (vmdef_load(name, &d)) {
+      vmdef_remember(name);
+      refresh();
+      for (int i = 0; i < nentries; i++)
+        if (strcmp(entries[i].file, name) == 0)
+          m.selected = i;
+      say(plugin_message("Added"), d.name);
+      up_show(false);
+    }
+    return;
+  }
+  if (obj == 2) {                                   /* a folder: a machine's, if it holds one of its own name */
+    char     file[400];
+    vmdef_t  d;
+    const char *leaf = strrchr(name, '.');
+
+    snprintf(file, sizeof file, "%s.%s", name, leaf != NULL ? leaf + 1 : name);
+    if (vmdef_load(file, &d)) {
+      vmdef_remember(file);
+      refresh();
+      say(plugin_message("Added"), d.name);
+      up_show(false);
+    } else {
+      say("%s", plugin_message("NotAMachine"));
+    }
+    return;
+  }
+  if (role == VR_ROW && index >= 0 && index < nentries) {
+    /* an image on a machine's row: it becomes that machine's installer disc, or its boot image */
+    vmdef_t d = entries[index].def;
+
+    if (inst_of(d.name) != NULL && inst_of(d.name)->vm != NULL) {
+      say(plugin_message("AttachLater"), name);
+      return;
+    }
+    if (image_kind(name) == 1) {
+      snprintf(d.kernel, sizeof d.kernel, "%s", name);
+      d.uefi = false;
+    } else {
+      snprintf(d.disc2, sizeof d.disc2, "%s", name);
+    }
+    if (vmdef_save(entries[index].file, &d))
+      say(plugin_message("Attached"), name, d.name);
+    refresh();
+    up_show(false);
+    return;
+  }
+  /* an image: a new machine from it */
+  wizard_open();
+  drop_into_wizard(name);
 }
 
 /* --- start --------------------------------------------------------------------------------------------------------------- */
@@ -1433,6 +2740,11 @@ static void on_resize(long window, int32_t *b)
   static bool placed;
   int32_t     sw, sh;
 
+  for (int i = 0; i < NINST; i++)
+    if (inst[i].used && inst[i].dwin == window) {
+      display_resized(&inst[i], b);
+      return;
+    }
   if (window != main_window || placed)
     return;
   placed = true;
@@ -1466,6 +2778,9 @@ static bool quitting(bool forced)
   bool any = false;
 
   for (int i = 0; i < NINST; i++)
+    if (inst[i].used && inst[i].captured)
+      capture(&inst[i], false);                           /* the mouse not left kept in a window that goes */
+  for (int i = 0; i < NINST; i++)
     if (inst[i].used && inst[i].vm != NULL) {
       any = true;
       vm_stop(inst[i].vm);
@@ -1495,6 +2810,10 @@ static void fill(long window)
     cons_pool[i] = plugin_window("Console");
   }
   screen_size(&sw, &sh);
+  vmcfg_load(&cfg);
+  vmdef_mkdirs(cfg.folder);                              /* <Home>.VMs, made as the account */
+  catalogue_load();
+  host_limits();
   refresh();
   up_start(&page, window);
   icon_show();
@@ -1511,6 +2830,14 @@ int main(int argc, char *argv[])
     if (strcmp(argv[i], "-start") == 0)
       arg_start = argv[i + 1];
   (void)_swix(OS_CLI, _IN(0), "IconSprites <VMs$Dir>.!Sprites");
+  {
+    long xe = 1, flags = 0;
+
+    (void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 4L, &xe);
+    (void)_swix(OS_CLI, _IN(0), xe >= 1 ? "IconSprites <VMs$Dir>.Glyphs" : "IconSprites <VMs$Dir>.Glyphs11");
+    if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 64L, &flags) == NULL)
+      m.dark = (flags & 2) != 0;
+  }
   plugin_also_messages(more, (int)(sizeof more / sizeof more[0]));
   plugin_start_hidden();
   plugin_close_hides();

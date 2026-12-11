@@ -255,9 +255,9 @@ extern bool testNoCaret;
 extern int boxAtX, boxAtY;                     /* where the script has boxes open, if not 0, 0 */
 extern char *saveName;                         /* the save box's writable icon, 256 long */
 }
-constexpr int M_STUDIO_CHOICES = 0x831C1;
-constexpr int M_STUDIO_HERE = 0x831C2;      /* "is a Studio running?", with what to open (broadcast) */
-constexpr int M_STUDIO_THERE = 0x831C3;     /* "yes": the answer, to the sender */      /* Doc.Plans.Allocations */
+constexpr int M_STUDIO_CHOICES = 0x83201;
+constexpr int M_STUDIO_HERE = 0x83202;      /* "is a Studio running?", with what to open (broadcast) */
+constexpr int M_STUDIO_THERE = 0x83203;     /* "yes": the answer, to the sender */      /* Doc.Plans.Allocations */
 
 /* --- toolbars (toolbar.cxx) ------------------------------------------------------ */
 

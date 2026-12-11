@@ -215,7 +215,7 @@ int main(int argc, char *argv[]) {
 	 * extension; Choices changed (Doc.Plans.Allocations) */
 	static const int32_t messages[] = { 1, 2, 3, 4, 5, 6, 7, M_PREQUIT, 15, 16, 0x400C0, M_MODECHANGE, 0x400C3, 0x502, 0x503,
 					    0x808C0, 0x808C1, 0x808C2, 0x808C3, 0x808C4, 0x808C5, 0x808C6, 0x808C7,
-					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x831C0,
+					    0x42580, 0x42581, 0x42582, 0x42583, 0x42584, 0x42585, 0x42586, 0x83200,
 					    M_STUDIO_CHOICES, M_STUDIO_HERE, M_STUDIO_THERE, 0 };
 	std::string speedFile, scriptFile;
 	bool newInstance = false;

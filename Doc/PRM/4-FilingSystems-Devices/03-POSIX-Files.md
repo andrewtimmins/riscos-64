@@ -72,7 +72,7 @@ Setting values (OS_Path 14, 15 and 16):
   the mode itself where the format holds one. Setting an x bit types
   the file `&E1F`. Clearing every x bit on an `&E1F` file types it
   `&FFD`.
-- **ChangeOwner** gives &449 (EPERM) on a format with nowhere to keep
+- **ChangeOwner** gives &532 (EPERM) on a format with nowhere to keep
   an owner. ADFS G is the only one that has.
 - **SetTimes** also moves RISC OS's timestamp to the written time.
   Every format keeps that timestamp, and it is what `*Info` shows.
@@ -178,7 +178,8 @@ Errors used by OS_Path, each with its errno:
 | &46D | NotPermitted | EPERM | Only root may do that |
 | &46E | AccessDenied | EACCES | Permission denied |
 | &44C | TooManyLinks | ELOOP | Too many symbolic links |
-| &449 | NoLinks / NoOwners | EPERM | The format has no links, or nowhere to keep an owner |
+| &449 | NoLinks | EPERM | The format has no links |
+| &532 | NoOwners | EPERM | This disc has nowhere to keep an owner |
 | &44A | NotLink | EINVAL | That is not a symbolic link |
 | &4B7 | LinkLong | ENAMETOOLONG | A link target is at most 255 characters |
 | &44B | LinkDirectory | EPERM | A directory takes only one name |

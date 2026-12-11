@@ -30,7 +30,7 @@
  *     choices and opened again at the next start;
  *   - snippets: the built-in ones (a SWI call, the Wimp poll loop, a
  *     module header) and the user's, Choices:Studio.Snippets;
- *   - Message_StudioChoicesChanged (&831C1, Doc.Plans.Allocations): the
+ *   - Message_StudioChoicesChanged (&83201, Doc.Plans.Allocations): the
  *     Choices window has saved, so the choices are read again.
  */
 

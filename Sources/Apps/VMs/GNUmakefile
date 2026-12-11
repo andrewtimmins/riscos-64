@@ -26,26 +26,38 @@ WORK    := work
 OBJ     := $(WORK)/o
 APP     := $(WORK)/!VMs
 CFG     := ../../SystemRes/DesktopBoot/Configure
-VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o
+TW      := ../../Desktop/TaskWindow
+VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o $(OBJ)/qcow2.o $(OBJ)/vgpu.o $(OBJ)/v9p.o $(OBJ)/vshare.o \
+           $(OBJ)/vdisc.o $(OBJ)/vmterm.o $(OBJ)/vt.o
 CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I$(WORK)/inc -I../../Lib/CLib/riscos64/h
 
 .PHONY: all clean headers
 .SECONDARY:
 
-APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
+# The RiscOS-64 guest (Guests.RiscOS64, below).
+VIRT_IMAGE := ../../../Images/Virt/work/Image
+GUEST_RO   := $(if $(wildcard $(VIRT_IMAGE)),$(APP)/Guests/RiscOS64)
+
+APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
 UI_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/vmpage.h $(WORK)/inc/vmkeys.h
 
 all: $(WORK)/vmrun,e1f $(APP)/!RunImage,e1f $(APP)/vmrun,e1f $(APP)/Templates,fec $(APP)/Messages,fff \
-     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9
+     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9 $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 $(APP)/Catalogue,fff $(APP)/Guests/UEFI $(GUEST_RO)
 
 headers:
 	$(call link_headers,$(WORK)/inc)
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath $(TW)/h/vt) $(WORK)/inc/vt.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -x c -c -o $@ $<
+
+# TaskWindow's VT engine (xterm subset, 256 colours), for the console terminal (c.vmterm).
+$(OBJ)/vt.o: $(TW)/c/vt $(TW)/h/vt $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 # Configure's plug-in protocol and the Network page's helpers, as !Printers takes them.
 $(OBJ)/plugin.o: $(CFG)/c/plugin $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) | headers
@@ -70,9 +82,24 @@ $(APP)/vmrun,e1f: $(WORK)/vmrun,e1f
 $(APP)/Templates,fec: mkres ../../../Tools/mk/wimpgrid.py
 	@mkdir -p $(APP)
 	python3 -I mkres $@
-$(APP)/!Sprites,ff9: mksprite
+$(APP)/!Sprites,ff9: mksprite $(CFG)/mkicons
 	@mkdir -p $(APP)
 	python3 mksprite $@
+$(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 &: mkglyphs
+	@mkdir -p $(APP)
+	python3 -I mkglyphs $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9
+# The RiscOS-64 guest (the wizard's RiscOS-64 machines boot Guests.RiscOS64): Images.Virt's image, when it
+# has been built (gmake in Images/Virt first; without it the wizard says the guest is missing).
+$(APP)/Guests/RiscOS64: $(VIRT_IMAGE)
+	@mkdir -p $(APP)/Guests
+	cp $< $@
+
+$(APP)/Guests/UEFI: Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source
+	@mkdir -p $(APP)/Guests
+	cp Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source $(APP)/Guests/
+$(APP)/Catalogue,fff: Resources/Catalogue
+	@mkdir -p $(APP)
+	cp $< $@
 $(APP)/Messages,fff: Messages
 	@mkdir -p $(APP)
 	cp $< $@
