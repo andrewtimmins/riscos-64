@@ -77,8 +77,19 @@ $(OBJ)/sdk/%.o: App/c/% $(OBJ)/inc/notify.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
 
-$(WORK)/NotifyTask: $(OBJ)/sdk/notify.o $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/notify.o
+# The Users module's Paper drawing (Programmer.Users c.paper): quick
+# settings' person row (FastUserSwitching 6.1, Mock-up 1b).
+USERS := ../../Programmer/Users
+$(OBJ)/inc/paper.h: $(USERS)/h/paper
+	@mkdir -p $(OBJ)/inc
+	cp $< $@
+$(OBJ)/sdk/paper.o: $(USERS)/c/paper $(OBJ)/inc/paper.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/notify.o: $(OBJ)/inc/paper.h
+
+$(WORK)/NotifyTask: $(OBJ)/sdk/notify.o $(OBJ)/sdk/paper.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/notify.o $(OBJ)/sdk/paper.o
 
 $(WORK)/NotifyApp,e1f: $(WORK)/NotifyTask
 	$(CROSS)strip -o $@ $<
