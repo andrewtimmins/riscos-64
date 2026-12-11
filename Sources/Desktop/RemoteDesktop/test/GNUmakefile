@@ -47,5 +47,19 @@ $(WORK)/rfbgrab: c/rfbgrab ../c/rfb ../c/zrle $(WORK)/des.c $(WORK)/inc/rfb.h
 	$(HOSTCC) $(CFLAGS) -o $@ -x c c/rfbgrab -x c ../c/rfb -x c ../c/zrle -x c $(WORK)/des.c \
 	    -x none $(addprefix $(ZLIB)/,$(ZSRC)) -w
 
+# rdpgrab: c.rdp against a real RDP server (by hand; see c.rdpgrab), on a
+# FreeRDP built for this computer from the recipe's release:
+#   gmake work/rdpgrab FREERDP_HOST=<its build dir> FREERDP_SRC=<its source>
+# and run with LD_LIBRARY_PATH at the build's library directories.
+FREERDP_HOST ?=
+FREERDP_SRC  ?=
+$(WORK)/rdpgrab: c/rdpgrab ../c/rdp ../h/rdp
+	@mkdir -p $(WORK)/inc
+	cp ../h/rdp $(WORK)/inc/rdp.h
+	$(HOSTCC) -std=gnu11 -O1 -g -Wall -I$(WORK)/inc -I$(FREERDP_HOST)/include -I$(FREERDP_SRC)/include \
+	    -I$(FREERDP_HOST)/winpr/include -I$(FREERDP_SRC)/winpr/include -o $@ -x c c/rdpgrab -x c ../c/rdp \
+	    -L$(FREERDP_HOST)/client/common -L$(FREERDP_HOST)/libfreerdp -L$(FREERDP_HOST)/winpr/libwinpr \
+	    -lfreerdp-client3 -lfreerdp3 -lwinpr3 -lpthread
+
 clean:
 	rm -rf $(WORK)

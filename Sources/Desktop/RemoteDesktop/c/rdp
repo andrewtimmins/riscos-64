@@ -1,0 +1,677 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* rdp: the RDP client (h.rdp; Doc.Plans.RemoteDesktop 7) on FreeRDP 3's
+ * client library, as its Sample client (client/Sample) uses it: a client
+ * context, the static channels (rdpgfx through drdynvc, among the others
+ * freerdp_client_load_addins chooses from the settings), FreeRDP's GDI
+ * drawing into a picture of its own, and the connection read when the
+ * caller asks (rdp_poll) rather than in a thread of ours.
+ *
+ * The callbacks FreeRDP's client library sets by default ask on the
+ * terminal (stdin): every one of them is replaced here. */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+#include <freerdp/freerdp.h>
+#include <freerdp/client.h>
+#include <freerdp/client/channels.h>
+#include <freerdp/client/cmdline.h>
+#include <freerdp/channels/channels.h>
+#include <freerdp/gdi/gdi.h>
+#include <freerdp/gdi/gfx.h>
+#include <freerdp/input.h>
+#include <freerdp/scancode.h>
+#include <freerdp/settings.h>
+#include <winpr/synch.h>
+#include <winpr/wlog.h>
+
+#include "rdp.h"
+
+/* MS-RDPBCGR 2.2.1.1.1's protocols (nego.h's, which is not installed). */
+#define PROTO_RDP       0u
+#define PROTO_SSL       1u
+#define PROTO_HYBRID    2u
+#define PROTO_HYBRID_EX 8u
+
+typedef struct {
+  rdpClientContext common;           /* first: FreeRDP's own */
+  rdp_t           *owner;
+} rdp_context_t;
+
+struct rdp {
+  rdp_view_t       view;
+  rdpContext      *context;
+  pthread_mutex_t  lock;
+  uint32_t        *pixels;           /* the caller's picture, w by h */
+  int              w, h;
+  bool             resized;
+  int              dx0, dy0, dx1, dy1;   /* what changed: x0 <= x < x1; none if x1 <= x0 */
+  unsigned         buttons;
+  int              last_x, last_y;
+  unsigned long    updates;
+  char             security[8];
+  char             host[256];
+  char             user[128], password[256], domain[128];
+};
+
+static void (*log_line)(const char *line);
+
+/* --- FreeRDP's log ------------------------------------------------------- */
+
+static BOOL log_message(const wLogMessage *msg)
+{
+  char line[600];
+
+  if (log_line != NULL && msg != NULL && msg->TextString != NULL) {
+    snprintf(line, sizeof line, "RDP: %s", msg->TextString);
+    log_line(line);
+  }
+  return TRUE;
+}
+
+static BOOL log_other(const wLogMessage *msg)
+{
+  (void)msg;
+  return TRUE;
+}
+
+void rdpc_init(void (*log)(const char *line), bool verbose)
+{
+  wLog *root = WLog_GetRoot();
+
+  log_line = log;
+  if (root == NULL)
+    return;
+  if (log != NULL && WLog_SetLogAppenderType(root, WLOG_APPENDER_CALLBACK)) {
+    static wLogCallbacks cb = { log_other, log_other, log_message, log_other };
+    wLogAppender *a = WLog_GetLogAppender(root);
+    if (a != NULL)
+      (void)WLog_ConfigureAppender(a, "callbacks", &cb);
+    /* Remote$Debug "trace": every line FreeRDP has. */
+    const char *d = getenv("Remote$Debug");
+    (void)WLog_SetLogLevel(root, !verbose ? WLOG_INFO :
+                           d != NULL && strcmp(d, "trace") == 0 ? WLOG_TRACE : WLOG_DEBUG);
+  } else
+    (void)WLog_SetLogLevel(root, WLOG_OFF);
+}
+
+/* --- the picture --------------------------------------------------------- */
+
+/* FreeRDP's picture's part x, y, w, h copied into the caller's (both
+ * &00BBGGRR words: PIXEL_FORMAT_RGBX32 is R, G, B, X in memory; X is
+ * cleared, as a 32bpp sprite without alpha wants), under the lock. */
+static void copy_in(rdp_t *c, rdpGdi *gdi, int x, int y, int w, int h)
+{
+  if (gdi == NULL || gdi->primary_buffer == NULL)
+    return;
+  if (gdi->width != c->w || gdi->height != c->h || c->pixels == NULL) {
+    uint32_t *p = c->view.resize(c->view.owner, gdi->width, gdi->height);
+    if (p == NULL) {
+      c->pixels = NULL;
+      c->w = c->h = 0;
+      return;
+    }
+    c->pixels = p;
+    c->w = gdi->width;
+    c->h = gdi->height;
+    c->resized = true;
+    x = 0;
+    y = 0;
+    w = c->w;
+    h = c->h;
+  }
+  if (x < 0) { w += x; x = 0; }
+  if (y < 0) { h += y; y = 0; }
+  if (x + w > c->w) w = c->w - x;
+  if (y + h > c->h) h = c->h - y;
+  if (w <= 0 || h <= 0)
+    return;
+  for (int row = y; row < y + h; row++) {
+    const uint32_t *from = (const uint32_t *)(gdi->primary_buffer + (size_t)row * gdi->stride) + x;
+    uint32_t       *to = c->pixels + (size_t)row * (size_t)c->w + x;
+    for (int i = 0; i < w; i++)
+      to[i] = from[i] & 0x00FFFFFFu;
+  }
+  if (c->dx1 <= c->dx0) {
+    c->dx0 = x; c->dy0 = y; c->dx1 = x + w; c->dy1 = y + h;
+  } else {
+    if (x < c->dx0) c->dx0 = x;
+    if (y < c->dy0) c->dy0 = y;
+    if (x + w > c->dx1) c->dx1 = x + w;
+    if (y + h > c->dy1) c->dy1 = y + h;
+  }
+}
+
+static BOOL begin_paint(rdpContext *context)
+{
+  rdpGdi *gdi = context->gdi;
+
+  if (gdi != NULL && gdi->primary != NULL && gdi->primary->hdc->hwnd != NULL) {
+    gdi->primary->hdc->hwnd->invalid->null = TRUE;
+    gdi->primary->hdc->hwnd->ninvalid = 0;
+  }
+  return TRUE;
+}
+
+/* A frame is complete (from whichever thread decoded it): its changed
+ * parts into the caller's picture. */
+static BOOL end_paint(rdpContext *context)
+{
+  rdp_t  *c = ((rdp_context_t *)context)->owner;
+  rdpGdi *gdi = context->gdi;
+  HGDI_WND hwnd;
+
+  if (gdi == NULL || gdi->primary == NULL || (hwnd = gdi->primary->hdc->hwnd) == NULL)
+    return TRUE;
+  if (hwnd->invalid->null && c->pixels != NULL && gdi->width == c->w && gdi->height == c->h)
+    return TRUE;
+  pthread_mutex_lock(&c->lock);
+  if (hwnd->ninvalid > 0 && hwnd->cinvalid != NULL) {
+    for (INT32 i = 0; i < hwnd->ninvalid; i++)
+      copy_in(c, gdi, hwnd->cinvalid[i].x, hwnd->cinvalid[i].y, hwnd->cinvalid[i].w,
+              hwnd->cinvalid[i].h);
+  } else if (!hwnd->invalid->null)
+    copy_in(c, gdi, hwnd->invalid->x, hwnd->invalid->y, hwnd->invalid->w, hwnd->invalid->h);
+  else
+    copy_in(c, gdi, 0, 0, 0, 0);       /* only a new size */
+  c->updates++;
+  pthread_mutex_unlock(&c->lock);
+  hwnd->invalid->null = TRUE;
+  hwnd->ninvalid = 0;
+  return TRUE;
+}
+
+static BOOL desktop_resize(rdpContext *context)
+{
+  rdp_t *c = ((rdp_context_t *)context)->owner;
+  BOOL   ok;
+
+  pthread_mutex_lock(&c->lock);
+  ok = gdi_resize(context->gdi, freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopWidth),
+                  freerdp_settings_get_uint32(context->settings, FreeRDP_DesktopHeight));
+  copy_in(c, context->gdi, 0, 0, 0, 0);
+  pthread_mutex_unlock(&c->lock);
+  return ok;
+}
+
+static BOOL play_sound(rdpContext *context, const PLAY_SOUND_UPDATE *s)
+{
+  (void)context;
+  (void)s;
+  return TRUE;
+}
+
+static BOOL keyboard_indicators(rdpContext *context, UINT16 flags)
+{
+  (void)context;
+  (void)flags;
+  return TRUE;
+}
+
+static BOOL keyboard_ime(rdpContext *context, UINT16 id, UINT32 state, UINT32 mode)
+{
+  (void)context; (void)id; (void)state; (void)mode;
+  return TRUE;
+}
+
+/* --- the connection's callbacks ------------------------------------------ */
+
+static void channel_connected(void *context, const ChannelConnectedEventArgs *e)
+{
+  freerdp_client_OnChannelConnectedEventHandler(context, e);
+}
+
+static void channel_disconnected(void *context, const ChannelDisconnectedEventArgs *e)
+{
+  freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+}
+
+static BOOL pre_connect(freerdp *instance)
+{
+  rdpContext *context = instance->context;
+
+  if (!freerdp_settings_set_uint32(context->settings, FreeRDP_OsMajorType, OSMAJORTYPE_UNSPECIFIED) ||
+      !freerdp_settings_set_uint32(context->settings, FreeRDP_OsMinorType, OSMINORTYPE_UNSPECIFIED))
+    return FALSE;
+  if (PubSub_SubscribeChannelConnected(context->pubSub, channel_connected) < 0 ||
+      PubSub_SubscribeChannelDisconnected(context->pubSub, channel_disconnected) < 0)
+    return FALSE;
+  return TRUE;
+}
+
+static BOOL post_connect(freerdp *instance)
+{
+  rdpContext *context = instance->context;
+  rdp_t      *c = ((rdp_context_t *)context)->owner;
+  UINT32      p;
+
+  if (!gdi_init(instance, PIXEL_FORMAT_RGBX32))
+    return FALSE;
+  context->update->BeginPaint = begin_paint;
+  context->update->EndPaint = end_paint;
+  context->update->DesktopResize = desktop_resize;
+  context->update->PlaySound = play_sound;
+  context->update->SetKeyboardIndicators = keyboard_indicators;
+  context->update->SetKeyboardImeStatus = keyboard_ime;
+  p = freerdp_settings_get_uint32(context->settings, FreeRDP_SelectedProtocol);
+  snprintf(c->security, sizeof c->security, "%s",
+           (p & (PROTO_HYBRID | PROTO_HYBRID_EX)) ? "NLA" : (p & PROTO_SSL) ? "TLS" : "RDP");
+  pthread_mutex_lock(&c->lock);
+  copy_in(c, context->gdi, 0, 0, 0, 0);
+  pthread_mutex_unlock(&c->lock);
+  return TRUE;
+}
+
+static void post_disconnect(freerdp *instance)
+{
+  rdpContext *context = instance->context;
+
+  if (context == NULL)
+    return;
+  PubSub_UnsubscribeChannelConnected(context->pubSub, channel_connected);
+  PubSub_UnsubscribeChannelDisconnected(context->pubSub, channel_disconnected);
+  gdi_free(instance);
+}
+
+/* The credentials are the ones rdp_connect was given: no asking at a
+ * terminal.  With none, the connection fails and says why. */
+static BOOL authenticate(freerdp *instance, char **username, char **password, char **domain,
+                         rdp_auth_reason reason)
+{
+  rdp_t *c = ((rdp_context_t *)instance->context)->owner;
+
+  (void)reason;
+  if (c->password[0] == '\0' || c->user[0] == '\0')
+    return FALSE;
+  if (*username == NULL && (*username = strdup(c->user)) == NULL)
+    return FALSE;
+  if (*password == NULL && (*password = strdup(c->password)) == NULL)
+    return FALSE;
+  if (*domain == NULL && c->domain[0] != '\0' && (*domain = strdup(c->domain)) == NULL)
+    return FALSE;
+  return TRUE;
+}
+
+static BOOL choose_smartcard(freerdp *instance, SmartcardCertInfo **list, DWORD count,
+                             DWORD *choice, BOOL gateway)
+{
+  (void)instance; (void)list; (void)count; (void)choice; (void)gateway;
+  return FALSE;
+}
+
+static DWORD verify_certificate(freerdp *instance, const char *host, UINT16 port,
+                                const char *common_name, const char *subject, const char *issuer,
+                                const char *fingerprint, DWORD flags)
+{
+  rdp_t *c = ((rdp_context_t *)instance->context)->owner;
+
+  (void)common_name;
+  (void)flags;
+  if (c->view.verify == NULL)
+    return 0;
+  /* 2: accepted for this connection only; the trust is the caller's to
+   * keep (FreeRDP's own store would be written to its ConfigPath). */
+  return c->view.verify(c->view.owner, host, port, subject ? subject : "", issuer ? issuer : "",
+                        fingerprint ? fingerprint : "", false) == RDP_CERT_ONCE ? 2 : 0;
+}
+
+static DWORD verify_changed_certificate(freerdp *instance, const char *host, UINT16 port,
+                                        const char *common_name, const char *subject,
+                                        const char *issuer, const char *fingerprint,
+                                        const char *old_subject, const char *old_issuer,
+                                        const char *old_fingerprint, DWORD flags)
+{
+  rdp_t *c = ((rdp_context_t *)instance->context)->owner;
+
+  (void)common_name; (void)old_subject; (void)old_issuer; (void)old_fingerprint; (void)flags;
+  if (c->view.verify == NULL)
+    return 0;
+  return c->view.verify(c->view.owner, host, port, subject ? subject : "", issuer ? issuer : "",
+                        fingerprint ? fingerprint : "", true) == RDP_CERT_ONCE ? 2 : 0;
+}
+
+static BOOL gateway_message(freerdp *instance, UINT32 type, BOOL display, BOOL consent,
+                            size_t length, const WCHAR *message)
+{
+  (void)instance; (void)type; (void)display; (void)consent; (void)length; (void)message;
+  return TRUE;
+}
+
+static int logon_error(freerdp *instance, UINT32 data, UINT32 type)
+{
+  (void)instance;
+  if (log_line != NULL) {
+    char line[200];
+    snprintf(line, sizeof line, "RDP: logon information %s [%s]",
+             freerdp_get_logon_error_info_data(data), freerdp_get_logon_error_info_type(type));
+    log_line(line);
+  }
+  return 1;
+}
+
+static BOOL access_token(freerdp *instance, AccessTokenType type, char **token, size_t count, ...)
+{
+  (void)instance; (void)type; (void)token; (void)count;
+  return FALSE;
+}
+
+static SSIZE_T retry_dialog(freerdp *instance, const char *what, size_t current, void *userarg)
+{
+  (void)instance; (void)what; (void)current; (void)userarg;
+  return -1;                                /* no reconnecting behind the person's back */
+}
+
+static BOOL client_new(freerdp *instance, rdpContext *context)
+{
+  (void)context;
+  instance->PreConnect = pre_connect;
+  instance->PostConnect = post_connect;
+  instance->PostDisconnect = post_disconnect;
+  instance->AuthenticateEx = authenticate;
+  instance->ChooseSmartcard = choose_smartcard;
+  instance->VerifyCertificateEx = verify_certificate;
+  instance->VerifyChangedCertificateEx = verify_changed_certificate;
+  instance->PresentGatewayMessage = gateway_message;
+  instance->LogonErrorInfo = logon_error;
+  instance->GetAccessToken = access_token;
+  instance->RetryDialog = retry_dialog;
+  return TRUE;
+}
+
+static void client_free(freerdp *instance, rdpContext *context)
+{
+  (void)instance;
+  (void)context;
+}
+
+static int client_start(rdpContext *context)
+{
+  (void)context;
+  return 0;
+}
+
+static int client_stop(rdpContext *context)
+{
+  (void)context;
+  return 0;
+}
+
+/* --- the interface ------------------------------------------------------- */
+
+rdp_t *rdpc_new(const rdp_view_t *view)
+{
+  RDP_CLIENT_ENTRY_POINTS ep;
+  rdp_t *c = calloc(1, sizeof *c);
+
+  if (c == NULL)
+    return NULL;
+  c->view = *view;
+  c->last_x = c->last_y = -1;
+  pthread_mutex_init(&c->lock, NULL);
+  memset(&ep, 0, sizeof ep);
+  ep.Version = RDP_CLIENT_INTERFACE_VERSION;
+  ep.Size = sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
+  ep.ContextSize = sizeof(rdp_context_t);
+  ep.ClientNew = client_new;
+  ep.ClientFree = client_free;
+  ep.ClientStart = client_start;
+  ep.ClientStop = client_stop;
+  if ((c->context = freerdp_client_context_new(&ep)) == NULL) {
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+    return NULL;
+  }
+  ((rdp_context_t *)c->context)->owner = c;
+  if (log_line != NULL)
+    log_line("RDP: client context made");
+  return c;
+}
+
+void rdpc_free(rdp_t *c)
+{
+  if (c == NULL)
+    return;
+  if (c->context != NULL) {
+    freerdp_disconnect(c->context->instance);
+    freerdp_client_context_free(c->context);
+  }
+  memset(c->password, 0, sizeof c->password);
+  pthread_mutex_destroy(&c->lock);
+  free(c);
+}
+
+static void why_of(rdp_t *c, char *why, size_t why_size)
+{
+  UINT32 e = freerdp_get_last_error(c->context);
+
+  switch (e) {
+  case FREERDP_ERROR_AUTHENTICATION_FAILED:
+  case FREERDP_ERROR_CONNECT_LOGON_FAILURE:
+  case FREERDP_ERROR_CONNECT_WRONG_PASSWORD:
+    snprintf(why, why_size, "The user name or password was not accepted");
+    break;
+  case FREERDP_ERROR_CONNECT_ACCOUNT_LOCKED_OUT:
+    snprintf(why, why_size, "The account is locked out");
+    break;
+  case FREERDP_ERROR_DNS_NAME_NOT_FOUND:
+    snprintf(why, why_size, "%s could not be found", c->host);
+    break;
+  case FREERDP_ERROR_CONNECT_TRANSPORT_FAILED:
+  case FREERDP_ERROR_CONNECT_FAILED:
+    snprintf(why, why_size, "%s did not answer, or refused the connection", c->host);
+    break;
+  case FREERDP_ERROR_TLS_CONNECT_FAILED:
+    snprintf(why, why_size, "The secure connection failed, or its certificate was refused");
+    break;
+  case FREERDP_ERROR_SECURITY_NEGO_CONNECT_FAILED:
+    snprintf(why, why_size, "The server does not offer the security chosen");
+    break;
+  case FREERDP_ERROR_CONNECT_CANCELLED:
+    snprintf(why, why_size, "The connection was cancelled");
+    break;
+  case FREERDP_ERROR_SUCCESS:
+    snprintf(why, why_size, "The connection ended");
+    break;
+  default: {
+    const char *s = freerdp_get_last_error_string(e);
+    snprintf(why, why_size, "%s", s != NULL && s[0] != '\0' ? s : "The connection failed");
+    break;
+  }
+  }
+}
+
+bool rdpc_connect(rdp_t *c, const char *host, int port, const char *user, const char *password,
+                 const char *domain, int security, int width, int height, char *why,
+                 size_t why_size)
+{
+  rdpSettings *s = c->context->settings;
+  bool ok;
+
+  snprintf(c->host, sizeof c->host, "%s", host);
+  snprintf(c->user, sizeof c->user, "%s", user);
+  snprintf(c->password, sizeof c->password, "%s", password);
+  snprintf(c->domain, sizeof c->domain, "%s", domain);
+  if (width < 640) width = 640;
+  if (height < 480) height = 480;
+  ok = freerdp_settings_set_string(s, FreeRDP_ServerHostname, host) &&
+       freerdp_settings_set_uint32(s, FreeRDP_ServerPort, (UINT32)port) &&
+       freerdp_settings_set_string(s, FreeRDP_Username, user[0] ? user : NULL) &&
+       freerdp_settings_set_string(s, FreeRDP_Password, password[0] ? password : NULL) &&
+       freerdp_settings_set_string(s, FreeRDP_Domain, domain[0] ? domain : NULL) &&
+       freerdp_settings_set_uint32(s, FreeRDP_DesktopWidth, (UINT32)width & ~3u) &&
+       freerdp_settings_set_uint32(s, FreeRDP_DesktopHeight, (UINT32)height) &&
+       freerdp_settings_set_uint32(s, FreeRDP_ColorDepth, 32) &&
+       /* British English (Territory 1's); the keys are sent as scan codes. */
+       freerdp_settings_set_uint32(s, FreeRDP_KeyboardLayout, 0x0809) &&
+       freerdp_settings_set_bool(s, FreeRDP_SupportGraphicsPipeline, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_GfxH264, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_GfxAVC444, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_GfxProgressive, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RemoteFxCodec, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_NSCodec, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_FastPathOutput, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_FastPathInput, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_CompressionEnabled, TRUE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectClipboard, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_AudioPlayback, FALSE) &&
+       /* No drives, printers, ports or smart cards (rdpdr itself is built:
+        * FreeRDP loads it for auto-detection and heartbeats). */
+       freerdp_settings_set_bool(s, FreeRDP_RedirectDrives, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectHomeDrive, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectPrinters, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectSerialPorts, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectParallelPorts, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_RedirectSmartCards, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_AutoReconnectionEnabled, FALSE) &&
+       freerdp_settings_set_bool(s, FreeRDP_CertificateCallbackPreferPEM, FALSE) &&
+       freerdp_settings_set_uint32(s, FreeRDP_TcpConnectTimeout, 10000);
+  if (ok && freerdp_settings_get_string(s, FreeRDP_ConfigPath) == NULL)
+    ok = freerdp_settings_set_string(s, FreeRDP_ConfigPath, "/tmp/Remote");
+  if (ok) {
+    bool nla = security == RDP_SEC_AUTO || security == RDP_SEC_NLA;
+    bool tls = security == RDP_SEC_AUTO || security == RDP_SEC_TLS;
+    bool rdp = security == RDP_SEC_AUTO || security == RDP_SEC_RDP;
+    ok = freerdp_settings_set_bool(s, FreeRDP_NlaSecurity, nla) &&
+         freerdp_settings_set_bool(s, FreeRDP_TlsSecurity, tls) &&
+         freerdp_settings_set_bool(s, FreeRDP_RdpSecurity, rdp) &&
+         freerdp_settings_set_bool(s, FreeRDP_ExtSecurity, FALSE) &&
+         freerdp_settings_set_bool(s, FreeRDP_NegotiateSecurityLayer, security == RDP_SEC_AUTO ||
+                                   security != RDP_SEC_RDP);
+  }
+  if (!ok) {
+    snprintf(why, why_size, "There is not enough memory");
+    return false;
+  }
+  if (log_line != NULL)
+    log_line("RDP: settings made; freerdp_connect");
+  if (!freerdp_connect(c->context->instance)) {
+    why_of(c, why, why_size);
+    return false;
+  }
+  return true;
+}
+
+bool rdpc_poll(rdp_t *c, char *why, size_t why_size)
+{
+  HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+  DWORD  n;
+
+  if (freerdp_shall_disconnect_context(c->context)) {
+    why_of(c, why, why_size);
+    return false;
+  }
+  n = freerdp_get_event_handles(c->context, handles, ARRAYSIZE(handles));
+  if (n == 0) {
+    snprintf(why, why_size, "The connection failed");
+    return false;
+  }
+  if (WaitForMultipleObjects(n, handles, FALSE, 0) == WAIT_TIMEOUT)
+    return true;
+  if (!freerdp_check_event_handles(c->context) || freerdp_shall_disconnect_context(c->context)) {
+    why_of(c, why, why_size);
+    return false;
+  }
+  return true;
+}
+
+void rdpc_lock(rdp_t *c)
+{
+  pthread_mutex_lock(&c->lock);
+}
+
+void rdpc_unlock(rdp_t *c)
+{
+  pthread_mutex_unlock(&c->lock);
+}
+
+bool rdpc_changed(rdp_t *c, int *x, int *y, int *w, int *h, bool *resized)
+{
+  bool any;
+
+  pthread_mutex_lock(&c->lock);
+  *resized = c->resized;
+  c->resized = false;
+  any = c->dx1 > c->dx0 && c->dy1 > c->dy0;
+  if (any) {
+    *x = c->dx0;
+    *y = c->dy0;
+    *w = c->dx1 - c->dx0;
+    *h = c->dy1 - c->dy0;
+  }
+  c->dx0 = c->dy0 = c->dx1 = c->dy1 = 0;
+  pthread_mutex_unlock(&c->lock);
+  return any || *resized;
+}
+
+bool rdpc_key(rdp_t *c, unsigned scancode, bool extended, bool down)
+{
+  return freerdp_input_send_keyboard_event_ex(c->context->input, down, FALSE,
+                                              MAKE_RDP_SCANCODE(scancode, extended));
+}
+
+bool rdpc_unicode(rdp_t *c, unsigned code)
+{
+  return freerdp_input_send_unicode_keyboard_event(c->context->input, 0, (UINT16)code) &&
+         freerdp_input_send_unicode_keyboard_event(c->context->input, KBD_FLAGS_RELEASE,
+                                                   (UINT16)code);
+}
+
+bool rdpc_pointer(rdp_t *c, int x, int y, unsigned buttons)
+{
+  rdpInput *in = c->context->input;
+  static const UINT16 flag[3] = { PTR_FLAGS_BUTTON1, PTR_FLAGS_BUTTON3, PTR_FLAGS_BUTTON2 };
+  bool ok = true;
+
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  if (x != c->last_x || y != c->last_y)
+    ok = freerdp_input_send_mouse_event(in, PTR_FLAGS_MOVE, (UINT16)x, (UINT16)y);
+  for (int b = 0; b < 3; b++) {
+    unsigned bit = 1u << b;
+    if ((buttons & bit) != (c->buttons & bit))
+      ok = freerdp_input_send_mouse_event(in, (UINT16)(flag[b] | ((buttons & bit) ? PTR_FLAGS_DOWN : 0)),
+                                          (UINT16)x, (UINT16)y) && ok;
+  }
+  c->buttons = buttons;
+  c->last_x = x;
+  c->last_y = y;
+  return ok;
+}
+
+int rdpc_width(const rdp_t *c)
+{
+  return c->w;
+}
+
+int rdpc_height(const rdp_t *c)
+{
+  return c->h;
+}
+
+const char *rdpc_security(const rdp_t *c)
+{
+  return c->security;
+}
+
+unsigned long rdpc_updates(const rdp_t *c)
+{
+  return c->updates;
+}
