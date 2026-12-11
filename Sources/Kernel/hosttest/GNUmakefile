@@ -50,6 +50,7 @@ work/inc:
 	@ln -sf $(KH)/lz4 work/inc/lz4.h
 	@ln -sf $(KH)/hypdecode work/inc/hypdecode.h
 	@ln -sf $(KH)/stage2 work/inc/stage2.h
+	@ln -sf $(abspath ../../Arch/AArch64/h/hyp) work/inc/hyp.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -77,7 +78,7 @@ work/ticktest: ticktest.c ../c/tick ../h/tick $(wildcard ticks/*.h) | work/inc
 	@ln -sf $(KH)/tick work/inc/tick.h
 	$(CC) $(CFLAGS) -iquote ticks -o $@ ticktest.c -x c ../c/tick -x none
 
-work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 | work/inc
+work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 ../../Arch/AArch64/h/hyp | work/inc
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ hyptest.c -x c ../c/hypdecode ../c/stage2 -x none
 
 clean:

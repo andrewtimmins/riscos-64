@@ -39,7 +39,9 @@
 
 #include "cache.h"
 #include "cpu.h"
+#include "clock.h"
 #include "cred.h"
+#include "futex.h"
 #include "hal.h"
 #include "hyp.h"
 #include "hypervisor.h"
@@ -58,10 +60,14 @@
 #include "swis.h"
 #include "thread.h"
 #include "timer.h"
+#include "timers.h"
 
 #define HYP_MAX_REGIONS  16u
+#define HYP_VGIC_QUEUE   32u
+#define HYP_VGIC_EVENTS  16u
 
 typedef struct hvm hvm_t;
+struct hvcpu;
 
 typedef struct {
   hvm_t         *vm;
@@ -75,6 +81,20 @@ typedef struct {
   bool           read_pending;   /* a load's data comes with the next run */
   unsigned       read_reg, read_size;
   bool           read_sext, read_reg64;
+  /* The GICv3 virtual CPU interface (hvm_t.vgic): what waits for a free list
+   * register, what the guest ended that the monitor asked to hear of, and
+   * where the vCPU waits in WFI (hvm_t.wfi_block). */
+  uint64_t       q[HYP_VGIC_QUEUE];  /* list register images waiting for a free register */
+  unsigned       nq;
+  uint32_t       retract[HYP_VGIC_QUEUE];
+  unsigned       nretract;
+  uint32_t       eoiq[HYP_VGIC_EVENTS];  /* interrupts the guest ended (list registers with EOI set) */
+  unsigned       neoi;
+  uint32_t       lr_id[16];          /* the vINTID this host filled each list register with */
+  uint32_t       lr_inuse;           /* list registers this host filled and has not yet seen end */
+  uint32_t       lr_notify;          /* of those, the ones to tell the monitor about */
+  volatile uint32_t wake;            /* WFI: something to look at (interrupt, stop, timer) */
+  ktimer_t       wtimer;             /* WFI: the guest's virtual timer, as host time */
 } hvcpu_t;
 
 struct hvm {
@@ -90,8 +110,10 @@ struct hvm {
   s2_t        s2;
   mutex_t     mem;
   struct {
-    uint64_t ipa, size, pa;
+    uint64_t ipa, size, pa;      /* pa: the RAM (owned), the device or module memory, or the page of a pinned run's addresses */
     bool     owned;
+    bool     pinned;             /* a program's own pages, held while mapped (hyp_vm_map_user): pa is the list of them */
+    unsigned npins;
   } region[HYP_MAX_REGIONS];
   unsigned    nregions;
   hvcpu_t     cpu[HYP_MAX_VCPUS];
@@ -99,7 +121,14 @@ struct hvm {
   unsigned    busy;              /* calls inside it */
   volatile bool stop;
   bool        irq_returns;       /* Run returns on each physical interrupt that left the guest */
+  bool        vgic;              /* the guests use the GICv3 virtual CPU interface (option 1) */
+  bool        wfi_block;         /* Run waits in the kernel when the guest sleeps in WFI (option 2) */
+  unsigned    vtimer_intid;      /* with vgic and wfi_block: inject this vINTID when the guest's virtual timer fires (option 3; 0 off) */
+  bool        vgic_notify;       /* Run returns HYP_EXIT_VGIC when the guest ended an interrupt asked about (option 4) */
 };
+
+static void kick(hvcpu_t *c);
+static void wtimer_fire(ktimer_t *t);
 
 static hvm_t      vms[HYP_MAX_VMS];
 static spinlock_t hyp_lock = SPINLOCK_INIT;
@@ -136,6 +165,7 @@ unsigned long hyp_pages_held(void)
 static bool       stub_present;      /* hal_hypervisor() said so, at boot */
 static unsigned   stub_version;
 static bool       have_gicv3;
+static unsigned   ich_lrs;           /* list registers (ICH_VTR_EL2.ListRegs + 1): 0 if there is no virtual interface */
 
 static mutex_t    init_lock = MUTEX_INIT;
 static bool       el2_built;
@@ -245,9 +275,20 @@ static void cpu_prepare(void)
   if (!cpu_ready[n]) {
     uint64_t r = hvc(HYP_FN_INIT, el2_ttbr, percpu_pa[n]);
 
-    if (r == 0)
+    if (r == 0) {
       cpu_ready[n] = 1;
-    else
+      /* This CPU's virtual timer interrupt on, so that a guest's CNTV takes its vCPU out when it
+       * is due (Doc.Plans.Hypervisor 4.2) on every CPU, not only on CPU 0, whose CNTV is the
+       * kernel's deadline timer and so is on already.  The host's own CNTV on the others is off,
+       * and the guest's is swapped out before the host runs, so the host does not see it (and if
+       * it ever did, irq_dispatch would disable it as unclaimed, which is where it was). */
+      if (n != 0) {
+        int dev = hal_timer_device((int)hal_cpu_count() + (int)n);
+
+        if (dev >= 0)
+          (void)hal_irq_enable(dev);
+      }
+    } else
       klog("hypervisor: CPU %u: HYP_FN_INIT answered %ld", n, (long)r);
   }
   __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
@@ -286,11 +327,19 @@ void hypervisor_describe(void)
   }
   stub_version = (unsigned)hvc(HYP_FN_VERSION, 0, 0);
   stub_present = stub_version == HYP_VERSION;
+  if (stub_present && have_gicv3) {
+    uint64_t vtr = hvc(HYP_FN_ICH_VTR, 0, 0);
+
+    ich_lrs = (unsigned)(vtr & 0x1Fu) + 1u;
+    klog("hypervisor: the GICv3 virtual CPU interface has %u list registers and %u priority bits "
+         "(ICH_VTR_EL2 &%lX)", ich_lrs, (unsigned)((vtr >> 29) & 7u) + 1u, (unsigned long)vtr);
+  }
   if (stub_present)
     klog("hypervisor: available: the HAL left its EL2 stub in place (version %u.%u), EL1 runs "
-         "the host and virtual machines run at EL1 under it; GICv3 system registers %s (a "
-         "guest's use of them is trapped)", stub_version >> 8, stub_version & 0xFFu,
-         have_gicv3 ? "present" : "absent");
+         "the host and virtual machines run at EL1 under it; GICv3 system registers %s",
+         stub_version >> 8, stub_version & 0xFFu,
+         have_gicv3 ? "present (a guest's use of them is trapped, or is the virtual CPU interface's)"
+                    : "absent (a guest cannot use them: vmrun gives its guests a GICv2)");
   else
     klog("hypervisor: not available: HVC answered &%X where the stub's version was expected",
          stub_version);
@@ -305,6 +354,7 @@ void hyp_info(hyp_info_t *out)
   out->max_vms = HYP_MAX_VMS;
   out->vms = out->vcpus = 0;
   out->gicv3 = have_gicv3;
+  out->list_registers = ich_lrs;
   for (unsigned i = 0; i < HYP_MAX_VMS; i++)
     if (vms[i].used && !vms[i].dying) {
       out->vms++;
@@ -451,11 +501,25 @@ const os_error_t *hyp_vm_create(unsigned flags, unsigned ipa_bits, unsigned owne
   return NULL;
 }
 
+/* A region goes: its RAM back, or its program's pages let go (pinned: each was held once more
+ * when it was mapped, so the program may free, move or swap nothing under the guest). */
+static void region_release(hvm_t *v, unsigned i)
+{
+  if (v->region[i].owned) {
+    held_free(v->region[i].pa, (unsigned)(v->region[i].size / PAGE_SIZE));
+  } else if (v->region[i].pinned) {
+    const uint64_t *list = phys_to_virt(v->region[i].pa);
+
+    for (unsigned k = 0; k < v->region[i].npins; k++)
+      pages_free(list[k], 1);
+    held_free(v->region[i].pa, (unsigned)((v->region[i].npins * 8u + PAGE_SIZE - 1) / PAGE_SIZE));
+  }
+}
+
 static void free_regions(hvm_t *v)
 {
   for (unsigned i = 0; i < v->nregions; i++)
-    if (v->region[i].owned)
-      held_free(v->region[i].pa, (unsigned)(v->region[i].size / PAGE_SIZE));
+    region_release(v, i);
   v->nregions = 0;
 }
 
@@ -500,8 +564,12 @@ static const os_error_t *hv_destroy(hvm_t *v)
 
       if (v->cpu[i].state == HYP_VCPU_RUNNING && where >= 0 && ipi_available())
         ipi_send((unsigned)where);
+      v->cpu[i].wake = 1;                               /* and out of a WFI wait */
     }
     spinlock_release(&hyp_lock, d);
+    for (unsigned i = 0; i < v->ncpu; i++)
+      if (v->cpu[i].state == HYP_VCPU_RUNNING)
+        (void)futex_wake_kernel((const uint32_t *)&v->cpu[i].wake, 1);
     if (busy == 0)
       break;
     thread_yield();
@@ -561,6 +629,8 @@ static const os_error_t *add_region(hvm_t *v, uint64_t ipa, uint64_t size, uint6
   v->region[v->nregions].size = size;
   v->region[v->nregions].pa = pa;
   v->region[v->nregions].owned = owned;
+  v->region[v->nregions].pinned = false;
+  v->region[v->nregions].npins = 0;
   v->nregions++;
   return NULL;
 }
@@ -659,8 +729,7 @@ const os_error_t *hyp_vm_unmap(unsigned handle, uint64_t ipa, uint64_t size)
    * VM goes (never reachable again by the guest). */
   for (unsigned i = 0; i < v->nregions;) {
     if (v->region[i].ipa >= ipa && v->region[i].ipa + v->region[i].size <= ipa + size) {
-      if (v->region[i].owned)
-        held_free(v->region[i].pa, (unsigned)(v->region[i].size / PAGE_SIZE));
+      region_release(v, i);
       v->region[i] = v->region[--v->nregions];
     } else {
       i++;
@@ -671,6 +740,91 @@ const os_error_t *hyp_vm_unmap(unsigned handle, uint64_t ipa, uint64_t size)
     (void)hvc_ready(HYP_FN_TLB_VMID, v->vmid, 0);
   if (r != 0)
     e = err(HYP_E_NO_MEMORY);
+out:
+  hv_release(v);
+  return e;
+}
+
+
+/* A program's own pages as guest memory (OS_Hypervisor MapMemory): [uaddr, uaddr + size) of the
+ * calling task, page aligned, is mapped at ipa.  Each page is touched (so that it exists and, if
+ * the guest may write it, is the task's own and not a shared zero page or copy-on-write), held
+ * once more so that it cannot be swapped out, taken back or freed under the guest, and put in
+ * stage 2.  Unmap, Destroy and the task's end let the pages go.  Only pages the task owns can be
+ * held: a file's pages the page cache lent are refused.  A task that forks while its pages are
+ * pinned shares them copy-on-write: its own write then copies, and the guest keeps the old page. */
+const os_error_t *hyp_vm_map_user(unsigned handle, uint64_t ipa, uint64_t uaddr, uint64_t size,
+                                  unsigned flags)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  process_t        *p = process_self();
+  uint64_t          lpa = 0, *list;
+  unsigned          npages, done = 0;
+  uint64_t          mapped = 0;
+
+  if (v == NULL)
+    return e;
+  if (p == NULL || !s2_flags_ok(flags) || (flags & S2_DEVICE) != 0 || (uaddr & (PAGE_SIZE - 1)) != 0 ||
+      size == 0 || uaddr + size < uaddr) {
+    e = err(HYP_E_BAD_ARGS);
+    goto out;
+  }
+  if ((e = check_range(v, ipa, size)) != NULL)
+    goto out;
+  npages = (unsigned)(size / PAGE_SIZE);
+  lpa = held_alloc((npages * 8u + PAGE_SIZE - 1) / PAGE_SIZE);
+  if (lpa == 0) {
+    e = err(HYP_E_NO_MEMORY);
+    goto out;
+  }
+  list = phys_to_virt(lpa);
+  for (done = 0; done < npages && e == NULL; done++) {
+    volatile uint8_t *u = (volatile uint8_t *)(uintptr_t)(uaddr + (uint64_t)done * PAGE_SIZE);
+    uint64_t          pa = 0;
+    bool              writable = false, held = false;
+
+    for (unsigned tries = 0; tries < 3 && pa == 0; tries++) {
+      uint8_t b = *u;                         /* may fault the page in */
+
+      if ((flags & S2_W) != 0)
+        *u = b;                               /* and break copy-on-write */
+      pa = mmu_space_page_hold(process_space(p), uaddr + (uint64_t)done * PAGE_SIZE, &writable, &held);
+      if (pa != 0 && !held) {                 /* lent, not the task's own */
+        pa = 0;
+        break;
+      }
+    }
+    if (pa == 0 || ((flags & S2_W) != 0 && !writable))
+      e = err(pa == 0 ? HYP_E_RANGE : HYP_E_BAD_ARGS);
+    if (pa != 0 && e != NULL)
+      pages_free(pa, 1);
+    if (e == NULL)
+      list[done] = pa;
+  }
+  if (e == NULL) {
+    mutex_lock(&v->mem);
+    for (mapped = 0; mapped < npages; mapped++)
+      if (s2_map(&v->s2, ipa + mapped * PAGE_SIZE, list[mapped], PAGE_SIZE, flags) != 0)
+        break;
+    if (mapped == npages && (e = add_region(v, ipa, size, lpa, false)) == NULL) {
+      v->region[v->nregions - 1].pinned = true;
+      v->region[v->nregions - 1].npins = npages;
+    } else {
+      if (e == NULL)
+        e = err(HYP_E_RANGE);
+      if (mapped != 0)
+        (void)s2_unmap(&v->s2, ipa, mapped * PAGE_SIZE);
+    }
+    mutex_unlock(&v->mem);
+    if (e != NULL)
+      done = npages;
+  }
+  if (e != NULL) {                            /* undo: what was held goes, and the list */
+    for (unsigned k = 0; k < done && k < npages; k++)
+      pages_free(list[k], 1);
+    held_free(lpa, (npages * 8u + PAGE_SIZE - 1) / PAGE_SIZE);
+  }
 out:
   hv_release(v);
   return e;
@@ -763,7 +917,7 @@ static void vcpu_reset(hvcpu_t *c)
   r->vtcr = s2_vtcr(v->ipa_bits);
   r->cntvoff = v->cntvoff;
   r->mdcr = HYP_MDCR_GUEST;
-  r->ich_hcr = have_gicv3 ? HYP_ICH_HCR_GUEST : 0;
+  r->ich_hcr = v->vgic ? HYP_ICH_HCR_EN : have_gicv3 ? HYP_ICH_HCR_GUEST : 0;
   /* Not HCR_EL2.DC: with it set the guest's stage 1 never comes on, whatever it writes to
    * SCTLR_EL1.M (the PE behaves as if M were 0); KVM clears it when it sees the guest turn the
    * MMU on, by trapping the registers.  A guest with its MMU off gets Device memory, as on any
@@ -772,6 +926,9 @@ static void vcpu_reset(hvcpu_t *c)
            HYP_HCR_TWI | HYP_HCR_TSC;
   c->virq = c->vfiq = 0;
   c->read_pending = false;
+  c->nq = c->nretract = c->neoi = 0;
+  c->lr_inuse = c->lr_notify = 0;
+  c->wake = 0;
 }
 
 const os_error_t *hyp_vcpu_add(unsigned handle, uint64_t mpidr, unsigned *vcpu)
@@ -805,6 +962,8 @@ const os_error_t *hyp_vcpu_add(unsigned handle, uint64_t mpidr, unsigned *vcpu)
   c->regs = phys_to_virt(pa);
   c->on_cpu = -1;
   c->state = HYP_VCPU_OFF;
+  c->wtimer.fire = wtimer_fire;
+  c->wtimer.arg = c;
   vcpu_reset(c);
   *vcpu = v->ncpu;
   v->ncpu++;                                 /* visible now */
@@ -967,14 +1126,7 @@ const os_error_t *hyp_vcpu_interrupt(unsigned handle, unsigned vcpu, unsigned ty
       c->virq = level;
     else
       c->vfiq = level;
-    /* In the guest on another CPU: out, so that the line is looked at. */
-    {
-      int where = c->on_cpu;                          /* once: it goes to -1 as the vCPU leaves the guest */
-
-      if (c->state == HYP_VCPU_RUNNING && where >= 0 && (unsigned)where != cpu_self()->number &&
-          ipi_available())
-        ipi_send((unsigned)where);
-    }
+    kick(c);                                          /* out of the guest, or out of WFI, to look at the line */
   }
   hv_release(v);
   return e;
@@ -989,15 +1141,346 @@ const os_error_t *hyp_vm_stop(unsigned handle, bool stop)
     return e;
   v->stop = stop;
   for (unsigned i = 0; stop && i < v->ncpu; i++)
-    {
-      int where = v->cpu[i].on_cpu;
-
-      if (stop && v->cpu[i].state == HYP_VCPU_RUNNING && where >= 0 && (unsigned)where != cpu_self()->number &&
-          ipi_available())
-        ipi_send((unsigned)where);
-    }
+    kick(&v->cpu[i]);
   hv_release(v);
   return e;
+}
+
+
+/* --- the GICv3 virtual CPU interface ------------------------------------ */
+
+/* Out of the guest (on another CPU) or out of a WFI wait, to look at what
+ * changed: an interrupt line, an interrupt to inject, the machine stopping. */
+static void kick(hvcpu_t *c)
+{
+  int where = c->on_cpu;                              /* once: it goes to -1 as the vCPU leaves the guest */
+
+  c->wake = 1;
+  if (c->state == HYP_VCPU_RUNNING) {
+    (void)futex_wake_kernel((const uint32_t *)&c->wake, 1);
+    if (where >= 0 && (unsigned)where != cpu_self()->number && ipi_available())
+      ipi_send((unsigned)where);
+  }
+}
+
+static unsigned lr_prio(uint64_t lr)
+{
+  return (unsigned)(lr >> 48) & 0xFFu;
+}
+
+/* Before entry: the monitor's retractions, then the interrupts waiting for a
+ * list register, highest priority first, into the free ones.  What does not
+ * fit stays queued, and UIE asks for a maintenance interrupt when the guest
+ * has used (nearly) all it has. */
+static void vgic_flush(hvcpu_t *c)
+{
+  hyp_vcpu_t *r = c->regs;
+  uint64_t    d = spinlock_acquire(&hyp_lock);
+  unsigned    n = ich_lrs;
+
+  for (unsigned i = 0; i < c->nretract; i++)
+    for (unsigned l = 0; l < n; l++)
+      if ((c->lr_inuse >> l & 1) && c->lr_id[l] == c->retract[i] && HYP_LR_STATE(r->ich_lr[l]) == 1) {
+        r->ich_lr[l] &= ~(3ull << 62);                /* never taken: gone */
+        c->lr_inuse &= ~(1u << l);
+        c->lr_notify &= ~(1u << l);
+      }
+  c->nretract = 0;
+  while (c->nq != 0) {
+    unsigned best = 0, found = n, freel = n;
+    uint64_t lr;
+    uint32_t id;
+
+    for (unsigned i = 1; i < c->nq; i++)
+      if (lr_prio(c->q[i]) < lr_prio(c->q[best]))
+        best = i;
+    lr = c->q[best];
+    id = HYP_LR_VINTID(lr);
+    for (unsigned l = 0; l < n; l++) {
+      if ((c->lr_inuse >> l & 1) && c->lr_id[l] == id && HYP_LR_STATE(r->ich_lr[l]) != 0)
+        found = l;
+      else if (freel == n && HYP_LR_STATE(r->ich_lr[l]) == 0)
+        freel = l;
+    }
+    if (found < n) {                                  /* already there: pending as well as active, or already pending */
+      if (HYP_LR_STATE(r->ich_lr[found]) == 2)
+        r->ich_lr[found] |= HYP_LR_PENDING;
+      if ((lr & HYP_LR_EOI) != 0) {
+        r->ich_lr[found] |= HYP_LR_EOI;
+        c->lr_notify |= 1u << found;
+      }
+    } else if (freel < n) {
+      r->ich_lr[freel] = lr;
+      c->lr_id[freel] = id;
+      c->lr_inuse |= 1u << freel;
+      if ((lr & HYP_LR_EOI) != 0)
+        c->lr_notify |= 1u << freel;
+      else
+        c->lr_notify &= ~(1u << freel);
+    } else {
+      break;                                          /* all full: wait for the guest to end some */
+    }
+    c->q[best] = c->q[--c->nq];
+  }
+  r->ich_hcr = HYP_ICH_HCR_EN | (c->nq != 0 ? HYP_ICH_HCR_UIE : 0);
+  spinlock_release(&hyp_lock, d);
+}
+
+/* After an exit: the list registers the guest has finished with (state
+ * invalid) that were asked about go to the queue the monitor reads. */
+static void vgic_sync(hvcpu_t *c)
+{
+  hyp_vcpu_t *r = c->regs;
+  uint64_t    d = spinlock_acquire(&hyp_lock);
+
+  for (unsigned l = 0; l < ich_lrs; l++)
+    if (HYP_LR_STATE(r->ich_lr[l]) == 0) {
+      if (c->lr_inuse >> l & 1) {
+        c->lr_inuse &= ~(1u << l);
+        if ((c->lr_notify >> l & 1) && c->neoi < HYP_VGIC_EVENTS)
+          c->eoiq[c->neoi++] = c->lr_id[l];
+        c->lr_notify &= ~(1u << l);
+      }
+      /* An invalid register with its EOI bit still set keeps the end-of-interrupt maintenance
+       * interrupt asserted (ICH_EISR_EL2): clear it, so that it is reported once. */
+      r->ich_lr[l] = 0;
+    }
+  spinlock_release(&hyp_lock, d);
+}
+
+/* Whether the guest has an interrupt to take (so a WFI is no reason to wait):
+ * one in a list register that is pending, enabled in the virtual CPU
+ * interface's group and above its priority mask, or one still waiting for a
+ * list register that is free now. */
+static bool vgic_pending(hvcpu_t *c)
+{
+  hyp_vcpu_t *r = c->regs;
+  uint64_t    vmcr = r->ich_vmcr;
+  unsigned    pmr = (unsigned)(vmcr >> 24) & 0xFFu;
+  bool        freelr = false, p = false;
+
+  for (unsigned l = 0; l < ich_lrs; l++) {
+    uint64_t lr = r->ich_lr[l];
+    bool     g1 = (lr & HYP_LR_GROUP1) != 0;
+
+    if (HYP_LR_STATE(lr) == 0)
+      freelr = true;
+    if ((HYP_LR_STATE(lr) & 1) != 0 && lr_prio(lr) < pmr && ((vmcr >> (g1 ? 1 : 0)) & 1) != 0)
+      p = true;
+  }
+  return p || (c->nq != 0 && freelr);
+}
+
+const os_error_t *hyp_vgic_inject(unsigned handle, unsigned vcpu, uint64_t lr)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else if (!v->vgic || HYP_LR_VINTID(lr) >= 1020u || HYP_LR_STATE(lr) != 1) {
+    e = err(HYP_E_BAD_ARGS);
+  } else {
+    uint64_t d;
+    unsigned i;
+
+    if ((lr & HYP_LR_HW) != 0)                        /* a guest's end of interrupt never touches a physical one: */
+      lr &= ~(HYP_LR_HW | HYP_LR_PINTID(0x1FFF));     /* (with HW clear, bit 41 is EOI, which stays) */
+    d = spinlock_acquire(&hyp_lock);
+    for (i = 0; i < c->nq && HYP_LR_VINTID(c->q[i]) != HYP_LR_VINTID(lr); i++)
+      ;
+    if (i == c->nq && c->nq >= HYP_VGIC_QUEUE)
+      e = err(HYP_E_BUSY);
+    else {
+      c->q[i] = lr;
+      if (i == c->nq)
+        c->nq++;
+    }
+    spinlock_release(&hyp_lock, d);
+    if (e == NULL)
+      kick(c);
+  }
+  hv_release(v);
+  return e;
+}
+
+/* From the kernel's own thread, for the guest's timer: the same as the call, with no lookup. */
+static bool hyp_vgic_queue(hvcpu_t *c, uint64_t lr)
+{
+  uint64_t d = spinlock_acquire(&hyp_lock);
+  unsigned i;
+  bool     ok = true;
+
+  for (i = 0; i < c->nq && HYP_LR_VINTID(c->q[i]) != HYP_LR_VINTID(lr); i++)
+    ;
+  if (i == c->nq && c->nq >= HYP_VGIC_QUEUE) {
+    ok = false;
+  } else {
+    c->q[i] = lr;
+    if (i == c->nq)
+      c->nq++;
+  }
+  spinlock_release(&hyp_lock, d);
+  return ok;
+}
+
+const os_error_t *hyp_vgic_retract(unsigned handle, unsigned vcpu, unsigned intid)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else if (!v->vgic) {
+    e = err(HYP_E_BAD_ARGS);
+  } else {
+    uint64_t d = spinlock_acquire(&hyp_lock);
+
+    for (unsigned i = 0; i < c->nq; i++)
+      if (HYP_LR_VINTID(c->q[i]) == intid)
+        c->q[i] = c->q[--c->nq];
+    if (c->nretract < HYP_VGIC_QUEUE)
+      c->retract[c->nretract++] = intid;
+    spinlock_release(&hyp_lock, d);
+    kick(c);
+  }
+  hv_release(v);
+  return e;
+}
+
+/* The interrupts the guest ended that the monitor asked about, oldest first. */
+const os_error_t *hyp_vgic_events(unsigned handle, unsigned vcpu, uint32_t *out, unsigned max,
+                                  unsigned *count)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else {
+    uint64_t d = spinlock_acquire(&hyp_lock);
+    unsigned n = c->neoi < max ? c->neoi : max;
+
+    for (unsigned i = 0; i < n; i++)
+      out[i] = c->eoiq[i];
+    for (unsigned i = n; i < c->neoi; i++)
+      c->eoiq[i - n] = c->eoiq[i];
+    c->neoi -= n;
+    *count = n;
+    spinlock_release(&hyp_lock, d);
+  }
+  hv_release(v);
+  return e;
+}
+
+/* The virtual interface as the vCPU last left it (not while it runs): words
+ * 0 ICH_VMCR_EL2, 1 the number of list registers, 2 ICH_HCR_EL2, 3 ICH_ELRSR_EL2, 4 the
+ * interrupts waiting for a register, 5 ICH_AP1R0_EL2, 6 to 21 the list registers. */
+const os_error_t *hyp_vgic_state(unsigned handle, unsigned vcpu, uint64_t *out)
+{
+  const os_error_t *e = NULL;
+  hvm_t            *v = hv_hold(handle, caller_id(), caller_admin(), &e);
+  hvcpu_t          *c;
+
+  if (v == NULL)
+    return e;
+  c = vcpu_of(v, vcpu);
+  if (c == NULL) {
+    e = err(HYP_E_BAD_VCPU);
+  } else if (c->state == HYP_VCPU_RUNNING) {
+    e = err(HYP_E_BUSY);
+  } else {
+    hyp_vcpu_t *r = c->regs;
+
+    out[0] = r->ich_vmcr;
+    out[1] = ich_lrs;
+    out[2] = r->ich_hcr;
+    out[3] = r->ich_elrsr;
+    out[4] = c->nq;
+    out[5] = r->ich_ap1r[0];
+    for (unsigned i = 0; i < 16; i++)
+      out[6 + i] = r->ich_lr[i];
+  }
+  hv_release(v);
+  return e;
+}
+
+/* The guest's virtual timer as a time on the host's monotonic clock: false
+ * if it is not set to go off, *expired if it already has. */
+static bool vtimer_when(hvcpu_t *c, uint64_t *ns, bool *expired)
+{
+  hyp_vcpu_t *r = c->regs;
+  uint64_t    vct, ticks, f;
+
+  *expired = false;
+  if ((r->cntv_ctl & 3u) != 1u)                      /* enabled and not masked */
+    return false;
+  vct = timer_count() - c->vm->cntvoff;
+  if (r->cntv_cval <= vct) {
+    *expired = true;
+    return true;
+  }
+  ticks = r->cntv_cval - vct;
+  f = timer_frequency();
+  if (ticks > 3600ull * f)
+    ticks = 3600ull * f;                              /* an hour: the monitor will be asked again */
+  *ns = clock_monotonic_ns() + ticks * 1000000000ull / f;
+  return true;
+}
+
+static void wtimer_fire(ktimer_t *t)
+{
+  hvcpu_t *c = t->arg;
+
+  c->wake = 1;
+  (void)futex_wake_kernel((const uint32_t *)&c->wake, 1);
+}
+
+/* The vCPU's thread waits for what would end the guest's WFI: an interrupt
+ * line, one in the virtual interface, the machine stopping, or the guest's
+ * own virtual timer (a software timer on the host's, so there is no polling).
+ * *timer says the timer is what ended it. */
+static const os_error_t *wfi_wait(hvcpu_t *c, bool *timer)
+{
+  hvm_t            *v = c->vm;
+  const os_error_t *e = NULL;
+
+  *timer = false;
+  c->wake = 0;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (;;) {
+    uint64_t when = 0;
+    bool     expired = false, armed = false;
+
+    if (v->stop || v->dying || c->virq || c->vfiq || (v->vgic && vgic_pending(c)))
+      return NULL;
+    if (vtimer_when(c, &when, &expired)) {
+      if (expired) {
+        *timer = true;
+        return NULL;
+      }
+      timers_add(&c->wtimer, when);
+      armed = true;
+    }
+    e = futex_wait_kernel((const uint32_t *)&c->wake, 0);
+    if (armed)
+      (void)timers_remove(&c->wtimer);
+    if (e != NULL)
+      return e;
+    c->wake = 0;
+  }
 }
 
 /* --- PSCI --------------------------------------------------------------- */
@@ -1216,6 +1699,8 @@ const os_error_t *hyp_vcpu_run(unsigned handle, unsigned vcpu, hyp_run_t *run)
     }
     r->hcr = (r->hcr & ~(HYP_HCR_VI | HYP_HCR_VF)) | (c->virq ? HYP_HCR_VI : 0) |
              (c->vfiq ? HYP_HCR_VF : 0);
+    if (v->vgic)
+      vgic_flush(c);
     cpu_prepare();
     c->on_cpu = (int)cpu_self()->number;
     __asm__ volatile("msr daifclr, #2; isb" : : : "memory");
@@ -1236,13 +1721,15 @@ const os_error_t *hyp_vcpu_run(unsigned handle, unsigned vcpu, hyp_run_t *run)
       break;
     }
     hyp_decode((unsigned)kind, r->esr_el2, r->far_el2, r->hpfar_el2, &x);
+    if (v->vgic)
+      vgic_sync(c);
     switch (x.reason) {
     case HYP_EXIT_IRQ:
       /* The host takes it as soon as interrupts are on, which they are.  A
        * thread that has used its slice is switched away there. */
       irqs++;
       __atomic_fetch_add(&irq_exits, 1, __ATOMIC_RELAXED);
-      if (v->irq_returns) {
+      if (v->irq_returns || (v->vgic_notify && c->neoi != 0)) {
         fill_run(run, &x, r);
         done = true;
       }
@@ -1273,8 +1760,29 @@ const os_error_t *hyp_vcpu_run(unsigned handle, unsigned vcpu, hyp_run_t *run)
       break;
     case HYP_EXIT_WFI:
       r->pc += 4;
-      if (c->virq || c->vfiq)
+      if (c->virq || c->vfiq || (v->vgic && vgic_pending(c)))
         break;                               /* something to take: no need to wait */
+      if (v->wfi_block) {
+        bool timer = false;
+
+        if ((e = wfi_wait(c, &timer)) != NULL) {
+          vcpu_stopped(c, HYP_VCPU_READY);
+          goto out;
+        }
+        if (timer) {                         /* the guest's virtual timer is due */
+          if (v->vgic && v->vtimer_intid != 0) {
+            r->cntv_ctl |= 2u;               /* masked until the guest has dealt with it, as the arch timer does */
+            (void)hyp_vgic_queue(c, (uint64_t)v->vtimer_intid | HYP_LR_PENDING | HYP_LR_GROUP1 |
+                                 HYP_LR_PRIO(0xA0));
+            break;
+          }
+          fill_run(run, &x, r);
+          run->cause = 1;                    /* WFI, ended by the virtual timer: the monitor injects it */
+          done = true;
+          break;
+        }
+        break;                               /* woken: look at the lines again */
+      }
       fill_run(run, &x, r);
       done = true;
       break;
@@ -1318,6 +1826,12 @@ const os_error_t *hyp_vcpu_run(unsigned handle, unsigned vcpu, hyp_run_t *run)
     }
   }
   (void)irqs;
+  if (done && v->vgic_notify && c->neoi != 0 && run->reason != HYP_EXIT_FAIL) {
+    if (run->reason == HYP_EXIT_IRQ)
+      run->reason = HYP_EXIT_VGIC;           /* nothing else to tell: the monitor reads the events */
+    else
+      run->cause |= 2u;                      /* with the exit: there are events to read */
+  }
   if (c->state == HYP_VCPU_RUNNING)
     vcpu_stopped(c, HYP_VCPU_READY);
 out:
@@ -1373,10 +1887,39 @@ const os_error_t *hyp_vm_option(unsigned handle, unsigned option, uint64_t value
 
   if (v == NULL)
     return e;
-  if (option == 0)
+  switch (option) {
+  case 0:
     v->irq_returns = value != 0;
-  else
+    break;
+  case 1:                                    /* the GICv3 virtual CPU interface (list registers) */
+    if (value != 0 && ich_lrs == 0) {
+      e = err(HYP_E_NOT_AVAILABLE);
+    } else {
+      uint64_t d = spinlock_acquire(&hyp_lock);
+
+      v->vgic = value != 0;
+      for (unsigned i = 0; i < v->ncpu; i++)
+        if (v->cpu[i].state != HYP_VCPU_RUNNING)
+          v->cpu[i].regs->ich_hcr = v->vgic ? HYP_ICH_HCR_EN : have_gicv3 ? HYP_ICH_HCR_GUEST : 0;
+      spinlock_release(&hyp_lock, d);
+    }
+    break;
+  case 2:                                    /* Run waits in the kernel while the guest is in WFI, with a timer for its virtual timer */
+    v->wfi_block = value != 0;
+    break;
+  case 3:                                    /* with 1 and 2: the vINTID to inject when that timer is due (0: Run says so instead) */
+    if (value >= 1020)
+      e = err(HYP_E_BAD_ARGS);
+    else
+      v->vtimer_intid = (unsigned)value;
+    break;
+  case 4:                                    /* Run says when the guest ended an interrupt the monitor asked about */
+    v->vgic_notify = value != 0;
+    break;
+  default:
     e = err(HYP_E_BAD_ARGS);
+    break;
+  }
   hv_release(v);
   return e;
 }
