@@ -167,6 +167,40 @@ int main(void)
   check(wimp_session_count(1) == 2 && wimp_session_count(2) == 2 && wimp_session_count(0) == 1,
         "tasks are counted per session (Wimp_ReadSysInfo 0, desktopoffer, Users' log-off)");
 
+  /* 14.9: the task list (Wimp_ReadSysInfo 20, TaskManager_EnumerateTasks)
+   * as c.wimp walks it: B's task manager lists B's and the machine's, A's
+   * A's and the machine's, the machine's every one. */
+  {
+    unsigned seen_a = 0, seen_b = 0, seen_m = 0;
+
+    as(b);
+    for (wimp_task_t *t = stub_tasks; t != NULL; t = t->next)
+      if (wimp_session_may_task(t)) {
+        seen_a += t->session == 1;
+        seen_b += t->session == 2;
+        seen_m += t->session == 0;
+      }
+    check(seen_a == 0 && seen_b == 2 && seen_m == 1,
+          "B's task list (Wimp_ReadSysInfo 20) has B's two and the machine's, none of A's");
+    as(a);
+    seen_a = seen_b = seen_m = 0;
+    for (wimp_task_t *t = stub_tasks; t != NULL; t = t->next)
+      if (wimp_session_may_task(t)) {
+        seen_a += t->session == 1;
+        seen_b += t->session == 2;
+        seen_m += t->session == 0;
+      }
+    check(seen_a == 2 && seen_b == 0 && seen_m == 1,
+          "A's task list has A's two and the machine's, none of B's");
+    as(mach);
+    seen_a = seen_b = seen_m = 0;
+    for (wimp_task_t *t = stub_tasks; t != NULL; t = t->next)
+      if (wimp_session_may_task(t))
+        seen_a++;
+    check(seen_a == 5, "the machine's task list has every task");
+    as(NULL);
+  }
+
   /* Windows: A's and B's in the one stack, one over the other. */
   wa_back = make(a, 100, 100, 3000, 2000);
   wa = make(a, 400, 400, 1400, 1400);
