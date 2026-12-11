@@ -1,0 +1,944 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RFCOMM (h.rfcomm; Doc.Plans.BluetoothVoice 2.1), as Linux's
+ * net/bluetooth/rfcomm/core.c does it, on the RFCOMM specification 1.2
+ * and 3GPP TS 07.10:
+ *
+ *   - one session per ACL link, on an L2CAP channel to PSM 3, started by
+ *     either side: SABM and UA on DLCI 0 (rfcomm_recv_sabm,
+ *     rfcomm_recv_ua), DISC on 0 to end it;
+ *   - frames (TS 07.10 5.2.1): address (EA, C/R, DLCI), control (type and
+ *     P/F), length (7 bits with EA set, else 15), information, FCS over
+ *     address and control for UIH and over address, control and length
+ *     for the others (5.2.1.6; core.c __fcs, __fcs2, __check_fcs);
+ *   - C/R: commands carry the sender's direction (__addr(s->initiator,
+ *     dlci)), UA and DM the other's (__addr(!s->initiator, dlci));
+ *   - a DLC is opened with PN first (credit-based flow control asked
+ *     for, CL &F0, seven credits, our frame size), then SABM, answered
+ *     UA; then MSC both ways (rfcomm_dlc_open, rfcomm_recv_pn,
+ *     __rfcomm_dlc_accept: "rfcomm_send_msc(d->session, 1, d->dlci,
+ *     d->v24_sig)");
+ *   - credits (RFCOMM 6.5): a frame needs one of the other side's; ours
+ *     are given back in an empty UIH with P/F set when they run down to
+ *     a quarter of RFCOMM_MAX_CREDITS (rfcomm_process_tx);
+ *   - multiplexer commands on DLCI 0: PN, MSC, RPN, RLS, TEST, FCon,
+ *     FCoff answered as rfcomm_recv_mcc answers them, NSC for the rest.
+ *
+ * The parse runs in whoever holds the HCI pump; state changes are made
+ * under the module's spin lock, never held across a send (l2cap_send may
+ * wait for an ACL buffer and pump). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "l2cap.h"
+#include "rfcomm.h"
+#include "string.h"
+
+#define SESSIONS CONN_MAX
+#define TIMEOUT_US 30000000u                /* RFCOMM_CONN_TIMEOUT, 30 s */
+#define DISC_TIMEOUT_US 20000000u           /* RFCOMM_DISC_TIMEOUT */
+
+enum { S_FREE, S_L2CAP, S_WAIT_UA, S_CONNECTED, S_CLOSING };
+
+typedef struct {
+  int      state;
+  uint16_t cid;
+  conn_t  *conn;
+  bdaddr_t addr;
+  bool     initiator;
+  int      cfc;                             /* -1 not yet known, 0 off, 1 on */
+  unsigned mtu;                             /* L2CAP MTU less 5 (core.c s->mtu) */
+  uint64_t since;
+} session_t;
+
+typedef struct {
+  int                    state;
+  int                    session;
+  uint8_t                dlci;
+  uint8_t                addr;              /* the address octet of our frames */
+  bool                   cfc;
+  unsigned               tx_credits, rx_credits;
+  unsigned               mtu;
+  uint8_t                v24, remote_v24;
+  bool                   remote_fc;         /* the other side stopped us (MSC FC, no credits) */
+  uint8_t                mscex;
+  const rfcomm_owner_t  *owner;
+  uint64_t               since;
+} dlc_t;
+
+static session_t sessions[SESSIONS];
+static dlc_t     dlcs[RFCOMM_DLCS];
+static const rfcomm_owner_t *listeners[RFCOMM_CHANNELS];
+static bt_lock_t lock;
+static uint64_t  frames_in, frames_out, bad_fcs, credits_given;
+
+/* --- frames ---------------------------------------------------------------- */
+
+/* TS 07.10 Annex B: the reversed CRC-8, polynomial x^8 + x^2 + x + 1, as
+ * core.c's rfcomm_crc_table (made here, checked against its entries by
+ * the tests). */
+static uint8_t crc_table[256];
+static bool    crc_made;
+
+static void make_crc(void)
+{
+  for (unsigned i = 0; i < 256; i++) {
+    uint8_t c = (uint8_t)i;
+    for (unsigned b = 0; b < 8; b++)
+      c = (uint8_t)((c & 1u) ? (c >> 1) ^ 0xE0u : c >> 1);
+    crc_table[i] = c;
+  }
+  crc_made = true;
+}
+
+uint8_t rfcomm_fcs(const uint8_t *p, size_t n)
+{
+  uint8_t f = 0xFFu;
+
+  if (!crc_made)
+    make_crc();
+  for (size_t i = 0; i < n; i++)
+    f = crc_table[f ^ p[i]];
+  return (uint8_t)(0xFFu - f);
+}
+
+bool rfcomm_fcs_ok(const uint8_t *p, size_t n, uint8_t fcs)
+{
+  uint8_t f = 0xFFu;
+
+  if (!crc_made)
+    make_crc();
+  for (size_t i = 0; i < n; i++)
+    f = crc_table[f ^ p[i]];
+  return crc_table[f ^ fcs] == 0xCFu;
+}
+
+static uint8_t address(bool cr, unsigned dlci)
+{
+  return (uint8_t)(((dlci & 0x3Fu) << 2) | (cr ? 2u : 0u) | 1u);
+}
+
+static void send_frame(int s, const uint8_t *f, size_t n)
+{
+  uint16_t cid = sessions[s].cid;
+
+  frames_out++;
+  if (cid != 0)
+    (void)l2cap_send(cid, f, n);
+}
+
+/* SABM, DISC (ours: our direction), UA and DM (theirs). */
+static void send_cmd(int s, uint8_t type, unsigned dlci)
+{
+  uint8_t f[4];
+  bool    ours = type == RFCOMM_SABM || type == RFCOMM_DISC;
+  bool    cr = ours ? sessions[s].initiator : !sessions[s].initiator;
+
+  f[0] = address(cr, dlci);
+  f[1] = (uint8_t)(type | 0x10u);           /* P/F set */
+  f[2] = 0x01;                              /* length 0 */
+  f[3] = rfcomm_fcs(f, 3);
+  send_frame(s, f, 4);
+}
+
+/* A UIH frame on DLCI 0 carrying one multiplexer command. */
+static void send_mcc(int s, bool cr, uint8_t type, const uint8_t *v, size_t n)
+{
+  uint8_t f[4 + 2 + 32];
+  size_t  i = 0;
+
+  if (n > 32)
+    return;
+  f[i++] = address(sessions[s].initiator, 0);
+  f[i++] = RFCOMM_UIH;
+  f[i++] = (uint8_t)(((2 + n) << 1) | 1u);
+  f[i++] = (uint8_t)((type << 2) | (cr ? 2u : 0u) | 1u);
+  f[i++] = (uint8_t)((n << 1) | 1u);
+  memcpy(f + i, v, n);
+  i += n;
+  f[i] = rfcomm_fcs(f, 2);
+  send_frame(s, f, i + 1);
+}
+
+static void send_pn(int s, bool cr, const dlc_t *d)
+{
+  uint8_t v[8];
+
+  v[0] = d->dlci;
+  if (sessions[s].cfc != 0) {               /* unknown or on: ask for it, or say yes */
+    v[1] = cr ? 0xF0u : 0xE0u;
+    v[7] = RFCOMM_DEFAULT_CREDITS;
+  } else {
+    v[1] = 0;
+    v[7] = 0;
+  }
+  v[2] = 7;                                 /* priority (rfcomm_dlc_clear_state) */
+  v[3] = 0;                                 /* acknowledgement timer */
+  put16(v + 4, d->mtu);
+  v[6] = 0;                                 /* retransmissions */
+  send_mcc(s, cr, RFCOMM_PN, v, 8);
+}
+
+static void send_msc(int s, bool cr, uint8_t dlci, uint8_t v24)
+{
+  uint8_t v[2] = { address(true, dlci), (uint8_t)(v24 | 1u) };
+  send_mcc(s, cr, RFCOMM_MSC, v, 2);
+}
+
+/* An empty UIH with P/F set: credits for the other side (core.c
+ * rfcomm_send_credits). */
+static void send_credits(int s, uint8_t addr, uint8_t credits)
+{
+  uint8_t f[5];
+
+  f[0] = addr;
+  f[1] = (uint8_t)(RFCOMM_UIH | 0x10u);
+  f[2] = 0x01;
+  f[3] = credits;
+  f[4] = rfcomm_fcs(f, 2);
+  credits_given += credits;
+  send_frame(s, f, 5);
+}
+
+/* --- sessions and DLCs ----------------------------------------------------- */
+
+static int session_of(const conn_t *c)
+{
+  for (int i = 0; i < SESSIONS; i++)
+    if (sessions[i].state != S_FREE && sessions[i].conn == c)
+      return i;
+  return -1;
+}
+
+static int session_by_cid(uint16_t cid)
+{
+  for (int i = 0; i < SESSIONS; i++)
+    if (sessions[i].state != S_FREE && sessions[i].cid == cid)
+      return i;
+  return -1;
+}
+
+static int dlc_find(int s, unsigned dlci)
+{
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state != DLC_FREE && dlcs[i].session == s && dlcs[i].dlci == dlci)
+      return i;
+  return -1;
+}
+
+static int dlc_new(int s, unsigned dlci, const rfcomm_owner_t *o)
+{
+  int found = -1;
+
+  bt_lock(&lock);
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state == DLC_FREE) {
+      dlc_t *d = &dlcs[i];
+      memset(d, 0, sizeof *d);
+      d->state = DLC_WAIT_SESSION;
+      d->session = s;
+      d->dlci = (uint8_t)dlci;
+      d->owner = o;
+      d->mtu = sessions[s].mtu != 0 ? sessions[s].mtu : RFCOMM_DEFAULT_MTU;
+      d->rx_credits = RFCOMM_DEFAULT_CREDITS;
+      d->v24 = RFCOMM_V24_RTC | RFCOMM_V24_RTR | RFCOMM_V24_DV;
+      d->since = bt_now_us();
+      found = i;
+      break;
+    }
+  bt_unlock(&lock);
+  return found;
+}
+
+static void dlc_gone(int i, bool failed)
+{
+  dlc_t                *d = &dlcs[i];
+  const rfcomm_owner_t *o = d->owner;
+  conn_t               *c = sessions[d->session].conn;
+  unsigned              ch = d->dlci >> 1;
+
+  bt_lock(&lock);
+  d->state = DLC_FREE;
+  bt_unlock(&lock);
+  if (o != NULL && o->closed != NULL)
+    o->closed(i, c, ch, failed);
+}
+
+static void session_free(int s)
+{
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state != DLC_FREE && dlcs[i].session == s)
+      dlc_gone(i, dlcs[i].state != DLC_CONNECTED);
+  bt_lock(&lock);
+  sessions[s].state = S_FREE;
+  sessions[s].cid = 0;
+  bt_unlock(&lock);
+}
+
+/* The DLC is open: MSC, the owner told, and their credits topped up. */
+static void dlc_connected(int i)
+{
+  dlc_t *d = &dlcs[i];
+  int    s = d->session;
+
+  d->state = DLC_CONNECTED;
+  send_msc(s, true, d->dlci, d->v24);
+  if (d->cfc && d->rx_credits <= RFCOMM_MAX_CREDITS / 4) {
+    send_credits(s, d->addr, (uint8_t)(RFCOMM_MAX_CREDITS - d->rx_credits));
+    d->rx_credits = RFCOMM_MAX_CREDITS;
+  }
+  {
+    char t[BDADDR_TEXT];
+    bt_addr_text(&sessions[s].addr, t);
+    bt_log("RFCOMM: channel %u with %s open (DLCI %u, frames of %u, %s)", d->dlci >> 1u, t, d->dlci,
+           d->mtu, d->cfc ? "credit flow control" : "no credit flow control");
+  }
+  if (d->owner != NULL && d->owner->opened != NULL)
+    d->owner->opened(i, sessions[s].conn, d->dlci >> 1);
+}
+
+/* core.c rfcomm_apply_pn. */
+static void apply_pn(dlc_t *d, bool cr, const uint8_t *pn)
+{
+  session_t *s = &sessions[d->session];
+  unsigned   mtu = get16(pn + 4);
+
+  if ((pn[1] == 0xF0u && s->cfc != 0) || pn[1] == 0xE0u) {
+    d->cfc = true;
+    d->tx_credits = pn[7];
+  } else {
+    d->cfc = false;
+  }
+  if (s->cfc < 0)
+    s->cfc = d->cfc ? 1 : 0;
+  if (mtu == 0)
+    mtu = RFCOMM_DEFAULT_MTU;
+  if (cr && mtu > s->mtu)
+    mtu = s->mtu;
+  d->mtu = mtu;
+}
+
+/* The session is up: every DLC waiting for it sends its PN. */
+static void session_connected(int s)
+{
+  sessions[s].state = S_CONNECTED;
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state == DLC_WAIT_SESSION && dlcs[i].session == s) {
+      dlcs[i].state = DLC_CONFIG;
+      dlcs[i].since = bt_now_us();
+      send_pn(s, true, &dlcs[i]);
+    }
+}
+
+/* An incoming DLC on a channel someone listens on: made, or refused. */
+static int incoming(int s, unsigned dlci)
+{
+  unsigned              ch = dlci >> 1;
+  const rfcomm_owner_t *o = ch < RFCOMM_CHANNELS ? listeners[ch] : NULL;
+  int                   i;
+
+  /* The responder's server channels have D 0, the initiator's D 1. */
+  if ((dlci & 1u) != (sessions[s].initiator ? 1u : 0u) || o == NULL ||
+      (o->accept != NULL && !o->accept(sessions[s].conn, ch))) {
+    bt_log("RFCOMM: DLCI %u (channel %u) asked for: refused, %s", dlci, ch,
+           o == NULL ? "nobody listens on it" : "its owner would not take it");
+    return -1;
+  }
+  if ((i = dlc_new(s, dlci, o)) < 0)
+    return -1;
+  dlcs[i].addr = address(sessions[s].initiator, dlci);
+  return i;
+}
+
+/* --- receiving ------------------------------------------------------------- */
+
+static void recv_mcc(int s, const uint8_t *p, size_t n)
+{
+  uint8_t  type, len;
+  bool     cr;
+  const uint8_t *v;
+
+  if (n < 2)
+    return;
+  cr = (p[0] & 2u) != 0;
+  type = (uint8_t)((p[0] & 0xFCu) >> 2);
+  len = (uint8_t)((p[1] & 0xFEu) >> 1);
+  v = p + 2;
+  if ((size_t)len + 2 > n)
+    return;
+  switch (type) {
+  case RFCOMM_PN: {
+    unsigned dlci;
+    int      i;
+    if (len < 8)
+      return;
+    dlci = v[0] & 0x3Fu;
+    if (dlci == 0)
+      return;
+    i = dlc_find(s, dlci);
+    if (i >= 0) {
+      if (cr) {                             /* a PN request on one we have: answered */
+        apply_pn(&dlcs[i], true, v);
+        send_pn(s, false, &dlcs[i]);
+      } else if (dlcs[i].state == DLC_CONFIG) {
+        apply_pn(&dlcs[i], false, v);
+        dlcs[i].state = DLC_CONNECT;
+        dlcs[i].since = bt_now_us();
+        send_cmd(s, RFCOMM_SABM, dlci);
+      }
+    } else if (cr) {
+      if ((i = incoming(s, dlci)) < 0) {
+        send_cmd(s, RFCOMM_DM, dlci);
+        return;
+      }
+      apply_pn(&dlcs[i], true, v);
+      dlcs[i].state = DLC_OPEN_IN;
+      send_pn(s, false, &dlcs[i]);
+    }
+    return;
+  }
+  case RFCOMM_MSC: {
+    unsigned dlci;
+    int      i;
+    if (len < 2)
+      return;
+    dlci = (v[0] & 0xFCu) >> 2;
+    if ((i = dlc_find(s, dlci)) < 0)
+      return;
+    if (cr) {
+      dlcs[i].remote_fc = (v[1] & RFCOMM_V24_FC) != 0 && !dlcs[i].cfc;
+      dlcs[i].remote_v24 = v[1];
+      dlcs[i].mscex |= 2u;
+      send_msc(s, false, (uint8_t)dlci, v[1]);
+      if (dlcs[i].owner != NULL && dlcs[i].owner->signals != NULL)
+        dlcs[i].owner->signals(i, v[1]);
+    } else {
+      dlcs[i].mscex |= 1u;
+    }
+    return;
+  }
+  case RFCOMM_RPN: {
+    uint8_t r[8];
+    if (!cr || len < 1)
+      return;
+    if (len == 1) {                         /* a query: 9600 8N1, no flow control (core.c) */
+      r[0] = v[0];
+      r[1] = 0x03;                          /* RFCOMM_RPN_BR_9600 */
+      r[2] = 0x03;                          /* 8 data bits, 1 stop, no parity */
+      r[3] = 0x00;
+      r[4] = 0x11;                          /* XON */
+      r[5] = 0x13;                          /* XOFF */
+      put16(r + 6, 0x3F7Fu);                /* RFCOMM_RPN_PM_ALL */
+    } else if (len >= 8) {
+      memcpy(r, v, 8);                      /* every setting accepted as asked */
+    } else {
+      return;
+    }
+    send_mcc(s, false, RFCOMM_RPN, r, 8);
+    return;
+  }
+  case RFCOMM_RLS:
+    if (cr && len >= 2) {
+      uint8_t r[2] = { v[0], v[1] };
+      send_mcc(s, false, RFCOMM_RLS, r, 2);
+    }
+    return;
+  case RFCOMM_FCON:
+  case RFCOMM_FCOFF:
+    if (cr)
+      send_mcc(s, false, type, NULL, 0);
+    return;
+  case RFCOMM_TEST:
+    if (cr)
+      send_mcc(s, false, RFCOMM_TEST, v, len);
+    return;
+  case RFCOMM_NSC:
+    return;
+  default: {
+    uint8_t r = (uint8_t)((type << 2) | (cr ? 2u : 0u) | 1u);
+    send_mcc(s, false, RFCOMM_NSC, &r, 1);
+    return;
+  }
+  }
+}
+
+static void recv_data(int s, unsigned dlci, bool pf, const uint8_t *p, size_t n)
+{
+  int    i = dlc_find(s, dlci);
+  dlc_t *d;
+
+  if (i < 0) {
+    send_cmd(s, RFCOMM_DM, dlci);
+    return;
+  }
+  d = &dlcs[i];
+  if (pf && d->cfc) {
+    if (n < 1)
+      return;
+    d->tx_credits += p[0];
+    p++;
+    n--;
+  }
+  if (n == 0 || d->state != DLC_CONNECTED)
+    return;
+  if (d->rx_credits > 0)
+    d->rx_credits--;
+  if (d->owner != NULL && d->owner->data != NULL)
+    d->owner->data(i, p, n);
+  /* The other side's credits topped up at a quarter (rfcomm_process_tx). */
+  if (d->state == DLC_CONNECTED && d->cfc && d->rx_credits <= RFCOMM_MAX_CREDITS / 4) {
+    send_credits(s, d->addr, (uint8_t)(RFCOMM_MAX_CREDITS - d->rx_credits));
+    d->rx_credits = RFCOMM_MAX_CREDITS;
+  }
+}
+
+/* One RFCOMM frame: one L2CAP SDU (core.c rfcomm_recv_frame). */
+static void recv_frame(int s, const uint8_t *f, size_t n)
+{
+  unsigned dlci, type;
+  size_t   hdr;
+  bool     pf;
+
+  frames_in++;
+  if (n < 4 || (!(f[2] & 1u) && n < 5))
+    return;
+  dlci = (f[0] & 0xFCu) >> 2;
+  type = f[1] & 0xEFu;
+  pf = (f[1] & 0x10u) != 0;
+  if (!rfcomm_fcs_ok(f, type == RFCOMM_UIH ? 2 : 3, f[n - 1])) {
+    bad_fcs++;
+    bt_log("RFCOMM: a frame with a bad FCS dropped");
+    return;
+  }
+  hdr = (f[2] & 1u) ? 3 : 4;
+  {
+    size_t len = (f[2] & 1u) ? (size_t)(f[2] >> 1) : (size_t)((f[2] >> 1) | (f[3] << 7));
+    size_t body = n - hdr - 1;
+    /* a credit byte is not counted in the length */
+    if (len > body)
+      return;
+    switch (type) {
+    case RFCOMM_SABM:
+      if (!pf)
+        return;
+      if (dlci == 0) {
+        send_cmd(s, RFCOMM_UA, 0);
+        if (sessions[s].state != S_CONNECTED)
+          session_connected(s);
+        return;
+      }
+      {
+        int i = dlc_find(s, dlci);
+        if (i < 0) {
+          if ((i = incoming(s, dlci)) < 0) {
+            send_cmd(s, RFCOMM_DM, dlci);
+            return;
+          }
+          dlcs[i].cfc = sessions[s].cfc > 0;
+        }
+        if (dlcs[i].state == DLC_OPEN_IN || dlcs[i].state == DLC_WAIT_SESSION) {
+          send_cmd(s, RFCOMM_UA, dlci);
+          dlc_connected(i);
+        }
+      }
+      return;
+    case RFCOMM_UA:
+      if (!pf)
+        return;
+      if (dlci == 0) {
+        if (sessions[s].state == S_WAIT_UA)
+          session_connected(s);
+        else if (sessions[s].state == S_CLOSING && sessions[s].cid != 0) {
+          uint16_t cid = sessions[s].cid;
+          l2cap_close(cid);
+        }
+        return;
+      }
+      {
+        int i = dlc_find(s, dlci);
+        if (i < 0)
+          return;
+        if (dlcs[i].state == DLC_CONNECT)
+          dlc_connected(i);
+        else if (dlcs[i].state == DLC_DISC)
+          dlc_gone(i, false);
+      }
+      return;
+    case RFCOMM_DM: {
+      int i;
+      if (dlci == 0) {
+        session_free(s);
+        return;
+      }
+      if ((i = dlc_find(s, dlci)) >= 0) {
+        bt_log("RFCOMM: DLCI %u refused or ended by the other side (DM)", dlci);
+        dlc_gone(i, dlcs[i].state != DLC_CONNECTED && dlcs[i].state != DLC_DISC);
+      }
+      return;
+    }
+    case RFCOMM_DISC:
+      if (!pf)
+        return;
+      send_cmd(s, RFCOMM_UA, dlci);
+      if (dlci == 0) {
+        session_free(s);
+        return;
+      }
+      {
+        int i = dlc_find(s, dlci);
+        if (i >= 0)
+          dlc_gone(i, false);
+      }
+      return;
+    case RFCOMM_UIH:
+      if (dlci == 0)
+        recv_mcc(s, f + hdr, len);
+      else
+        recv_data(s, dlci, pf, f + hdr, (pf ? 1 : 0) + len <= body ? (pf ? 1 : 0) + len : body);
+      return;
+    default:
+      return;
+    }
+  }
+}
+
+/* --- L2CAP ------------------------------------------------------------------ */
+
+static void l2_opened(uint16_t cid, conn_t *c, uint16_t psm)
+{
+  int s = session_by_cid(cid);
+  unsigned mtu = l2cap_remote_mtu(cid);
+
+  (void)psm;
+  if (mtu > 672u)
+    mtu = 672u;                             /* ours (L2CAP_DEFAULT_MTU), the smaller of the two */
+  if (s < 0) {
+    /* theirs: the session waits for their SABM on 0 */
+    bt_lock(&lock);
+    for (int i = 0; i < SESSIONS; i++)
+      if (sessions[i].state == S_FREE) {
+        memset(&sessions[i], 0, sizeof sessions[i]);
+        sessions[i].state = S_WAIT_UA;      /* until their SABM 0 */
+        sessions[i].cid = cid;
+        sessions[i].conn = c;
+        sessions[i].addr = c->addr;
+        sessions[i].initiator = false;
+        sessions[i].cfc = -1;
+        sessions[i].since = bt_now_us();
+        s = i;
+        break;
+      }
+    bt_unlock(&lock);
+    if (s < 0) {
+      l2cap_close(cid);
+      return;
+    }
+    sessions[s].mtu = mtu - 5u;
+    return;
+  }
+  sessions[s].mtu = mtu - 5u;
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state != DLC_FREE && dlcs[i].session == s && dlcs[i].mtu > sessions[s].mtu)
+      dlcs[i].mtu = sessions[s].mtu;
+  sessions[s].state = S_WAIT_UA;
+  sessions[s].since = bt_now_us();
+  send_cmd(s, RFCOMM_SABM, 0);
+}
+
+static void l2_closed(uint16_t cid, conn_t *c, uint16_t psm, bool failed)
+{
+  int s = session_by_cid(cid);
+
+  (void)c;
+  (void)psm;
+  if (s < 0)
+    return;
+  if (failed)
+    bt_log("RFCOMM: the L2CAP channel for the session could not be opened");
+  sessions[s].cid = 0;
+  session_free(s);
+}
+
+static void l2_data(uint16_t cid, conn_t *c, uint16_t psm, const uint8_t *p, size_t n)
+{
+  int s = session_by_cid(cid);
+
+  (void)c;
+  (void)psm;
+  if (s >= 0)
+    recv_frame(s, p, n);
+}
+
+/* Any paired device may start a session; its DLCs are checked by
+ * channel (incoming). */
+static bool l2_accept(conn_t *c, uint16_t psm)
+{
+  (void)psm;
+  return session_of(c) < 0;
+}
+
+static const l2cap_owner_t l2owner = { l2_opened, l2_closed, l2_data, l2_accept };
+
+void rfcomm_start(void)
+{
+  if (!crc_made)
+    make_crc();
+  l2cap_register(PSM_RFCOMM, &l2owner);
+}
+
+void rfcomm_reset(void)
+{
+  bt_lock(&lock);
+  memset(sessions, 0, sizeof sessions);
+  memset(dlcs, 0, sizeof dlcs);
+  bt_unlock(&lock);
+}
+
+/* --- the interface -------------------------------------------------------- */
+
+void rfcomm_listen(unsigned channel, const rfcomm_owner_t *owner)
+{
+  if (channel > 0 && channel < RFCOMM_CHANNELS)
+    listeners[channel] = owner;
+}
+
+const rfcomm_owner_t *rfcomm_listener(unsigned channel)
+{
+  return channel > 0 && channel < RFCOMM_CHANNELS ? listeners[channel] : NULL;
+}
+
+int rfcomm_open(conn_t *c, unsigned channel, const rfcomm_owner_t *owner)
+{
+  int s, i;
+
+  if (c == NULL || c->state != CONN_UP || channel == 0 || channel >= RFCOMM_CHANNELS)
+    return -1;
+  s = session_of(c);
+  if (s < 0) {
+    bt_lock(&lock);
+    for (int k = 0; k < SESSIONS; k++)
+      if (sessions[k].state == S_FREE) {
+        memset(&sessions[k], 0, sizeof sessions[k]);
+        sessions[k].state = S_L2CAP;
+        sessions[k].conn = c;
+        sessions[k].addr = c->addr;
+        sessions[k].initiator = true;
+        sessions[k].cfc = -1;
+        sessions[k].mtu = RFCOMM_DEFAULT_MTU;
+        sessions[k].since = bt_now_us();
+        s = k;
+        break;
+      }
+    bt_unlock(&lock);
+    if (s < 0)
+      return -1;
+    if ((sessions[s].cid = l2cap_connect(c, PSM_RFCOMM)) == 0) {
+      sessions[s].state = S_FREE;
+      return -1;
+    }
+  }
+  /* D: 0 for the responder's channels, which is what the initiator opens */
+  i = dlc_new(s, (channel << 1) | (sessions[s].initiator ? 0u : 1u), owner);
+  if (i < 0)
+    return -1;
+  dlcs[i].addr = address(sessions[s].initiator, dlcs[i].dlci);
+  if (sessions[s].state == S_CONNECTED) {
+    dlcs[i].state = DLC_CONFIG;
+    send_pn(s, true, &dlcs[i]);
+  }
+  return i;
+}
+
+bool rfcomm_write(int i, const uint8_t *p, size_t n)
+{
+  uint8_t f[4 + 1024 + 1];
+  size_t  k = 0;
+  int     s;
+  dlc_t  *d;
+
+  if (i < 0 || i >= RFCOMM_DLCS)
+    return false;
+  d = &dlcs[i];
+  bt_lock(&lock);
+  if (d->state != DLC_CONNECTED || n > d->mtu || n > 1024 || (d->cfc && d->tx_credits == 0) ||
+      (!d->cfc && d->remote_fc)) {
+    bt_unlock(&lock);
+    return false;
+  }
+  if (d->cfc)
+    d->tx_credits--;
+  s = d->session;
+  f[k++] = d->addr;
+  f[k++] = RFCOMM_UIH;
+  if (n <= 127) {
+    f[k++] = (uint8_t)((n << 1) | 1u);
+  } else {
+    f[k++] = (uint8_t)(n << 1);
+    f[k++] = (uint8_t)(n >> 7);
+  }
+  bt_unlock(&lock);
+  memcpy(f + k, p, n);
+  f[k + n] = rfcomm_fcs(f, 2);
+  send_frame(s, f, k + n + 1);
+  return true;
+}
+
+unsigned rfcomm_credits(int i)
+{
+  if (i < 0 || i >= RFCOMM_DLCS || dlcs[i].state != DLC_CONNECTED)
+    return 0;
+  if (!dlcs[i].cfc)
+    return dlcs[i].remote_fc ? 0u : 8u;
+  return dlcs[i].tx_credits;
+}
+
+unsigned rfcomm_mtu(int i)
+{
+  return i >= 0 && i < RFCOMM_DLCS ? dlcs[i].mtu : 0;
+}
+
+int rfcomm_state(int i)
+{
+  return i >= 0 && i < RFCOMM_DLCS ? dlcs[i].state : DLC_FREE;
+}
+
+conn_t *rfcomm_conn(int i)
+{
+  if (i < 0 || i >= RFCOMM_DLCS || dlcs[i].state == DLC_FREE)
+    return NULL;
+  return sessions[dlcs[i].session].conn;
+}
+
+unsigned rfcomm_channel(int i)
+{
+  return i >= 0 && i < RFCOMM_DLCS ? dlcs[i].dlci >> 1 : 0;
+}
+
+uint8_t rfcomm_remote_signals(int i)
+{
+  return i >= 0 && i < RFCOMM_DLCS ? dlcs[i].remote_v24 : 0;
+}
+
+void rfcomm_set_signals(int i, uint8_t v24)
+{
+  if (i < 0 || i >= RFCOMM_DLCS || dlcs[i].state != DLC_CONNECTED)
+    return;
+  dlcs[i].v24 = v24;
+  send_msc(dlcs[i].session, true, dlcs[i].dlci, v24);
+}
+
+void rfcomm_send_rpn(int i, uint8_t rate, uint8_t line, uint8_t flow)
+{
+  uint8_t v[8];
+
+  if (i < 0 || i >= RFCOMM_DLCS || dlcs[i].state != DLC_CONNECTED)
+    return;
+  v[0] = address(true, dlcs[i].dlci);
+  v[1] = rate;
+  v[2] = line;
+  v[3] = flow;
+  v[4] = 0x11;
+  v[5] = 0x13;
+  put16(v + 6, 0x3F7Fu);
+  send_mcc(dlcs[i].session, true, RFCOMM_RPN, v, 8);
+}
+
+void rfcomm_close(int i)
+{
+  int s;
+
+  if (i < 0 || i >= RFCOMM_DLCS || dlcs[i].state == DLC_FREE)
+    return;
+  s = dlcs[i].session;
+  if (dlcs[i].state == DLC_CONNECTED || dlcs[i].state == DLC_CONNECT || dlcs[i].state == DLC_CONFIG ||
+      dlcs[i].state == DLC_OPEN_IN) {
+    dlcs[i].state = DLC_DISC;
+    dlcs[i].since = bt_now_us();
+    send_cmd(s, RFCOMM_DISC, dlcs[i].dlci);
+  } else {
+    dlc_gone(i, true);
+  }
+}
+
+/* Timeouts, and a session left with nothing on it closed by its
+ * initiator (core.c's idle timer: RFCOMM_IDLE_TIMEOUT, 2 s). */
+void rfcomm_after_pump(void)
+{
+  uint64_t now = bt_now_us();
+
+  for (int i = 0; i < RFCOMM_DLCS; i++) {
+    dlc_t *d = &dlcs[i];
+    if ((d->state == DLC_CONFIG || d->state == DLC_CONNECT || d->state == DLC_WAIT_SESSION ||
+         d->state == DLC_OPEN_IN) && now - d->since > TIMEOUT_US) {
+      bt_log("RFCOMM: DLCI %u never opened (30 s): given up", d->dlci);
+      dlc_gone(i, true);
+    } else if (d->state == DLC_DISC && now - d->since > DISC_TIMEOUT_US) {
+      dlc_gone(i, false);
+    }
+  }
+  for (int s = 0; s < SESSIONS; s++) {
+    bool used = false;
+    if (sessions[s].state == S_FREE)
+      continue;
+    for (int i = 0; i < RFCOMM_DLCS; i++)
+      if (dlcs[i].state != DLC_FREE && dlcs[i].session == s)
+        used = true;
+    if (used) {
+      sessions[s].since = now;
+      continue;
+    }
+    if (sessions[s].state == S_CONNECTED && sessions[s].initiator && now - sessions[s].since > 2000000u) {
+      sessions[s].state = S_CLOSING;
+      sessions[s].since = now;
+      send_cmd(s, RFCOMM_DISC, 0);
+    } else if ((sessions[s].state == S_CLOSING && now - sessions[s].since > 2000000u) ||
+               (sessions[s].state != S_CONNECTED && now - sessions[s].since > TIMEOUT_US)) {
+      uint16_t cid = sessions[s].cid;
+      session_free(s);
+      if (cid != 0)
+        l2cap_close(cid);
+    }
+  }
+}
+
+void rfcomm_info(void (*out)(const char *format, ...))
+{
+  unsigned n = 0;
+
+  for (int s = 0; s < SESSIONS; s++) {
+    char t[BDADDR_TEXT];
+    if (sessions[s].state == S_FREE)
+      continue;
+    bt_addr_text(&sessions[s].addr, t);
+    out("  RFCOMM session with %s: state %d, %s, CID &%04X, frames of %u", t, sessions[s].state,
+        sessions[s].initiator ? "ours" : "theirs", sessions[s].cid, sessions[s].mtu);
+    n++;
+  }
+  for (int i = 0; i < RFCOMM_DLCS; i++)
+    if (dlcs[i].state != DLC_FREE)
+      out("    DLC %d: channel %u (DLCI %u) state %d, credits out %u in %u, signals &%02X/&%02X", i,
+          dlcs[i].dlci >> 1, dlcs[i].dlci, dlcs[i].state, dlcs[i].tx_credits, dlcs[i].rx_credits,
+          dlcs[i].v24, dlcs[i].remote_v24);
+  out("  RFCOMM: %u session%s; frames in %llu, out %llu, bad FCS %llu, credits given %llu", n,
+      n == 1 ? "" : "s", (unsigned long long)frames_in, (unsigned long long)frames_out,
+      (unsigned long long)bad_fcs, (unsigned long long)credits_given);
+}
