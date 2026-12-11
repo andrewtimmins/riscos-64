@@ -20,6 +20,7 @@
  * fusmem.c; run with *WimpTask <path>.fusmem <file>. */
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kernel.h"
 #include "swis.h"
@@ -36,13 +37,27 @@ int main(int argc, char *argv[])
   /* Phase 3: -create <name> (an account with no password, not an
    * administrator: Users_Create), -delete <name> (Users_Delete), -switch
    * <name> (Users_SwitchSession, no password), -sessions <file> (Users_
-   * Enumerate with R0 bit 30). */
+   * Enumerate with R0 bit 30), -end <id> (Users_LogOff 8),
+   * -console <file> (the kernel's console ids and login session). */
   if (argc > 2 && strcmp(argv[1], "-create") == 0)
     return _swix(0x81E05, _INR(0, 3), argv[2], argv[2], 0L, 0L) != NULL ? 3 : 0;
   if (argc > 2 && strcmp(argv[1], "-delete") == 0)
     return _swix(0x81E06, _INR(0, 1), argv[2], 1L) != NULL ? 3 : 0;
   if (argc > 2 && strcmp(argv[1], "-switch") == 0)
     return _swix(0x81E15, _INR(0, 2), 0L, argv[2], 0L) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-end") == 0)      /* Users_LogOff 8, login session */
+    return _swix(0x81E02, _INR(0, 1), 8L, atol(argv[2])) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-console") == 0) {  /* the kernel's console: ids, session */
+    FILE *o = fopen(argv[2], "w");
+    uint32_t ids[6] = { 0 };
+    long n = 0, s = -1;
+    if (o == NULL) return 1;
+    (void)_swix(OS_Process, _INR(0, 3) | _OUT(0), 20L, -1L, ids, (long)sizeof ids, &n);
+    (void)_swix(OS_Process, _INR(0, 2) | _OUT(0), 25L, -1L, -1L, &s);
+    fprintf(o, "console uid %u euid %u login session %ld\n", ids[0], ids[1], s);
+    fclose(o);
+    return 0;
+  }
   if (argc > 2 && strcmp(argv[1], "-sessions") == 0) {
     FILE *o = fopen(argv[2], "w");
     long n = 1L << 30;
