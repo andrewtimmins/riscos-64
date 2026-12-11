@@ -31,7 +31,7 @@ KBFLASH  := ../../../Programmer/KBFlash
 
 all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f $(OUT)/!SSHSetup/!RunImage,e1f \
-     $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
+     $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!RDPSetup/!RunImage,e1f $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
      $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f $(OUT)/!WindSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!MemSetup/!RunImage,e1f $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
@@ -264,7 +264,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenf
 
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
-$(WORK)/res/VNCSetup/Templates $(WORK)/res/DisplaySetup/Templates \
+$(WORK)/res/VNCSetup/Templates $(WORK)/res/RDPSetup/Templates $(WORK)/res/DisplaySetup/Templates \
 $(WORK)/res/DiscManager/Templates $(WORK)/res/RAMSetup/Templates $(WORK)/res/WaylandSetup/Templates $(WORK)/res/CPUSetup/Templates \
 $(WORK)/res/MemSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
@@ -299,6 +299,7 @@ $(eval $(call page,UsersSetup,userssetup,LockSetup))
 $(eval $(call page,TaskWinSetup,taskwinsetup,TaskWinSetup))
 $(eval $(call page,SSHSetup,sshsetup,SSHSetup))
 $(eval $(call page,VNCSetup,vncsetup,VNCSetup))
+$(eval $(call page,RDPSetup,rdpsetup,RDPSetup))
 # The screen and displays page is published as !ScrnSetup, in 5.30 Screen's
 # place on 8.00 as the Users page takes Lock's (above; Andy, 19/11/2026),
 # with 5.30 Screen's own icon, co_screen (HardDisc4 RO500Hook's !ScrnSetup
@@ -527,7 +528,7 @@ $(WORK)/icons/BootLoader/CoSprite11: mkicons
 $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
                    $(OUT)/!LockSetup/!RunImage,e1f $(OUT)/!TaskWinSetup/!RunImage,e1f \
-                   $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f \
+                   $(OUT)/!SSHSetup/!RunImage,e1f $(OUT)/!VNCSetup/!RunImage,e1f $(OUT)/!RDPSetup/!RunImage,e1f \
                    $(OUT)/!ScrnSetup/!RunImage,e1f $(OUT)/!DiscSetup/!RunImage,e1f \
                    $(OUT)/!RAMSetup/!RunImage,e1f $(OUT)/!WaylandSetup/!RunImage,e1f \
                    $(OUT)/!WindSetup/!RunImage,e1f $(OUT)/!InetSetup/!RunImage,e1f \
@@ -567,7 +568,7 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!DiscSetup/$$s,ff9" $(OUT)/!DiscSetup/ || exit 1; done
 	cp $(WORK)/icons/DiscManager/Sprites $(OUT)/!DiscSetup/Sprites,ff9
-	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup RAIDSetup VMSetup PrntSetup DeskSetup BinSetup PhoneSetup CastSetup IconBarSetup; do \
+	for p in BootLoader UnixSetup BTSetup TaskWinSetup SSHSetup VNCSetup RDPSetup WaylandSetup RAMSetup ShareSetup AcctSetup WineSetup FireSetup JoySetup JobSetup RAIDSetup VMSetup PrntSetup DeskSetup BinSetup PhoneSetup CastSetup IconBarSetup; do \
 	  for s in CoSprite CoSprite22 CoSprite11; do \
 	    cp $(WORK)/icons/$$p/$$s $(OUT)/!$$p/$$s,ff9 || exit 1; done; done
 	for s in CoSprite CoSprite22 CoSprite11; do cp $(WORK)/icons/UsersSetup/$$s $(OUT)/!LockSetup/$$s,ff9; done
