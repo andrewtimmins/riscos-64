@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile
+SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile fusset
 OBJECTS  := $(OBJ)/UsersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -70,8 +70,8 @@ $(WORK)/Users: $(WORK)/Users.elf | tools
 
 # The log-in window (c.login): a program on CLib (Tools.mk.sdk/mk), carried
 # in ResourceFS as the Filer carries its own, with its Templates (mklogin).
-$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(OBJ)/sdk/paper.o $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o $(OBJ)/sdk/paper.o
+$(WORK)/LoginTask: $(OBJ)/sdk/login.o $(OBJ)/sdk/lockwin.o $(OBJ)/sdk/paper.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/login.o $(OBJ)/sdk/lockwin.o $(OBJ)/sdk/paper.o
 
 # First-run setup (c.firstrun), carried the same way: Paper drawing
 # (c.paper) shared with the log-in window, the Theme page's file writer
@@ -125,6 +125,13 @@ $(WORK)/Sprites,ff9: mkpicture ../../SystemRes/DesktopBoot/Configure/mkicons \
 $(WORK)/frinc/paper.h: h/paper
 	@mkdir -p $(WORK)/frinc
 	cp $< $@
+
+# The lock screen's window when people may be signed in side by side
+# (c.lockwin, Doc.Plans.FastUserSwitching 6.2), part of the log-in window.
+$(WORK)/frinc/lockwin.h: h/lockwin
+	@mkdir -p $(WORK)/frinc
+	cp $< $@
+$(OBJ)/sdk/login.o $(OBJ)/sdk/lockwin.o: $(WORK)/frinc/lockwin.h
 
 $(OBJ)/sdk/%.o: c/% $(WORK)/frinc/paper.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
