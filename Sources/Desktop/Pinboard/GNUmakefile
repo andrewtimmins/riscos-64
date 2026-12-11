@@ -60,7 +60,7 @@ $(OBJ)/PinboardHdr.o: $(OBJ)/PinboardHdr.s
 
 $(OBJ)/%.o: c/% $(OBJ)/PinboardHdr.h | libraries headers
 	@mkdir -p $(OBJ)
-	$(CC) $(CFLAGS) -x c -c -o $@ $<
+	$(CC) $(CFLAGS) -DPB_MODULE -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
 $(OBJ)/sdk/%.o: c/% $(OBJ)/PinboardHdr.h $(SDK_LIBS) | headers
