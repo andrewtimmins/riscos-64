@@ -34,11 +34,15 @@ CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -
 .PHONY: all clean headers
 .SECONDARY:
 
+# The RiscOS-64 guest (Guests.RiscOS64, below).
+VIRT_IMAGE := ../../../Images/Virt/work/Image
+GUEST_RO   := $(if $(wildcard $(VIRT_IMAGE)),$(APP)/Guests/RiscOS64)
+
 APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
 UI_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/vmpage.h $(WORK)/inc/vmkeys.h
 
 all: $(WORK)/vmrun,e1f $(APP)/!RunImage,e1f $(APP)/vmrun,e1f $(APP)/Templates,fec $(APP)/Messages,fff \
-     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9 $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 $(APP)/Catalogue,fff $(APP)/Guests/UEFI
+     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(APP)/!Sprites,ff9 $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 $(APP)/Catalogue,fff $(APP)/Guests/UEFI $(GUEST_RO)
 
 headers:
 	$(call link_headers,$(WORK)/inc)
@@ -84,6 +88,12 @@ $(APP)/!Sprites,ff9: mksprite $(CFG)/mkicons
 $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9 &: mkglyphs
 	@mkdir -p $(APP)
 	python3 -I mkglyphs $(APP)/Glyphs,ff9 $(APP)/Glyphs11,ff9
+# The RiscOS-64 guest (the wizard's RiscOS-64 machines boot Guests.RiscOS64): Images.Virt's image, when it
+# has been built (gmake in Images/Virt first; without it the wizard says the guest is missing).
+$(APP)/Guests/RiscOS64: $(VIRT_IMAGE)
+	@mkdir -p $(APP)/Guests
+	cp $< $@
+
 $(APP)/Guests/UEFI: Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source
 	@mkdir -p $(APP)/Guests
 	cp Resources/Guests/UEFI Resources/Guests/UEFI-copyright Resources/Guests/UEFI-source $(APP)/Guests/
