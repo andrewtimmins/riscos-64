@@ -1129,3 +1129,91 @@ Limits, for R3 and R5:
   overlays (a DHCP callback spinning with the RISC OS lock held while the
   DHCP thread holding the stack's lock waits for it), with the merge base
   as well (qemu-trdpseat/dhcp-stall-base.log); rd then answers nothing.
+
+## 17  Phase R5 as built (11/12/2026, branch trdpusers)
+
+What was built:
+
+- RDPServer module (Networking/RDPServer, c.module), SWIs &83300 to
+  &83308 (Status, Sessions, Check, Attach, Frame, Input, Detach, Log,
+  State; Doc.Plans.Allocations). Listener on a ticker plus one OS_Worker
+  as SSHServer's; allow list, Access Remote|Admins (kept by Users,
+  RemoteSettings 1), EndDisconnected, Certificate [New], Kill, Status:
+  the *RDPServer commands are the !RDPSetup Choices lines. Once a minute
+  Users_RemoteSettings 0. Service_UserSessionSeat why 4, 6 or 7 on a
+  connection's seat ends it; Service_ProcessEnded detaches the session
+  whatever the process did.
+- Certificate: AcornSSL_MakeCertificate at first start into
+  <UnixFS$/etc>.rdp.cert/.key, P-256 (not RSA 3072: what AcornSSL's
+  maker gives), ten years, CN the machine's name; the SHA-256
+  fingerprint is logged and shown by *RDPServer Status for the page.
+- RDPSession (session/main.c, keys.c): one process per connection, ids
+  65534, on libfreerdp-server 3.34.2 (freerdp recipe 8). TLS is
+  AcornSSL's server role through FreeRDP$TLSServer (patch 5: the key
+  never enters the process); no OpenSSL fallback was needed or built.
+  NLA's NTLMv2 answer goes through a verify hook to RDPServer_Check,
+  which calls Users_CheckNTLM with R8 bit 1 and the address the module
+  saw; Attach makes the seat (OS_Seat 0 with the module's framestore)
+  and calls Users_AttachSession with the proof and the seat token.
+  Display: RDPServer_Frame copies the framestore when Wimp_Extend 72,1's
+  frames count moved; 64-pixel tiles compared with the last sent, sent
+  as Planar bitmaps in updates the client's MultifragMaxRequestSize
+  allows. Input: fast-path scancodes and Unicode to keys (keys.c) and
+  characters, mouse to pointer/buttons/wheel, all through OS_Seat 2.
+  The process peeks the socket each pass (Socket_Recv MSG_PEEK |
+  MSG_DONTWAIT): 0 bytes means the client went, then Detach.
+- Firewall (Internet c.firewall, Configure FireSetup): an "RDP" service,
+  TCP 3389, allowed by default from the local network as SSH is.
+- rdpdrive (test/rdpdrive.c): a host client on host FreeRDP that signs in
+  with NLA and runs steps (wait, shot to PPM, move, click, type, key).
+
+Bugs found and fixed on the way:
+- Users_CheckNTLM from an unprivileged caller passed pointers into the
+  caller's memory to the Users worker, another address space: a data
+  abort in ntlm_v2_check (CPU halted). The answer is now copied to RMA
+  first (Users c.accounts, b545e7044).
+- Users' one worker ran desktop_again_job, whose *Desktop returns only
+  when that desktop ends: after any log-off every later as_root job
+  (every remote NLA check) waited for ever. It now has a worker of its
+  own, "Users desktop" (c.worker, e3eb66212).
+- The firewall had no RDP rule: the client saw a reset (8e811750a).
+- The AcornSSL BIO failed a write that would block (EAGAIN on the first
+  full screen); it now polls for room up to 30 s (recipe 8, 3b8b3b00b).
+- RDPServer_Frame cleared R3 before reading the caller's room: the
+  client saw black. FreeRDP missed the end of stream through AcornSSL
+  (RDPSession span in CLOSE_WAIT): the peek above (14cacc4ab).
+
+Tests (QEMU instance 66, Backups/rdp-r5):
+- Wrong password refused (SEC_E_LOGON_DENIED, wrong-password-client.txt);
+  right one proved by Users ("password proved ... NTLMv2"), "rdptest" a
+  member of "remote" made with rdpusers.
+- New headless session on seat 1; the client's screenshot is the seat's
+  desktop (04); a Menu click on HardDisc opens its icon bar menu (04);
+  a click on Search opens it and typed "hello" appears (06).
+- The console stays at its log-in window throughout (05, 10).
+- Closing the client: "left disconnected", locked until it comes back;
+  reconnect restores it with the Search window and its text, and typing
+  goes on ("hello again", 07, 08). Each step's log in
+  serial-r5-final-rdp-lines.log.
+
+Found, not R5's (for R2 and Users):
+- With the console in a mode whose YEigFactor is 2 (QEMU's default
+  640 by 256), a remote seat is drawn with the console's eig factors:
+  text half height, the backdrop in the bottom half of the seat, menus
+  placed hundreds of pixels low (09). With the console in a 1024 by 768
+  EY1 mode the seat is right; the tests above ran so.
+- "Its lock screen first" on reconnect shows nothing: a remote seat has
+  no lock screen yet (R2's limit), so the reconnected session is used
+  straight away. NLA has proved the password, but the lock the session
+  asked for is not shown.
+
+Not done or not tested:
+- The Configure page is not wired to the module (the Choices lines are
+  the same commands; not run from a saved page). GFX/H.264, client
+  resize (OS_Seat 7 and Message_ModeChange), clipboard, sound, the
+  pointer shape, ErrorInfo reasons to the client, a rate limit on
+  wrong passwords, Kill, Service_UserSessionSeat 4/6/7 ending a
+  connection and EndDisconnected were built but not exercised. No board.
+- The full Ports build was started once by mistake (the image's "all"
+  target ran mkdiscapps: SANE, libjpeg-turbo); it was stopped and its
+  work removed.
