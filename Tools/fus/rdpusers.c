@@ -220,8 +220,11 @@ int main(int argc, char *argv[])
     rc = said(_swix(Users_DetachSession, _INR(0, 2) | _OUT(0), atol(argv[4]), atol(argv[2]),
                     (long)strtoul(argv[3], NULL, 10), &id), "detach");
     fprintf(out, "detached session %ld\n", id);
-  } else if (strcmp(argv[1], "-switch") == 0 && argc == 5)
-    rc = said(_swix(Users_SwitchSession, _INR(0, 2), 0L, argv[2], argv[3]), "switch");
+  } else if (strcmp(argv[1], "-end") == 0 && argc == 4)
+    rc = said(_swix(0x81E02 /* Users_LogOff */, _INR(0, 1), 8L, atol(argv[2])), "end");
+  else if (strcmp(argv[1], "-switch") == 0 && argc == 5)
+    rc = said(_swix(Users_SwitchSession, _INR(0, 2), 0L, argv[2],
+                    strcmp(argv[3], "-") == 0 ? 0L : (long)argv[3]), "switch");
   else {
     fprintf(out, "rdpusers: arguments?\n");
     rc = 1;
