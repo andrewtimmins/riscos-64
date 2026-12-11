@@ -904,3 +904,41 @@ soak (R7 to R10) are the following days.
   MS-RDPEAI; the Open Specifications Promise; "Remote Desktop Protocol (RDP)
   10 AVC/H.264 improvements in Windows 10 and Windows Server 2016"
   (techcommunity.microsoft.com).
+
+---------------------------------------------------------------------------
+
+## 15  Phase R1 as built (11/12/2026, branch trdpseat)
+
+- Kernel c.seat (h.seat): OS_Seat &92, eleven reasons (Doc.Interface.Seats;
+  KernelLib h.seats is the header R2, R3 and R5 use). Seat 0 is the
+  console; seats 1-7 are made by a module with a 32 bpp screen of their
+  own and a token. The caller's seat: OS_Seat 8's (a thread told to use
+  one), else its task's login session's seat (OS_Seat 4), else 0; a
+  thread with no task is always 0. Three state words (OS_Seat 10) make
+  it one load while nothing is attached.
+- Per seat in the kernel: the keyboard buffer and escape condition
+  (c.input: every reader resolves the caller's seat; writers, the
+  console and OS_Byte 138/153, stay seat 0's), the mouse, its buffer,
+  box, buttons, wheels and the key-state table (c.mousebuf: readers by
+  seat, KeyV/PointerV by device, always seat 0). OS_Seat 2 is the only
+  input to seats 1-7; it raises no event and calls no vector, keeps a
+  64-event ring for OS_Seat 3 and wakes the Wimp's input word.
+- VDU c.seat: OS_ReadModeVariable -1, OS_ReadVduVariables and
+  OS_ScreenMode 1 answer with the caller's seat's screen (size, 32 bpp,
+  eig 1,1, ScreenStart/DisplayStart the seat's framestore) unless its
+  output is a sprite; a mode change on a remote seat is a no-op at the
+  seat's size and &565 otherwise, the console untouched.
+- Not in R1 (left for R2 and later, as 4.2 and 4.3 allow): the palette
+  stays the machine's; pointer shape and hourglass per seat; drawing on
+  "the screen" from a remote task still goes to the console's desktop
+  state until the command window is per session; OS_Byte 202's modifier
+  and lock states are the machine's. No Users or Wimp source changed.
+- Tests: kernel self-test c.testseat (selftest_seats, 26 checks, with
+  TestProg "seat" started in an attached session), run twice at the
+  desktop in QEMU (*SelfTest by *WimpTask): all pass both times; the
+  remaining failures of both runs (36, 34) are the same families as the
+  3e332672e baseline's 36 on the same base disc (Filer timing, DrawFile,
+  surfaces, Wimp text, the Pinboard *Pin fault of FUS 14.9, load). The
+  test-prompt boot test: the baseline's own run already times out
+  against a stale boot.expected (no OS_Hypervisor lines); new and old
+  give the same failures apart from the seat checks, which pass.
