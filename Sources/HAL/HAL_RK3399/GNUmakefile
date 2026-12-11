@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init fdt uart serial entries exception gic timer smp vop video edp suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs
+C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs
 SHARED    := log cmos
 S_SOURCES := start entries
 
@@ -42,6 +42,11 @@ OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC) -I$(KERNEL)/$(WORK)/export \
             -I$(AARCH64)/$(INC) -I$(KERNELLIB)/$(INC)
+# NO_BOOT_WATCHDOG=1 (environment, diagnostic builds only): not armed at the end
+# of HAL_Init; only *Configure Watchdog arms it.  Clean-build when switching.
+ifneq ($(NO_BOOT_WATCHDOG),)
+  CFLAGS += -DHAL_NO_BOOT_WATCHDOG
+endif
 LDFLAGS  := -pie --no-dynamic-linker -T ../../../Tools/mk/image.ld
 
 .PHONY: all headers libraries clean test FORCE
