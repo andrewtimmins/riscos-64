@@ -904,3 +904,73 @@ soak (R7 to R10) are the following days.
   MS-RDPEAI; the Open Specifications Promise; "Remote Desktop Protocol (RDP)
   10 AVC/H.264 improvements in Windows 10 and Windows Server 2016"
   (techcommunity.microsoft.com).
+
+---------------------------------------------------------------------------
+
+## 16  Phase R3 as built (11/12/2026, branch trdpusers)
+
+Users only (Sources/Programmer/Users), on R1's OS_Seat through one small
+header, h.seatcalls (Attach, Info, and SetMode to prove a seat token, the
+one thing R1 does not yet offer as a call of its own).
+
+### 16.1  Interface
+
+| Call | Number | What |
+|---|---|---|
+| Users_AttachSession | &81E17 | R0 0, R1 seat (1 to 7), R2 the proof from CheckNTLM, R3 address, R4 client name, R5 the seat's token -> R0 session, R1 why (Service_UserSessionSeat's), R2 the seat it was on, R3 bit 0 show its lock screen first. Does 3.4's table: new (headless), reconnect, background, from the console (the screen locked, nobody chosen, "<name>'s desktop moved to <address> at HH:MM"), from another seat, same seat. Also runs the disconnected limit |
+| Users_DetachSession | &81E18 | R0 bit 0 sign out as well, R1 seat, R2 its token (root: none) -> R0 the session, now Disconnected (or ended) |
+| Users_RemoteSettings | &81E19 | 0 read: R1 flags (bit 0 administrators only), R2 disconnected limit in minutes (0 never), R3 addresses blocked now, R4 accounts paused now, R5 and R6 totals since start; also runs the disconnected limit. 1 write (administrators). 2 let every block and pause go. 8 and 9: a test seat made and destroyed (root; for Tools.fus.rdpusers before RDPServer exists) |
+| Users_CheckNTLM R8 bit 1 | (&81E0F) | a remote sign-in: R6 the client's address. Address and account lock-outs (5 per address in 10 minutes blocks it 15; 10 per account pauses its remote sign-in 15; the console never), wheel or "remote" (administrators only as an option), root never; on success R3 the proof (one use, 60 s, the account's) |
+| Users_Modify 7 R2 2 | | allow Windows sign-in with the NT hash pending: made the next time the person's password is checked successfully (log-in, unlock, Authenticate) |
+| Users_Enumerate sessions | | 116-byte entries: +56 seat, +60 state (0 console, 1 remote, 2 background, 3 disconnected), +64 attached or left (centiseconds), +68 address (48); flags bit 3 remote, 4 disconnected, 5 lock on return, 6 headless. Accounts: bit 6 hash pending, 7 in "remote", 8 may sign in remotely now |
+| Users_ReadConsole | | bit 4: people are signed in but nobody is at the screen; bit 2 also for a remote or headless caller (its Log off is its own) |
+| Service_UserSessionSeat | &81C4B | R2 session, R3 seat now, R4 seat before, R5 why: 0 new, 1 reconnect, 2 background, 3 from console, 4 from seat, 5 detached, 6 taken back, 7 ended |
+
+The plan's provisional &81E16 was already SessionSettings'; Allocations
+updated. The group "remote" is made (highest free gid in 101 to 999) the
+first time someone joins it. The setting is the line "rdp:" in /etc/users.
+Remote and headless sessions are never the global one (sesstable_heir);
+switching at the console to a remote or disconnected session (SwitchSession,
+*SwitchUser, the lock screen) takes it back with the password and sends
+why 6. When the last remote session ends and no Desktop waits, the log-in
+window comes back. Every attach, detach, refusal, block and pause is a
+"users: remote:" line.
+
+### 16.2  Tests
+
+- Host (gmake test-host): sesstable 56 checks (31 new: states, attach kinds,
+  heir, console side, expiry), remote 35 (permission, address and account
+  counting with wrap-safe times, eviction, proofs), sudoers 45 as before.
+- Users_SelfTest: pending hash (allowed, filled by a typed password, NTLM
+  then works, taken away), the group made, joined and left, and
+  CheckNTLM bit 1 on a lock-out table of its own (refused outside wheel and
+  remote, the proof and key once in remote, administrators only, five
+  wrong from an address blocking it, another address still allowed):
+  77 checks, 0 failed, from *SelfTest at the prompt in QEMU, run twice.
+  The kernel's other failures in QEMU (Filer, Pinboard, DrawFile, timing)
+  are outside Users.
+- QEMU (Tools.fus.rdpusers): FUS unchanged (a second person beside, switch
+  both ways, lock screen, sign out from outside); on a kernel with R1
+  merged: test seat made, address blocked after five refusals and the
+  block logged, cleared by RemoteSettings 2.
+- Not run end to end: a successful attach. The QEMU card keeps /etc on
+  FatFS, where accounts cannot have passwords, so no NT hash exists to sign
+  in with; that waits for an ADFS G card or R5's own run.
+
+### 16.3  What the other phases need from R3
+
+- R1: a reason that only checks a seat's token (h.seatcalls proves it with
+  SetMode at the seat's own mode, which works but is a side door).
+- R2 (Wimp): "the first task of a session takes the screen" becomes "takes
+  its seat" (a headless session's Desktop must start on its seat, not
+  seat 0); a lock screen per seat, shown when AttachSession R3 bit 0 says;
+  ReadConsole bit 4 for the empty console.
+- R5 (RDPServer): CheckNTLM with R8 bit 1 and R6 the address, then
+  AttachSession with the proof and the seat's token; DetachSession when the
+  connection goes; Service_UserSessionSeat why 4, 6 and 7 for its seat end
+  that connection; RemoteSettings 0 once a minute (the disconnected limit
+  runs from it); *RDPServer Access and EndDisconnected map to
+  RemoteSettings 1; the page's Status reads RemoteSettings 0.
+- R6: a remote non-administrator's shut down is still allowed by Users
+  (Task Manager and *Shutdown are not seat-aware yet); the lock screen
+  strings are in, the styling is R6's.
