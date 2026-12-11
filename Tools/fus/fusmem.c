@@ -58,6 +58,33 @@ int main(int argc, char *argv[])
     fclose(o);
     return 0;
   }
+  /* Phase 4: -notify <title> (Notify_Send, from the caller's login
+   * session), -notices <file> (Notify_Read: the caller's session's list),
+   * -run <path> (*Filer_Run, routed to the caller's session's Filer). */
+  if (argc > 2 && strcmp(argv[1], "-notify") == 0)
+    return _swix(0x82800 /* Notify_Send */, _INR(0, 7), 0x10L /* silent */, "fusmem", argv[2],
+                 "phase 4", 0L, 0L, 0L, 0L) != NULL ? 3 : 0;
+  if (argc > 2 && strcmp(argv[1], "-notices") == 0) {
+    FILE *o = fopen(argv[2], "w");
+    long s = -1;
+    if (o == NULL) return 1;
+    (void)_swix(OS_Process, _INR(0, 2) | _OUT(0), 25L, 0L, -1L, &s);
+    fprintf(o, "login session %ld\n", s);
+    for (long i = 0;; i++) {
+      uint8_t rec[2048]; long nid = -1, count = 0;
+      if (_swix(0x82802 /* Notify_Read */, _INR(0, 2) | _OUTR(0, 1), i, rec, (long)sizeof rec,
+                &nid, &count) != NULL || nid < 0)
+        break;
+      fprintf(o, "notice %ld of %ld: id %ld title %.64s\n", i, count, nid, (const char *)rec + 48);
+    }
+    fclose(o);
+    return 0;
+  }
+  if (argc > 2 && strcmp(argv[1], "-run") == 0) {
+    char line[300];
+    snprintf(line, sizeof line, "Filer_Run %s", argv[2]);
+    return _swix(OS_CLI, _IN(0), line) != NULL ? 3 : 0;
+  }
   if (argc > 2 && strcmp(argv[1], "-sessions") == 0) {
     FILE *o = fopen(argv[2], "w");
     long n = 1L << 30;
