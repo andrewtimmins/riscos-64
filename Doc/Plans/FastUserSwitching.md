@@ -1353,6 +1353,25 @@ QEMU results (instance 43, kernel of commit 9813cb451's tree):
 - Users_Enumerate's sessions: "session 3 uid 1000 flags 0 name user tasks
   14 / session 2 uid 1001 flags 1 name sam tasks 10".
 
+*SelfTest twice (instance 44, the tree of commit a1e95ae7e's parent with
+the fixes above, the boot's run on, then *SelfTest from an Obey file by
+*WimpTask; the host was loaded, load average 14 to 23 on 8 cores, so the
+timing checks fail freely):
+- Boot run: 7 failed (a MessageTrans timing, the translator's JIT sound
+  case, the SIGSEGV loop, the hourglass off at the end, font paint's
+  bracket, DrawFile's two pixel checks: QEMU and load). The login session
+  test 19 of 19, Users' self-test 0 failed.
+- First *SelfTest: 38 failed: the same Pinboard, Filer, DrawFile and
+  surface checks that fail on the baseline kernel in QEMU, plus load
+  ones (four "every task was let go" in other tests, CPU time, interrupt
+  latency, ArchiveFS's image close while the desktop's indexer had it).
+  The login session test 19 of 19 (its "every task was let go" passed).
+- Second *SelfTest: 25 failed, every one also failed by the baseline
+  (instance 42, kernel8-base.img, tpbfb before phases 1 and 2, run the
+  same way: 28 failed, of which 2 are that kernel's own Users check on the
+  login session and 1 a timing). Nothing fails on tfus1 that passes on
+  the baseline; Users' self-test 0 failed both times.
+
 Open (phase 4 and later):
 - The Pinboard (one `ws`), Free, WindowScroll and the Indexer started no
   task for session 2 (one workspace or one task each per machine); the
