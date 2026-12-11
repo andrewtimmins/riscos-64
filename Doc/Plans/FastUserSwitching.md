@@ -1616,8 +1616,12 @@ Open after phase 6:
   sent by the monitor's sendkey; letters and Return did arrive). Not
   looked into: try a real keyboard on the board first.
 - The Lock template's list icon had button type 0, which swallowed
-  clicks on the rows; fixed (type 3) in the last image (p6e), to be seen
-  by clicking a row.
+  clicks on the rows; fixed (type 3) in p6e and seen: clicking Jo Reed's
+  row chose her and the button became Sign in
+  (paper-2-lock-row-clicked-qemu.png).
+- In QEMU an icon bar click held for 0.15 s often does not open quick
+  settings while the machine is busy; held for 0.6 s it does every time
+  (the person row costs two Users_Enumerate passes when it opens).
 - "Configure..." in the Task Manager menu runs Resources:$.Apps.!Configure,
   which is not in this ROM ("Filer: there is no object of that name");
   pre-existing.
