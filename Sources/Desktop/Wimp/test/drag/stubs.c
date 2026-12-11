@@ -160,3 +160,22 @@ void     wimp_bar_icon_names(const wimp_win_t *bar, unsigned i, const char **tas
 int32_t  wimp_frame_title_furniture(void) { return 0; }
 int32_t  wimp_frame_buttons_width(const wimp_win_t *w) { (void)w; return 0; }
 unsigned wimp_frame_edges_at(const wimp_win_t *w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; return 0; }
+/* Seats (c.session's contexts, Doc.Plans.RDPServer 5.2): the state a
+ * context switch moves is, for these tests, the menu's being up, the
+ * caret and how many drags were cancelled, so leaktest can see each
+ * seat keep its own. */
+size_t wimp_ctx_xfer_all(uint8_t *blob, int op)
+{
+  uint8_t *at = blob;
+
+  WIMP_CTX_XFER(at, op, stub_menu_up);
+  WIMP_CTX_XFER(at, op, wimp_caretdata);
+  WIMP_CTX_XFER(at, op, stub_drag_cancels);
+  /* And the real per-seat state of the two files built here: the icon
+   * bar (c.window) and the desktop showing (c.desks). */
+  at += wimp_iconbar_ctx(blob != NULL ? at : NULL, op);
+  at += wimp_desks_ctx(blob != NULL ? at : NULL, op);
+  return (size_t)(at - blob);
+}
+int stub_use_seat = -1;
+int wimp_ctx_use_seat(int seat) { int was = stub_use_seat; stub_use_seat = seat; return was; }
