@@ -1401,3 +1401,88 @@ Open (phase 4 and later):
   14.6 with, for phase 3, two accounts signed in by *SwitchUser over rd,
   the switch both ways, a background sign-out, the task manager's Log off
   of the active one, and *SelfTest twice; Users changes by TryBoot only.
+
+### 14.9  Phase 4 as built: desktop programs per session (11/12/2026, tfus1)
+
+Tested in QEMU raspi3b (boards not used: the Pinebook was Andy's that
+night), RQ_HOME /projects/riscos-64/qemu-tfus1, the card of
+qemu-fus/base.qcow2 with this branch's kernel, instances 45 to 48.
+Evidence in Backups/fus-phase4.
+
+How each module kept its workspace, from the original (reimplement from
+the original: each module's 32-bit source read first):
+
+| Module | 5.30's model | Here before | Now |
+|---|---|---|---|
+| Pinboard | one workspace (s.ModHead: mytaskhandle, backdrop, Icon_list, Buffered_list, options), one task claimed at Service_StartWimp while mytaskhandle is 0 | the same block, found by the task through the private word: one Pinboard for the machine, so session 2 had none (grey backdrop) | the whole workspace once per login session (KernelLib h.sessionblocks); the private word is the table; each session's task takes its own session's block; a new session's block starts with the machine's options and backdrop (PreDesktop's) |
+| Free | one workspace (s.ModHead: task handle, windows list, poll word) and the filing systems' entry list | as 5.30 | the task, windows and poll word per session; the filing systems' entries stay one list for the machine; UpCall and Service_MemoryMoved mark every session's windows |
+| WindowScroll | one workspace (c.cmodule: task handle, poll word, *WimpScroll settings) | as 5.30 | per session, settings from the machine's; the wheel's EventV wakes only the task of the session shown (Service_UserSessionSwitched), every session's before the first switch |
+| Filer | one workspace (s.WkspEtc: the request queue, the option bytes, the viewers the UpCall handler marks) | one filerqueue_t: session 1's Filer ran session 2's boot items (14.8) | one queue per session; *Filer_Run, *Filer_Options, *Filer_Layout and *Filer_Thumbnails act on the caller's session's; UpCalls, Service_DiscDismounted and Service_FilerBadges reach every session's |
+| Switcher | the shutdown state lives in the task (s.Switcher's workspace is the task's) | already a static of each task manager program, so per session; but *StartDesktopTask's list was one for the machine | the start-up list keeps the session it was asked in and runs when that session's desktop starts (the machine's before anybody signed in, by the next desktop) |
+| Notify | RiscOS-64's own | one store, one poll word, one Notifications task | store, settings, poll word and watcher per session (5.3); every SWI works on the caller's session's, a machine program's on the session shown's |
+| TaskWindow | RiscOS-64's own TaskWindow_Host | one tabbed host | one host per session |
+| FileIndex (Indexer) | RiscOS-64's own | already per account and per desktop (desktopoffer); 14.8's "no Indexer in session 2" was the indexer starting late (QEMU: 25 s after the desktop) | unchanged |
+
+The rule for "whose block" (5.3): the calling program's login session
+(OS_Process 25); for a machine program (session 0) and the * prompt, the
+console's, which is the session shown (desktopoffer_route_session).  A
+session's block is made the first time it asks (its Desktop's
+Service_StartWimp, or a command of one of its programs), marked ended at
+Service_WimpCloseDown for its last task (from R3 to R5, no Wimp SWI from
+the service: the 14.8 deadlock), and its slot taken by the next new
+session, its block then freed.  Eight slots, slot 0 the machine's; a full
+table shares the machine's.
+
+Found on the way:
+- Wimp_ReadSysInfo 20, which TaskManager_EnumerateTasks and the task
+  manager's display read, listed every session's tasks: each person's
+  task manager showed the other's tasks, and session 2's Printers found
+  session 1's through Printers$Task and quit (QEMU, instance 45). It now
+  lists the caller's session's tasks and the machine's; the machine's
+  callers see all. Leak test, three more cases.
+- Users' quit pass (below) reads that list, so for a caller that is a
+  task of another session it finds none and falls back to the kill.
+
+Phase 3's open items:
+- Machine variables: when the session holding them (the first signed in)
+  ends with others still in, they go to the session now shown, as if that
+  person had signed in first (PreDesk, set_person, their environment,
+  Service_BootChoicesVarsSet). QEMU: after user's session was ended from
+  outside it, Choices$Write and Users$Name were sam's, and the log says
+  "the machine's variables are sam's now (login session 2)".
+- logoff_pending: one entry per session that asked (eight), not one flag.
+- Ending a session (Users_LogOff 8, and the rest after a log-off) sends
+  Message_Quit to each of its Wimp tasks and waits up to 3 s before *Kill
+  -Force. QEMU: "8 Wimp task(s) asked to quit, 6 left to end"; Search,
+  ResFiler, Pinboard, WiFi, Printers and the Display Manager did not
+  quit in time (Pinboard and ResFiler ignore Message_Quit, as 5.30's do;
+  the others not looked into).
+- c.testcreds' "every task was let go" waits as c.testlsess does.
+
+Tests:
+- Host: KernelLib test.sessionblocks (21 checks: own block, never
+  another's, the machine's fallback, a second block refused, an ended
+  session's block kept until a new session needs its slot and then handed
+  back, a full table); Wimp test.drag leaktest (with the task list cases)
+  and the other Wimp host tests; Users test-host sesstable 25 of 25.
+  "Filer started for B while A is active has B's ids" was phase 3's
+  (Users starts B's Desktop with B's ids; desktopoffer offers B's desktop
+  its own Filer).
+- QEMU, instance 46 (kernel8-p4b.img): user signed in at first run
+  (session 1), sam signed in beside (session 2). Each session: its own
+  Free, Filer, Search, Switcher, Pinboard, ResFiler, WindowScroll,
+  Display, NotifyApp, WiFi, Bluetooth, Printers, PhoneLink and Indexer
+  (*Tasks). Screenshots:
+  i46-s1.png (user's: Scratch pinned, a HardDisc viewer),
+  i46-s2.png (sam's: the backdrop, Home pinned, an Apps viewer, none of
+  user's; Printers on the bar),
+  i46-s2-afterA.png (a notice sent in session 1 while sam is at the
+  screen: no pop-up, no unread dot),
+  i46-s2-afterB.png (one sent in session 2: sam's pop-up and dot only),
+  i46-s1-back.png (back to user: user's viewer and pin, and user's own
+  notice popping up now),
+  i46-after-end1.png (user's session ended from outside: sam's desktop
+  goes on, with Characters started by *Filer_Run from session 2 on sam's
+  bar). Notify_Read in each session: session 1 lists only "For user (A)
+  only", session 2 only "For sam (B) only". *Filer_Run from session 2:
+  "Wimp: task Characters is login session 2's".
