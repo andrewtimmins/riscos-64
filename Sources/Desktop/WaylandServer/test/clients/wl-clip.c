@@ -7,6 +7,7 @@
  *   wl-clip paste          prints what is on the clipboard: a Wayland
  *                          client's selection, or what a RISC OS program
  *                          copied (Ctrl-C in Edit, say)
+ *   wl-clip -o FILE ...    any of these, saying what it says into FILE
  *   wl-clip --test         checks itself: a child copies, this process
  *                          pastes and compares; with WL_CLIP_RISCOS set (the
  *                          host test's fake Wimp, which plays a RISC OS
@@ -68,9 +69,12 @@ static bool connect_display(void)
   struct wl_registry *registry;
 
   if ((display = wl_display_connect(NULL)) == NULL) {
-    fprintf(stderr, "wl-clip: can't connect to the Wayland server (WAYLAND_DISPLAY %s): "
-            "is it running? (*WaylandServer Status)\n",
-            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "unset");
+    int e = errno;
+
+    fprintf(stderr, "wl-clip: %s: can't connect to the Wayland server (WAYLAND_DISPLAY %s, "
+            "XDG_RUNTIME_DIR %s): is it running? (*WaylandServer Status)\n", strerror(e),
+            getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "unset",
+            getenv("XDG_RUNTIME_DIR") ? getenv("XDG_RUNTIME_DIR") : "unset");
     return false;
   }
   registry = wl_display_get_registry(display);
@@ -397,6 +401,17 @@ static int test(void)
 
 int main(int argc, char *argv[])
 {
+  /* -o FILE: what it says goes to FILE (a program started by *RunAs or
+   * in another login session has no window of the caller's to say it in;
+   * Doc.Plans.FastUserSwitching phase 5's test). */
+  if (argc > 2 && strcmp(argv[1], "-o") == 0) {
+    if (freopen(argv[2], "w", stdout) == NULL || dup2(fileno(stdout), 2) < 0)
+      return 1;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    argv[2] = argv[0];
+    argv += 2;
+    argc -= 2;
+  }
   if (argc > 1 && strcmp(argv[1], "--test") == 0)
     return test();
   if (argc > 2 && strcmp(argv[1], "copy") == 0) {

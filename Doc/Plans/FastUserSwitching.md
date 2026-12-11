@@ -1638,3 +1638,180 @@ Open after phase 6:
   times (the wait), the quick settings row, Configure's dialogue, and an
   administrator's Shut down anyway with another session up; Andy looks at
   the monitor.
+
+### 14.11  Phase 5 as built: Linux apps and services per session (11/12/2026, tfus1)
+
+QEMU only (instance 51, kernel8-p5a.img in qemu-tfus1, its card a copy
+of instance 50's with the three test accounts); no board. Evidence is in
+Backups/fus-phase5.
+
+What was built:
+- KernelLib h.sessionshown (new): `session_hidden(own, shown)` (true only
+  when both are real sessions and differ: session 0 is never hidden) and
+  a small per-session value table (8 entries, spinlocked) used by
+  CPUPerf. Host test Lib/KernelLib/test/sessionshown: 27 checks, 0 failed.
+- Users: Service_UserLoggedOff now gives R4 the login session that ended
+  (R2 uid and R3 name as before), so a module can drop per-session state
+  without asking Users. A session signed in beside gets
+  PosixEnv$XWAYLAND_DISPLAY ":<100+session>" in its overlay.
+- WaylandServer (c.module rewritten): a table of up to 8 servers, one per
+  login session, keyed by session. Service_StartedWimp (issued by each
+  session's Desktop task) asks for the caller's session's server; the
+  worker starts it with OS_Process Start attribute bit 10 so the server
+  is that session's task, for that session's person (uid, runtime
+  directory /dev/shm/run/<uid>, X display :<100+session>). Nothing is
+  killed and restarted on a switch. Service_UserLoggedOff R4 stops only
+  that session's server; ProcessEnded frees the slot. Session 0 (nobody
+  signed in, the boot) keeps the old behaviour. The machine's
+  PosixEnv$WAYLAND_DISPLAY and XDG_RUNTIME_DIR follow the session that
+  holds the machine's variables only. *WaylandServer Start, Stop and
+  Desktop On act on the caller's session (from the * prompt, the shown
+  one); *WaylandServer Status lists every server and marks the shown one.
+- WaylandServer (c.server): each server knows its own login session
+  (OS_Process 25, R1 0) and checks the session shown (R1 -1) on its
+  125 ms tick. While hidden, SURFACE_FRAME events and the late-callback
+  tick keep frame callbacks back (counted); when shown again they are all
+  answered at once. Log lines: "login session N is not shown: frame
+  callbacks withheld until it is" and "login session N is shown again:
+  frame callbacks answered for W window(s), K kept while hidden". A
+  client's uid must be the server's person's, not the console's. The X
+  window manager tries display numbers from the one it was given.
+- Clipboard: isolated by construction. Each session's clients reach only
+  their own session's server (their own socket under their own runtime
+  directory, and the server refuses any other uid); the server's Wimp
+  bridge (Message_ClaimEntity, DataRequest) is its own session's task, so
+  its broadcasts stay in that session (14.7's broadcast rule).
+- SoundStream: each output stream records the login session of the task
+  that opened it. While that session is not shown the handler mixes it
+  with SharedSound's mute flag: samples are still taken (the player keeps
+  draining, decision 3) but nothing is heard; the bytes are counted.
+  Service_UserSessionSwitched logs "SoundStream: login session N shown
+  (was M): X stream(s) muted, Y heard". SoundStream_Info returns R6 muted
+  bytes and R7 the stream's session; *SoundStreams shows "login session
+  N (not shown: muted)" and the muted count. Input (microphone) streams
+  of a hidden session get silence (zeros), the same counters.
+- Camera: Camera_Frame and the V4L2 read and dequeue paths give a hidden
+  session's program no frame (counted; *CameraInfo prints "Frames refused
+  to programs of a login session not shown").
+- CPUPerf: the session power mode (*CPUSpeed Session, CPUPerf_Settings 6)
+  is stored per login session; the shown session's mode is in force, the
+  system's for a session without one. Switching logs "CPUPerf: login
+  session N shown: mode X (its own/the system's)"; Service_UserLoggedOff
+  R4 drops the ended session's mode (power-mode-session-override).
+- Notify: quick settings shows Mock-up 1b's "Sound of other people is
+  muted while you are here" under a rule while anybody else is signed in
+  beside (message token Muted). Built (kernel8-p5b.img) but not seen on
+  the screen: on that boot, in sam's session, the desktop stalled (below)
+  before the popover would open.
+- wl-frames (new test client) counts frame callbacks a second; wl-clip
+  takes -o FILE, since a program in another session has no window of the
+  caller's to write in.
+
+Host tests: WaylandServer `gmake test` all passed, including a hidden
+session (fake OS_Process 25): wl-frames got 1864 callbacks in 0.8 s
+shown, 0 in 1.5 s hidden, and its next one 3 ms after being shown again.
+
+QEMU, instance 51 (serial log i51-switch-tests-serial.log):
+- A = session 1 (user), its server "task 103, for uid 1000, login
+  session 1 (the machine's variables)", X display :101. wl-frames ran in
+  A as user at 3 to 19 callbacks a second (QEMU's Wimp pace).
+- `wl-clip copy SECRET-A-1234` in A; a paste in A gave it back
+  (i51-a-paste-in-a.png).
+- *SwitchUser sam: sam signed in beside as session 2. "WaylandServer:
+  login session 1 is not shown: frame callbacks withheld until it is";
+  wl-frames went on running and printed "0 frame callbacks (total 899)"
+  every second while B was shown.
+- B's own server: "started, task 160, for uid 1001, login session 2" on
+  /dev/shm/run/1001/wayland-0 and X display :102, A's still running;
+  *WaylandServer Status listed both.
+- Paste in B as sam (RunAs sam, session 2, sam's socket): "client wlclip2
+  connected, uid 1001", and wl-clip said "the clipboard has no text"
+  (paste-b-while-a-holds.txt): A's text did not reach B.
+- Sound: sstone (a SoundStream tone) started in A and in B. With B shown,
+  *SoundStreams: "task 217, login session 1 (not shown: muted)" and
+  "task 221, login session 2" (soundstreams-b-shown.txt); back in A the
+  other way round (soundstreams-a-shown.txt), and "SoundStream: login
+  session 1 shown (was 2): 1 stream(s) muted, 1 heard". QEMU's raspi3b
+  has no sound output (SharedSound never fills: "fills 0, played 0"), so
+  the muted byte count could not grow here; the counter is a board check.
+- CPUPerf: *CPUSpeed Session Powersave in A and Performance in B, then
+  each switch logged "CPUPerf: login session 1 shown: mode Powersave (its
+  own)" and "login session 2 shown: mode Performance (its own)". QEMU has
+  no clock control, so only the bookkeeping is seen.
+- Back to A (*SwitchUser user): "login session 1 is shown again: frame
+  callbacks answered for 1 window(s), 0 kept while hidden" (wl-frames
+  was waiting on its one callback, which the tick answers), wl-frames
+  counted again (3 a second), "login session 2 is not shown", and a paste
+  in A as user still gave SECRET-A-1234 (paste-a-after-return.txt,
+  i51-a-back.png).
+
+Lock screen Up and Down (open from 14.10): the cause is not the lock
+screen. lockwin_key handles &18F and &18E and the Wimp passes them on
+(no K in the field's validation), but no keyboard driver puts a cursor
+key into the keyboard buffer: the USB key map (HWSupport/USB c.keymap)
+has no entries for HID usages &4F to &52 (its own comment calls the
+cursor and function keys "the next slice"), the Bluetooth and Virtio
+drivers use the same map (VNCServer c.input gives Up a low-level key,
+&59, but no character). On 5.30 the kernel's key handler, fed by KeyV,
+puts &8C to &8F in the buffer, and RDCH (s.PMF.key 1173-1215) turns
+them into NUL and the code under the Wimp's *FX 4,2 and key bases of 2
+(Wimp02 resetkeycodes); our kernel has neither the key bases nor that
+step, and our Wimp does not set *FX 4,2. So every desktop program
+misses the cursor keys from a real keyboard, not just the lock screen. Not fixed in phase 5: it is the
+kernel's RDCH, the Wimp's resetkeycodes and four drivers, all shared,
+needing the full test runs; a task of its own.
+
+*SelfTest twice (Obey file by *WimpTask, at the desktop, one person
+signed in), this branch (kernel8-p5a.img, instance 51) beside phase 6's
+last kernel (kernel8-p6e.img, instance 52) at the same time, same card
+copy, host load average about 21 on 8 cores (logs selftest-p5a-51.log,
+selftest-p6e-52.log; failed checks by text, timings blanked, f51.txt,
+f52.txt):
+- p6e: 35 then 32 failed.
+- p5a: run 1, 36 failed. Run 2 stopped in the LinuxSubsystem test after
+  3 failures: LinuxTest forked, the child "ended with exit code 42", and
+  the parent stayed "waiting" for hours (*Tasks; the desktop and rd went
+  on). No kernel, CLib or LinuxSubsystem file differs between the two
+  kernels (git diff abebbd942..HEAD), so this is the kernel's
+  intermittent child-wait, not phase 5; it did not happen in run 1 or on
+  p6e. Phase 3 and 4 logs show the same family (the SIGSEGV loop, a
+  lost wake).
+- Failed on p5a and not on p6e (12): seven Filer timings ("within half a
+  second": showed in 57 to 728 cs), the idle tick, a worker's wake
+  count, a centisecond timer, and "a return code over Sys$RCLimit is an
+  error" and "the next piece comes from memory", both of which also
+  failed on phase 3's and 4's kernels (Backups/fus-phase4). 22 failed on
+  p6e and not here. Nothing that passes on p6e fails here for a reason
+  in a module phase 5 changed. The kernel's own login-session checks
+  passed; they flip the console's session to 7 and back, and the
+  WaylandServer logged "login session 1 is not shown" and "shown again"
+  each time, as it should.
+
+Open after phase 5:
+- Cursor keys (above): drivers, kernel RDCH key bases, Wimp *FX 4,2.
+- On the p5b boot (host load average 31 on 8 cores) the Wimp's lock was
+  held for minutes by WindowScroll, itself blocked on a kernel mutex in
+  FileSwitch (thread dumps in i51-p5b-wimp-lock-stall.log); the first p5a
+  boot showed the same shape (Search holding the Wimp's lock waiting for
+  FatFS) and a restart cleared it. A Wimp task doing file I/O with the
+  Wimp's lock held; no phase 5 module is in either chain. To look at.
+- A program started by *RunAs with no window (wl-frames from rd) writes
+  to the VDU, which draws over whatever desktop is shown, either
+  session's; after a screenful of it the lock screen did not repaint on
+  that boot (i51-lock-not-redrawn.png), and drew normally on a fresh
+  boot. Pre-existing; RunAs children should get a task window or a sink.
+- Programs started in session 2 by root (*WimpSession -Start 2) get the
+  machine's variables, so session 1's WAYLAND_DISPLAY; sam's own desktop
+  tasks get the overlay and sam's socket. Only matters for root.
+- From rd, *Set PosixEnv$... leaves a trailing space in the value (the
+  root paste failures in the log, ENOENT); *SetEval "..." does not.
+- Xwayland per session: the display numbers are given and published, but
+  Xwayland itself was not started in QEMU.
+- Board: all of it. On the Pi and the Pinebook: Chromium (or foot) in A
+  keeps running while B is shown and paints at once on return; a tone or
+  music in A is not heard while B is shown and the muted count grows,
+  and is heard again on return; the microphone gives silence to A's
+  recorder and the camera no frames to A's program while B is shown (the
+  camera lamp and *CameraInfo); CPU clocks follow each session's power
+  mode on switch (*CPUSpeed); the quick settings note with two people
+  signed in; Andy listens and looks at the monitor.
