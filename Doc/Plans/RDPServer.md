@@ -1010,3 +1010,112 @@ window comes back. Every attach, detach, refusal, block and pause is a
   test-prompt boot test: the baseline's own run already times out
   against a stale boot.expected (no OS_Hypervisor lines); new and old
   give the same failures apart from the seat checks, which pass.
+
+## 16  Phase R2 as built (11/12/2026, branch trdpseat)
+
+What was built, in the Wimp only (no kernel or Users source changed):
+
+- Contexts (c.session). The console is context 0; each login session on
+  a remote seat gets a context of its own, 1 to 7, kept while the session
+  lasts even when its seat lets it go (parked), so a reconnect finds its
+  menus gone but its icon bar, caret and pages as they were. Each file
+  keeps its per-seat state in its own statics as before and moves it in
+  and out of a context's blob (wimp_*_ctx, WIMP_CTX_XFER): c.input
+  (pointer, buttons, pending click, every drag, autoscroll, repeat),
+  c.menu (tree, dialogue, chain, the caret before it), c.keys (key
+  buffers, the keyboard claim, Escape), c.caret, c.window (the icon bar:
+  one window per session, its layout, pages, overflow), c.panel,
+  c.screenlock and c.desks; 26.6 KB a context. The lock loads the calling
+  task's session's context when taken (c.task, lock_taken) and the
+  console's when let go, so code that reads without the lock sees seat 0
+  exactly as before; wimp_ctx_enter/leave choose one explicitly (the
+  seat pump, composition, *WimpSession's switch). With no remote seat
+  every one of these is a single test.
+- Visibility. Context 0 shows the machine's windows and the console's
+  session, unless that session is on a remote seat (then nobody's: the
+  console asked to show a remote session shows its bare backdrop until
+  R3 moves the session); a remote context shows its own session's
+  windows only. wimp_win_live (shown on some seat) keeps window buffers
+  painted and asks tasks to redraw for every live seat. Error boxes go to
+  the seat of the caller's session; a machine's error box stays seat 0's.
+- Input (c.seats, c.wimp). Each attached seat is pumped in its context,
+  the thread made to read that seat by OS_Seat 8 (the enter), through the
+  ordinary readers (OS_Mouse, the key buffer), when input arrives or its
+  last pump left readings or a timed wait (a press becoming a drag). The
+  raw ring (OS_Seat 3) is drained. A remote context has no surfaces,
+  desktop keys, Alt+Tab, motion, overview, hover pointers or keyboard
+  claim of the console.
+- Composition (c.redraw, c.seats). Damage for a remote session's window,
+  or marked from its context, goes to its seat's single bounding box
+  instead of the console. At the end of every composite each seat with
+  damage is composed in its context, back to front from the same window
+  buffers (OP_PUT_USER), over a plain backdrop, with its menu and drag,
+  into a 32 bpp target sprite of the seat's size, the rectangle copied
+  into the seat's framestore (OS_Seat 6 R4, R5 pitch) and, once its owner
+  has named a driver (Wimp_Extend 72, 0), GraphicsV 33 called with it
+  (R3 0: the driver's own framestore). Modern motion effects are not run
+  for a remote session's windows.
+- Command window per session (c.command). A program of a remote session
+  that writes text is always handed to a task window started in its own
+  session (OS_Process 25 around *TaskWindow), so it opens on its seat;
+  its screen codes never take the console, and it never takes the
+  console's keyboard.
+- Interfaces: Wimp_Extend 72 (the seat's driver; a seat's session,
+  frames and context) and *WimpSeat (root), a test seat driver for QEMU
+  until RDPServer exists: -Create, -Attach, -Input, -Click, -Save (PPM),
+  -Destroy; the list gives each seat's frames, input passes, events and
+  pointer as the Wimp reads it there (Doc.Plans.Allocations).
+
+Tests:
+- Host leak test (test/drag leaktest, 109 checks): sessions A (console),
+  B (background), C on seat 1 and D on seat 2, all live at once: each
+  seat shows its own session only and hit-tests only its windows; the
+  console is as before; handles and broadcasts stay per session across
+  seats; one icon bar window per session, the console's untouched; a menu
+  and caret on seat 1 never appear on seats 0 or 2 and seat 0's drag goes
+  on; error boxes by seat; seat damage routed by context and by window;
+  the console switching to a remote session never shows it there; a
+  detached session parked and reattached to another seat with its bar; a
+  parked session's context freed with its last task.
+- QEMU (instance 63, qemu-trdpseat; Backups/rdp-r2): user signed in at
+  the console (session 1), *WimpSeat -Create 1024 768, -Attach 1 2, then
+  *SwitchUser sam: sam's desktop (session 2) starts on seat 1 with its
+  own backdrop and icon bar (seat1-sam.png) while the console shows
+  user's (console-user.png). -Input on seat 1 (pointer, Menu down, up)
+  opened the HardDisc icon's menu on seat 1 (seat1-menu.png) and nothing
+  on the console (console-while-seat1-menu.png); -Click with Select on
+  the HardDisc icon opened sam's Filer viewer on seat 1
+  (seat1-filer-viewer.png), the console unchanged
+  (console-while-seat1-viewer.png). *WimpSeat's list showed the pointer
+  and buttons read through OS_Seat 8 as injected.
+- *SelfTest, fresh boots side by side under the same host load (load
+  average 24 on 8 cores), the merge base 23a840ca0's Wimp (instance 64)
+  and R2's (instance 65): neither run finished. Both stopped making
+  progress in the desktop tests just after the Pinboard checks (the base
+  at 443 s with the SelfTest thread blocked on a futex for the rest of
+  the hour; R2 at 636 s, a little further, after the *Configure Wimp
+  checks), so the second pass never got going either. Failures up to
+  there: base 17, R2 10, and every one of R2's 10 is also in the base's
+  list (Service_CloseFile ZIP, nodes and tasks let go, MessageTrans
+  token timing, SIGSEGV handler, G dates, the four Pinboard *Pin checks).
+  No new failure; a full two-pass comparison still needs a quieter host
+  or the board (Backups/rdp-r2/selftest-base.log, selftest-r2.log).
+
+Limits, for R3 and R5:
+- Icons do not move between bars when a session changes seat (R3 moves
+  sessions); a session's tasks should start after it is attached (R3's
+  headless sign-in does) for its icons to be on its own bar.
+- No lock screen on a remote seat (the screen lock state is per context
+  but nothing locks one); no pointer shape or hourglass per seat (the
+  client draws its own pointer); no Message_ModeChange when a seat is
+  resized (the context's box and icon bar follow, R5 sends it).
+- Composition is target then framestore (two copies), damage a single
+  box, a window that changes size on a remote seat is repainted whole,
+  and no rounded corners, shadows or Modern panel card are drawn there.
+- Wayland surfaces are not served on remote seats (5.4).
+- A session with a remote context is shown on no console until R3 takes
+  it back (OS_Seat 4 with R1 0).
+- Seen in QEMU, not R2's: a DHCP/Internet deadlock at boot on some
+  overlays (a DHCP callback spinning with the RISC OS lock held while the
+  DHCP thread holding the stack's lock waits for it), with the merge base
+  as well (qemu-trdpseat/dhcp-stall-base.log); rd then answers nothing.
