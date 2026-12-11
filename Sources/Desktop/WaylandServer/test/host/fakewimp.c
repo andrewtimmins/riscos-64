@@ -673,6 +673,30 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
       }
       return NULL;
     }
+    /* OS_Process 25 (LoginSession), fast user switching (c.server's
+     * frame callbacks while hidden): the server's own session is
+     * WL_FAKE_SESSION (unset: 0, never hidden); the session shown is the
+     * number in the file WL_FAKE_SHOWN names, which wl-frames --test
+     * writes to play a switch to another person and back. */
+    case OS_Process:
+      if (r[0] == 25 && out[0] != NULL) {
+        long        v = 0;
+        const char *own = getenv("WL_FAKE_SESSION"), *path = getenv("WL_FAKE_SHOWN");
+
+        if (r[1] == 0 && own != NULL)
+          v = atol(own);
+        else if (r[1] == -1 && path != NULL) {
+          FILE *f = fopen(path, "r");
+
+          if (f != NULL) {
+            if (fscanf(f, "%ld", &v) != 1)
+              v = 0;
+            fclose(f);
+          }
+        }
+        *out[0] = v;
+      }
+      return NULL;
     case OS_ReadModeVariable:
       if (out[2] != NULL)
         *out[2] = r[1] == 4 || r[1] == 5 ? 1 : r[1] == 11 ? 1919 : r[1] == 12 ? 1079 : 0;
@@ -766,11 +790,13 @@ bool oscond_wait(oscond_t *c, osmutex_t *m, int64_t ns)
 
 #include "xwm.h"
 
-void xwm_init(struct wl_display *display, const char *runtime, uint32_t uid, bool publish)
+void xwm_init(struct wl_display *display, const char *runtime, uint32_t uid, int first,
+              bool publish)
 {
   (void)display;
   (void)runtime;
   (void)uid;
+  (void)first;
   (void)publish;
 }
 

@@ -46,7 +46,6 @@ bool wimp_buffer_holds(const void *b) { (void)b; return true; }
 _kernel_oserror *wimp_buffer_error(void) { static _kernel_oserror e = { 0, "nomem" }; return &e; }
 _kernel_oserror *wimp_buffers_describe(void) { return NULL; }
 void wimp_win_buffer_retire(void *a) { free(a); }
-void wimp_caret_set(const int32_t *b) { (void)b; }
 void wimp_composite_all(void) {}
 bool wimp_config_iconbar_flipped(void) { return false; }
 void wimp_icon_drop_sprites(wimp_win_t *w) { (void)w; }
@@ -79,7 +78,9 @@ const void *wimp_sprites_bad_area(const char **w) { (void)w; return NULL; }
 bool wimp_task_anyone_wants(uint32_t a) { (void)a; return false; }
 unsigned wimp_task_broadcast(uint32_t r, const void *b, size_t n) { (void)r; (void)b; (void)n; return 0; }
 void wimp_task_bye(uint32_t a) { (void)a; }
-wimp_task_t *wimp_task_calling(void) { return NULL; }
+/* The calling task (leaktest sets it, the others leave it NULL). */
+wimp_task_t *stub_calling;
+wimp_task_t *wimp_task_calling(void) { return stub_calling; }
 void wimp_task_wake(wimp_task_t *t) { (void)t; }
 unsigned wimp_text_width(const char *s) { return 16u * (unsigned)strlen(s); }
 uint32_t wimp_threed_flags(void) { return 0; }
@@ -94,10 +95,22 @@ void effects_closing(const wimp_win_t *w, bool to_bar) { (void)w; (void)to_bar; 
 void effects_slide(const wimp_win_t *w) { (void)w; }
 void wimp_overview_toggle(void) {}
 bool wimp_screenlock_allows(const wimp_win_t *w) { (void)w; return true; }
+/* Login sessions (c.session, built with WIMP_HOST_TEST): the task list
+ * and what a switch calls outside it, which leaktest.c looks at. */
+wimp_task_t *stub_tasks;
+wimp_task_t *wimp_task_first(void) { return stub_tasks; }
+int          stub_drag_cancels;
+void         wimp_drag_cancel(void) { stub_drag_cancels++; }
+uint32_t     stub_errorbox_session;
+uint32_t     wimp_errorbox_session(const wimp_win_t *w) { (void)w; return stub_errorbox_session; }
+int          stub_everything_again;
+void         wimp_screenlock_everything_again(void) { stub_everything_again++; }
 /* Since 04/12/2026: what c.desks (built with WIMP_HOST_TEST) calls, which
  * c.window now calls for every open (Doc.Plans.VirtualDesktops).  The
  * desktest's own checks set these; the other tests leave them alone. */
 int32_t      wimp_caretdata[6] = { -1, -1, 0, 0, 0, 0 };
+/* The caret set is the caret had: leaktest reads it back. */
+void wimp_caret_set(const int32_t *b) { memcpy(wimp_caretdata, b, sizeof wimp_caretdata); }
 uint32_t     wimp_input_word;
 bool         wimp_running = true;
 _kernel_oserror wimp_err_bad_task_handle = { 0x298, "BadTaskHandle" };

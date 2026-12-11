@@ -28,11 +28,14 @@
 # closedowntest.c: what Wimp_CloseDown takes with a task (c.closedown),
 # 06/12/2026.
 #
+# leaktest.c: the login sessions' leak test (c.session), 10/12/2026.
+#
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -Ihost -D_DEFAULT_SOURCE
 
-all: work/dragtest work/cornertest work/icontexttest work/desktest work/closedowntest
+all: work/dragtest work/cornertest work/icontexttest work/desktest work/closedowntest work/leaktest
+	./work/leaktest
 	./work/dragtest
 	./work/cornertest
 	./work/icontexttest
@@ -51,14 +54,25 @@ work/window.o: ../../c/window ../../h/wimp | work/inc
 work/desks.o: ../../c/desks ../../h/wimp | work/inc
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -DWIMP_HOST_TEST -D_DEFAULT_SOURCE -Iwork/inc -Ihost -c -x c ../../c/desks -o $@
 
-work/dragtest: dragtest.c stubs.c work/window.o work/desks.o | work/inc
-	$(CC) $(CFLAGS) -o $@ dragtest.c stubs.c work/window.o work/desks.o
+work/session.o: ../../c/session ../../h/wimp | work/inc
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -DWIMP_HOST_TEST -D_DEFAULT_SOURCE -Iwork/inc -Ihost -c -x c ../../c/session -o $@
 
-work/cornertest: cornertest.c stubs.c work/window.o work/desks.o | work/inc
-	$(CC) $(CFLAGS) -o $@ cornertest.c stubs.c work/window.o work/desks.o
+HOSTWIMP := work/window.o work/desks.o work/session.o
 
-work/desktest: desktest.c stubs.c work/window.o work/desks.o | work/inc
-	$(CC) $(CFLAGS) -o $@ desktest.c stubs.c work/window.o work/desks.o
+work/dragtest: dragtest.c stubs.c $(HOSTWIMP) | work/inc
+	$(CC) $(CFLAGS) -o $@ dragtest.c stubs.c $(HOSTWIMP)
+
+work/cornertest: cornertest.c stubs.c $(HOSTWIMP) | work/inc
+	$(CC) $(CFLAGS) -o $@ cornertest.c stubs.c $(HOSTWIMP)
+
+work/desktest: desktest.c stubs.c $(HOSTWIMP) | work/inc
+	$(CC) $(CFLAGS) -o $@ desktest.c stubs.c $(HOSTWIMP)
+
+# leaktest.c: two login sessions, A's windows, icons, messages, clipboard,
+# caret, drags and desktops never reaching B nor B's A (c.session;
+# Doc.Plans.FastUserSwitching 4.5, 14.3), 10/12/2026.
+work/leaktest: leaktest.c stubs.c $(HOSTWIMP) | work/inc
+	$(CC) $(CFLAGS) -o $@ leaktest.c stubs.c $(HOSTWIMP)
 
 # icontexttest.c: how much of an icon's text the Wimp copies (c.icontext),
 # under AddressSanitizer so a copy too short for its typing shows.
