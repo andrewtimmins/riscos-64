@@ -242,7 +242,7 @@ values in full).
 | 50 | DeviceStats | R1 device name, R2 `block_stats_t*`, R3 size | R0 kernel's size or 0. **Program-callable.** |
 | 51 | DeviceIdentity | R1 device name, R2 `block_identity_t*` | R0 1 if described. **Program-callable.** |
 | 52 | DismountDisc | R1 FS, R2 disc | Driver's `dismount`. Anyone for a removable non-SD device; otherwise administrator only. |
-| 53 | NameDisc | R1 FS, R2 disc, R3 new name | Administrator only. Name: 1-31 characters, none of space `. : $ / & @ ^ % \ # *`. |
+| 53 | NameDisc | R1 FS, R2 disc, R3 new name | Administrator only. Name: 1-31 characters, none of control characters, space or `. : $ / & @ ^ % \ # * "` or `\|`; Mount cleans a name by the same rule. |
 | 54 | CheckDisc | R1 FS, R2 disc, R3 `VFS_CHECK_` (REPAIR 1, AT_MOUNT 2), R4 report buffer, R5 size | Anyone may check; repairing needs an administrator |
 | 55 | FormatDevice | R1 device, R2 FS, R3 disc name, R4 flags (variant in bits 0-7; `VFS_FORMAT_BOOT_OK` `&100`), R5 report buffer, R6 size | Administrator only. Refused while anything on the device is mounted, and on the boot device unless `BOOT_OK`. |
 | 56 | ReadPartitions | R1 whole device, R2 `vfs_partition_table_t*`, R3 size | R0 kernel's size. **Anyone.** |
