@@ -1519,3 +1519,118 @@ Open after phase 4:
   Filer viewer, a notice in one not seen in the other, *Filer_Run from
   each, ending the first person's session with the second's running,
   and *SelfTest twice.
+
+### 14.10  Phase 6 as built: the switching UX (11/12/2026, tfus1)
+
+QEMU only (instance 50, kernels kernel8-p6c to p6e.img in qemu-tfus1);
+no board. Test accounts on the QEMU card: user (Andy Timmins,
+administrator, logs in by itself), sam (Sam Taylor), jo (Jo Reed).
+Screenshots are in Backups/fus-phase6, each "-qemu.png" beside the mock-up
+of the same name. Pixel sizes compare directly: QEMU's 1024x768 and the
+mock-ups' 1920x1080 are both 2 OS units a pixel.
+
+What was built:
+- Users_SessionSettings (&81E16, Users c.fusset): R0 0 reads R1 flags
+  (bit 0 several people at once, bit 1 lock the leaver), R2 most at
+  once, R3 the background policy (0 low priority, 1 as normal, 2
+  paused), R4 the memory cap, R5 the RAM in MB; R0 1 writes R1-R3 (root
+  or wheel). Kept as "fus:<flags>:<most>:<policy>" in /etc/users. The
+  cap is 2 up to 1.1 GB, 6 up to 4.2 GB, else 8 (and SESS_MAX). A log-in
+  beside the others past the limit, or with switching off, is refused
+  (&-errors OneAtOnce and MostIn). The policy is stored only: applying it
+  is phase 7.
+- The lock screen (Users c.lockwin, template Lock in mklogin): one layout
+  in both looks (Andy, 10/12: one layout). On the left everyone who is
+  not hidden, each with a letter circle (colour by initial), the name and
+  "Signed in · locked at 22:12", "Signed in · 4 programs" or "Not signed
+  in"; on the right the chosen person, their status, the password field
+  and Shut down... and Unlock / Switch / Sign in. A wrong password shows
+  "Password not recognised." in red; from the third failure the button
+  is shaded for a doubling wait with "You can try again in N seconds".
+  With switching off only the locked person is listed.
+- Users_Lock R0 bit 0 with R1 a name opens the lock screen with that
+  person chosen; *SwitchUser <name> from a desktop task does the same
+  (for Key$n); from root (rd) it still switches directly.
+- Users_LogOff bit 4: end the session without the quit pass.
+- Task Manager menu (Switcher c.menus): "Switch user" with a submenu
+  (people signed in, marked "(signed in)", then the rest, a separator,
+  "Other user..."), between Lock screen and "Log off <name>"; not there
+  when switching is off.
+- Shutdown with others signed in (Switcher c.fuswarn): from the menu,
+  Ctrl-Shift-F12 or TaskManager_Shutdown, the warning opens first: the
+  badge, "Other people are signed in", each person with their programs,
+  "Ask their programs to quit first", Cancel (default), Switch user...
+  and, for an administrator only, the red Shut down anyway. That ends
+  each other session (Users_LogOff 8, or 8|16 unticked) and then carries
+  on with the caller's shutdown. Fixes the 14.9 open item: seen in QEMU,
+  "login session 2 (sam) signed out from outside it", "14 of sam's
+  tasks ended", then the caller's shutdown to "ready to be switched off"
+  (paper-4-after-shut-down-anyway-qemu.png).
+- Quick settings person row (Notify c.notify): circle, full name,
+  "Administrator · N other people signed in", Lock / Switch user / Log
+  off. Switch user is shaded when switching is off.
+- Configure, Users: the "Logged in" column is now "Signed in" ("Yes, at
+  the screen", "Yes", "No"); a new "Switching..." button opens the "Fast
+  user switching" dialogue (mkres FUS, c.userssetup): the option, most
+  at once (arrows, capped), the greyed memory hint, the three policy
+  radios, lock the leaver, and "Signed in now" (person, since, programs,
+  memory from OS_Process 16's task records by OS_Process 25's login
+  session) with Sign out... (Users_LogOff 8, asks first). Set and Sign
+  out... are an administrator's. Driven in QEMU: Set wrote "fus:3:2:1";
+  Sign out... of Andy from Sam's desktop ended Andy's 14 tasks and Sam's
+  desktop went on.
+- The cut transition: v1 switches by a plain cut (lock screen, then the
+  other desktop); nothing animates. Seen in every switch above.
+
+Measured against the mock-ups (pixels, from the same crop points):
+- Lock (paper-2): window 780 wide (mock 777), title 39 high (40), list
+  panel 275 x 350 (275 x 351) inset 15 (13), selected row 260 x 62
+  (259 x 61), big circle radius 45 (45), field 365 x 29 (369 x 33),
+  buttons 26 high (27), Shut down... 318 in (316), the default 645 in
+  (643).
+- Shutdown (paper-4): window 602 wide (600), badge 44 (42), list card
+  inset 33 (32), row 54 (52), Cancel 99 x 26 (99 x 28).
+- Quick settings (paper-1b): circle radius 20 (20) at 43 below the top
+  (42), buttons 88 below the top (86).
+
+Differences from the mock-ups, on purpose:
+- The lock screen is one window in both looks (the later one-layout
+  ruling), so Classic 2's old window and accounts menu are not kept.
+- The password prompt (mock-up 3, a separate "Switch user" box) is the
+  lock window's right-hand side; the note "Andy's desktop stays as it
+  is..." is in the window, not under it.
+- Shut down... stays shaded on the lock screen (the shutdown needs a
+  person's session to run in).
+- Shutdown warning: "(they can cancel)" and "1 may have unsaved work"
+  are left out: nobody is at a background desktop to answer
+  Message_PreQuit, so programs cannot cancel and unsaved work cannot be
+  asked about. Shut down anyway is hidden for a non-administrator in
+  both looks (Paper's rule; Classic 3 showed it shaded).
+- The Configure section is its own dialogue from "Switching...": the
+  Users page is full.
+- The switch menu marks "(signed in)" after the name, not right-aligned.
+- The quick settings note on muted sound is phase 5.
+
+Open after phase 6:
+- Up and Down on the lock screen did not move the choice in QEMU (keys
+  sent by the monitor's sendkey; letters and Return did arrive). Not
+  looked into: try a real keyboard on the board first.
+- The Lock template's list icon had button type 0, which swallowed
+  clicks on the rows; fixed (type 3) in the last image (p6e), to be seen
+  by clicking a row.
+- "Configure..." in the Task Manager menu runs Resources:$.Apps.!Configure,
+  which is not in this ROM ("Filer: there is no object of that name");
+  pre-existing.
+- A frosted menu's backdrop is left on the screen where the shutdown
+  warning opened over it (right of the window); pre-existing Wimp
+  redraw.
+- Switching sessions from rd (*SwitchUser as root) while the lock screen
+  is up leaves the screen grey until *Unlock; real use goes through the
+  lock screen and does not hit it.
+- *SwitchUser from a Key$n string was not driven (it is the same call
+  as the menu's, which was).
+- Board: all of it. On the Pi and the Pinebook: the menu, the lock
+  screen with three people (mouse and keyboard), a wrong password three
+  times (the wait), the quick settings row, Configure's dialogue, and an
+  administrator's Shut down anyway with another session up; Andy looks at
+  the monitor.
