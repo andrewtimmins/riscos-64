@@ -87,6 +87,9 @@
 #define D_ATTACH       25L
 #define INET_SOURCE    0x41200L
 
+#define Socket_Recv    0x41205
+#define PEEK_NOWAIT    (0x2L | 0x80L)   /* MSG_PEEK | MSG_DONTWAIT */
+
 #define CERT_FILE "/etc/rdp/cert"
 #define TILE      64u
 
@@ -438,6 +441,19 @@ static BOOL on_activate(freerdp_peer *client)
   return TRUE;
 }
 
+/* Whether the client has closed its end: a peek at the Internet socket
+ * itself reads no bytes.  FreeRDP's own read goes through AcornSSL, which
+ * at the end of the stream has been seen to report nothing at all (the
+ * session then went round its loop for ever, R5's first run in QEMU). */
+static bool peer_closed(long sock)
+{
+  char b = 0;
+  long n = -1;
+
+  return _swix(Socket_Recv, _INR(0, 3) | _OUT(0), sock, &b, 1L, PEEK_NOWAIT, &n) ==
+           NULL && n == 0;
+}
+
 static const char *ending(long why)
 {
   switch (why) {
@@ -527,6 +543,10 @@ int main(int argc, char **argv)
     (void)WaitForMultipleObjects(count, handles, FALSE, 40);
     if (!client->CheckFileDescriptor(client)) {
       say("the client has gone");
+      break;
+    }
+    if (peer_closed(sock)) {
+      say("the client has gone (its end of the connection closed)");
       break;
     }
     if (s.attached &&
