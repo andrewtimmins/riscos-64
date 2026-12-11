@@ -1088,6 +1088,16 @@ Tests:
   (seat1-filer-viewer.png), the console unchanged
   (console-while-seat1-viewer.png). *WimpSeat's list showed the pointer
   and buttons read through OS_Seat 8 as injected.
+- Final ROM (instance 77): -Click with Menu on sam's HardDisc icon and
+  *WimpSession -Start 2 Echo ...: the menu and a task window holding
+  "hello from sam's session", started in session 2, both on seat 1
+  (final-seat1-menu-and-taskwindow.png); the console showed neither
+  (final-console-text.png, final-console-after.png). Under the host's
+  load the seat lagged tens of seconds behind the input, waiting on sam's
+  Filer and TaskWindow; seat input passes fell from about 13,000 to 91
+  once seats were pumped only when due. A seat with damage left over (a
+  window owing its redraw) now has the waiting thread look again each
+  centisecond (wimp_seats_pending).
 - *SelfTest, fresh boots side by side under the same host load (load
   average 24 on 8 cores), the merge base 23a840ca0's Wimp (instance 64)
   and R2's (instance 65): neither run finished. Both stopped making
