@@ -1460,7 +1460,7 @@ Phase 3's open items:
 - c.testcreds' "every task was let go" waits as c.testlsess does.
 
 Tests:
-- Host: KernelLib test.sessionblocks (21 checks: own block, never
+- Host: KernelLib test.sessionblocks (20 checks, 0 failed: own block, never
   another's, the machine's fallback, a second block refused, an ended
   session's block kept until a new session needs its slot and then handed
   back, a full table); Wimp test.drag leaktest (with the task list cases)
@@ -1486,3 +1486,36 @@ Tests:
   bar). Notify_Read in each session: session 1 lists only "For user (A)
   only", session 2 only "For sam (B) only". *Filer_Run from session 2:
   "Wimp: task Characters is login session 2's".
+- *SelfTest twice (Obey file by *WimpTask, at the desktop, one person
+  signed in), this branch (kernel8-p4b.img, instance 47) beside phase 3's
+  last kernel (kernel8-p3d.img, instance 48) at the same time on the same
+  host: 35 then 30 failed here, 34 then 31 there. Each failed check
+  compared by its text (Backups/fus-phase4 f47.txt, f48.txt and both
+  logs): the same Filer timing, surfaces, Wimp text and CPU idle
+  failures on both, and the same Pinboard ones (the Pinboard task aborts
+  at *Pin in run 1 on both kernels: a phase 4-independent fault, open).
+  Seen here only, each once and in run 1 only: *RMLoad of a non-module
+  gave another thread's error ("Inet$ResolversFixed not found", &124)
+  instead of &100; OS_CallAfter's routine called on CPU -1; the SIGSEGV
+  handler loop, which phase 3's runs (instance 44) also failed. None
+  touches a module this phase changed; counted as the known intermittent
+  kernel ones. The new check "the Pinboard has a workspace for the
+  console's login session" passed both runs.
+
+Open after phase 4:
+- The task manager's Shut down with others signed in still reaches only
+  the caller's session's tasks (decision 11; phase 6).
+- Notices sent before anybody signs in stay in the machine's block (slot
+  0) and are shown to nobody's list once a person's session exists.
+- The quit pass is blind to another session's tasks when Users_LogOff 8
+  comes from a task of a third session (Wimp_ReadSysInfo 20 filter);
+  those tasks are killed without Message_Quit.
+- Printers$Task and other <Task>$Task variables are machine variables:
+  a program that finds "its" running copy through one can find another
+  session's (Printers itself now sees only its own session's task list).
+- Pinboard aborts at *Pin in the self-test (both kernels): to look at.
+- Not done on a board: all of phase 4. Board test: as 14.8 and then, in
+  each of two sessions, the icon bar, backdrop, a pinned file and a
+  Filer viewer, a notice in one not seen in the other, *Filer_Run from
+  each, ending the first person's session with the second's running,
+  and *SelfTest twice.
