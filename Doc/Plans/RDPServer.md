@@ -1217,3 +1217,41 @@ Not done or not tested:
 - The full Ports build was started once by mistake (the image's "all"
   target ran mkdiscapps: SANE, libjpeg-turbo); it was stopped and its
   work removed.
+
+## 18  Phase R6 as built (11/12/2026, branches trdpusers and trdpint)
+
+What R5 left open (17, "Found" and "Not done"), in QEMU only; the
+screenshots and logs are in Backups.rdp-r6.
+
+- Seat eig factors.  A remote seat is two by two OS units a pixel
+  whatever the console's mode.  The VDU takes a sprite target's own eig
+  (h.vdu WEIG_X and WEIG_Y; plot, vars, sprite, putscaled, tile) and a
+  seat's screen workspace has its own; a RISC OS 5 mode word's eig is
+  read from bits 4 to 7 (it was taken as the screen's, which also broke
+  the console's own icon bar in 640 by 256).  The Wimp keeps the tools,
+  fonts and the title and menu caption fonts for each seat context,
+  measured for the seat (wimp_ctx_set_eig), makes window buffers and
+  furniture in the window's context, draws the theme's packs again for
+  the seats' shape (wimp_sprites_seat_ready), and keeps the console's
+  mode change (Message_ModeChange and the reopens) from a remote
+  session's tasks.  Proved with the console at 640 by 256 and at 1024
+  by 768.
+- The lock screen on reconnect: Users_AttachSession's lock starts Login
+  -lock in that session, named to the Wimp with Wimp_Extend 64 R1 bit 8
+  (R3 the session); Users_Lock R0 bit 1 locks a remote session.
+  Users_ReadConsole answers a remote caller with its own session's
+  person: bit 5 the caller is remote, bit 6 the person is an
+  administrator.  wimp_open_flush marks what a closed window uncovered
+  on its own seat too.
+- Shut down: Shutdown, Hibernate and Freeze shaded for a remote
+  non-administrator, and refused by shutdown_go and TaskManager_Shutdown
+  (error &81F407); an administrator is always warned that others are
+  signed in.
+- Client resize and reconnection at another size: Message_ModeChange
+  to that session's tasks only.
+- The Configure page reads RDPServer_Status and RDPServer_Sessions and
+  writes its Choices file, which !Boot runs at start-up.
+- Exercised: *RDPServer Kill; Service_UserSessionSeat 4 (a second client
+  as the same person), 6 (Users_SwitchSession at the console) and 7
+  (Users_LogOff bit 3) each ending the connection; EndDisconnected with
+  two minutes (Users_RemoteSettings 1).
