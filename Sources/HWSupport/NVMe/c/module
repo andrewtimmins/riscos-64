@@ -122,34 +122,42 @@ static void p_sleep(void *ctx, unsigned us)
   (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)us * 1000L);
 }
 
-static const nvme_platform_t platform = { p_rd32, p_wr32, p_now, p_sleep, NULL };
+/* --- the locks ------------------------------------------------------------- */
 
-/* --- the lock: one command at a time (one I/O queue) ------------------------ */
+/* Three futex locks (Doc.Plans.BlockLayer 2.3): queue, held by c.nvme only
+ * to put an I/O command in and take completions out, so up to NVME_SLOTS
+ * commands from as many threads are in the drive at once; bounce, for the
+ * 128 KB a caller's own memory goes through (read, write); admin, one
+ * admin command at a time (identify, TRIM's range page, SMART, self-test,
+ * shutdown). */
+static volatile uint32_t queue_word, bounce_word, admin_word;
 
-static volatile uint32_t lock_word;
-
-static void lock(void)
+static void take(volatile uint32_t *w)
 {
   uint32_t c = 0;
 
-  if (__atomic_compare_exchange_n(&lock_word, &c, 1u, false, __ATOMIC_ACQUIRE,
-                                  __ATOMIC_RELAXED))
+  if (__atomic_compare_exchange_n(w, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
     return;
   if (c != 2)
-    c = __atomic_exchange_n(&lock_word, 2u, __ATOMIC_ACQUIRE);
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
   while (c != 0) {
-    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&lock_word, 2L, 1000000000L);
-    c = __atomic_exchange_n(&lock_word, 2u, __ATOMIC_ACQUIRE);
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)w, 2L, 1000000000L);
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
   }
 }
 
-static void unlock(void)
+static void give(volatile uint32_t *w)
 {
-  if (__atomic_fetch_sub(&lock_word, 1u, __ATOMIC_RELEASE) != 1) {
-    __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
-    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&lock_word, 1L);
+  if (__atomic_fetch_sub(w, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(w, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)w, 1L);
   }
 }
+
+static void p_lock(void *ctx) { (void)ctx; take(&queue_word); }
+static void p_unlock(void *ctx) { (void)ctx; give(&queue_word); }
+
+static const nvme_platform_t platform = { p_rd32, p_wr32, p_now, p_sleep, NULL, p_lock, p_unlock };
 
 static const void *as_error(const char *why)
 {
@@ -165,9 +173,9 @@ static const void *b_read(void *h, uint64_t sector, uint32_t count, void *to)
 {
   const char *e;
   (void)h;
-  lock();
+  take(&bounce_word);
   e = nvme_read(&drive, sector, count, to);
-  unlock();
+  give(&bounce_word);
   return as_error(e);
 }
 
@@ -175,9 +183,9 @@ static const void *b_write(void *h, uint64_t sector, uint32_t count, const void 
 {
   const char *e;
   (void)h;
-  lock();
+  take(&bounce_word);
   e = nvme_write(&drive, sector, count, from);
-  unlock();
+  give(&bounce_word);
   return as_error(e);
 }
 
@@ -185,9 +193,7 @@ static const void *b_flush(void *h)
 {
   const char *e;
   (void)h;
-  lock();
   e = nvme_flush(&drive);
-  unlock();
   return as_error(e);
 }
 
@@ -195,10 +201,171 @@ static const void *b_discard(void *h, uint64_t sector, uint64_t count)
 {
   const char *e;
   (void)h;
-  lock();
+  take(&admin_word);
   e = nvme_discard(&drive, sector, count);
-  unlock();
+  give(&admin_word);
   return as_error(e);
+}
+
+/* The block layer's own buffers, as they are (version 4): cached memory,
+ * and the RK3399's PCIe is not coherent with the CPUs' caches, so the
+ * kernel cleans them before the drive reads them and cleans and
+ * invalidates them around its writing them (OS_Memory &43 DMACache,
+ * Doc.Interface.DMA). */
+static void dma_cache(const block_segment_t *seg, uint32_t count, unsigned op)
+{
+  uint64_t pairs[2 * 64];
+
+  for (uint32_t i = 0; i < count && i < 64u; i++) {
+    pairs[2 * i] = (uint64_t)(uintptr_t)seg[i].addr;
+    pairs[2 * i + 1] = seg[i].bytes;
+  }
+  (void)_swix(OS_Memory, _INR(0, 3), 0x43L, (long)(op | 0x100u), pairs, (long)count);
+}
+
+static const void *b_vec(bool write, uint64_t sector, const block_segment_t *seg, uint32_t count)
+{
+  nvme_seg_t  s[64];
+  uint32_t    bytes = 0;
+  const char *e;
+
+  if (count > 64u)
+    return as_error("NVMe: too many pieces in one command");
+  for (uint32_t i = 0; i < count; i++) {
+    s[i].phys = seg[i].phys;
+    s[i].bytes = seg[i].bytes;
+    bytes += seg[i].bytes;
+  }
+  dma_cache(seg, count, write ? 0u : 1u);
+  e = write ? nvme_write_segments(&drive, sector, bytes / drive.sector_size, s, count)
+            : nvme_read_segments(&drive, sector, bytes / drive.sector_size, s, count);
+  if (!write)
+    dma_cache(seg, count, 2u);         /* lines the CPU fetched meanwhile, gone */
+  return as_error(e);
+}
+
+static const void *b_readv(void *h, uint64_t sector, const block_segment_t *seg, uint32_t count)
+{
+  (void)h;
+  return b_vec(false, sector, seg, count);
+}
+
+static const void *b_writev(void *h, uint64_t sector, const block_segment_t *seg, uint32_t count)
+{
+  (void)h;
+  return b_vec(true, sector, seg, count);
+}
+
+static bool b_describe(void *h, block_description_t *to)
+{
+  (void)h;
+  to->interface = BLOCK_INTERFACE_NVME;
+  to->connection = BLOCK_CONNECTION_PCI;
+  to->media = BLOCK_MEDIA_SSD;
+  to->physical_sector = drive.physical_sector;
+  to->rpm = 1;
+  to->flags = BLOCK_DESC_HEALTH | (drive.self_test ? BLOCK_DESC_SELF_TEST : 0u) |
+              (drive.dsm ? BLOCK_DESC_TRIM : 0u) | (drive.vwc ? BLOCK_DESC_WRITE_CACHE : 0u);
+  snprintf(to->controller, sizeof to->controller, "NVMe %u.%u at PCI function %u",
+           (unsigned)(drive.version >> 16), (unsigned)((drive.version >> 8) & 0xFFu),
+           (unsigned)handle);
+  return true;
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 8; i++)
+    v |= (uint64_t)p[i] << (8u * i);
+  return v;
+}
+
+static _kernel_oserror err_no_op = { 0x566, "NVMe0 cannot do that" };
+
+/* The drive operations (Doc.Plans.BlockLayer 4): SMART / Health (log
+ * 02h), Device Self-test (14h) and its log (06h), NVM Express Base
+ * Specification 2.0, 5.16.1.3, 5.16.1.7 and 5.15. */
+static const void *b_control(void *h, uint32_t op, void *block, size_t size)
+{
+  static uint8_t log[564];
+  const char    *e = NULL;
+
+  (void)h;
+  switch (op) {
+  case BLOCK_OP_HEALTH: {
+    block_health_t *o = block;
+    if (block == NULL || size < sizeof *o)
+      return as_error("NVMe: the health block is too small");
+    take(&admin_word);
+    e = nvme_get_log(&drive, 2, 512, log);
+    if (e == NULL) {
+      memset(o, 0, sizeof *o);
+      o->critical = log[0];
+      o->overall = log[0] == 0 ? BLOCK_HEALTH_PASSED : BLOCK_HEALTH_FAILING;
+      o->temperature = log[1] | (log[2] << 8);
+      o->spare = log[3];
+      o->spare_threshold = log[4];
+      o->used = log[5];
+      o->read_units = le64(log + 32);
+      o->written_units = le64(log + 48);
+      o->power_cycles = le64(log + 112);
+      o->power_on_hours = le64(log + 128);
+      o->unsafe_shutdowns = le64(log + 144);
+      o->media_errors = le64(log + 160);
+      o->raw_bytes = 512;
+      memcpy(o->raw, log, 512);
+    }
+    give(&admin_word);
+    return as_error(e);
+  }
+  case BLOCK_OP_SELF_TEST: {
+    int32_t kind;
+    if (block == NULL || size < sizeof kind)
+      return as_error("NVMe: no self-test kind given");
+    memcpy(&kind, block, sizeof kind);
+    if (!drive.self_test)
+      return &err_no_op;
+    take(&admin_word);
+    e = nvme_self_test(&drive, kind == BLOCK_SELF_TEST_ABORT ? 15u
+                                : kind == BLOCK_SELF_TEST_EXTENDED ? 2u : 1u);
+    give(&admin_word);
+    return as_error(e);
+  }
+  case BLOCK_OP_SELF_TEST_LOG: {
+    block_self_test_log_t *o = block;
+    if (block == NULL || size < sizeof *o)
+      return as_error("NVMe: the self-test log block is too small");
+    if (!drive.self_test)
+      return &err_no_op;
+    take(&admin_word);
+    e = nvme_get_log(&drive, 6, 564, log);
+    if (e == NULL) {
+      memset(o, 0, sizeof *o);
+      o->running = log[0] & 0xFu;
+      o->percent = log[1] & 0x7Fu;
+      for (unsigned i = 0; i < 20; i++) {
+        const uint8_t     *r = log + 4 + 28u * i;
+        block_self_test_t *t = &o->result[o->count];
+        unsigned           result = r[0] & 0xFu;
+        if (result == 0xFu)
+          continue;                    /* an unused entry */
+        t->code = result;
+        t->kind = (r[0] >> 4) == 2 ? BLOCK_SELF_TEST_EXTENDED : BLOCK_SELF_TEST_SHORT;
+        t->status = result == 0 ? BLOCK_TEST_COMPLETED
+                    : (result >= 5 && result <= 7) ? BLOCK_TEST_FAILED
+                                                    : BLOCK_TEST_ABORTED;
+        t->segment = r[1];
+        t->power_on_hours = le64(r + 4);
+        t->failing_sector = (r[2] & 2u) != 0 ? le64(r + 16) : BLOCK_UNKNOWN64;
+        o->count++;
+      }
+    }
+    give(&admin_word);
+    return as_error(e);
+  }
+  default:
+    return &err_no_op;
+  }
 }
 
 /* Who made it, from its PCI vendor id (the PCI-SIG's list). */
@@ -232,17 +399,19 @@ static bool b_identify(void *h, block_identity_t *to)
   snprintf(to->serial, sizeof to->serial, "%s", drive.serial);
   snprintf(to->details, sizeof to->details,
            "Bus\tPCI Express, NVMe %u.%u\nSector size\t%u bytes\nLargest transfer\t%u KB\n"
-           "Write cache\t%s\nTRIM\t%s\nQueues\t1 admin, 1 I/O of %u\n",
+           "Write cache\t%s\nTRIM\t%s\nQueues\t1 admin, 1 I/O of %u, %u commands at once\n",
            (unsigned)(drive.version >> 16), (unsigned)((drive.version >> 8) & 0xFFu),
            (unsigned)drive.sector_size, (unsigned)(drive.max_transfer / 1024u),
            drive.vwc ? "yes (flushed on sync)" : "none", drive.dsm ? "yes" : "no",
-           drive.io_entries);
+           drive.io_entries, NVME_SLOTS);
   return true;
 }
 
 static block_driver_t driver = {
   BLOCK_DRIVER_VERSION, 0, "NVMe", NULL, 0, 512, 0, b_read, b_write, b_identify,
-  b_flush, b_discard
+  b_flush, b_discard,
+  /* Version 4: NVME_SLOTS commands at once, straight from the cache. */
+  NVME_SLOTS, 0, 64, 0, b_readv, b_writev, b_describe, b_control
 };
 
 /* --- finding the drive ------------------------------------------------------------ */
@@ -285,9 +454,9 @@ static void probe(void)
   }
   {
     nvme_memory_t m = { memory_log, memory_phys };
-    lock();
+    take(&admin_word);
     why = nvme_start(&drive, &platform, &m);
-    unlock();
+    give(&admin_word);
   }
   if (why != NULL) {
     snprintf(last_why, sizeof last_why, "%s", why);
@@ -300,6 +469,7 @@ static void probe(void)
       (unsigned long long)(drive.sectors * drive.sector_size / 1048576u),
       drive.vwc ? ", write cache" : "", drive.dsm ? ", TRIM" : "");
   driver.sectors = drive.sectors;
+  driver.max_sectors = drive.max_direct / drive.sector_size;
   driver.sector_size = drive.sector_size;
   running = true;
   if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &driver, &dev)) != NULL) {
@@ -323,10 +493,10 @@ void nvme_service(int service, _kernel_swi_regs *r, void *pw)
     return;
   }
   if (service == 0x7E && running) {         /* Service_ShutDown */
-    lock();
+    take(&admin_word);
     (void)nvme_flush(&drive);
     nvme_shutdown(&drive);
-    unlock();
+    give(&admin_word);
     say("NVMe: shut down (its cache is on flash)");
   }
 }
@@ -354,6 +524,8 @@ _kernel_oserror *nvme_command(const char *arg, int argc, int cmd_no, void *pw)
   out("  Largest transfer %u KB; write cache %s; TRIM %s; I/O queue of %u",
       (unsigned)(drive.max_transfer / 1024u), drive.vwc ? "yes" : "no",
       drive.dsm ? "yes" : "no", drive.io_entries);
+  out("  At once: up to %u, most so far %u; self-test %s", NVME_SLOTS, drive.most_in_flight,
+      drive.self_test ? "yes" : "no");
   out("  Commands %llu, failed %llu, timed out %llu%s%s", (unsigned long long)drive.commands,
       (unsigned long long)drive.errors, (unsigned long long)drive.timeouts,
       drive.dead ? "; no longer used: " : "", drive.dead ? drive.why : "");
@@ -380,9 +552,9 @@ _kernel_oserror *nvme_final(int fatal, int podule, void *pw)
     (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, device);
   device = NULL;
   if (running) {
-    lock();
+    take(&admin_word);
     nvme_shutdown(&drive);
-    unlock();
+    give(&admin_word);
   }
   running = false;
   if (memory_log != NULL)

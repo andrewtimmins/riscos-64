@@ -35,6 +35,19 @@
  *   - nothing is asked directly with interrupts masked, nor by a thread
  *     already giving memory back;
  *   - what may be had counts at least what is free.
+ * Since 12/12/2026 (Doc.Plans.BlockLayer), per-device I/O:
+ *   - two devices' commands are in their drivers at once (each driver
+ *     waits for the other to be in; under one lock for all, as before,
+ *     neither would be, and the check fails after two seconds);
+ *   - a version 4 driver of queue depth 4 has four commands in at once;
+ *   - it is given the cache's own buffers (readv): page-aligned memory
+ *     whose physical address is what it says, and the data is right;
+ *   - a writer that would change buffers being written straight to the
+ *     device waits for that write: the device gets all of the first
+ *     write and none of the second, then the second;
+ *   - a device's description and drive operations reach its driver
+ *     through the block layer (VFS_DeviceDescribe and DeviceControl's
+ *     kernel side), and one with no control answers NoDriveOp.
  * Each run makes its own device and forgets it, and its own shrinker and
  * removes it, so a second run from the * prompt starts the same. */
 
@@ -43,7 +56,10 @@
 #include <stdint.h>
 
 #include "area.h"
+#include "block.h"
 #include "blockcache.h"
+#include "clock.h"
+#include "memmap.h"
 #include "log.h"
 #include "mutex.h"
 #include "pages.h"
@@ -183,7 +199,10 @@ static const void *test_write(void *handle, uint64_t sector, uint32_t count, con
 }
 
 static const block_driver_t driver = {
-  BLOCK_DRIVER_VERSION, 0, "CacheTest", NULL, SECTORS, 512, 0, test_read, test_write, NULL, NULL, NULL
+  /* Version 3 on purpose: the older drivers' path (a stage of the
+   * device's own, one command at a time) is what this part tests. */
+  3u, 0, "CacheTest", NULL, SECTORS, 512, 0, test_read, test_write, NULL, NULL, NULL,
+  0, 0, 0, 0, NULL, NULL, NULL, NULL
 };
 
 static uint8_t pattern(uint64_t sector, unsigned byte, unsigned pass)
@@ -222,6 +241,337 @@ static bool worker_did(volatile unsigned *count, unsigned at_least)
   for (unsigned i = 0; i < 100 && *count < at_least; i++)
     thread_sleep(1);
   return *count >= at_least;
+}
+
+/* --- per-device I/O (Doc.Plans.BlockLayer) -------------------------------- */
+
+typedef struct {
+  uint8_t          *medium;
+  volatile unsigned inside, most, calls;
+  volatile unsigned *other;            /* the other device's inside, for the overlap */
+  volatile unsigned gate;              /* writev waits while this is 1 */
+  volatile unsigned entered;
+  volatile unsigned bad_segment;       /* a segment not as the plan promises */
+  unsigned          wait_for;          /* readv: stay until this many are inside */
+} tdev_t;
+
+static tdev_t two[2], deep;
+
+/* Wait up to two seconds for *v to reach want. */
+static bool reach(volatile unsigned *v, unsigned want)
+{
+  uint64_t end = clock_monotonic_ns() + 2000000000ull;
+
+  while (__atomic_load_n(v, __ATOMIC_ACQUIRE) < want && clock_monotonic_ns() < end)
+    thread_sleep(1);
+  return __atomic_load_n(v, __ATOMIC_ACQUIRE) >= want;
+}
+
+static void note_most(tdev_t *t, unsigned now)
+{
+  unsigned m = __atomic_load_n(&t->most, __ATOMIC_ACQUIRE);
+  while (now > m && !__atomic_compare_exchange_n(&t->most, &m, now, false, __ATOMIC_ACQ_REL,
+                                                 __ATOMIC_ACQUIRE))
+    ;
+}
+
+/* An older driver's read (no readv): in, then waits for the other
+ * device's read to be in as well. */
+static const void *two_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  tdev_t *t = h;
+
+  __atomic_add_fetch(&t->inside, 1u, __ATOMIC_ACQ_REL);
+  if (t->other != NULL && reach(t->other, 1))
+    note_most(t, 2);                   /* the other device's command was in too */
+  memcpy(to, t->medium + sector * 512u, (size_t)count * 512u);
+  /* Stay a moment, so the other sees this one in as well. */
+  thread_sleep(5);
+  __atomic_add_fetch(&t->calls, 1u, __ATOMIC_ACQ_REL);
+  __atomic_sub_fetch(&t->inside, 1u, __ATOMIC_ACQ_REL);
+  return NULL;
+}
+
+static const void *t_write(void *h, uint64_t sector, uint32_t count, const void *from)
+{
+  tdev_t *t = h;
+  memcpy(t->medium + sector * 512u, from, (size_t)count * 512u);
+  return NULL;
+}
+
+static const void *t_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  tdev_t *t = h;
+  memcpy(to, t->medium + sector * 512u, (size_t)count * 512u);
+  return NULL;
+}
+
+/* The plan's promise of segments: whole sectors, the physical address the
+ * kernel's own, every one but the first starting on a page and every one
+ * but the last ending on one. */
+static void check_segments(tdev_t *t, const block_segment_t *seg, uint32_t n)
+{
+  uint64_t linear = (uint64_t)(uintptr_t)phys_to_virt(0);
+
+  for (uint32_t i = 0; i < n; i++) {
+    uint64_t a = (uint64_t)(uintptr_t)seg[i].addr;
+    if (seg[i].bytes == 0 || (seg[i].bytes & 511u) != 0 || seg[i].phys != a - linear ||
+        (i > 0 && (a & 4095u) != 0) || (i + 1u < n && ((a + seg[i].bytes) & 4095u) != 0))
+      t->bad_segment = 1;
+  }
+}
+
+static const void *t_readv(void *h, uint64_t sector, const block_segment_t *seg, uint32_t n)
+{
+  tdev_t  *t = h;
+  unsigned now = __atomic_add_fetch(&t->inside, 1u, __ATOMIC_ACQ_REL);
+
+  note_most(t, now);
+  check_segments(t, seg, n);
+  if (t->wait_for > 1)
+    (void)reach(&t->inside, t->wait_for);
+  for (uint32_t i = 0; i < n; i++) {
+    memcpy(seg[i].addr, t->medium + sector * 512u, seg[i].bytes);
+    sector += seg[i].bytes / 512u;
+  }
+  __atomic_add_fetch(&t->calls, 1u, __ATOMIC_ACQ_REL);
+  __atomic_sub_fetch(&t->inside, 1u, __ATOMIC_ACQ_REL);
+  return NULL;
+}
+
+static const void *t_writev(void *h, uint64_t sector, const block_segment_t *seg, uint32_t n)
+{
+  tdev_t *t = h;
+
+  check_segments(t, seg, n);
+  __atomic_add_fetch(&t->entered, 1u, __ATOMIC_ACQ_REL);
+  /* Held while the test tries to change these buffers: they must not
+   * change under the device. */
+  for (uint64_t end = clock_monotonic_ns() + 2000000000ull;
+       __atomic_load_n(&t->gate, __ATOMIC_ACQUIRE) != 0 && clock_monotonic_ns() < end;)
+    thread_sleep(1);
+  for (uint32_t i = 0; i < n; i++) {
+    memcpy(t->medium + sector * 512u, seg[i].addr, seg[i].bytes);
+    sector += seg[i].bytes / 512u;
+  }
+  return NULL;
+}
+
+static bool t_describe(void *h, block_description_t *to)
+{
+  (void)h;
+  to->interface = BLOCK_INTERFACE_VIRTUAL;
+  to->connection = BLOCK_CONNECTION_VIRTUAL;
+  to->media = BLOCK_MEDIA_RAM;
+  to->physical_sector = 4096;
+  to->flags = BLOCK_DESC_HEALTH;
+  strcpy(to->controller, "the self-test");
+  return true;
+}
+
+static const os_error_t no_op = { 0x566, "BlkTest cannot do that" };
+
+static const void *t_control(void *h, uint32_t op, void *block, size_t size)
+{
+  (void)h;
+  if (op == BLOCK_OP_HEALTH && size >= sizeof(block_health_t)) {
+    block_health_t *o = block;
+    o->overall = BLOCK_HEALTH_PASSED;
+    o->temperature = 300;
+    o->power_on_hours = 42;
+    return NULL;
+  }
+  return &no_op;
+}
+
+static block_driver_t two_driver[2], deep_driver, ctl_driver;
+
+typedef struct {
+  blockcache_dev_t *c;
+  uint64_t          sector;
+  uint32_t          count;
+  uint8_t          *buffer;
+  bool              write;
+  const os_error_t *e;
+  volatile unsigned *done;
+} job_t;
+
+static void job(void *arg)
+{
+  job_t *j = arg;
+  j->e = j->write ? blockcache_write(j->c, j->sector, j->count, j->buffer)
+                  : blockcache_read(j->c, j->sector, j->count, j->buffer);
+  __atomic_add_fetch(j->done, 1u, __ATOMIC_ACQ_REL);
+  thread_exit();
+}
+
+static void sync_job(void *arg)
+{
+  job_t *j = arg;
+  j->e = blockcache_sync(j->c);
+  __atomic_add_fetch(j->done, 1u, __ATOMIC_ACQ_REL);
+  thread_exit();
+}
+
+static void per_device_checks(void)
+{
+  blockcache_dev_t *c[2] = { system_heap_claim(sizeof(blockcache_dev_t)),
+                             system_heap_claim(sizeof(blockcache_dev_t)) };
+  blockcache_dev_t *cd = system_heap_claim(sizeof(blockcache_dev_t));
+  uint8_t          *buf = system_heap_claim(8u * 16u * 512u);
+  job_t             jobs[8];
+  volatile unsigned done = 0;
+
+  memset(two, 0, sizeof two);
+  memset(&deep, 0, sizeof deep);
+  two[0].medium = system_heap_claim(SECTORS * 512u);
+  two[1].medium = system_heap_claim(SECTORS * 512u);
+  deep.medium = system_heap_claim(SECTORS * 512u);
+  if (c[0] == NULL || c[1] == NULL || cd == NULL || buf == NULL || two[0].medium == NULL ||
+      two[1].medium == NULL || deep.medium == NULL) {
+    check(0, "memory for the per-device tests");
+    goto out;
+  }
+  for (unsigned i = 0; i < SECTORS * 512u; i++) {
+    two[0].medium[i] = (uint8_t)(i * 3u);
+    two[1].medium[i] = (uint8_t)(i * 5u);
+    deep.medium[i] = (uint8_t)(i * 7u + 1u);
+  }
+
+  /* Two devices at once. */
+  two[0].other = &two[1].inside;
+  two[1].other = &two[0].inside;
+  for (unsigned k = 0; k < 2; k++) {
+    two_driver[k] = (block_driver_t){ BLOCK_DRIVER_VERSION, 0, k == 0 ? "TwoA" : "TwoB",
+                                      &two[k], SECTORS, 512, 0, two_read, t_write, NULL, NULL,
+                                      NULL, 0, 0, 0, 0, NULL, NULL, NULL, NULL };
+    blockcache_init(c[k], &two_driver[k], true);
+  }
+  done = 0;
+  for (unsigned k = 0; k < 2; k++) {
+    jobs[k] = (job_t){ c[k], 64, 8, buf + k * 8u * 512u, false, NULL, &done };
+    (void)thread_create("blocktest", job, &jobs[k], 1, THREAD_ANY_CPU);
+  }
+  (void)reach(&done, 2);
+  check(done == 2 && jobs[0].e == NULL && jobs[1].e == NULL && two[0].most == 2 &&
+          two[1].most == 2 && memcmp(buf, two[0].medium + 64u * 512u, 8u * 512u) == 0,
+        "block cache: two devices' commands are in their drivers at once (no lock for all)");
+  blockcache_forget(c[0]);
+  blockcache_forget(c[1]);
+
+  /* Four at once into one driver of depth four, given the buffers. */
+  deep_driver = (block_driver_t){ BLOCK_DRIVER_VERSION, 0, "Deep", &deep, SECTORS, 512, 0,
+                                  t_read, t_write, NULL, NULL, NULL,
+                                  0, 0, 0, 0, NULL, NULL, NULL, NULL };
+  deep_driver.queue_depth = 4;
+  deep_driver.readv = t_readv;
+  deep_driver.writev = t_writev;
+  deep.wait_for = 4;
+  blockcache_init(cd, &deep_driver, true);
+  check(cd->cached && cd->depth == 4 && cd->vectored,
+        "block cache: a version 4 driver's queue depth (4) and readv are taken");
+  done = 0;
+  for (unsigned k = 0; k < 4; k++) {
+    jobs[k] = (job_t){ cd, 256u * k, 16, buf + k * 16u * 512u, false, NULL, &done };
+    (void)thread_create("blocktest", job, &jobs[k], 1, THREAD_ANY_CPU);
+  }
+  (void)reach(&done, 4);
+  {
+    bool same = done == 4;
+    for (unsigned k = 0; same && k < 4; k++)
+      same = jobs[k].e == NULL &&
+             memcmp(buf + k * 16u * 512u, deep.medium + 256u * k * 512u, 16u * 512u) == 0;
+    check(same && deep.most == 4,
+          "block cache: four readers have four commands in a depth-4 driver at once, and read "
+          "the right data");
+    check(deep.bad_segment == 0,
+          "block cache: the driver is given the cache's buffers as page-aligned segments with "
+          "their physical addresses");
+  }
+  deep.wait_for = 1;
+
+  /* Stable pages: a writer waits while its buffers are being written. */
+  {
+    uint8_t *one = buf, *other = buf + 16u * 512u;
+    for (unsigned i = 0; i < 16u * 512u; i++) {
+      one[i] = (uint8_t)(i + 11u);
+      other[i] = (uint8_t)(i + 77u);
+    }
+    (void)blockcache_write(cd, 1000, 16, one);
+    deep.gate = 1;
+    deep.entered = 0;
+    done = 0;
+    jobs[0] = (job_t){ cd, 0, 0, NULL, false, NULL, &done };
+    (void)thread_create("blocktest", sync_job, &jobs[0], 1, THREAD_ANY_CPU);
+    (void)reach(&deep.entered, 1);
+    jobs[1] = (job_t){ cd, 1000, 16, other, true, NULL, &done };
+    (void)thread_create("blocktest", job, &jobs[1], 1, THREAD_ANY_CPU);
+    thread_sleep(5);
+    check(deep.entered == 1 && done == 0,
+          "block cache: a writer waits while the buffers it would change are being written");
+    deep.gate = 0;
+    (void)reach(&done, 2);
+    check(memcmp(deep.medium + 1000u * 512u, one, 16u * 512u) == 0,
+          "and the device got all of the first write, none of the second");
+    (void)blockcache_sync(cd);
+    check(done == 2 && memcmp(deep.medium + 1000u * 512u, other, 16u * 512u) == 0,
+          "and then the second");
+  }
+  blockcache_forget(cd);
+
+  /* Describe and control, through the block layer. */
+  {
+    block_device_t   *d = NULL;
+    vfs_device_node_t node;
+    block_health_t    h;
+    int32_t           kind = BLOCK_SELF_TEST_SHORT;
+
+    ctl_driver = (block_driver_t){ BLOCK_DRIVER_VERSION, 0, "BlkTest", &deep, SECTORS, 512, 0,
+                                   t_read, t_write, NULL, NULL, NULL,
+                                  0, 0, 0, 0, NULL, NULL, NULL, NULL };
+    ctl_driver.describe = t_describe;
+    ctl_driver.control = t_control;
+    memset(deep.medium, 0, 512);       /* no partition table */
+    if (block_add(&ctl_driver, &d) != NULL || d == NULL) {
+      check(0, "the description test's device is added");
+    } else {
+      block_info_t info;
+      block_info(d, &info);
+      memset(&h, 0, sizeof h);
+      check(block_describe_named(info.name, &node) && node.version == 1 &&
+              node.type == VFS_NODE_DRIVE && node.desc.media == BLOCK_MEDIA_RAM &&
+              node.desc.physical_sector == 4096 &&
+              strcmp(node.parent, "the self-test") == 0 && node.sectors == SECTORS,
+            "block layer: a device's description (VFS_DeviceDescribe) is its driver's, under "
+            "its controller");
+      check(block_control_named(info.name, BLOCK_OP_HEALTH, &h, sizeof h) == NULL &&
+              h.overall == BLOCK_HEALTH_PASSED && h.temperature == 300 && h.power_on_hours == 42,
+            "block layer: a drive operation (health) reaches its driver (VFS_DeviceControl)");
+      {
+        const os_error_t *e = block_control_named(info.name, BLOCK_OP_SELF_TEST, &kind,
+                                                  sizeof kind);
+        check(e != NULL && e->errnum == 0x566,
+              "and one it cannot do is NoDriveOp (&566)");
+      }
+      (void)block_remove(d);
+    }
+  }
+
+out:
+  for (unsigned k = 0; k < 2; k++) {
+    if (c[k] != NULL)
+      system_heap_free(c[k]);
+    if (two[k].medium != NULL)
+      system_heap_free(two[k].medium);
+    two[k].medium = NULL;
+  }
+  if (cd != NULL)
+    system_heap_free(cd);
+  if (deep.medium != NULL)
+    system_heap_free(deep.medium);
+  deep.medium = NULL;
+  if (buf != NULL)
+    system_heap_free(buf);
 }
 
 unsigned selftest_block_cache(void)
@@ -314,6 +664,7 @@ unsigned selftest_block_cache(void)
   }
 
   reclaim_checks();
+  per_device_checks();
 
 out:
   if (c != NULL && c->cached)

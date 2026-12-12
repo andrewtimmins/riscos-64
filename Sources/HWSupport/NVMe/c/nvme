@@ -23,8 +23,12 @@
  *
  * Commands are waited for by polling the completion queue's phase tag:
  * first briefly without sleeping (a read of 4 KB from flash takes tens of
- * microseconds), then sleeping 200 us at a time.  The caller serialises
- * (one I/O queue). */
+ * microseconds), then sleeping 200 us at a time.  Admin commands are
+ * one at a time (the caller's).  I/O commands go in through slots (since
+ * 12/12/2026, Doc.Plans.BlockLayer): up to NVME_SLOTS at once from as
+ * many threads, each with its own command identifier (its slot's number)
+ * and PRP list page; whoever looks at the completion queue marks every
+ * slot it finds finished, under the platform's lock. */
 
 #include <stdio.h>
 #include <string.h>
@@ -39,6 +43,7 @@
 #define PG_DATA       4u
 #define PG_PRP        5u
 #define PG_BOUNCE     7u
+#define PG_SLOTS      (PG_BOUNCE + NVME_BOUNCE / PAGE)
 
 #define OP_FLUSH      0x00u
 #define OP_WRITE      0x01u
@@ -48,6 +53,8 @@
 #define OP_CREATE_CQ  0x05u
 #define OP_IDENTIFY   0x06u
 #define OP_SET_FEAT   0x09u
+#define OP_GET_LOG    0x02u
+#define OP_SELF_TEST  0x14u
 
 #define COMMAND_TIMEOUT_MS 30000u
 
@@ -157,6 +164,218 @@ static const char *submit(nvme_t *n, bool admin, sqe_t *c, uint32_t *result)
   }
 }
 
+/* --- I/O commands, several at once -------------------------------------- */
+
+static void q_lock(nvme_t *n)
+{
+  if (n->p->lock != NULL)
+    n->p->lock(n->p->ctx);
+}
+
+static void q_unlock(nvme_t *n)
+{
+  if (n->p->unlock != NULL)
+    n->p->unlock(n->p->ctx);
+}
+
+/* With the lock held: every completion there is, its slot marked. */
+static void reap(nvme_t *n)
+{
+  uint8_t *cq = page(n, PG_IOCQ);
+  bool     any = false;
+
+  for (;;) {
+    volatile uint32_t *e = (volatile uint32_t *)(void *)(cq + (size_t)n->iocq_head * 16u);
+    uint32_t           dw3 = e[3];
+    uint16_t           cid;
+
+    if (((dw3 >> 16) & 1u) != (n->iocq_phase ? 1u : 0u))
+      break;
+    cid = (uint16_t)dw3;
+    n->iocq_head = (n->iocq_head + 1u) % n->io_entries;
+    if (n->iocq_head == 0)
+      n->iocq_phase = !n->iocq_phase;
+    any = true;
+    if (cid < NVME_SLOTS && n->slot[cid].used) {
+      n->slot[cid].status = (uint16_t)((dw3 >> 17) & 0x7FFFu);
+      __atomic_store_n(&n->slot[cid].done, true, __ATOMIC_RELEASE);
+      if (n->in_flight > 0)
+        n->in_flight--;
+    } else
+      n->errors++;
+  }
+  if (any) {
+    barrier();
+    wr(n, NVME_DOORBELL + 3u * n->dstrd, n->iocq_head);
+  }
+}
+
+/* The PRPs of a transfer of seg[0, nseg) (bytes in all) into c, the list
+ * in list (a page): NULL, or why the pieces cannot be described. */
+static const char *make_prps(const nvme_seg_t *seg, unsigned nseg, uint32_t bytes, sqe_t *c,
+                             uint64_t *list, uint64_t list_phys)
+{
+  uint64_t pages[NVME_MAX_DIRECT / PAGE + 2];
+  unsigned np = 0;
+  uint32_t total = 0;
+
+  for (unsigned i = 0; i < nseg; i++) {
+    uint64_t at = seg[i].phys, end = seg[i].phys + seg[i].bytes;
+    if (i > 0 && (at & (PAGE - 1u)) != 0)
+      return "NVMe: a piece of a transfer does not start on a page";
+    if (i + 1u < nseg && (end & (PAGE - 1u)) != 0)
+      return "NVMe: a piece of a transfer does not end on a page";
+    while (at < end) {
+      if (np == sizeof pages / sizeof pages[0])
+        return "NVMe: the transfer is too long for one command";
+      pages[np++] = at;
+      at = (at & ~(uint64_t)(PAGE - 1u)) + PAGE;
+    }
+    total += seg[i].bytes;
+  }
+  if (total != bytes || np == 0)
+    return "NVMe: the pieces of a transfer are not its length";
+  c->dw[6] = (uint32_t)pages[0];
+  c->dw[7] = (uint32_t)(pages[0] >> 32);
+  if (np == 2) {
+    c->dw[8] = (uint32_t)pages[1];
+    c->dw[9] = (uint32_t)(pages[1] >> 32);
+  } else if (np > 2) {
+    for (unsigned i = 1; i < np; i++)
+      list[i - 1u] = pages[i];
+    c->dw[8] = (uint32_t)list_phys;
+    c->dw[9] = (uint32_t)(list_phys >> 32);
+  }
+  return NULL;
+}
+
+/* c, prepared but for its identifier and PRPs, into the I/O queue in a
+ * free slot: its number, or -1 and *why. */
+static int submit_sqe(nvme_t *n, sqe_t *c, const nvme_seg_t *seg, unsigned nseg, uint32_t bytes,
+                      const char **why)
+{
+  int k = -1;
+
+  *why = NULL;
+  for (unsigned tries = 0; k < 0; tries++) {
+    q_lock(n);
+    if (n->dead) {
+      q_unlock(n);
+      *why = n->why[0] != 0 ? n->why : "NVMe: the controller has failed";
+      return -1;
+    }
+    for (unsigned i = 0; i < NVME_SLOTS && k < 0; i++)
+      if (!n->slot[i].used)
+        k = (int)i;
+    if (k >= 0)
+      break;
+    reap(n);
+    q_unlock(n);
+    if (tries > 200u)
+      n->p->sleep_us(n->p->ctx, 100);
+  }
+  n->slot[k].used = true;
+  n->slot[k].done = false;
+  c->dw[0] = (c->dw[0] & 0xFFFFu) | ((uint32_t)k << 16);
+  if (nseg > 0) {
+    const char *e = make_prps(seg, nseg, bytes, c,
+                              (uint64_t *)(void *)page(n, PG_SLOTS + (unsigned)k),
+                              page_phys(n, PG_SLOTS + (unsigned)k));
+    if (e != NULL) {
+      n->slot[k].used = false;
+      q_unlock(n);
+      *why = e;
+      return -1;
+    }
+  }
+  memcpy(page(n, PG_IOSQ) + (size_t)n->iosq_tail * 64u, c, 64);
+  n->iosq_tail = (n->iosq_tail + 1u) % n->io_entries;
+  barrier();
+  wr(n, NVME_DOORBELL + 2u * n->dstrd, n->iosq_tail);
+  n->commands++;
+  if (++n->in_flight > n->most_in_flight)
+    n->most_in_flight = n->in_flight;
+  q_unlock(n);
+  return k;
+}
+
+int nvme_io_submit(nvme_t *n, uint8_t op, uint64_t sector, uint32_t count,
+                   const nvme_seg_t *seg, unsigned nseg, const char **why)
+{
+  sqe_t c;
+
+  memset(&c, 0, sizeof c);
+  c.dw[0] = op;
+  c.dw[1] = 1;
+  if (op == OP_READ || op == OP_WRITE) {
+    c.dw[10] = (uint32_t)sector;
+    c.dw[11] = (uint32_t)(sector >> 32);
+    c.dw[12] = count - 1u;
+  }
+  return submit_sqe(n, &c, seg, nseg, count * n->sector_size, why);
+}
+
+const char *nvme_io_wait(nvme_t *n, int k)
+{
+  uint64_t start = n->p->now_ns(n->p->ctx);
+  unsigned spins = 0;
+  uint16_t status;
+
+  for (;;) {
+    if (__atomic_load_n(&n->slot[k].done, __ATOMIC_ACQUIRE))
+      break;
+    q_lock(n);
+    reap(n);
+    q_unlock(n);
+    if (__atomic_load_n(&n->slot[k].done, __ATOMIC_ACQUIRE))
+      break;
+    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0) {
+      n->dead = true;
+      return fail(n, "NVMe: the controller reports a fatal status (CSTS.CFS)");
+    }
+    if (n->p->now_ns(n->p->ctx) - start > (uint64_t)COMMAND_TIMEOUT_MS * 1000000u) {
+      n->timeouts++;
+      n->dead = true;
+      return fail(n, "NVMe: a command did not complete in 30 s; the drive is no longer used");
+    }
+    if (++spins > 200u)
+      n->p->sleep_us(n->p->ctx, 200);
+  }
+  status = n->slot[k].status;
+  q_lock(n);
+  n->slot[k].used = false;
+  q_unlock(n);
+  if ((status & 0x7FFu) != 0) {
+    n->errors++;
+    n->last_status = status;
+    snprintf(n->why, sizeof n->why, "NVMe: the command failed (status type %u, code &%02X)",
+             (unsigned)((status >> 8) & 7u), (unsigned)(status & 0xFFu));
+    return n->why;
+  }
+  return NULL;
+}
+
+static const char *io_command(nvme_t *n, uint8_t op, uint64_t sector, uint32_t count,
+                              const nvme_seg_t *seg, unsigned nseg)
+{
+  const char *why;
+  int         k = nvme_io_submit(n, op, sector, count, seg, nseg, &why);
+
+  return k < 0 ? why : nvme_io_wait(n, k);
+}
+
+const char *nvme_read_segments(nvme_t *n, uint64_t sector, uint32_t count,
+                               const nvme_seg_t *seg, unsigned nseg)
+{
+  return io_command(n, OP_READ, sector, count, seg, nseg);
+}
+
+const char *nvme_write_segments(nvme_t *n, uint64_t sector, uint32_t count,
+                                const nvme_seg_t *seg, unsigned nseg)
+{
+  return io_command(n, OP_WRITE, sector, count, seg, nseg);
+}
+
 /* --- start ----------------------------------------------------------------- */
 
 static void ident_string(char *to, const uint8_t *from, size_t n)
@@ -239,6 +458,10 @@ const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t 
   n->max_transfer = id[77] == 0 || id[77] >= 6 ? NVME_BOUNCE : (PAGE << id[77]);
   if (n->max_transfer > NVME_BOUNCE)
     n->max_transfer = NVME_BOUNCE;
+  n->max_direct = id[77] == 0 || id[77] >= 7 ? NVME_MAX_DIRECT : (PAGE << id[77]);
+  if (n->max_direct > NVME_MAX_DIRECT)
+    n->max_direct = NVME_MAX_DIRECT;
+  n->self_test = ((id[256] | (id[257] << 8)) & 0x10u) != 0;   /* OACS bit 4 */
   n->dsm = ((id[520] | (id[521] << 8)) & 4u) != 0;
   n->vwc = (id[525] & 1u) != 0;
 
@@ -261,6 +484,10 @@ const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t 
     if (lbads < 9 || lbads > 12)
       return fail(n, "NVMe: namespace 1's sector size is not 512 to 4096 bytes");
     n->sector_size = 1u << lbads;
+    /* NSFEAT bit 4: NPWG (bytes 64 and 65, 0's based, in sectors), the
+     * size it prefers to be written in. */
+    if ((id[24] & 0x10u) != 0)
+      n->physical_sector = ((uint32_t)(id[64] | (id[65] << 8)) + 1u) * n->sector_size;
   }
   if (n->sectors == 0)
     return fail(n, "NVMe: namespace 1 is empty (no namespace made on the drive)");
@@ -293,34 +520,19 @@ const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t 
 
 /* --- I/O ------------------------------------------------------------------- */
 
-/* One Read or Write of the bounce buffer's first `bytes`. */
+/* One Read or Write of the bounce buffer's first count sectors (the
+ * caller holds the bounce: the module's lock for it). */
 static const char *io(nvme_t *n, uint8_t op, uint64_t sector, uint32_t count)
 {
-  uint32_t  bytes = count * n->sector_size;
-  uint64_t  b = page_phys(n, PG_BOUNCE);
-  uint64_t *list = (uint64_t *)(void *)page(n, PG_PRP);
-  sqe_t     c;
+  nvme_seg_t s[NVME_BOUNCE / PAGE];
+  uint32_t   bytes = count * n->sector_size;
+  unsigned   k = 0;
 
-  memset(&c, 0, sizeof c);
-  c.dw[0] = op;
-  c.dw[1] = 1;
-  c.dw[6] = (uint32_t)b;
-  c.dw[7] = (uint32_t)(b >> 32);
-  if (bytes > 2u * PAGE) {
-    /* PRP2 is a list of the second page onwards. */
-    unsigned pages = (bytes + PAGE - 1u) / PAGE;
-    for (unsigned i = 1; i < pages; i++)
-      list[i - 1u] = b + (uint64_t)i * PAGE;
-    c.dw[8] = (uint32_t)page_phys(n, PG_PRP);
-    c.dw[9] = (uint32_t)(page_phys(n, PG_PRP) >> 32);
-  } else if (bytes > PAGE) {
-    c.dw[8] = (uint32_t)(b + PAGE);
-    c.dw[9] = (uint32_t)((b + PAGE) >> 32);
+  for (uint32_t off = 0; off < bytes; off += PAGE, k++) {
+    s[k].phys = page_phys(n, PG_BOUNCE) + off;
+    s[k].bytes = bytes - off < PAGE ? bytes - off : PAGE;
   }
-  c.dw[10] = (uint32_t)sector;
-  c.dw[11] = (uint32_t)(sector >> 32);
-  c.dw[12] = count - 1u;
-  return submit(n, false, &c, NULL);
+  return io_command(n, op, sector, count, s, k);
 }
 
 static uint32_t chunk(nvme_t *n)
@@ -369,10 +581,8 @@ const char *nvme_flush(nvme_t *n)
 
   if (!n->vwc)
     return NULL;
-  memset(&c, 0, sizeof c);
-  c.dw[0] = OP_FLUSH;
-  c.dw[1] = 1;
-  return submit(n, false, &c, NULL);
+  (void)c;
+  return io_command(n, OP_FLUSH, 0, 0, NULL, 0);
 }
 
 /* Ranges of at most 2^32 - 1 sectors, 256 to a command (one 4 KB page). */
@@ -394,6 +604,8 @@ const char *nvme_discard(nvme_t *n, uint64_t sector, uint64_t count)
       sector += len;
       count -= len;
     }
+    /* Through a slot; its range page is the admin data page, which the
+     * caller (holding the module's admin lock) owns. */
     memset(&c, 0, sizeof c);
     c.dw[0] = OP_DSM;
     c.dw[1] = 1;
@@ -401,10 +613,51 @@ const char *nvme_discard(nvme_t *n, uint64_t sector, uint64_t count)
     c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
     c.dw[10] = ranges - 1u;
     c.dw[11] = 4u;                      /* AD: deallocate */
-    if ((e = submit(n, false, &c, NULL)) != NULL)
-      return e;
+    {
+      const char *why;
+      int         k = submit_sqe(n, &c, NULL, 0, 0, &why);
+      if (k < 0)
+        return why;
+      if ((e = nvme_io_wait(n, k)) != NULL)
+        return e;
+    }
   }
   return NULL;
+}
+
+/* --- the drive operations (admin) -------------------------------------- */
+
+const char *nvme_get_log(nvme_t *n, uint8_t lid, uint32_t bytes, void *out)
+{
+  sqe_t       c;
+  const char *e;
+
+  if (bytes == 0 || bytes > PAGE || (bytes & 3u) != 0)
+    return fail(n, "NVMe: a log page of that size cannot be read");
+  memset(page(n, PG_DATA), 0, PAGE);
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_GET_LOG;
+  c.dw[1] = 0xFFFFFFFFu;              /* the controller, every namespace */
+  c.dw[6] = (uint32_t)page_phys(n, PG_DATA);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
+  c.dw[10] = lid | ((bytes / 4u - 1u) << 16);   /* LID, NUMDL */
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memcpy(out, page(n, PG_DATA), bytes);
+  return NULL;
+}
+
+const char *nvme_self_test(nvme_t *n, uint32_t code)
+{
+  sqe_t c;
+
+  if (!n->self_test)
+    return fail(n, "NVMe: this drive has no self-test (OACS bit 4)");
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_SELF_TEST;
+  c.dw[1] = 0xFFFFFFFFu;
+  c.dw[10] = code & 0xFu;
+  return submit(n, true, &c, NULL);
 }
 
 void nvme_shutdown(nvme_t *n)
