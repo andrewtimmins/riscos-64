@@ -1,0 +1,2050 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* core.c: the Multicast DNS responder, cache and querier (RFC 6762) and
+ * DNS-SD's records (RFC 6763), from the RFCs alone.  Doc.Plans.DNSSD 3
+ * says what is done and cites each part; the section numbers in the
+ * comments here are RFC 6762's unless said otherwise.
+ *
+ * The machine's name and each registered service instance is a "group":
+ * the records that go together, probed together (8.1), announced
+ * together (8.3) and said goodbye to together (10.1).  Group 0 is the
+ * machine (A, AAAA, NSEC on <name>.local); groups 1 onwards the services
+ * (PTRs, SRV, TXT, NSEC).  Records are made from the group's state each
+ * time they are needed, never stored, so a change shows at once.
+ *
+ * Plain C, no OS calls, no locks: the module calls it with its lock
+ * held, the host test from one thread. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "core.h"
+
+enum { G_OFF, G_PROBE, G_ANNOUNCE, G_DONE, G_FAILED };
+
+#define PROBE_GAP      250u       /* 8.1 */
+#define PROBE_WAIT     250u       /* 8.1: the random wait before the first */
+#define ANNOUNCE_GAP   1000u      /* 8.3 */
+#define ANNOUNCES      2u
+#define LOST_WAIT      1000u      /* 8.2 */
+#define CONFLICT_BURST 15u        /* 8.1: 15 conflicts in 10 s ... */
+#define CONFLICT_SPAN  10000u
+#define CONFLICT_WAIT  5000u      /* ... and each probe waits 5 s */
+#define QUERY_MAX      3600000u   /* 5.2: an hour at most between queries */
+#define RATE_MS        1000u      /* 6: a record multicast once a second */
+#define RATE_PROBE_MS  250u
+#define TXT_ROOM       (DNSSD_TXT_MAX + 8u)
+
+typedef struct {
+  rr_t     rr;
+  uint8_t  data[TXT_ROOM];
+  uint8_t  g, k;                  /* the group and which of its records */
+} own_t;
+
+typedef struct {
+  bool     used;
+  uint32_t handle, flags;
+  uint64_t owner;
+  char     asked[64];             /* "" for the machine's name */
+  char     inst[64];              /* as it is now */
+  char     type[64];              /* "_ipp._tcp" */
+  char     subs[CORE_SUBS][32];
+  unsigned nsubs;
+  uint16_t port;
+  uint8_t  txt[DNSSD_TXT_MAX];
+  uint16_t txtlen;
+  int      state;
+  unsigned count, suffix;
+  uint64_t next;
+  bool     said;                  /* announced at least once: goodbyes owed */
+} svc_t;
+
+typedef struct {
+  bool     used;
+  uint8_t  name[DN_MAX];
+  uint16_t type, klass;
+  bool     unique;
+  uint32_t ttl;
+  uint64_t received, expires;
+  uint8_t  refreshed;             /* 5.2's refresh queries sent, 0 to 4 */
+  uint8_t  fresh;                 /* set while one message is taken in */
+  uint16_t rdlen;
+  uint8_t *rdata;
+} cent_t;
+
+typedef struct {
+  bool     used;
+  uint8_t  name[DN_MAX];
+  uint16_t type;
+  unsigned refs;                  /* browses holding it */
+  uint64_t until;                 /* when refs is 0: asked until then */
+  uint64_t next;
+  uint32_t interval;
+} quest_t;
+
+typedef struct {
+  bool     used;
+  uint32_t handle;
+  uint8_t  name[DN_MAX];          /* _ipp._tcp.local, _sub._sub._ipp._tcp.local */
+  bool     types;                 /* _services._dns-sd._udp: types, not instances */
+  bool     own;                   /* this machine's own services too */
+} browse_t;
+
+typedef struct {
+  bool     used;
+  uint64_t at;
+  maddr_t  from;
+  unsigned n;
+  struct { uint8_t g, k; } items[48];
+} pending_t;
+
+typedef struct {
+  unsigned n;
+  own_t    items[48];
+  uint8_t  sec[48];
+} resp_t;
+
+struct core {
+  env_t      env;
+  bool       on;
+  /* the machine */
+  char       asked_host[64], host[64];
+  unsigned   host_suffix;
+  int        host_state;
+  unsigned   host_count;
+  uint64_t   host_next;
+  bool       host_said;
+  uint32_t   v4[CORE_ADDRS], mask4[CORE_ADDRS];
+  unsigned   n4;
+  uint8_t    v6[CORE_ADDRS][16];
+  unsigned   n6;
+  uint64_t   conflict_at[CONFLICT_BURST];
+  unsigned   conflict_next;
+  svc_t      svcs[CORE_SVCS];
+  uint32_t   next_handle;
+  cent_t     cache[CORE_CACHE];
+  quest_t    quests[CORE_QUESTS];
+  browse_t   browses[CORE_BROWSES];
+  pending_t  pending[CORE_PENDING];
+  struct { uint32_t hash; uint64_t at; } recent[CORE_RECENT];
+  unsigned   recent_next;
+  uint32_t   gen;
+  /* scratch, under the caller's lock */
+  dmsg_t     msg;
+  own_t      gr[24];
+  resp_t     resp;
+  uint8_t    out[SEND_MAX];
+};
+
+static const char services_name[] = "_services._dns-sd._udp.local";
+
+static int strcasecmp_ascii(const char *a, const char *b)
+{
+  for (;; a++, b++) {
+    unsigned x = (unsigned char)*a, y = (unsigned char)*b;
+    if (x >= 'A' && x <= 'Z')
+      x += 32;
+    if (y >= 'A' && y <= 'Z')
+      y += 32;
+    if (x != y || x == 0)
+      return (int)x - (int)y;
+  }
+}
+
+/* --- small things ----------------------------------------------------------- */
+
+static uint64_t now(core_t *c)
+{
+  return c->env.now(c->env.ctx);
+}
+
+static uint32_t rnd(core_t *c, uint32_t lo, uint32_t hi)
+{
+  return lo + (hi > lo ? c->env.random(c->env.ctx) % (hi - lo + 1) : 0);
+}
+
+static void say(core_t *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+#include <stdarg.h>
+
+static void say(core_t *c, const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  if (c->env.log == NULL)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  c->env.log(c->env.ctx, line);
+}
+
+static void changed(core_t *c)
+{
+  c->gen++;
+  if (c->env.changed != NULL)
+    c->env.changed(c->env.ctx);
+}
+
+static void send_to(core_t *c, const uint8_t *buf, size_t len, const maddr_t *to)
+{
+  static const maddr_t group = { 0, { 0 }, MDNS_PORT };
+
+  c->env.send(c->env.ctx, buf, len, to != NULL ? to : &group);
+}
+
+static uint32_t rr_hash(const rr_t *r)
+{
+  uint32_t h = 2166136261u;
+  size_t   n = dn_len(r->name);
+
+  for (size_t i = 0; i < n; i++) {
+    unsigned ch = r->name[i];
+    h = (h ^ (ch >= 'A' && ch <= 'Z' ? ch + 32 : ch)) * 16777619u;
+  }
+  h = (h ^ r->type) * 16777619u;
+  for (size_t i = 0; i < r->rdlen; i++)
+    h = (h ^ r->rdata[i]) * 16777619u;
+  return h;
+}
+
+static uint64_t last_multicast(const core_t *c, const rr_t *r)
+{
+  uint32_t h = rr_hash(r);
+
+  for (unsigned i = 0; i < CORE_RECENT; i++)
+    if (c->recent[i].at != 0 && c->recent[i].hash == h)
+      return c->recent[i].at;
+  return 0;
+}
+
+static void note_multicast(core_t *c, const rr_t *r)
+{
+  uint32_t h = rr_hash(r);
+
+  for (unsigned i = 0; i < CORE_RECENT; i++)
+    if (c->recent[i].at != 0 && c->recent[i].hash == h) {
+      c->recent[i].at = now(c);
+      return;
+    }
+  c->recent[c->recent_next].hash = h;
+  c->recent[c->recent_next].at = now(c);
+  c->recent_next = (c->recent_next + 1) % CORE_RECENT;
+}
+
+/* One label from text: letters, digits and '-' for a host name (RFC 952
+ * as RFC 1123 relaxes it; other characters become '-'). */
+static void host_label(const char *in, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (const char *p = in; *p != 0 && n + 1 < size && n < 63; p++) {
+    char ch = *p;
+    out[n++] = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ? ch
+                                                                                                : '-';
+  }
+  out[n] = 0;
+  if (n == 0)
+    snprintf(out, size, "riscos");
+}
+
+/* --- the groups' records ---------------------------------------------------- */
+
+static unsigned ngroups(void)
+{
+  return 1 + CORE_SVCS;
+}
+
+static bool group_live(const core_t *c, unsigned g)
+{
+  return g == 0 ? true : c->svcs[g - 1].used;
+}
+
+static int group_state(const core_t *c, unsigned g)
+{
+  return g == 0 ? c->host_state : c->svcs[g - 1].state;
+}
+
+static void set_rr(own_t *o, const uint8_t *name, uint16_t type, bool unique, uint32_t ttl,
+                   const uint8_t *rd, size_t rdlen, unsigned g, unsigned k)
+{
+  memcpy(o->rr.name, name, dn_len(name));
+  o->rr.type = type;
+  o->rr.klass = C_IN;
+  o->rr.unique = unique;
+  o->rr.ttl = ttl;
+  if (rdlen > sizeof o->data)
+    rdlen = sizeof o->data;
+  memcpy(o->data, rd, rdlen);
+  o->rr.rdata = o->data;
+  o->rr.rdlen = (uint16_t)rdlen;
+  o->g = (uint8_t)g;
+  o->k = (uint8_t)k;
+}
+
+static void host_name(const core_t *c, uint8_t *out)
+{
+  if (!dn_build(out, c->host, "local"))
+    (void)dn_build(out, "riscos", "local");
+}
+
+static size_t nsec(uint8_t *rd, const uint8_t *name, const uint16_t *types, unsigned n)
+{
+  size_t   nl = dn_len(name);
+  unsigned top = 0;
+
+  memcpy(rd, name, nl);
+  for (unsigned i = 0; i < n; i++)
+    if (types[i] > top)
+      top = types[i];
+  rd[nl] = 0;                                      /* window 0 */
+  rd[nl + 1] = (uint8_t)(top / 8 + 1);
+  memset(rd + nl + 2, 0, top / 8 + 1);
+  for (unsigned i = 0; i < n; i++)
+    rd[nl + 2 + types[i] / 8] |= (uint8_t)(0x80u >> (types[i] % 8));
+  return nl + 2 + top / 8 + 1;
+}
+
+static void svc_names(const svc_t *s, uint8_t *type_name, uint8_t *inst_name)
+{
+  char rest[96];
+
+  snprintf(rest, sizeof rest, "%s.local", s->type);
+  if (type_name != NULL)
+    (void)dn_from_text(type_name, rest);
+  if (inst_name != NULL)
+    (void)dn_build(inst_name, s->inst, rest);
+}
+
+/* Group g's records into c->gr; how many. */
+static unsigned group_rrs(core_t *c, unsigned g)
+{
+  uint8_t  hn[DN_MAX], rd[TXT_ROOM];
+  unsigned n = 0;
+
+  host_name(c, hn);
+  if (g == 0) {
+    uint16_t types[2];
+    unsigned nt = 0;
+    for (unsigned i = 0; i < c->n4; i++) {
+      rd[0] = (uint8_t)(c->v4[i] >> 24);
+      rd[1] = (uint8_t)(c->v4[i] >> 16);
+      rd[2] = (uint8_t)(c->v4[i] >> 8);
+      rd[3] = (uint8_t)c->v4[i];
+      set_rr(&c->gr[n++], hn, T_A, true, TTL_HOST, rd, 4, g, i);
+    }
+    for (unsigned i = 0; i < c->n6; i++)
+      set_rr(&c->gr[n++], hn, T_AAAA, true, TTL_HOST, c->v6[i], 16, g, CORE_ADDRS + i);
+    if (c->n4 > 0)
+      types[nt++] = T_A;
+    if (c->n6 > 0)
+      types[nt++] = T_AAAA;
+    set_rr(&c->gr[n++], hn, T_NSEC, true, TTL_HOST, rd, nsec(rd, hn, types, nt), g, 2 * CORE_ADDRS);
+    return n;
+  }
+  {
+    const svc_t *s = &c->svcs[g - 1];
+    uint8_t      tn[DN_MAX], in[DN_MAX], sn[DN_MAX];
+    static const uint16_t st[2] = { T_TXT, T_SRV };
+    size_t       hl = dn_len(hn);
+
+    svc_names(s, tn, in);
+    set_rr(&c->gr[n++], tn, T_PTR, false, TTL_OTHER, in, dn_len(in), g, 0);
+    (void)dn_from_text(sn, services_name);
+    set_rr(&c->gr[n++], sn, T_PTR, false, TTL_OTHER, tn, dn_len(tn), g, 1);
+    rd[0] = rd[1] = rd[2] = rd[3] = 0;
+    rd[4] = (uint8_t)(s->port >> 8);
+    rd[5] = (uint8_t)s->port;
+    memcpy(rd + 6, hn, hl);
+    set_rr(&c->gr[n++], in, T_SRV, true, TTL_HOST, rd, 6 + hl, g, 2);
+    if (s->txtlen > 0)
+      set_rr(&c->gr[n++], in, T_TXT, true, TTL_OTHER, s->txt, s->txtlen, g, 3);
+    else {
+      rd[0] = 0;                                   /* RFC 6763 6.1: one empty string */
+      set_rr(&c->gr[n++], in, T_TXT, true, TTL_OTHER, rd, 1, g, 3);
+    }
+    set_rr(&c->gr[n++], in, T_NSEC, true, TTL_HOST, rd, nsec(rd, in, st, 2), g, 4);
+    for (unsigned i = 0; i < s->nsubs; i++) {
+      char    rest[128];
+      uint8_t subn[DN_MAX];
+      snprintf(rest, sizeof rest, "_sub.%s.local", s->type);
+      if (dn_build(subn, s->subs[i], rest))
+        set_rr(&c->gr[n++], subn, T_PTR, false, TTL_OTHER, in, dn_len(in), g, 5 + i);
+    }
+  }
+  return n;
+}
+
+/* The unique name a group probes. */
+static void group_name(core_t *c, unsigned g, uint8_t *out)
+{
+  if (g == 0)
+    host_name(c, out);
+  else
+    svc_names(&c->svcs[g - 1], NULL, out);
+}
+
+/* One record of a group again (for pending responses); NULL if gone. */
+static own_t *group_rr(core_t *c, unsigned g, unsigned k)
+{
+  unsigned n;
+
+  if (g >= ngroups() || !group_live(c, g))
+    return NULL;
+  n = group_rrs(c, g);
+  for (unsigned i = 0; i < n; i++)
+    if (c->gr[i].k == k)
+      return &c->gr[i];
+  return NULL;
+}
+
+/* --- sending ------------------------------------------------------------------ */
+
+static void resp_add(resp_t *r, const own_t *o, int sec)
+{
+  for (unsigned i = 0; i < r->n; i++)
+    if (rr_same(&r->items[i].rr, &o->rr)) {
+      if (sec == SEC_AN)
+        r->sec[i] = SEC_AN;
+      return;
+    }
+  if (r->n < sizeof r->items / sizeof r->items[0]) {
+    r->items[r->n] = *o;
+    r->items[r->n].rr.rdata = r->items[r->n].data;
+    r->sec[r->n] = (uint8_t)sec;
+    r->n++;
+  }
+}
+
+/* A response of r's records: multicast (to NULL), or to one asker;
+ * legacy (6.7): the asker's id and questions, short TTLs, no cache-flush.
+ * goodbye: every TTL 0.  Split over datagrams as it needs. */
+static void send_resp(core_t *c, resp_t *r, const maddr_t *to, bool legacy, const dmsg_t *q,
+                      bool goodbye)
+{
+  wbuf_t   w;
+  unsigned i = 0;
+  bool     any = false;
+
+  for (unsigned k = 0; k < r->n; k++)
+    if (r->sec[k] == SEC_AN || r->sec[k] == SEC_AR)
+      any = true;
+  if (!any)
+    return;
+  while (i < 2 * r->n) {
+    unsigned put = 0;
+    wb_init(&w, c->out, sizeof c->out);
+    if (legacy && q != NULL)
+      for (unsigned k = 0; k < q->nq; k++)
+        (void)wb_question(&w, q->q[k].name, q->q[k].type, q->q[k].klass, false);
+    for (; i < 2 * r->n; i++) {
+      unsigned  k = i % r->n;
+      int       sec = i < r->n ? SEC_AN : SEC_AR;
+      own_t    *o = &r->items[k];
+      uint32_t  ttl = goodbye ? 0 : o->rr.ttl;
+      if (r->sec[k] != sec)
+        continue;
+      if (legacy && ttl > TTL_LEGACY)
+        ttl = TTL_LEGACY;
+      if (!wb_rr(&w, sec, &o->rr, ttl, o->rr.unique && !legacy && !goodbye)) {
+        if (sec == SEC_AR && put > 0) {
+          i = 2 * r->n;                            /* additionals that do not fit are left */
+          break;
+        }
+        if (put == 0)
+          continue;                                /* one alone too big: skipped */
+        break;
+      }
+      put++;
+      if (to == NULL)
+        note_multicast(c, &o->rr);
+    }
+    if (put > 0)
+      send_to(c, c->out, wb_finish(&w, legacy && q != NULL ? q->id : 0, FL_QR | FL_AA), to);
+  }
+}
+
+/* Group g's records said: announced (8.3) or said goodbye to (10.1). */
+static void announce(core_t *c, unsigned g, bool goodbye)
+{
+  unsigned n = group_rrs(c, g);
+
+  c->resp.n = 0;
+  for (unsigned i = 0; i < n; i++)
+    resp_add(&c->resp, &c->gr[i], SEC_AN);
+  /* A shared _services PTR another of our services still has is not
+   * said goodbye to. */
+  if (goodbye && g != 0)
+    for (unsigned i = 0; i < c->resp.n; i++)
+      if (c->resp.items[i].k == 1)
+        for (unsigned h = 1; h < ngroups(); h++)
+          if (h != g && c->svcs[h - 1].used && c->svcs[h - 1].said &&
+              strcasecmp_ascii(c->svcs[h - 1].type, c->svcs[g - 1].type) == 0) {
+            c->resp.sec[i] = 0xFF;
+            break;
+          }
+  send_resp(c, &c->resp, NULL, false, NULL, goodbye);
+}
+
+static void probe(core_t *c, unsigned g)
+{
+  uint8_t  name[DN_MAX];
+  unsigned n = group_rrs(c, g);
+  wbuf_t   w;
+
+  group_name(c, g, name);
+  wb_init(&w, c->out, sizeof c->out);
+  (void)wb_question(&w, name, T_ANY, C_IN, true);
+  for (unsigned i = 0; i < n; i++)
+    if (c->gr[i].rr.unique && c->gr[i].rr.type != T_NSEC && dn_eq(c->gr[i].rr.name, name))
+      (void)wb_rr(&w, SEC_NS, &c->gr[i].rr, c->gr[i].rr.ttl, false);
+  send_to(c, c->out, wb_finish(&w, 0, 0), NULL);
+}
+
+/* --- the groups' state ------------------------------------------------------- */
+
+static void group_set(core_t *c, unsigned g, int state, unsigned count, uint64_t next)
+{
+  if (g == 0) {
+    c->host_state = state;
+    c->host_count = count;
+    c->host_next = next;
+  } else {
+    c->svcs[g - 1].state = state;
+    c->svcs[g - 1].count = count;
+    c->svcs[g - 1].next = next;
+  }
+}
+
+static void start_probing(core_t *c, unsigned g, uint32_t delay)
+{
+  unsigned recent = 0;
+  uint64_t t = now(c);
+
+  for (unsigned i = 0; i < CONFLICT_BURST; i++)
+    if (c->conflict_at[i] != 0 && t - c->conflict_at[i] < CONFLICT_SPAN)
+      recent++;
+  if (recent >= CONFLICT_BURST && delay < CONFLICT_WAIT)
+    delay = CONFLICT_WAIT;
+  group_set(c, g, G_PROBE, 0, t + delay);
+}
+
+static void rename_group(core_t *c, unsigned g)
+{
+  c->conflict_at[c->conflict_next] = now(c);
+  c->conflict_next = (c->conflict_next + 1) % CONFLICT_BURST;
+  if (g == 0) {
+    char from[64];
+    snprintf(from, sizeof from, "%s", c->host);
+    c->host_suffix++;
+    snprintf(c->host, sizeof c->host, "%.56s-%u", c->asked_host, c->host_suffix);
+    say(c, "the name %s.local is another machine's: this one is now %s.local", from, c->host);
+    /* Services' SRV records name the machine: said again once it is. */
+  } else {
+    svc_t *s = &c->svcs[g - 1];
+    char   from[64];
+    if ((s->flags & DNSSD_REG_NORENAME) != 0) {
+      s->state = G_FAILED;
+      say(c, "%s.%s: the name is another machine's (not renamed, as asked)", s->inst, s->type);
+      return;
+    }
+    snprintf(from, sizeof from, "%s", s->inst);
+    s->suffix++;
+    snprintf(s->inst, sizeof s->inst, "%.52s (%u)", s->asked[0] != 0 ? s->asked : c->asked_host,
+             s->suffix);
+    say(c, "%s.%s: the name is another machine's: now \"%s\"", from, s->type, s->inst);
+  }
+  start_probing(c, g, rnd(c, 0, PROBE_WAIT));
+}
+
+static void group_tick(core_t *c, unsigned g, uint64_t t)
+{
+  int      state = group_state(c, g);
+  unsigned count = g == 0 ? c->host_count : c->svcs[g - 1].count;
+  uint64_t next = g == 0 ? c->host_next : c->svcs[g - 1].next;
+
+  if (t < next)
+    return;
+  if (state == G_PROBE) {
+    if (count < 3) {
+      probe(c, g);
+      group_set(c, g, G_PROBE, count + 1, t + PROBE_GAP);
+      return;
+    }
+    /* No conflict 250 ms after the third: ours (8.1). */
+    group_set(c, g, G_ANNOUNCE, 0, t);
+    if (g == 0) {
+      say(c, "this machine is %s.local", c->host);
+      /* The services were waiting for the name their SRV gives. */
+      for (unsigned h = 1; h < ngroups(); h++)
+        if (c->svcs[h - 1].used && c->svcs[h - 1].state == G_DONE)
+          group_set(c, h, G_ANNOUNCE, 0, t);
+    } else
+      say(c, "\"%s\" (%s) is advertised on port %u", c->svcs[g - 1].inst, c->svcs[g - 1].type,
+          c->svcs[g - 1].port);
+    state = G_ANNOUNCE;
+    count = 0;
+  }
+  if (state == G_ANNOUNCE) {
+    /* A service waits for the machine's name to be ours (its SRV). */
+    if (g != 0 && c->host_state != G_DONE && c->host_state != G_ANNOUNCE) {
+      c->svcs[g - 1].next = t + 50;
+      return;
+    }
+    announce(c, g, false);
+    if (g == 0)
+      c->host_said = true;
+    else
+      c->svcs[g - 1].said = true;
+    if (count + 1 < ANNOUNCES)
+      group_set(c, g, G_ANNOUNCE, count + 1, t + ANNOUNCE_GAP);
+    else
+      group_set(c, g, G_DONE, 0, ~(uint64_t)0);
+  }
+}
+
+/* --- conflicts (8.1, 8.2, 9) ---------------------------------------------------- */
+
+/* A record that came in a response, against group g: a conflict when it
+ * has the group's unique name and is not one of the group's records.
+ * While probing, any type is (8.1); once ours, only a unique record of a
+ * type we have, with other data (9). */
+static bool conflicts(core_t *c, unsigned g, const rr_t *r)
+{
+  uint8_t  name[DN_MAX];
+  unsigned n;
+  int      state = group_state(c, g);
+  bool     have_type = false;
+
+  if (state != G_PROBE && state != G_ANNOUNCE && state != G_DONE)
+    return false;
+  group_name(c, g, name);
+  if (!dn_eq(r->name, name) || r->klass != C_IN || r->type == T_NSEC)
+    return false;
+  n = group_rrs(c, g);
+  for (unsigned i = 0; i < n; i++) {
+    if (rr_same(&c->gr[i].rr, r))
+      return false;                                /* ours, said by another: no conflict */
+    if (c->gr[i].rr.type == r->type)
+      have_type = true;
+  }
+  if (state == G_PROBE)
+    return true;
+  return r->unique && have_type && r->ttl != 0;
+}
+
+/* A probe from another machine for a name a group of ours is probing
+ * (8.2): its Authority records against ours, each sorted; true if we
+ * lose. */
+static int order_cmp(const void *a, const void *b)
+{
+  return rr_order(*(const rr_t *const *)a, *(const rr_t *const *)b);
+}
+
+static bool lose_tiebreak(core_t *c, unsigned g, const dmsg_t *m)
+{
+  uint8_t      name[DN_MAX];
+  const rr_t  *theirs[MSG_RR], *ours[24];
+  unsigned     nt = 0, no = 0, n = group_rrs(c, g);
+
+  group_name(c, g, name);
+  for (unsigned i = 0; i < m->nrr; i++)
+    if (m->section[i] == SEC_NS && dn_eq(m->rr[i].name, name))
+      theirs[nt++] = &m->rr[i];
+  if (nt == 0)
+    return false;
+  for (unsigned i = 0; i < n; i++)
+    if (c->gr[i].rr.unique && c->gr[i].rr.type != T_NSEC && dn_eq(c->gr[i].rr.name, name))
+      ours[no++] = &c->gr[i].rr;
+  qsort(theirs, nt, sizeof theirs[0], order_cmp);
+  qsort(ours, no, sizeof ours[0], order_cmp);
+  for (unsigned i = 0; i < nt && i < no; i++) {
+    int d = rr_order(ours[i], theirs[i]);
+    if (d != 0)
+      return d < 0;                                /* the later wins */
+  }
+  return no < nt;                                  /* equal so far: more records win */
+}
+
+/* --- the cache (10) ------------------------------------------------------------ */
+
+static bool interesting(uint16_t type)
+{
+  return type == T_PTR || type == T_SRV || type == T_TXT || type == T_A || type == T_AAAA;
+}
+
+static void cent_drop(core_t *c, cent_t *e)
+{
+  bool tell = interesting(e->type);
+
+  free(e->rdata);
+  memset(e, 0, sizeof *e);
+  if (tell)
+    changed(c);
+}
+
+static bool cent_is(const cent_t *e, const rr_t *r)
+{
+  rr_t have;
+
+  memcpy(have.name, e->name, dn_len(e->name));
+  have.type = e->type;
+  have.klass = e->klass;
+  have.rdata = e->rdata;
+  have.rdlen = e->rdlen;
+  return rr_same(&have, r);
+}
+
+static void cache_take(core_t *c, const rr_t *r, uint64_t t)
+{
+  cent_t *e = NULL, *spare = NULL, *oldest = NULL;
+
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t *x = &c->cache[i];
+    if (!x->used) {
+      if (spare == NULL)
+        spare = x;
+      continue;
+    }
+    if (cent_is(x, r)) {
+      e = x;
+      break;
+    }
+    if (oldest == NULL || x->received < oldest->received)
+      oldest = x;
+  }
+  if (e != NULL) {
+    bool was_going = e->ttl == 0;
+    e->ttl = r->ttl;
+    e->received = t;
+    e->unique = r->unique;
+    /* 10.1: TTL 0 goes in a second. */
+    e->expires = r->ttl == 0 ? t + 1000 : t + (uint64_t)r->ttl * 1000;
+    e->refreshed = 0;
+    e->fresh = 1;
+    if (was_going != (r->ttl == 0) && interesting(e->type))
+      changed(c);
+    return;
+  }
+  if (r->ttl == 0)
+    return;                                        /* a goodbye for something not held */
+  if (spare == NULL) {
+    if (oldest == NULL)
+      return;
+    cent_drop(c, oldest);
+    spare = oldest;
+  }
+  e = spare;
+  e->rdata = malloc(r->rdlen > 0 ? r->rdlen : 1);
+  if (e->rdata == NULL)
+    return;
+  e->used = true;
+  memcpy(e->name, r->name, dn_len(r->name));
+  e->type = r->type;
+  e->klass = r->klass;
+  e->unique = r->unique;
+  e->ttl = r->ttl;
+  e->received = t;
+  e->expires = t + (uint64_t)r->ttl * 1000;
+  e->refreshed = 0;
+  e->fresh = 1;
+  e->rdlen = r->rdlen;
+  memcpy(e->rdata, r->rdata, r->rdlen);
+  if (interesting(e->type))
+    changed(c);
+}
+
+/* 10.2: records of a unique set not in this message, older than a second,
+ * go in a second. */
+static void cache_flush_rest(core_t *c, const rr_t *r, uint64_t t)
+{
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t *e = &c->cache[i];
+    if (e->used && !e->fresh && e->type == r->type && e->klass == r->klass &&
+        dn_eq(e->name, r->name) && t - e->received > 1000 && e->expires > t + 1000)
+      e->expires = t + 1000;
+  }
+}
+
+static bool cache_answers(const cent_t *e, const uint8_t *name, uint16_t type)
+{
+  return e->used && e->ttl != 0 && dn_eq(e->name, name) && (type == T_ANY || e->type == type);
+}
+
+/* --- questions (5.2) -------------------------------------------------------------- */
+
+static quest_t *quest_find(core_t *c, const uint8_t *name, uint16_t type)
+{
+  for (unsigned i = 0; i < CORE_QUESTS; i++)
+    if (c->quests[i].used && c->quests[i].type == type && dn_eq(c->quests[i].name, name))
+      return &c->quests[i];
+  return NULL;
+}
+
+static quest_t *quest_add(core_t *c, const uint8_t *name, uint16_t type)
+{
+  quest_t *q = quest_find(c, name, type);
+
+  if (q != NULL)
+    return q;
+  for (unsigned i = 0; i < CORE_QUESTS; i++)
+    if (!c->quests[i].used) {
+      q = &c->quests[i];
+      memset(q, 0, sizeof *q);
+      q->used = true;
+      memcpy(q->name, name, dn_len(name));
+      q->type = type;
+      q->next = now(c) + rnd(c, 20, 120);          /* 5.2: the first after 20-120 ms */
+      q->interval = 1000;
+      return q;
+    }
+  return NULL;
+}
+
+/* Asked until t at least. */
+static void quest_want(core_t *c, const uint8_t *name, uint16_t type, uint64_t until)
+{
+  quest_t *q = quest_add(c, name, type);
+
+  if (q != NULL && q->until < until)
+    q->until = until;
+}
+
+static void quest_hold(core_t *c, const uint8_t *name, uint16_t type, int by)
+{
+  quest_t *q = by > 0 ? quest_add(c, name, type) : quest_find(c, name, type);
+
+  if (q == NULL)
+    return;
+  if (by > 0)
+    q->refs++;
+  else if (q->refs > 0)
+    q->refs--;
+}
+
+static bool quest_active(const core_t *c, const quest_t *q, uint64_t t)
+{
+  (void)c;
+  return q->used && (q->refs > 0 || q->until > t);
+}
+
+/* The due questions sent, with their known answers (7.1). */
+static void ask(core_t *c, uint64_t t)
+{
+  wbuf_t   w;
+  unsigned asked = 0;
+  bool     due = false, now_asked[CORE_QUESTS];
+
+  for (unsigned i = 0; i < CORE_QUESTS; i++) {
+    quest_t *q = &c->quests[i];
+    if (q->used && !quest_active(c, q, t)) {
+      q->used = false;
+      continue;
+    }
+    if (q->used && q->next <= t)
+      due = true;
+  }
+  if (!due)
+    return;
+  wb_init(&w, c->out, sizeof c->out);
+  memset(now_asked, 0, sizeof now_asked);
+  for (unsigned i = 0; i < CORE_QUESTS; i++) {
+    quest_t *q = &c->quests[i];
+    if (!q->used || q->next > t)
+      continue;
+    if (!wb_question(&w, q->name, q->type, C_IN, false))
+      break;
+    asked++;
+    now_asked[i] = true;
+    q->next = t + q->interval;
+    q->interval = q->interval * 2 > QUERY_MAX ? QUERY_MAX : q->interval * 2;
+  }
+  if (asked == 0)
+    return;
+  /* Known answers: what we hold with more than half its TTL left. */
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t *e = &c->cache[i];
+    if (!e->used || e->ttl == 0 || e->expires <= t)
+      continue;
+    if ((e->expires - t) * 2 < (uint64_t)e->ttl * 1000)
+      continue;
+    for (unsigned k = 0; k < CORE_QUESTS; k++) {
+      quest_t *q = &c->quests[k];
+      if (now_asked[k] && cache_answers(e, q->name, q->type)) {
+        rr_t r;
+        memcpy(r.name, e->name, dn_len(e->name));
+        r.type = e->type;
+        r.klass = e->klass;
+        r.rdata = e->rdata;
+        r.rdlen = e->rdlen;
+        r.unique = false;
+        (void)wb_rr(&w, SEC_AN, &r, (uint32_t)((e->expires - t) / 1000), false);
+        break;
+      }
+    }
+  }
+  send_to(c, c->out, wb_finish(&w, 0, 0), NULL);
+}
+
+/* 5.2: a record a question wants asked again at 80, 85, 90 and 95% of its
+ * TTL (with up to 2% more at random); expired at 100%. */
+static void refresh(core_t *c, uint64_t t)
+{
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t  *e = &c->cache[i];
+    uint64_t life, age;
+    if (!e->used)
+      continue;
+    if (e->expires <= t) {
+      cent_drop(c, e);
+      continue;
+    }
+    if (e->ttl == 0 || e->refreshed >= 4)
+      continue;
+    life = (uint64_t)e->ttl * 1000;
+    age = t - e->received;
+    if (age * 100 < life * (80 + 5u * e->refreshed + rnd(c, 0, 2)))
+      continue;
+    e->refreshed++;
+    for (unsigned k = 0; k < CORE_QUESTS; k++) {
+      quest_t *q = &c->quests[k];
+      if (quest_active(c, q, t) && cache_answers(e, q->name, q->type)) {
+        q->next = t;
+        if (q->interval > 1000 && q->interval > life / 4)
+          q->interval = 1000;
+      }
+    }
+  }
+}
+
+/* --- what comes in ----------------------------------------------------------------- */
+
+static bool ours(const core_t *c, const maddr_t *from)
+{
+  uint32_t a;
+
+  if (from->family == 6) {
+    for (unsigned i = 0; i < c->n6; i++)
+      if (memcmp(c->v6[i], from->addr, 16) == 0)
+        return true;
+    return false;
+  }
+  a = (uint32_t)from->addr[0] << 24 | (uint32_t)from->addr[1] << 16 | (uint32_t)from->addr[2] << 8 |
+      from->addr[3];
+  for (unsigned i = 0; i < c->n4; i++)
+    if (c->v4[i] == a)
+      return true;
+  return false;
+}
+
+/* 11: from this link.  IPv4: on one of our subnets (any, while we have
+ * none); IPv6: link-local, or in one of our /64s. */
+static bool on_link(const core_t *c, const maddr_t *from)
+{
+  uint32_t a;
+
+  if (from->family == 6) {
+    if (from->addr[0] == 0xFE && (from->addr[1] & 0xC0) == 0x80)
+      return true;
+    for (unsigned i = 0; i < c->n6; i++)
+      if (memcmp(c->v6[i], from->addr, 8) == 0)
+        return true;
+    return c->n6 == 0;
+  }
+  a = (uint32_t)from->addr[0] << 24 | (uint32_t)from->addr[1] << 16 | (uint32_t)from->addr[2] << 8 |
+      from->addr[3];
+  if (c->n4 == 0)
+    return true;
+  for (unsigned i = 0; i < c->n4; i++)
+    if ((a & c->mask4[i]) == (c->v4[i] & c->mask4[i]))
+      return true;
+  return false;
+}
+
+static bool answers_q(const rr_t *r, const rr_t *q)
+{
+  return (q->type == T_ANY || q->type == r->type) && (q->klass == C_ANY || q->klass == r->klass) &&
+         dn_eq(r->name, q->name);
+}
+
+/* Whether a known answer in m makes our record unneeded (7.1). */
+static bool known(const dmsg_t *m, const rr_t *r)
+{
+  for (unsigned i = 0; i < m->nrr; i++)
+    if (m->section[i] == SEC_AN && rr_same(&m->rr[i], r) && m->rr[i].ttl * 2 >= r->ttl)
+      return true;
+  return false;
+}
+
+/* The additional records for an answer (RFC 6763 12). */
+static void additionals(core_t *c, resp_t *r, unsigned upto)
+{
+  for (unsigned i = 0; i < upto; i++) {
+    own_t    a = r->items[i];
+    unsigned n;
+    a.rr.rdata = a.data;
+    if (a.g == 0 || a.rr.type == T_SRV) {
+      if (c->host_state != G_ANNOUNCE && c->host_state != G_DONE)
+        continue;
+      n = group_rrs(c, 0);
+      for (unsigned k = 0; k < n; k++)
+        resp_add(r, &c->gr[k], SEC_AR);
+      continue;
+    }
+    if (a.rr.type == T_PTR && a.k != 1) {
+      n = group_rrs(c, a.g);
+      for (unsigned k = 0; k < n; k++)
+        if (c->gr[k].k >= 2 && c->gr[k].k <= 4)
+          resp_add(r, &c->gr[k], SEC_AR);
+      if (c->host_state == G_ANNOUNCE || c->host_state == G_DONE) {
+        n = group_rrs(c, 0);
+        for (unsigned k = 0; k < n; k++)
+          resp_add(r, &c->gr[k], SEC_AR);
+      }
+    }
+  }
+}
+
+/* For the asker: an A record on its subnet first, when we have one. */
+static bool addr_for(const core_t *c, const own_t *o, const maddr_t *from)
+{
+  uint32_t mine, a;
+  bool     any_match = false;
+
+  if (o->rr.type != T_A || from == NULL || from->family != 4 || c->n4 < 2)
+    return true;
+  a = (uint32_t)from->addr[0] << 24 | (uint32_t)from->addr[1] << 16 | (uint32_t)from->addr[2] << 8 |
+      from->addr[3];
+  for (unsigned i = 0; i < c->n4; i++)
+    if ((a & c->mask4[i]) == (c->v4[i] & c->mask4[i]))
+      any_match = true;
+  if (!any_match)
+    return true;
+  mine = (uint32_t)o->data[0] << 24 | (uint32_t)o->data[1] << 16 | (uint32_t)o->data[2] << 8 |
+         o->data[3];
+  for (unsigned i = 0; i < c->n4; i++)
+    if (c->v4[i] == mine)
+      return (a & c->mask4[i]) == (mine & c->mask4[i]);
+  return true;
+}
+
+static void query_in(core_t *c, const dmsg_t *m, const maddr_t *from, uint64_t t)
+{
+  bool     legacy = from->port != MDNS_PORT, probe_q = m->counts[2] > 0;
+  resp_t  *r = &c->resp;
+  bool     shared = false, qu_all = true;
+  unsigned nanswers;
+
+  /* 8.2: their probe against ours. */
+  if (probe_q)
+    for (unsigned g = 0; g < ngroups(); g++) {
+      uint8_t name[DN_MAX];
+      if (!group_live(c, g) || group_state(c, g) != G_PROBE)
+        continue;
+      group_name(c, g, name);
+      for (unsigned k = 0; k < m->nq; k++)
+        if (dn_eq(m->q[k].name, name) && lose_tiebreak(c, g, m)) {
+          say(c, "a simultaneous probe for %s won (RFC 6762 8.2): probing again in a second",
+              g == 0 ? c->host : c->svcs[g - 1].inst);
+          start_probing(c, g, LOST_WAIT);
+          break;
+        }
+    }
+  /* A continuation of known answers (7.2): from a pending asker. */
+  if (m->nq == 0) {
+    for (unsigned p = 0; p < CORE_PENDING; p++) {
+      pending_t *pe = &c->pending[p];
+      if (!pe->used || memcmp(&pe->from, from, sizeof *from) != 0)
+        continue;
+      for (unsigned i = 0; i < pe->n;) {
+        own_t *o = group_rr(c, pe->items[i].g, pe->items[i].k);
+        if (o == NULL || known(m, &o->rr))
+          pe->items[i] = pe->items[--pe->n];
+        else
+          i++;
+      }
+    }
+    return;
+  }
+  /* 7.3: a QM question we were about to ask, asked by another with no
+   * known answer we would not have given, counts as ours sent. */
+  if (!legacy)
+    for (unsigned k = 0; k < m->nq; k++) {
+      quest_t *mine = m->q[k].unique ? NULL : quest_find(c, m->q[k].name, m->q[k].type);
+      bool     covered = true;
+      if (mine == NULL || !quest_active(c, mine, t))
+        continue;
+      for (unsigned i = 0; covered && i < m->nrr; i++) {
+        bool have = false;
+        if (m->section[i] != SEC_AN || !answers_q(&m->rr[i], &m->q[k]))
+          continue;
+        for (unsigned e = 0; !have && e < CORE_CACHE; e++)
+          have = c->cache[e].used && c->cache[e].expires > t && cent_is(&c->cache[e], &m->rr[i]) &&
+                 (c->cache[e].expires - t) * 2 >= (uint64_t)c->cache[e].ttl * 1000;
+        covered = have;
+      }
+      if (covered && mine->next > t && mine->next - t < mine->interval) {
+        mine->next = t + mine->interval;
+        mine->interval = mine->interval * 2 > QUERY_MAX ? QUERY_MAX : mine->interval * 2;
+      }
+    }
+  r->n = 0;
+  for (unsigned k = 0; k < m->nq; k++) {
+    const rr_t *q = &m->q[k];
+    if (!q->unique)
+      qu_all = false;
+    for (unsigned g = 0; g < ngroups(); g++) {
+      unsigned n;
+      int      st;
+      if (!group_live(c, g))
+        continue;
+      st = group_state(c, g);
+      if (st != G_ANNOUNCE && st != G_DONE)
+        continue;                                  /* 8.1: nothing answered before it is ours */
+      n = group_rrs(c, g);
+      for (unsigned i = 0; i < n; i++) {
+        own_t *o = &c->gr[i];
+        if (!answers_q(&o->rr, q) || known(m, &o->rr) || !addr_for(c, o, from))
+          continue;
+        /* A _services PTR shared by two of our services is one record. */
+        resp_add(r, o, SEC_AN);
+        if (!o->rr.unique)
+          shared = true;
+      }
+    }
+  }
+  if (r->n == 0)
+    return;
+  nanswers = r->n;
+  additionals(c, r, nanswers);
+  if (legacy) {
+    send_resp(c, r, from, true, m, false);         /* 6.7 */
+    return;
+  }
+  /* 5.4: a QU question answered to the asker, unless we have not
+   * multicast the record within a quarter of its TTL. */
+  if (qu_all) {
+    bool all_recent = true;
+    for (unsigned i = 0; i < nanswers; i++) {
+      uint64_t last = last_multicast(c, &r->items[i].rr);
+      if (last == 0 || t - last > (uint64_t)r->items[i].rr.ttl * 250)
+        all_recent = false;
+    }
+    if (all_recent) {
+      maddr_t to = *from;
+      send_resp(c, r, &to, false, NULL, false);
+      return;
+    }
+  }
+  /* 6: a record multicast within the last second (a quarter of one in
+   * answer to a probe) is not sent again. */
+  for (unsigned i = 0; i < r->n;) {
+    uint64_t last = last_multicast(c, &r->items[i].rr);
+    if (last != 0 && t - last < (probe_q ? RATE_PROBE_MS : RATE_MS)) {
+      r->items[i] = r->items[r->n - 1];
+      r->sec[i] = r->sec[r->n - 1];
+      r->n--;
+      if (i < nanswers)
+        nanswers--;
+    } else
+      i++;
+  }
+  if (nanswers == 0)
+    return;
+  if (!shared && (m->flags & FL_TC) == 0) {
+    send_resp(c, r, NULL, false, NULL, false);     /* unique only: at once */
+    return;
+  }
+  /* 6: shared answers after 20-120 ms; 7.2: with TC, 400-500 ms. */
+  for (unsigned p = 0; p < CORE_PENDING; p++) {
+    pending_t *pe = &c->pending[p];
+    if (pe->used)
+      continue;
+    pe->used = true;
+    pe->at = t + ((m->flags & FL_TC) != 0 ? rnd(c, 400, 500) : rnd(c, 20, 120));
+    pe->from = *from;
+    pe->n = 0;
+    for (unsigned i = 0; i < nanswers && pe->n < sizeof pe->items / sizeof pe->items[0]; i++) {
+      pe->items[pe->n].g = r->items[i].g;
+      pe->items[pe->n].k = r->items[i].k;
+      pe->n++;
+    }
+    return;
+  }
+  send_resp(c, r, NULL, false, NULL, false);       /* no room to wait: now */
+}
+
+static void response_in(core_t *c, const dmsg_t *m, uint64_t t)
+{
+  bool seen[1 + CORE_SVCS];
+
+  /* Conflicts first, against what we have and are probing: each group
+   * once a message. */
+  memset(seen, 0, sizeof seen);
+  for (unsigned i = 0; i < m->nrr; i++) {
+    const rr_t *rr = &m->rr[i];
+    if (m->section[i] == SEC_NS)
+      continue;
+    for (unsigned g = 0; g < ngroups(); g++) {
+      if (seen[g] || !group_live(c, g) || !conflicts(c, g, rr))
+        continue;
+      seen[g] = true;
+      if (group_state(c, g) == G_PROBE)
+        rename_group(c, g);
+      else {
+        /* 9: probing again, which finds out whether it is still ours. */
+        say(c, "a conflicting record for %s: probing again (RFC 6762 9)",
+            g == 0 ? c->host : c->svcs[g - 1].inst);
+        start_probing(c, g, 0);
+      }
+    }
+  }
+  /* 7.4: an answer another responder has just given is not repeated. */
+  for (unsigned p = 0; p < CORE_PENDING; p++) {
+    pending_t *pe = &c->pending[p];
+    if (!pe->used)
+      continue;
+    for (unsigned i = 0; i < pe->n;) {
+      own_t *o = group_rr(c, pe->items[i].g, pe->items[i].k);
+      bool   dup = o == NULL;
+      for (unsigned k = 0; !dup && k < m->nrr; k++)
+        if (m->section[k] == SEC_AN && rr_same(&m->rr[k], &o->rr) && m->rr[k].ttl * 2 >= o->rr.ttl)
+          dup = true;
+      if (dup)
+        pe->items[i] = pe->items[--pe->n];
+      else
+        i++;
+    }
+  }
+  /* The cache (10). */
+  for (unsigned i = 0; i < m->nrr; i++)
+    if (m->section[i] != SEC_NS && m->rr[i].klass == C_IN)
+      cache_take(c, &m->rr[i], t);
+  for (unsigned i = 0; i < m->nrr; i++)
+    if (m->section[i] != SEC_NS && m->rr[i].unique && m->rr[i].ttl != 0)
+      cache_flush_rest(c, &m->rr[i], t);
+  for (unsigned i = 0; i < CORE_CACHE; i++)
+    c->cache[i].fresh = 0;
+}
+
+void core_input(core_t *c, const uint8_t *buf, size_t len, const maddr_t *from)
+{
+  dmsg_t  *m = &c->msg;
+  uint64_t t = now(c);
+
+  if (!c->on || ours(c, from) || !on_link(c, from))
+    return;
+  if (!wire_parse(buf, len, m))
+    return;
+  if ((m->flags & 0x7800u) != 0 || (m->flags & 0x000Fu) != 0)
+    return;                                        /* 18.3, 18.11: opcode and rcode 0 */
+  if ((m->flags & FL_QR) != 0) {
+    if (from->port == MDNS_PORT)                   /* 6: other ports' responses ignored */
+      response_in(c, m, t);
+  } else
+    query_in(c, m, from, t);
+}
+
+/* --- the clock --------------------------------------------------------------------- */
+
+uint32_t core_tick(core_t *c)
+{
+  uint64_t t = now(c), soonest = t + 1000;
+
+  if (!c->on)
+    return 1000;
+  for (unsigned g = 0; g < ngroups(); g++)
+    if (group_live(c, g))
+      group_tick(c, g, t);
+  for (unsigned p = 0; p < CORE_PENDING; p++) {
+    pending_t *pe = &c->pending[p];
+    if (!pe->used)
+      continue;
+    if (pe->at <= t) {
+      resp_t *r = &c->resp;
+      r->n = 0;
+      for (unsigned i = 0; i < pe->n; i++) {
+        own_t *o = group_rr(c, pe->items[i].g, pe->items[i].k);
+        if (o != NULL)
+          resp_add(r, o, SEC_AN);
+      }
+      pe->used = false;
+      if (r->n > 0) {
+        unsigned n = r->n;
+        additionals(c, r, n);
+        send_resp(c, r, NULL, false, NULL, false);
+      }
+    } else if (pe->at < soonest)
+      soonest = pe->at;
+  }
+  refresh(c, t);
+  ask(c, t);
+  for (unsigned g = 0; g < ngroups(); g++) {
+    uint64_t next;
+    int      st;
+    if (!group_live(c, g))
+      continue;
+    st = group_state(c, g);
+    if (st != G_PROBE && st != G_ANNOUNCE)
+      continue;
+    next = g == 0 ? c->host_next : c->svcs[g - 1].next;
+    if (next < soonest)
+      soonest = next;
+  }
+  for (unsigned i = 0; i < CORE_QUESTS; i++)
+    if (c->quests[i].used && c->quests[i].next < soonest)
+      soonest = c->quests[i].next;
+  return soonest <= t ? 1 : (uint32_t)(soonest - t);
+}
+
+/* --- set-up ------------------------------------------------------------------------- */
+
+core_t *core_new(const env_t *env)
+{
+  core_t *c = calloc(1, sizeof *c);
+
+  if (c == NULL)
+    return NULL;
+  c->env = *env;
+  c->next_handle = 1;
+  snprintf(c->asked_host, sizeof c->asked_host, "riscos");
+  snprintf(c->host, sizeof c->host, "riscos");
+  c->host_suffix = 1;
+  c->host_state = G_OFF;
+  return c;
+}
+
+void core_free(core_t *c)
+{
+  if (c == NULL)
+    return;
+  for (unsigned i = 0; i < CORE_CACHE; i++)
+    free(c->cache[i].rdata);
+  free(c);
+}
+
+static bool said(const core_t *c, unsigned g)
+{
+  return g == 0 ? c->host_said : c->svcs[g - 1].said;
+}
+
+static void unsay(core_t *c, unsigned g)
+{
+  if (g == 0)
+    c->host_said = false;
+  else
+    c->svcs[g - 1].said = false;
+}
+
+void core_enable(core_t *c, bool on)
+{
+  if (on == c->on)
+    return;
+  if (!on) {
+    for (unsigned g = ngroups(); g-- > 0;)
+      if (group_live(c, g) && said(c, g)) {
+        announce(c, g, true);
+        unsay(c, g);
+      }
+    for (unsigned g = 0; g < ngroups(); g++)
+      if (group_live(c, g))
+        group_set(c, g, G_OFF, 0, ~(uint64_t)0);
+    memset(c->pending, 0, sizeof c->pending);
+    c->on = false;
+    say(c, "off: goodbyes sent");
+    return;
+  }
+  c->on = true;
+  for (unsigned g = 0; g < ngroups(); g++)
+    if (group_live(c, g))
+      start_probing(c, g, rnd(c, 0, PROBE_WAIT));
+  for (unsigned i = 0; i < CORE_QUESTS; i++)
+    if (c->quests[i].used) {
+      c->quests[i].next = now(c) + rnd(c, 20, 120);
+      c->quests[i].interval = 1000;
+    }
+}
+
+void core_reprobe(core_t *c)
+{
+  if (!c->on)
+    return;
+  for (unsigned g = 0; g < ngroups(); g++)
+    if (group_live(c, g) && group_state(c, g) != G_FAILED)
+      start_probing(c, g, rnd(c, 0, PROBE_WAIT));
+}
+
+bool core_enabled(const core_t *c)
+{
+  return c->on;
+}
+
+void core_set_hostname(core_t *c, const char *name)
+{
+  char label[64];
+
+  host_label(name != NULL ? name : "", label, sizeof label);
+  if (strcmp(label, c->asked_host) == 0 && c->host_state != G_OFF)
+    return;
+  if (c->host_said) {
+    announce(c, 0, true);
+    c->host_said = false;
+  }
+  /* The services' SRV records name the machine: goodbye to the old. */
+  for (unsigned g = 1; g < ngroups(); g++)
+    if (c->svcs[g - 1].used && c->svcs[g - 1].said) {
+      announce(c, g, true);
+      c->svcs[g - 1].said = false;
+      if (c->svcs[g - 1].state == G_DONE || c->svcs[g - 1].state == G_ANNOUNCE)
+        group_set(c, g, G_ANNOUNCE, 0, now(c));
+    }
+  snprintf(c->asked_host, sizeof c->asked_host, "%s", label);
+  snprintf(c->host, sizeof c->host, "%s", label);
+  c->host_suffix = 1;
+  /* Services named after the machine follow it. */
+  for (unsigned g = 1; g < ngroups(); g++) {
+    svc_t *s = &c->svcs[g - 1];
+    if (s->used && s->asked[0] == 0) {
+      snprintf(s->inst, sizeof s->inst, "%s", label);
+      s->suffix = 1;
+      if (c->on)
+        start_probing(c, g, rnd(c, 0, PROBE_WAIT));
+    }
+  }
+  if (c->on)
+    start_probing(c, 0, rnd(c, 0, PROBE_WAIT));
+}
+
+void core_hostname(const core_t *c, char *out, size_t size)
+{
+  snprintf(out, size, "%s", c->host);
+}
+
+bool core_host_named(const core_t *c)
+{
+  return c->on && (c->host_state == G_ANNOUNCE || c->host_state == G_DONE);
+}
+
+bool core_probing(const core_t *c)
+{
+  if (!c->on)
+    return false;
+  if (c->host_state == G_PROBE)
+    return true;
+  for (unsigned i = 0; i < CORE_SVCS; i++)
+    if (c->svcs[i].used && c->svcs[i].state == G_PROBE)
+      return true;
+  return false;
+}
+
+void core_set_addrs(core_t *c, const uint32_t *v4, const uint32_t *mask4, unsigned n4,
+                    const uint8_t (*v6)[16], unsigned n6)
+{
+  bool same = n4 == c->n4 && n6 == c->n6;
+
+  if (n4 > CORE_ADDRS)
+    n4 = CORE_ADDRS;
+  if (n6 > CORE_ADDRS)
+    n6 = CORE_ADDRS;
+  for (unsigned i = 0; same && i < n4; i++)
+    if (v4[i] != c->v4[i] || mask4[i] != c->mask4[i])
+      same = false;
+  for (unsigned i = 0; same && i < n6; i++)
+    if (memcmp(v6[i], c->v6[i], 16) != 0)
+      same = false;
+  if (same)
+    return;
+  /* 10.1 and 8.4: the addresses that went said goodbye to, then the
+   * machine's records announced again. */
+  if (c->on && c->host_said) {
+    unsigned n = group_rrs(c, 0);
+    c->resp.n = 0;
+    for (unsigned i = 0; i < n; i++) {
+      const own_t *o = &c->gr[i];
+      bool         kept = false;
+      if (o->rr.type == T_A)
+        for (unsigned k = 0; k < n4 && !kept; k++)
+          kept = (uint32_t)o->data[0] << 24 == (v4[k] & 0xFF000000u) &&
+                 ((uint32_t)o->data[1] << 16 | (uint32_t)o->data[2] << 8 | o->data[3]) ==
+                     (v4[k] & 0xFFFFFFu);
+      else if (o->rr.type == T_AAAA)
+        for (unsigned k = 0; k < n6 && !kept; k++)
+          kept = memcmp(o->data, v6[k], 16) == 0;
+      else
+        kept = true;
+      if (!kept)
+        resp_add(&c->resp, o, SEC_AN);
+    }
+    send_resp(c, &c->resp, NULL, false, NULL, true);
+  }
+  memcpy(c->v4, v4, n4 * sizeof v4[0]);
+  memcpy(c->mask4, mask4, n4 * sizeof mask4[0]);
+  c->n4 = n4;
+  for (unsigned i = 0; i < n6; i++)
+    memcpy(c->v6[i], v6[i], 16);
+  c->n6 = n6;
+  if (c->on && (c->host_state == G_DONE || c->host_state == G_ANNOUNCE))
+    group_set(c, 0, G_ANNOUNCE, 0, now(c));
+}
+
+/* --- services ------------------------------------------------------------------------ */
+
+/* "_ipp._tcp,_universal,_print": the type and its subtypes. */
+static bool parse_type(svc_t *s, const char *type)
+{
+  const char *comma = strchr(type, ',');
+  size_t      tl = comma != NULL ? (size_t)(comma - type) : strlen(type);
+  uint8_t     check[DN_MAX];
+  char        rest[96];
+
+  if (tl == 0 || tl >= sizeof s->type || type[0] != '_')
+    return false;
+  memcpy(s->type, type, tl);
+  s->type[tl] = 0;
+  /* RFC 6763 7: _name._tcp or _name._udp, the name at most 15 bytes. */
+  {
+    const char *dot = strchr(s->type, '.');
+    if (dot == NULL || dot - s->type > 16 ||
+        (strcmp(dot, "._tcp") != 0 && strcmp(dot, "._udp") != 0))
+      return false;
+  }
+  snprintf(rest, sizeof rest, "%s.local", s->type);
+  if (!dn_from_text(check, rest))
+    return false;
+  s->nsubs = 0;
+  while (comma != NULL && s->nsubs < CORE_SUBS) {
+    const char *p = comma + 1;
+    size_t      l;
+    comma = strchr(p, ',');
+    l = comma != NULL ? (size_t)(comma - p) : strlen(p);
+    if (l == 0 || l >= sizeof s->subs[0])
+      return false;
+    memcpy(s->subs[s->nsubs], p, l);
+    s->subs[s->nsubs][l] = 0;
+    s->nsubs++;
+  }
+  return true;
+}
+
+uint32_t core_register(core_t *c, const char *instance, const char *type, uint16_t port,
+                       const uint8_t *txt, size_t txtlen, uint32_t flags, uint64_t owner)
+{
+  svc_t *s = NULL;
+
+  if (type == NULL || txtlen > DNSSD_TXT_MAX || (instance != NULL && strlen(instance) > 63))
+    return 0;
+  for (unsigned i = 0; i < CORE_SVCS; i++)
+    if (!c->svcs[i].used) {
+      s = &c->svcs[i];
+      break;
+    }
+  if (s == NULL)
+    return 0;
+  memset(s, 0, sizeof *s);
+  if (!parse_type(s, type))
+    return 0;
+  for (size_t i = 0; i < txtlen;) {                /* the strings must fit their block */
+    i += 1u + txt[i];
+    if (i > txtlen)
+      return 0;
+  }
+  s->used = true;
+  s->handle = c->next_handle++;
+  if (c->next_handle == 0)
+    c->next_handle = 1;
+  s->flags = flags;
+  s->owner = owner;
+  snprintf(s->asked, sizeof s->asked, "%s", instance != NULL && instance[0] != 0 ? instance : "");
+  snprintf(s->inst, sizeof s->inst, "%s", s->asked[0] != 0 ? s->asked : c->asked_host);
+  s->port = port;
+  if (txtlen > 0)
+    memcpy(s->txt, txt, txtlen);
+  s->txtlen = (uint16_t)txtlen;
+  s->suffix = 1;
+  s->state = G_OFF;
+  if (c->on)
+    start_probing(c, (unsigned)(s - c->svcs) + 1, rnd(c, 0, PROBE_WAIT));
+  return s->handle;
+}
+
+static svc_t *svc_of(core_t *c, uint32_t handle)
+{
+  for (unsigned i = 0; i < CORE_SVCS; i++)
+    if (c->svcs[i].used && c->svcs[i].handle == handle)
+      return &c->svcs[i];
+  return NULL;
+}
+
+bool core_deregister(core_t *c, uint32_t handle)
+{
+  svc_t *s = svc_of(c, handle);
+
+  if (s == NULL || handle == 0)
+    return false;
+  if (c->on && s->said)
+    announce(c, (unsigned)(s - c->svcs) + 1, true);
+  /* Pending answers that name it go with it. */
+  for (unsigned p = 0; p < CORE_PENDING; p++)
+    for (unsigned i = 0; i < c->pending[p].n;)
+      if (c->pending[p].items[i].g == (uint8_t)(s - c->svcs + 1))
+        c->pending[p].items[i] = c->pending[p].items[--c->pending[p].n];
+      else
+        i++;
+  memset(s, 0, sizeof *s);
+  return true;
+}
+
+bool core_update(core_t *c, uint32_t handle, const uint8_t *txt, size_t txtlen)
+{
+  svc_t *s = svc_of(c, handle);
+
+  if (s == NULL || txtlen > DNSSD_TXT_MAX)
+    return false;
+  if (txtlen > 0)
+    memcpy(s->txt, txt, txtlen);
+  s->txtlen = (uint16_t)txtlen;
+  if (s->state == G_DONE || s->state == G_ANNOUNCE)
+    group_set(c, (unsigned)(s - c->svcs) + 1, G_ANNOUNCE, 0, now(c));   /* 8.4 */
+  return true;
+}
+
+unsigned core_deregister_owner(core_t *c, uint64_t owner)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CORE_SVCS; i++)
+    if (c->svcs[i].used && c->svcs[i].owner == owner && core_deregister(c, c->svcs[i].handle))
+      n++;
+  return n;
+}
+
+unsigned core_services(const core_t *c)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CORE_SVCS; i++)
+    if (c->svcs[i].used)
+      n++;
+  return n;
+}
+
+bool core_service_at(const core_t *c, unsigned i, dnssd_service_t *out)
+{
+  unsigned n = 0;
+
+  for (unsigned k = 0; k < CORE_SVCS; k++) {
+    const svc_t *s = &c->svcs[k];
+    if (!s->used || n++ != i)
+      continue;
+    memset(out, 0, sizeof *out);
+    out->handle = s->handle;
+    out->state = s->state == G_FAILED ? DNSSD_SVC_FAILED
+                 : s->state == G_PROBE || s->state == G_OFF ? DNSSD_SVC_PROBING
+                 : s->suffix > 1 ? DNSSD_SVC_RENAMED : DNSSD_SVC_ANNOUNCED;
+    snprintf(out->instance, sizeof out->instance, "%s", s->inst);
+    snprintf(out->asked, sizeof out->asked, "%s", s->asked[0] != 0 ? s->asked : c->asked_host);
+    snprintf(out->type, sizeof out->type, "%s", s->type);
+    for (unsigned j = 0; j < s->nsubs; j++) {
+      size_t l = strlen(out->type);
+      snprintf(out->type + l, sizeof out->type - l, ",%s", s->subs[j]);
+    }
+    out->port = s->port;
+    out->txtlen = s->txtlen;
+    out->owner = s->owner;
+    return true;
+  }
+  return false;
+}
+
+/* --- browsing and resolving ------------------------------------------------------- */
+
+static cent_t *cache_find(core_t *c, const uint8_t *name, uint16_t type, uint64_t t)
+{
+  cent_t *best = NULL;
+
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t *e = &c->cache[i];
+    if (cache_answers(e, name, type) && e->expires > t && (best == NULL || e->received > best->received))
+      best = e;
+  }
+  return best;
+}
+
+/* An instance's details from the cache (or our own records); asked for
+ * what is missing when start. */
+static void fill(core_t *c, const uint8_t *inst, dnssd_found_t *out, bool start, uint64_t until)
+{
+  uint64_t t = now(c);
+  cent_t  *srv, *txt;
+  uint8_t  target[DN_MAX];
+  bool     have_target = false;
+
+  srv = cache_find(c, inst, T_SRV, t);
+  txt = cache_find(c, inst, T_TXT, t);
+  if (srv != NULL && srv->rdlen >= 7) {
+    out->port = (uint16_t)(srv->rdata[4] << 8 | srv->rdata[5]);
+    memcpy(target, srv->rdata + 6, dn_len(srv->rdata + 6));
+    have_target = true;
+  }
+  if (txt != NULL) {
+    size_t n = txt->rdlen < DNSSD_TXT_MAX ? txt->rdlen : DNSSD_TXT_MAX;
+    memcpy(out->txt, txt->rdata, n);
+    out->txtlen = (uint16_t)n;
+    out->flags |= DNSSD_FOUND_TXT;
+  }
+  /* Ours. */
+  for (unsigned g = 1; g < ngroups(); g++) {
+    uint8_t in[DN_MAX];
+    if (!c->svcs[g - 1].used || (c->svcs[g - 1].state != G_DONE && c->svcs[g - 1].state != G_ANNOUNCE))
+      continue;
+    svc_names(&c->svcs[g - 1], NULL, in);
+    if (!dn_eq(in, inst))
+      continue;
+    out->port = c->svcs[g - 1].port;
+    host_name(c, target);
+    have_target = true;
+    memcpy(out->txt, c->svcs[g - 1].txt, c->svcs[g - 1].txtlen);
+    out->txtlen = c->svcs[g - 1].txtlen;
+    out->flags |= DNSSD_FOUND_TXT;
+  }
+  if (have_target) {
+    uint8_t own[DN_MAX];
+    cent_t *a, *aaaa;
+    dn_to_text(target, out->host, sizeof out->host);
+    host_name(c, own);
+    if (dn_eq(target, own)) {
+      if (c->n4 > 0) {
+        out->addr4 = c->v4[0];
+        out->flags |= DNSSD_FOUND_V4;
+      }
+      if (c->n6 > 0) {
+        memcpy(out->addr6, c->v6[0], 16);
+        out->flags |= DNSSD_FOUND_V6;
+      }
+    } else {
+      a = cache_find(c, target, T_A, t);
+      aaaa = cache_find(c, target, T_AAAA, t);
+      if (a != NULL && a->rdlen == 4) {
+        out->addr4 = (uint32_t)a->rdata[0] << 24 | (uint32_t)a->rdata[1] << 16 |
+                     (uint32_t)a->rdata[2] << 8 | a->rdata[3];
+        out->flags |= DNSSD_FOUND_V4;
+      }
+      if (aaaa != NULL && aaaa->rdlen == 16) {
+        memcpy(out->addr6, aaaa->rdata, 16);
+        out->flags |= DNSSD_FOUND_V6;
+      }
+      if (start && a == NULL)
+        quest_want(c, target, T_A, until);
+      if (start && aaaa == NULL && a == NULL)
+        quest_want(c, target, T_AAAA, until);
+    }
+    if ((out->flags & (DNSSD_FOUND_V4 | DNSSD_FOUND_V6)) != 0)
+      out->flags |= DNSSD_FOUND_RESOLVED;
+  }
+  if (start && srv == NULL && !have_target)
+    quest_want(c, inst, T_SRV, until);
+  if (start && (out->flags & DNSSD_FOUND_TXT) == 0)
+    quest_want(c, inst, T_TXT, until);
+}
+
+static void split_instance(const uint8_t *full, dnssd_found_t *out)
+{
+  const uint8_t *rest = dn_first(full, out->instance, sizeof out->instance);
+  char           text[160];
+  size_t         l;
+
+  dn_to_text(rest, text, sizeof text);
+  l = strlen(text);
+  if (l > 6 && strcasecmp_ascii(text + l - 6, ".local") == 0)
+    text[l - 6] = 0;
+  snprintf(out->type, sizeof out->type, "%.63s", text);
+  snprintf(out->domain, sizeof out->domain, "local");
+}
+
+uint32_t core_browse(core_t *c, const char *type)
+{
+  browse_t *b = NULL;
+  char      rest[128];
+  svc_t     check;
+
+  for (unsigned i = 0; i < CORE_BROWSES; i++)
+    if (!c->browses[i].used) {
+      b = &c->browses[i];
+      break;
+    }
+  if (b == NULL || type == NULL)
+    return 0;
+  memset(b, 0, sizeof *b);
+  if (strcasecmp_ascii(type, "_services._dns-sd._udp") == 0) {
+    (void)dn_from_text(b->name, services_name);
+    b->types = true;
+  } else {
+    memset(&check, 0, sizeof check);
+    if (!parse_type(&check, type))
+      return 0;
+    if (check.nsubs > 0) {
+      snprintf(rest, sizeof rest, "_sub.%s.local", check.type);
+      if (!dn_build(b->name, check.subs[0], rest))
+        return 0;
+    } else {
+      snprintf(rest, sizeof rest, "%s.local", check.type);
+      (void)dn_from_text(b->name, rest);
+    }
+  }
+  b->used = true;
+  b->handle = c->next_handle++;
+  quest_hold(c, b->name, T_PTR, 1);
+  return b->handle;
+}
+
+void core_browse_own(core_t *c, uint32_t handle, bool own);
+
+void core_browse_own(core_t *c, uint32_t handle, bool own)
+{
+  for (unsigned i = 0; i < CORE_BROWSES; i++)
+    if (c->browses[i].used && c->browses[i].handle == handle)
+      c->browses[i].own = own;
+}
+
+bool core_browse_end(core_t *c, uint32_t handle)
+{
+  for (unsigned i = 0; i < CORE_BROWSES; i++)
+    if (c->browses[i].used && c->browses[i].handle == handle) {
+      quest_hold(c, c->browses[i].name, T_PTR, -1);
+      c->browses[i].used = false;
+      return true;
+    }
+  return false;
+}
+
+long core_browse_read(core_t *c, uint32_t handle, long i, dnssd_found_t *out)
+{
+  browse_t *b = NULL;
+  uint64_t  t = now(c);
+
+  for (unsigned k = 0; k < CORE_BROWSES; k++)
+    if (c->browses[k].used && c->browses[k].handle == handle)
+      b = &c->browses[k];
+  if (b == NULL || i < 0)
+    return -1;
+  for (; i < (long)CORE_CACHE; i++) {
+    cent_t *e = &c->cache[i];
+    if (!e->used || e->type != T_PTR || e->ttl == 0 || e->expires <= t || !dn_eq(e->name, b->name))
+      continue;
+    memset(out, 0, sizeof *out);
+    out->ttl = (uint32_t)((e->expires - t) / 1000);
+    if (b->types) {
+      char text[160];
+      size_t l;
+      dn_to_text(e->rdata, text, sizeof text);
+      l = strlen(text);
+      if (l > 6 && strcasecmp_ascii(text + l - 6, ".local") == 0)
+        text[l - 6] = 0;
+      snprintf(out->instance, sizeof out->instance, "%.63s", text);
+      snprintf(out->domain, sizeof out->domain, "local");
+      return i + 1;
+    }
+    split_instance(e->rdata, out);
+    fill(c, e->rdata, out, true, t + 10000);
+    return i + 1;
+  }
+  /* Then this machine's own, when asked for. */
+  for (long k = i - (long)CORE_CACHE; b->own && k < (long)CORE_SVCS; k++) {
+    svc_t  *s = &c->svcs[k];
+    uint8_t tn[DN_MAX], in[DN_MAX];
+    bool    match;
+    if (k < 0 || !s->used || (s->state != G_DONE && s->state != G_ANNOUNCE))
+      continue;
+    svc_names(s, tn, in);
+    match = dn_eq(tn, b->name);
+    for (unsigned j = 0; !match && j < s->nsubs; j++) {
+      char    rest[128];
+      uint8_t subn[DN_MAX];
+      snprintf(rest, sizeof rest, "_sub.%s.local", s->type);
+      match = dn_build(subn, s->subs[j], rest) && dn_eq(subn, b->name);
+    }
+    if (b->types)
+      match = true;
+    if (!match)
+      continue;
+    memset(out, 0, sizeof *out);
+    if (b->types) {
+      snprintf(out->instance, sizeof out->instance, "%s", s->type);
+      snprintf(out->domain, sizeof out->domain, "local");
+    } else {
+      split_instance(in, out);
+      fill(c, in, out, false, 0);
+    }
+    out->ttl = TTL_OTHER;
+    return (long)CORE_CACHE + k + 1;
+  }
+  return -1;
+}
+
+uint32_t core_generation(const core_t *c)
+{
+  return c->gen;
+}
+
+int core_resolve(core_t *c, const char *instance, const char *type, bool start, uint32_t for_ms,
+                 dnssd_found_t *out)
+{
+  uint8_t inst[DN_MAX];
+  char    rest[96];
+  svc_t   check;
+
+  memset(out, 0, sizeof *out);
+  memset(&check, 0, sizeof check);
+  if (instance == NULL || type == NULL || !parse_type(&check, type))
+    return 22;                                     /* EINVAL */
+  snprintf(rest, sizeof rest, "%s.local", check.type);
+  if (!dn_build(inst, instance, rest))
+    return 22;
+  split_instance(inst, out);
+  fill(c, inst, out, start, now(c) + for_ms);
+  return (out->flags & DNSSD_FOUND_RESOLVED) != 0 ? DNSSD_OK : DNSSD_EINPROGRESS;
+}
+
+int core_query(core_t *c, const char *name, uint16_t type, bool start, uint32_t for_ms,
+               uint8_t *out, size_t size, unsigned *count, size_t *used)
+{
+  uint8_t  n[DN_MAX], own[DN_MAX];
+  uint64_t t = now(c);
+  size_t   at = 0;
+
+  *count = 0;
+  *used = 0;
+  if (name == NULL || !dn_from_text(n, name))
+    return 22;
+#define PUT(ty, ttl, rd, len)                                                          \
+  do {                                                                                 \
+    if (at + 8 + (len) <= size) {                                                      \
+      out[at] = (uint8_t)((ty) >> 8);                                                  \
+      out[at + 1] = (uint8_t)(ty);                                                     \
+      out[at + 2] = (uint8_t)((ttl) >> 24);                                            \
+      out[at + 3] = (uint8_t)((ttl) >> 16);                                            \
+      out[at + 4] = (uint8_t)((ttl) >> 8);                                             \
+      out[at + 5] = (uint8_t)(ttl);                                                    \
+      out[at + 6] = (uint8_t)((len) >> 8);                                             \
+      out[at + 7] = (uint8_t)(len);                                                    \
+      memcpy(out + at + 8, (rd), (len));                                               \
+      at += 8 + (len);                                                                 \
+      (*count)++;                                                                      \
+    }                                                                                  \
+  } while (0)
+  host_name(c, own);
+  if (dn_eq(n, own) && c->on) {
+    unsigned k = group_rrs(c, 0);
+    for (unsigned i = 0; i < k; i++)
+      if ((type == T_ANY && c->gr[i].rr.type != T_NSEC) || c->gr[i].rr.type == type)
+        PUT(c->gr[i].rr.type, c->gr[i].rr.ttl, c->gr[i].data, c->gr[i].rr.rdlen);
+    *used = at;
+    return DNSSD_OK;                               /* ours: none of that type is an answer too */
+  }
+  for (unsigned i = 0; i < CORE_CACHE; i++) {
+    cent_t *e = &c->cache[i];
+    if (cache_answers(e, n, type) && e->expires > t)
+      PUT(e->type, (uint32_t)((e->expires - t) / 1000), e->rdata, e->rdlen);
+  }
+#undef PUT
+  *used = at;
+  if (*count > 0)
+    return DNSSD_OK;
+  if (start && c->on)
+    quest_want(c, n, type, t + for_ms);
+  return DNSSD_EINPROGRESS;
+}
+
+void core_flush_cache(core_t *c)
+{
+  for (unsigned i = 0; i < CORE_CACHE; i++)
+    if (c->cache[i].used)
+      cent_drop(c, &c->cache[i]);
+}
+
+void core_ask_now(core_t *c)
+{
+  uint64_t t = now(c);
+
+  for (unsigned i = 0; i < CORE_QUESTS; i++)
+    if (c->quests[i].used) {
+      c->quests[i].next = t;
+      c->quests[i].interval = 1000;
+    }
+}
+
+unsigned core_cached(const core_t *c)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CORE_CACHE; i++)
+    if (c->cache[i].used)
+      n++;
+  return n;
+}
+
+bool core_cache_line(const core_t *c, unsigned i, char *out, size_t size)
+{
+  unsigned n = 0;
+
+  for (unsigned k = 0; k < CORE_CACHE; k++) {
+    const cent_t *e = &c->cache[k];
+    char          name[160], data[160];
+    if (!e->used || n++ != i)
+      continue;
+    dn_to_text(e->name, name, sizeof name);
+    data[0] = 0;
+    switch (e->type) {
+    case T_A:
+      if (e->rdlen == 4)
+        snprintf(data, sizeof data, "%u.%u.%u.%u", e->rdata[0], e->rdata[1], e->rdata[2], e->rdata[3]);
+      break;
+    case T_PTR:
+      dn_to_text(e->rdata, data, sizeof data);
+      break;
+    case T_SRV:
+      if (e->rdlen >= 7) {
+        char tgt[140];
+        dn_to_text(e->rdata + 6, tgt, sizeof tgt);
+        snprintf(data, sizeof data, "%s:%u", tgt, (unsigned)(e->rdata[4] << 8 | e->rdata[5]));
+      }
+      break;
+    case T_AAAA:
+      if (e->rdlen == 16) {
+        size_t o = 0;
+        for (int j = 0; j < 16 && o + 6 < sizeof data; j += 2)
+          o += (size_t)snprintf(data + o, sizeof data - o, "%s%x", j ? ":" : "",
+                                (unsigned)(e->rdata[j] << 8 | e->rdata[j + 1]));
+      }
+      break;
+    default:
+      snprintf(data, sizeof data, "(%u bytes)", e->rdlen);
+      break;
+    }
+    snprintf(out, size, "%-40s %-5s %s", name,
+             e->type == T_A ? "A" : e->type == T_AAAA ? "AAAA" : e->type == T_PTR ? "PTR"
+             : e->type == T_SRV ? "SRV" : e->type == T_TXT ? "TXT" : e->type == T_NSEC ? "NSEC" : "?",
+             data);
+    return true;
+  }
+  return false;
+}

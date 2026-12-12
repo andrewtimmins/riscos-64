@@ -433,6 +433,13 @@ static void plan_example(void)
     SAME(r.search, "home lan");
     nf_startup_write(&r, wireless, out2, sizeof out2);
     SAME(out2, out);
+    /* Multicast DNS (Doc.Plans.DNSSD 9): on unless the file says Off. */
+    CHECK(!r.mdns_off && strstr(out, "If Boot$OSVersion >= 800 Then Unset Inet$MDNS\n") != NULL);
+    r.mdns_off = true;
+    nf_startup_write(&r, wireless, out2, sizeof out2);
+    CHECK(strstr(out2, "If Boot$OSVersion >= 800 Then Set Inet$MDNS Off\n") != NULL);
+    nf_startup_read(out2, &r);
+    CHECK(r.mdns_off && r.nother == 0);
   }
   /* Wi-Fi by DHCP never makes the boot wait; disabled writes nothing. */
   w->dhcp = true;
