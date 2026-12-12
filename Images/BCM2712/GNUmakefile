@@ -77,9 +77,11 @@ MODS_M1 := \
 # tries the device enumerated last first, so RP1Sound before HDMIAudio.
 # First, BCMVideo built for the Pi 5 (Video.HWSupport.BCM2712Video,
 # Doc.Plans.Pi5Display 5.2), which drives the display only when the HAL does
-# ("display=hvs" in cmdline5.txt) and otherwise stays out of the way.
+# ("display=hvs" in cmdline5.txt) and otherwise stays out of the way; and
+# VideoCore for *HVS, *HVS Check, *HVSDump and *HVSVideo on it (each asks
+# the HAL, and says so when the firmware has the display).
 MODS_DESKTOP := \
-  Video/HWSupport/BCM2712Video:BCMVideo \
+  Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
   FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct FileSys/ResFiler:ResFiler \
