@@ -84,7 +84,7 @@ static uint64_t          failed_recent[RECENT];
 static unsigned          failed_next;
 static struct mutex      reset_lock;
 static volatile uint32_t outomem_pending;
-static unsigned          irqs[2], resets, mmu_faults, overflows_given;
+static unsigned          irqs[2], polled_irqs[2], resets, mmu_faults, overflows_given;
 static uint64_t          jobs_done, busy_ns, busy_since;
 
 /* --- the registers ------------------------------------------------------------------ */
@@ -401,6 +401,7 @@ static void finish_running(void)
 }
 
 static void reset_if_hung(void);
+static void irq_poll(void);
 
 uint64_t v7_submit(const v7_work_t *w, struct v7_bo **bos, uint32_t count, int *err)
 {
@@ -445,6 +446,7 @@ int v7_wait_seqno(uint64_t seqno, int64_t deadline)
 
 		if (v7_completed() >= seqno)
 			return 0;
+		irq_poll();
 		reset_if_hung();
 		if (v7_completed() >= seqno)
 			return 0;
@@ -452,7 +454,13 @@ int v7_wait_seqno(uint64_t seqno, int64_t deadline)
 		if (deadline <= now)
 			return -ETIMEDOUT;
 		left = deadline - now;
-		v3d_futex_wait(&v7_done_word, word, left < 100000000LL ? left : 100000000LL);
+		/* 100 ms slices while interrupts arrive; 1 ms once one has
+		 * had to be found by polling. */
+		{
+			int64_t slice = (polled_irqs[0] | polled_irqs[1]) != 0 ? 1000000LL : 100000000LL;
+
+			v3d_futex_wait(&v7_done_word, word, left < slice ? left : slice);
+		}
 	}
 }
 
@@ -506,59 +514,84 @@ static void step_ended(unsigned block, uint32_t sts)
 	}
 }
 
+/* One block's interrupt status, read and cleared under job_lock (which
+ * masks interrupts on this CPU), so that the interrupt handler and the
+ * poll below never both act on the same bit: a second FRDONE seen for one
+ * render would end the next job's render too. polled: from a waiter, not
+ * the handler (the interrupt was not delivered). */
+static void irq_block(unsigned block, bool polled)
+{
+	uint32_t sts, vio_id = 0, vio_addr = 0;
+
+	spin_lock(&job_lock);
+	if (block == V7_BLOCK_CORE) {
+		sts = *reg(V7_BLOCK_CORE, V7_CTL_INT_STS) & V7_CORE_IRQS;
+		if (sts != 0)
+			*reg(V7_BLOCK_CORE, V7_CTL_INT_CLR) = sts;
+	} else {
+		sts = *reg(V7_BLOCK_HUB, V7_HUB_INT_STS) & V7_HUB_IRQS;
+		if (sts != 0)
+			*reg(V7_BLOCK_HUB, V7_HUB_INT_CLR) = sts;
+		if ((sts & V7_HUB_MMU_FAULTS) != 0) {
+			vio_id = *reg(V7_BLOCK_HUB, V7_MMU_VIO_ID) >> 5;
+			vio_addr = *reg(V7_BLOCK_HUB, V7_MMU_VIO_ADDR);
+			/* The sticky bits: written back to clear them. */
+			*reg(V7_BLOCK_HUB, V7_MMU_CTL) = *reg(V7_BLOCK_HUB, V7_MMU_CTL);
+			if (running)
+				queue[q_head].failed = true;
+		}
+	}
+	if (sts != 0)
+		step_ended(block, sts);
+	spin_unlock(&job_lock);
+	if (polled) {
+		if (sts == 0)
+			return;
+		if (polled_irqs[block == V7_BLOCK_CORE ? 0 : 1]++ == 0)
+			v3d_log("V3D 7.1: the %s's interrupt (&%08X) was found by polling, not "
+				"delivered: is HAL_GPU's interrupt number right?",
+				block == V7_BLOCK_CORE ? "core" : "hub", (unsigned)sts);
+	} else
+		irqs[block == V7_BLOCK_CORE ? 0 : 1]++;
+	if (sts == 0)
+		return;
+	if (block == V7_BLOCK_CORE && (sts & V7_INT_OUTOMEM) != 0) {
+		__atomic_store_n(&outomem_pending, 1u, __ATOMIC_RELEASE);
+		v3d_worker_wake(v7_overflow_worker);
+	}
+	if (block == V7_BLOCK_HUB && (sts & V7_HUB_MMU_FAULTS) != 0) {
+		uint64_t addr = (uint64_t)vio_addr
+				<< (v7_ident.va_width > 32u ? v7_ident.va_width - 32u : 0u);
+		static const char *const client[8] = { "L2T", "PTB", "PSE", "TLB",
+						       "CLE", "TFU", "MMU", "GMP" };
+
+		mmu_faults++;
+		v3d_log("V3D 7.1: MMU fault from %s (%u) at &%llX%s%s%s", vio_id < 8u ? client[vio_id] : "?",
+			(unsigned)vio_id, (unsigned long long)addr,
+			(sts & V7_HUB_INT_MMU_WRV) ? ", write violation" : "",
+			(sts & V7_HUB_INT_MMU_PTI) ? ", page table entry invalid" : "",
+			(sts & V7_HUB_INT_MMU_CAP) ? ", capacity exceeded" : "");
+	}
+	if (block == V7_BLOCK_HUB && (sts & V7_HUB_INT_GMPV) != 0)
+		v3d_log("V3D 7.1: GMP violation");
+	v3d_futex_wake(&v7_done_word);
+	v3d_worker_wake(v7_done_worker);
+}
+
 void v7_irq(unsigned block)
+{
+	if (started)
+		irq_block(block, false);
+}
+
+/* A waiter's look at both blocks, in case an interrupt was not delivered
+ * (the numbers come from the device tree and are unproven on the board). */
+static void irq_poll(void)
 {
 	if (!started)
 		return;
-	if (block == V7_BLOCK_CORE) {
-		uint32_t sts = *reg(V7_BLOCK_CORE, V7_CTL_INT_STS);
-
-		irqs[0]++;
-		if (sts == 0)
-			return;
-		*reg(V7_BLOCK_CORE, V7_CTL_INT_CLR) = sts;
-		if ((sts & V7_INT_OUTOMEM) != 0) {
-			__atomic_store_n(&outomem_pending, 1u, __ATOMIC_RELEASE);
-			v3d_worker_wake(v7_overflow_worker);
-		}
-		spin_lock(&job_lock);
-		step_ended(V7_BLOCK_CORE, sts);
-		spin_unlock(&job_lock);
-	} else {
-		uint32_t sts = *reg(V7_BLOCK_HUB, V7_HUB_INT_STS);
-
-		irqs[1]++;
-		if (sts == 0)
-			return;
-		*reg(V7_BLOCK_HUB, V7_HUB_INT_CLR) = sts;
-		if ((sts & V7_HUB_MMU_FAULTS) != 0) {
-			uint32_t id = *reg(V7_BLOCK_HUB, V7_MMU_VIO_ID) >> 5;
-			uint64_t addr = (uint64_t)*reg(V7_BLOCK_HUB, V7_MMU_VIO_ADDR)
-					<< (v7_ident.va_width > 32u ? v7_ident.va_width - 32u : 0u);
-			static const char *const client[8] = { "L2T", "PTB", "PSE", "TLB",
-							       "CLE", "TFU", "MMU", "GMP" };
-
-			/* The sticky bits: written back to clear them. */
-			*reg(V7_BLOCK_HUB, V7_MMU_CTL) = *reg(V7_BLOCK_HUB, V7_MMU_CTL);
-			mmu_faults++;
-			v3d_log("V3D 7.1: MMU fault from %s (%u) at &%llX%s%s%s", id < 8u ? client[id] : "?",
-				(unsigned)id, (unsigned long long)addr,
-				(sts & V7_HUB_INT_MMU_WRV) ? ", write violation" : "",
-				(sts & V7_HUB_INT_MMU_PTI) ? ", page table entry invalid" : "",
-				(sts & V7_HUB_INT_MMU_CAP) ? ", capacity exceeded" : "");
-			spin_lock(&job_lock);
-			if (running)
-				queue[q_head].failed = true;
-			spin_unlock(&job_lock);
-		}
-		if ((sts & V7_HUB_INT_GMPV) != 0)
-			v3d_log("V3D 7.1: GMP violation");
-		spin_lock(&job_lock);
-		step_ended(V7_BLOCK_HUB, sts);
-		spin_unlock(&job_lock);
-	}
-	v3d_futex_wake(&v7_done_word);
-	v3d_worker_wake(v7_done_worker);
+	irq_block(V7_BLOCK_CORE, true);
+	irq_block(V7_BLOCK_HUB, true);
 }
 
 /* The binner wants memory (v3d_overflow_mem_work). */
@@ -665,7 +698,7 @@ static void reset_if_hung(void)
 
 void v7_hw_info(void (*out)(const char *line))
 {
-	char line[200], mem[100];
+	char line[256], mem[100];
 
 	snprintf(line, sizeof line, "V3D %u.%u (HUB_IDENT1 &%08X, CORE0_IDENT0 &%08X); %s",
 		 v7_ident.version / 10u, v7_ident.version % 10u, (unsigned)v7_ident.hub_ident[1],
@@ -673,10 +706,10 @@ void v7_hw_info(void (*out)(const char *line))
 	out(line);
 	v7_mem_info(mem, sizeof mem);
 	snprintf(line, sizeof line,
-		 "  jobs submitted %llu, ended %llu (%u queued); interrupts core %u hub %u; MMU "
+		 "  jobs submitted %llu, ended %llu (%u queued); interrupts core %u hub %u (polled %u %u); MMU "
 		 "faults %u; binner overflows %u; resets %u; busy %llu ms",
 		 (unsigned long long)(next_seqno - 1u), (unsigned long long)jobs_done,
-		 q_count, irqs[0], irqs[1], mmu_faults, overflows_given, resets,
+		 q_count, irqs[0], irqs[1], polled_irqs[0], polled_irqs[1], mmu_faults, overflows_given, resets,
 		 (unsigned long long)(busy_ns / 1000000u));
 	out(line);
 	snprintf(line, sizeof line, "  %s", mem);
