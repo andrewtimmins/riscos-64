@@ -47,99 +47,67 @@ SMOKEBASE := 0x40080000
 QEMU     ?= qemu-system-aarch64
 SMOKEARGS := -M virt,gic-version=2,virtualization=on -cpu cortex-a76 -smp 4 -m 2048 \
              -display none -monitor none -serial stdio -no-reboot
+# The Pi 5's own drivers, in Images/Common.mk's slots (the generic modules
+# and their order are Common.mk's, the same on every board).
+BOARD    := BCM2712
+# BCMVideo built for the Pi 5 (Video.HWSupport.BCM2712Video, Doc.Plans.
+# Pi5Display 5.2): with the HAL's own display ("display=hvs" in
+# cmdline5.txt) it changes modes; otherwise it drives the firmware's
+# framestore at the firmware's one mode.  VideoCore for *HVS and its
+# reports (each asks the HAL, and says so when the firmware has the
+# display).  HDMI1Display, HDMI 1 as a further display when the HAL has
+# taken it, which otherwise refuses to start with one line saying why.
+BOARD_DISPLAY := Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
+                 Video/HWSupport/HDMI1Display:HDMI1Display
+# V3D, the V3D 7.1's driver when HAL_GPU says so (Doc.Plans.Pi5GPU 3.1);
+# VideoDecode for the BCM2712's HEVC block (BOARD=bcm2712, its own work
+# directory: 3.7); VideoEncode's default build, which says there is no
+# encoder (the Pi 5 has none), for Cast and the screen recorder.
+BOARD_GPU := Video/HWSupport/V3D:V3D \
+             Video/HWSupport/VideoDecode:VideoDecode:work-bcm2712:BOARD=bcm2712 \
+             Video/HWSupport/VideoEncode:VideoEncode
+# HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), and
+# RP1Sound on the header's I2S where an overlay or a boot word names a codec
+# (HAL c.audio; without one it refuses to start, a line in the log).  No
+# BCMSound: the Pi 5 has no jack.
+BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound
+# Ethernet (EtherGEM, RP1's GEM), before Wi-Fi and the stack.
+BOARD_NET := Networking/EtherGEM:EtherGEM
+# *TryBoot by the firmware's tryboot flag.
+BOARD_LATE := Programmer/TryBoot:TryBoot5
+BOARD_BUILD :=
+
+include ../Common.mk
 
 # The QEMU smoke ROM (milestone 1): the serial console and the * prompt,
-# the hardware-independent part of the Pi's, as the Pinebook's M1 was.
-S := ../../Sources
-MODS_M1 := \
-  FileSys/FileSwitch:FileSwitch FileSys/ResourceFS:ResourceFS Internat/MsgTrans:MessageTrans \
-  Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
-  FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Desktop/Free:Free \
-  Programmer/Obey:Obey Programmer/BootCmds:BootCmds Programmer/Users:Users \
-  Programmer/Squash:Squash Programmer/Translator:Translator \
-  Utilities/Terminal:Terminal Utilities/Dash:Dash \
-  Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
-  Video/Render/ScrBlank:ScreenBlanker Video/UserI/ScrModes:ScreenModes \
-  Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
-  Programmer/Debugger:Debugger FileSys/FatFS:FatFS FileSys/ADFS:ADFS
+# the hardware-independent part of the Pi's, as the Pinebook's M1 was: these
+# of the ROM's modules, in its order.
+SMOKE_TITLES := FileSwitch ResourceFS MessageTrans TerritoryManager UK RAMFS PipeFS ProcFS Free \
+  Obey BootCmds Users Squash Translator Terminal Dash VDU SprExtend Hourglass ScreenBlanker \
+  ScreenModes ColourTrans Draw FontManager Debugger FatFS ADFS TestLegacy TestSMP
+MODULES_SMOKE := $(call modpaths,$(foreach m,$(ROM_LIST),$(if $(filter $(call common_field,$(m),2),$(SMOKE_TITLES)),$(m))))
 
-# The Pi 5's ROM (Doc.Plans.RaspberryPi5 6, phase 2): the above, the desktop
-# on the firmware's framestore (as the Virt image runs its desktop), RP1's
-# USB, the SD card, the RTC (Portable), GPIO, the CPU clock and the fan
-# (CPUPerf, HAL c.cpuperf), and networking: Ethernet (EtherGEM), and Wi-Fi
-# then Bluetooth, the two halves of the CYW43455, in Linux's order as on the
-# Pi 3 (Images.BCM2837), all before the stack; and the sound system as the
-# Pi 3's (Images.BCM2837 SOUNDMODS) less BCMSound (the Pi 5 has no jack):
-# HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), RP1Sound
-# on the header's I2S where an overlay or a boot word names a codec (HAL
-# c.audio; without one it refuses to start, a line in the log), SoundDMA
-# to SoundStream, which PulseAudio and SDL programs play through.  SoundDMA
-# tries the device enumerated last first, so RP1Sound before HDMIAudio.
-# PCI and NVMe: an NVMe SSD on an M.2 HAT, on pcie1 through the HAL's own
-# driver (Doc.Plans.Pi5PCIe).
-# First LinuxSubsystem, static Linux programs as on the Pi 3 (Images.BCM2837;
-# the kernel's subsystem self-test runs one through it).  Then BCMVideo built
-# for the Pi 5 (Video.HWSupport.BCM2712Video, Doc.Plans.Pi5Display 5.2): with
-# the HAL's own display ("display=hvs" in cmdline5.txt) it changes modes;
-# otherwise it drives the firmware's framestore at the firmware's one mode,
-# as the Pi 3's does without GPU mode changes; and
-# VideoCore for *HVS, *HVS Check, *HVSDump and *HVSVideo on it (each asks
-# the HAL, and says so when the firmware has the display); and
-# HDMI1Display, HDMI 1 as a further display when the HAL has taken it
-# (config-pi5.txt's max_framebuffers=2 and hdmi_force_hotplug:1=1, commented
-# out by default, with display=hvs), which otherwise refuses to start with one line saying why.
-MODS_DESKTOP := \
-  Linux/LinuxSubsystem:LinuxSubsystem \
-  Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
-  Video/HWSupport/HDMI1Display:HDMI1Display \
-  Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
-  Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
-  FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct FileSys/ResFiler:ResFiler \
-  Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
-  Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
-  Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
-  HWSupport/PCI:PCI Video/HWSupport/V3D:V3D HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe \
-  HWSupport/Portable:Portable \
-  HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
-  Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
-  HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound \
-  HWSupport/Sound/SoundDMA:SoundDMA \
-  HWSupport/Sound/SoundControl:SoundControl HWSupport/Sound/SoundChannels:SoundChannels \
-  HWSupport/Sound/SoundScheduler:SoundScheduler HWSupport/Sound/WaveSynth:WaveSynth \
-  HWSupport/Sound/StringLib:StringLib HWSupport/Sound/Percussion:Percussion \
-  HWSupport/Sound/SharedSound:SharedSound HWSupport/Sound/SoundStream:SoundStream \
-  Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
-  Programmer/RemoteDebug:RemoteDebug Programmer/TryBoot:TryBoot5 Desktop/Desktop:Desktop
-MODS_TEST := Kernel/test:TestLegacy Kernel/test:TestSMP
-MODS := $(MODS_M1) $(MODS_DESKTOP) $(MODS_TEST)
-MODS_SMOKE := $(MODS_M1) $(MODS_TEST)
-
-MODDIRS  := $(sort $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))))
-modpaths = $(foreach m,$(1),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
-MODULES  := $(call modpaths,$(MODS))
-# VideoDecode for the BCM2712's HEVC block (BOARD=bcm2712, its own work
-# directory: Doc.Plans.Pi5GPU 3.7), after PCI, whose PCI_RAMAlloc it uses;
-# V3D (above) is the V3D 7.1's driver when HAL_GPU says so (3.1).
-VDEC     := $(S)/Video/HWSupport/VideoDecode
-MODULES  += $(VDEC)/work-bcm2712/VideoDecode
-MODULES_SMOKE := $(call modpaths,$(MODS_SMOKE))
-COMPONENTS := $(TOOLS) $(KERNEL) $(MODDIRS)
-
-.PHONY: all components card smoke smoke-image clean
+.PHONY: all card smoke smoke-image clean
 
 all: $(IMAGE)
-
-components:
-	@for c in $(COMPONENTS) $(HAL); do $(MAKE) -s -C $$c || exit 1; done
-	@$(MAKE) -s -C $(VDEC) BOARD=bcm2712
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
 	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
 	           -m $(MODULES)
 	python3 -I $(TOOLS)/rk3399/imagesize $@
+	@python3 -I $(ROOT)/Tools/parity --root $(ROOT) --board $(BOARD) --modules-only
+	@# At &80000 the image must end well below where the firmware puts the
+	@# device tree (&2EFEC300 on 12/12/2026's boots) and its framestores
+	@# (&3EC00000 up); the kernel's page bitmap and tables follow the image.
+	@# 128 MB is the limit kept to, with room to spare.
+	python3 -I $(TOOLS)/pi5/sizecheck $@ 134217728
+
+# The card's first partition's own files (Images.ReadMe "allboards").
+cardfiles: card
 
 card: $(IMAGE)
+	python3 -I $(TOOLS)/pi5/sizecheck $(IMAGE) 134217728
 	python3 -I $(TOOLS)/pi5/mkcard --out $(WORK)/pi5boot --kernel $(IMAGE)
 
 smoke-image: components
