@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "machname.h"
 #include "netfiles.h"
 
 static int failed, checks;
@@ -507,6 +508,10 @@ static void checks_(void)
   CHECK(nf_parse_mask("255.255.240.0", &a) && a == 0xFFFFF000u);
   CHECK(!nf_parse_mask("255.0.255.0", NULL));
   CHECK(nf_valid_hostname("riscos64"));
+  CHECK(machine_name_is_default("riscos") && machine_name_is_default("RISCOS") &&
+        machine_name_is_default("ARM_NoName") && machine_name_is_default(""));
+  CHECK(!machine_name_is_default("riscos64") && !machine_name_is_default("risco") &&
+        !machine_name_is_default("Pinebook-Pro-8e84"));
   CHECK(nf_valid_hostname("my-pi.home"));
   CHECK(!nf_valid_hostname("-pi"));
   CHECK(!nf_valid_hostname("pi-"));
@@ -626,10 +631,14 @@ static void board(void)
 
   nf_startup_read(t, &s);
   CHECK(s.nifs == 2 && s.nother == 0);
-  SAME(s.hostname, "riscos");
+  /* "riscos", the page's old default, is none set (h.machname), and goes
+   * back as 5.30's ARM_NoName. */
+  SAME(s.hostname, "");
   CHECK(nf_startup_write(&s, wireless, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$HostName ARM_NoName\n") != NULL);
   load530(t, &a, names, units, 2);
   load530(out, &b, names, units, 2);
+  snprintf(a.hostname, sizeof a.hostname, "%s", b.hostname);   /* the one difference */
   SAME530(&a, &b);
   SAME(b.ifs[0].type, "dhcp");
   SAME(b.ifs[1].type, "dhcp");
