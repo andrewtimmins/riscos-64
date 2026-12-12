@@ -76,7 +76,7 @@ MODS_DESKTOP := \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
   Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
-  HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
+  HWSupport/PCI:PCI Video/HWSupport/V3D:V3D HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
   Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
@@ -88,6 +88,11 @@ MODS_SMOKE := $(MODS_M1) $(MODS_TEST)
 MODDIRS  := $(sort $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))))
 modpaths = $(foreach m,$(1),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
 MODULES  := $(call modpaths,$(MODS))
+# VideoDecode for the BCM2712's HEVC block (BOARD=bcm2712, its own work
+# directory: Doc.Plans.Pi5GPU 3.7), after PCI, whose PCI_RAMAlloc it uses;
+# V3D (above) is the V3D 7.1's driver when HAL_GPU says so (3.1).
+VDEC     := $(S)/Video/HWSupport/VideoDecode
+MODULES  += $(VDEC)/work-bcm2712/VideoDecode
 MODULES_SMOKE := $(call modpaths,$(MODS_SMOKE))
 COMPONENTS := $(TOOLS) $(KERNEL) $(MODDIRS)
 
@@ -97,6 +102,7 @@ all: $(IMAGE)
 
 components:
 	@for c in $(COMPONENTS) $(HAL); do $(MAKE) -s -C $$c || exit 1; done
+	@$(MAKE) -s -C $(VDEC) BOARD=bcm2712
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
