@@ -138,8 +138,14 @@ $(IMAGE): components
 	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
 	           -m $(MODULES)
 	python3 -I $(TOOLS)/rk3399/imagesize $@
+	@# At &80000 the image must end well below where the firmware puts the
+	@# device tree (&2EFEC300 on 12/12/2026's boots) and its framestores
+	@# (&3EC00000 up); the kernel's page bitmap and tables follow the image.
+	@# 128 MB is the limit kept to, with room to spare.
+	python3 -I $(TOOLS)/pi5/sizecheck $@ 134217728
 
 card: $(IMAGE)
+	python3 -I $(TOOLS)/pi5/sizecheck $(IMAGE) 134217728
 	python3 -I $(TOOLS)/pi5/mkcard --out $(WORK)/pi5boot --kernel $(IMAGE)
 
 smoke-image: components
