@@ -25,6 +25,12 @@
  * independent reading), recorded 12/12/2026; the command words are
  * derived by hand from the register facts in h.rpivid.
  *
+ * The scaling lists and Main 10 (Doc.Plans.Pi5GPU 7.1): mkstream.py's
+ * "scale" and "ten" streams, generated at build time with the answers of
+ * its own model (H.265 7.3.4 and 7.4.5, written apart from c.hevc, and
+ * both engines' table layouts from the Linux facts); the coded lists are
+ * also checked against GStreamer's reading of the stream (gstlists.h).
+ *
  *   gmake          (in this directory) */
 
 #include <stdio.h>
@@ -32,7 +38,12 @@
 #include <string.h>
 
 #include "hevc.h"
+#include "rkvdec.h"
 #include "rpivid.h"
+
+#include "scale.h"                     /* mkstream.py scale: the stream and the model's answers */
+#include "ten.h"                       /* mkstream.py ten: the same at 10 bits */
+#include "gstlists.h"                  /* GStreamer's reading of the scale stream's lists */
 
 static unsigned passed, failed;
 
@@ -65,19 +76,24 @@ static const unsigned char stream[] = {
 
 typedef struct { size_t start, len; } nal_t;
 
-static unsigned nals(nal_t *out, unsigned max)
+static unsigned nals_in(const unsigned char *st, size_t size, nal_t *out, unsigned max)
 {
 	unsigned n = 0;
 
-	for (size_t i = 0; i + 3 < sizeof stream && n < max; i++)
-		if (stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1) {
+	for (size_t i = 0; i + 3 < size && n < max; i++)
+		if (st[i] == 0 && st[i + 1] == 0 && st[i + 2] == 1) {
 			if (n > 0)
-				out[n - 1].len = i - (stream[i - 1] == 0 ? 1u : 0u) - out[n - 1].start;
+				out[n - 1].len = i - (st[i - 1] == 0 ? 1u : 0u) - out[n - 1].start;
 			out[n++].start = i + 3;
 		}
 	if (n > 0)
-		out[n - 1].len = sizeof stream - out[n - 1].start;
+		out[n - 1].len = size - out[n - 1].start;
 	return n;
+}
+
+static unsigned nals(nal_t *out, unsigned max)
+{
+	return nals_in(stream, sizeof stream, out, max);
 }
 
 /* 7.4.2: emulation_prevention_three_byte removed. */
@@ -146,9 +162,9 @@ static void test_small(void)
 	CHECK(rpivid_raw_bytes(raw, sizeof raw, 9) == 11, "two before the 9th");
 	CHECK(rpivid_round_up(100) == 768 && rpivid_round_up(768) == 1536 && rpivid_round_up(1025) == 3072 &&
 	      rpivid_round_up(1920u * 1088u) == 3u << 20 && rpivid_round_up((3u << 20) + 1u) == 3u << 21, "buffer rounding: 3 times the power of two at or below (hevc_d_round_up_size)");
-	CHECK(RPIVID_BUFFER_BYTES(1920u, 1088u) == 1920u * 1088u * 3u / 2u + 1920u * 1088u * 3u / 2u +
+	CHECK(RPIVID_BUFFER_BYTES(1920u, 1088u, 8u) == 1920u * 1088u * 3u / 2u + 1920u * 1088u * 3u / 2u +
 	      1920u * 68u, "a 1080p CAPTURE buffer: NV12, SAND, MVs");
-	CHECK(RPIVID_SAND_BYTES(1280u, 720u) == 1280u * 720u * 3u / 2u && RPIVID_SAND_W(1300u) == 1408u,
+	CHECK(RPIVID_SAND_BYTES(1280u, 720u, 8u) == 1280u * 720u * 3u / 2u && RPIVID_SAND_W(1300u) == 1408u,
 	      "SAND sizes");
 }
 
@@ -247,6 +263,7 @@ static void test_stream(void)
 	j.ts_to_rs = maps + RPIVID_MAX_CTBS;
 	e = hevc_prepare(&s, &sl[0], &pic, &skip);
 	CHECK(e == NULL && !skip, "IDR prepared");
+	CHECK(pic.scaling == NULL, "no scaling lists: none in force (the RK3399's table untouched)");
 	hevc_slice_refs(&pic, &sl[0], &refs);
 	CHECK(rpivid_slice(&rs, &sl[0], &refs, NULL), "IDR as the block's slice");
 	rs.data_offset = 0x123;
@@ -313,12 +330,273 @@ static void test_stream(void)
 	}
 }
 
+
+/* --- scaling lists ------------------------------------------------------------------ */
+
+/* hevc_scaling_t as one run of bytes, the order mkstream.py writes. */
+static void flatten(const hevc_scaling_t *sl, uint8_t out[1000])
+{
+	memcpy(out, sl->l4, 96);
+	memcpy(out + 96, sl->l8, 384);
+	memcpy(out + 480, sl->l16, 384);
+	memcpy(out + 864, sl->l32, 128);
+	memcpy(out + 992, sl->dc16, 6);
+	memcpy(out + 998, sl->dc32, 2);
+}
+
+/* The test's own diagonal scan (6.5.3), to put raster lists back into
+ * coded order for GStreamer's. */
+static void scan(unsigned n, unsigned *pos)
+{
+	unsigned i = 0;
+
+	for (unsigned d = 0; d < 2 * n - 1; d++)
+		for (unsigned y = d + 1; y-- > 0;) {
+			unsigned x = d - y;
+			if (x < n && y < n)
+				pos[i++] = y * n + x;
+		}
+}
+
+static void coded(const uint8_t raster[1000], uint8_t out[1000])
+{
+	unsigned p4[16], p8[64];
+
+	scan(4, p4);
+	scan(8, p8);
+	for (unsigned m = 0; m < 6; m++)
+		for (unsigned i = 0; i < 16; i++)
+			out[m * 16 + i] = raster[m * 16 + p4[i]];
+	for (unsigned m = 0; m < 14; m++)
+		for (unsigned i = 0; i < 64; i++)
+			out[96 + m * 64 + i] = raster[96 + m * 64 + p8[i]];
+	memcpy(out + 992, raster + 992, 8);
+}
+
+static unsigned differ(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	unsigned bad = 0;
+
+	for (size_t i = 0; i < n; i++)
+		bad += a[i] != b[i];
+	return bad;
+}
+
+/* Table 7-6 laid out as the 8 x 8 matrix it is (raster). */
+static const uint8_t intra8[64] = {
+	16, 16, 16, 16, 17, 18, 21, 24, 16, 16, 16, 16, 17, 19, 22, 25,
+	16, 16, 17, 18, 20, 22, 25, 29, 16, 16, 18, 21, 24, 27, 31, 36,
+	17, 17, 20, 24, 30, 35, 41, 47, 18, 19, 22, 27, 35, 44, 54, 65,
+	21, 22, 25, 31, 41, 54, 70, 88, 24, 25, 29, 36, 47, 65, 88, 115 };
+static const uint8_t inter8[64] = {
+	16, 16, 16, 16, 17, 18, 20, 24, 16, 16, 16, 17, 18, 20, 24, 25,
+	16, 16, 17, 18, 20, 24, 25, 28, 16, 17, 18, 20, 24, 25, 28, 33,
+	17, 18, 20, 24, 25, 28, 33, 41, 18, 20, 24, 25, 28, 33, 41, 54,
+	20, 24, 25, 28, 33, 41, 54, 71, 24, 25, 28, 33, 41, 54, 71, 91 };
+
+typedef struct {
+	hevc_slice_t   sl[2];
+	hevc_picture_t pic[2];
+	nal_t          n[8];
+	unsigned       count;
+} parsed_t;
+
+/* Parameter sets and both slices of a generated stream into s. */
+static const char *parse_all(hevc_state_t *s, const unsigned char *st, size_t size, parsed_t *p)
+{
+	static uint8_t buf[4096];
+	const char    *e;
+
+	p->count = nals_in(st, size, p->n, 8);
+	for (unsigned i = 1; i < p->count; i++) {
+		size_t  len = rbsp(st + p->n[i].start, p->n[i].len, buf);
+		uint8_t kind = (buf[0] >> 1) & 0x3Fu;
+
+		if (kind == HEVC_NAL_SPS)
+			e = hevc_parse_sps(s, buf, len);
+		else if (kind == HEVC_NAL_PPS)
+			e = hevc_parse_pps(s, buf, len);
+		else
+			e = hevc_parse_slice(s, buf, len, &p->sl[kind == 19 ? 0 : 1]);
+		if (e != NULL)
+			return e;
+	}
+	return NULL;
+}
+
+static void test_scaling(void)
+{
+	static hevc_state_t s;
+	static parsed_t     p;
+	static rpivid_job_t j;
+	uint8_t             flat[1000], diag[1000], rkv[RKVDEC_HEVC_SCALING_BYTES], rpi[RPIVID_SCALING_BYTES];
+	hevc_slice_refs_t   refs;
+	rpivid_slice_t      rs;
+	const char         *e;
+	bool                skip;
+	unsigned            k, bad;
+
+	memset(&s, 0, sizeof s);
+	hevc_reset(&s);
+	e = parse_all(&s, scale_stream, sizeof scale_stream, &p);
+	CHECK(e == NULL && p.count == 6, "the scale stream parsed (%s)", e ? e : "");
+	CHECK(s.sps[0].scaling_list_enabled && s.sps[0].scaling_list_data && s.pps[0].scaling_list_data &&
+	      !s.pps[1].scaling_list_data, "SPS lists, PPS 0 lists, PPS 1 none");
+	flatten(&s.sps[0].scaling, flat);
+	CHECK((bad = differ(flat, scale_sps_lists, 1000)) == 0, "SPS lists as the model has them (%u wrong)", bad);
+	coded(flat, diag);
+	CHECK((bad = differ(diag, gst_sps_lists, 1000)) == 0, "SPS lists as GStreamer reads them (%u wrong)", bad);
+	flatten(&s.pps[0].scaling, flat);
+	CHECK((bad = differ(flat, scale_pps_lists, 1000)) == 0, "PPS lists as the model has them (%u wrong)", bad);
+	coded(flat, diag);
+	CHECK((bad = differ(diag, gst_pps0_lists, 1000)) == 0, "PPS lists as GStreamer reads them (%u wrong)", bad);
+	/* The inferences of 7.4.5 that the stream uses. */
+	CHECK(memcmp(s.sps[0].scaling.l8[0], intra8, 64) == 0 && memcmp(s.sps[0].scaling.l8[3], inter8, 64) == 0 &&
+	      memcmp(s.sps[0].scaling.l8[5], intra8, 64) == 0,
+	      "delta 0: Table 7-6's intra and inter lists; delta 5 copies sizeId 1's intra Y default");
+	CHECK(s.sps[0].scaling.dc16[0] == 20 && s.sps[0].scaling.dc16[1] == 20 && s.sps[0].scaling.dc16[2] == 16 &&
+	      s.sps[0].scaling.dc16[3] == 7 && s.sps[0].scaling.dc32[0] == 30 && s.sps[0].scaling.dc32[1] == 30,
+	      "DCs: coded, copied with their list, 16 by default");
+	CHECK(memcmp(s.sps[0].scaling.l32[1], s.sps[0].scaling.l32[0], 64) == 0,
+	      "32 x 32 inter Y predicted from intra Y (refMatrixId = 3 - 1 x 3)");
+
+	/* The lists in force: PPS 0's for the IDR, the SPS's for the P (PPS 1). */
+	e = hevc_prepare(&s, &p.sl[0], &p.pic[0], &skip);
+	CHECK(e == NULL && p.pic[0].scaling == &s.pps[0].scaling, "IDR: PPS 0's lists in force");
+	rkvdec_hevc_scaling(p.pic[0].scaling, rkv);
+	CHECK((bad = differ(rkv, scale_rkv, sizeof rkv)) == 0, "rkvdec's 1,360 bytes as the model lays them out (%u wrong)", bad);
+	rpivid_scaling(p.pic[0].scaling, rpi);
+	CHECK((bad = differ(rpi, scale_rpi, sizeof rpi)) == 0, "the Pi 5 block's 4,064 bytes as the model lays them out (%u wrong)", bad);
+
+	memset(&j, 0, sizeof j);
+	j.cmds = cmds;
+	j.max = 4096;
+	j.rs_to_ts = maps;
+	j.ts_to_rs = maps + RPIVID_MAX_CTBS;
+	hevc_slice_refs(&p.pic[0], &p.sl[0], &refs);
+	CHECK(rpivid_slice(&rs, &p.sl[0], &refs, NULL), "IDR as the block's slice");
+	e = rpivid_build(&j, &p.pic[0], &rs, 1, 0x40000000ull);
+	CHECK(e == NULL && j.n == 160 + 1016, "IDR built: 1,016 more commands than without lists (%s, %u)", e ? e : "", j.n);
+	k = find(&j, 0, RPI_PPS);
+	bad = 0;
+	if (k != ~0u)
+		for (unsigned i = 0; i < 1016; i++) {
+			const uint8_t *b = scale_rpi + 4u * i;
+			bad += j.cmds[k + 1 + i].addr != RPI_SCALING + 4u * i ||
+			       j.cmds[k + 1 + i].data != ((uint32_t)b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24);
+		}
+	CHECK(k != ~0u && bad == 0 && j.cmds[k + 1017].addr == RPI_SLICESTART,
+	      "the factors a word at a time to &2000 on, after RPI_PPS, before RPI_SLICESTART (%u wrong)", bad);
+	k = find(&j, 0, RPI_SPS1);
+	CHECK(k != ~0u && (j.cmds[k].data & (1u << 20)) != 0, "SPS1: scaling lists on");
+	(void)hevc_finish(&s, &p.pic[0], 0);
+
+	e = hevc_prepare(&s, &p.sl[1], &p.pic[1], &skip);
+	CHECK(e == NULL && p.pic[1].scaling == &s.sps[0].scaling, "P (PPS 1, no lists): the SPS's in force");
+	hevc_slice_refs(&p.pic[1], &p.sl[1], &refs);
+	(void)rpivid_slice(&rs, &p.sl[1], &refs, NULL);
+	e = rpivid_build(&j, &p.pic[1], &rs, 1, 0x40000000ull);
+	k = find(&j, 0, RPI_SCALING);
+	bad = 0;
+	if (k != ~0u)
+		for (unsigned i = 0; i < 1016; i++) {
+			const uint8_t *b = scale_rpi_sps + 4u * i;
+			bad += j.cmds[k + i].data != ((uint32_t)b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24);
+		}
+	CHECK(e == NULL && k != ~0u && bad == 0, "P: the SPS's factors (%u wrong)", bad);
+}
+
+/* --- Main 10 ------------------------------------------------------------------------ */
+
+static void test_ten(void)
+{
+	static hevc_state_t s;
+	static parsed_t     p;
+	static rpivid_job_t j;
+	hevc_slice_refs_t   refs;
+	rpivid_slice_t      rs;
+	const char         *e;
+	bool                skip;
+	unsigned            k;
+
+	memset(&s, 0, sizeof s);
+	hevc_reset(&s);
+	e = parse_all(&s, ten_stream, sizeof ten_stream, &p);
+	CHECK(e != NULL && strcmp(e, "only 8-bit 4:2:0 (Main) is supported") == 0,
+	      "Main 10 refused as before where the engine is 8-bit (the RK3399's) (%s)", e ? e : "");
+	memset(&s, 0, sizeof s);
+	hevc_reset(&s);
+	s.max_bit_depth = 10;
+	e = parse_all(&s, ten_stream, sizeof ten_stream, &p);
+	CHECK(e == NULL && s.sps[0].bit_depth_luma == 10 && s.sps[0].bit_depth_chroma == 10,
+	      "Main 10 parsed where the engine takes it (%s)", e ? e : "");
+	e = hevc_prepare(&s, &p.sl[0], &p.pic[0], &skip);
+	CHECK(e == NULL, "10-bit IDR prepared");
+	memset(&j, 0, sizeof j);
+	j.cmds = cmds;
+	j.max = 4096;
+	j.rs_to_ts = maps;
+	j.ts_to_rs = maps + RPIVID_MAX_CTBS;
+	hevc_slice_refs(&p.pic[0], &p.sl[0], &refs);
+	(void)rpivid_slice(&rs, &p.sl[0], &refs, NULL);
+	e = rpivid_build(&j, &p.pic[0], &rs, 1, 0x40000000ull);
+	CHECK(e == NULL && j.depth == 10, "10-bit IDR built (%s)", e ? e : "");
+	k = find(&j, 0, RPI_SPS0);
+	CHECK(k != ~0u && ((j.cmds[k].data >> 16) & 15u) == 10 && ((j.cmds[k].data >> 20) & 15u) == 10,
+	      "SPS0: BitDepthY and BitDepthC 10");
+	CHECK((j.config2 & 0x3FFu) == (10u | 10u << 4 | 1u << 8 | 1u << 9), "phase 2: depths 10 and both not-8 bits (&%08X)",
+	      j.config2);
+	k = find(&j, 0, RPI_QP);
+	CHECK(k != ~0u && j.cmds[k].data == 12u + 29u, "QP: QpBdOffsetY 12 + SliceQpY 29 (%u)", k != ~0u ? j.cmds[k].data : 0u);
+	CHECK(RPIVID_SAND_COLS(1920u, 10u) == 20u && RPIVID_SAND_BYTES(1920u, 1088u, 10u) == 20u * 128u * 1632u &&
+	      RPIVID_PIC_BYTES(1920u, 1088u, 10u) == 1920u * 1088u * 3u &&
+	      RPIVID_BUFFER_BYTES(1920u, 1088u, 10u) == 1920u * 1088u * 3u + 20u * 128u * 1632u + 1920u * 68u,
+	      "10-bit buffer: P010, then SAND30 in 96-pixel columns, then the MVs");
+	CHECK(RPIVID_SAND_BYTES(1920u, 1088u, 8u) == 15u * 128u * 1632u, "8-bit SAND unchanged");
+}
+
+/* SAND30 packed here from the layout as documented (three samples a
+ * little-endian word, bits 0-9, 10-19, 20-29), then converted. */
+static void test_sand30(void)
+{
+	const uint32_t w = 320, h = 32, cols = RPIVID_SAND_COLS(w, 10u);
+	uint8_t       *sand = calloc(1, cols * 128u * h * 3u / 2u);
+	uint16_t      *out = calloc(2, w * h * 3u / 2u);
+	unsigned       bad = 0;
+
+#define SAMPLE(x, r) ((uint32_t)(((x) * 7u + (r) * 13u + ((x) >> 3)) & 0x3FFu))
+	for (uint32_t c = 0; c < cols; c++)
+		for (uint32_t r = 0; r < h * 3u / 2u; r++)
+			for (uint32_t wd = 0; wd < 32u; wd++) {
+				uint32_t x = c * 96u + wd * 3u, v;
+				uint8_t *p = sand + c * 128u * (h * 3u / 2u) + r * 128u + wd * 4u;
+				v = SAMPLE(x, r) | SAMPLE(x + 1u, r) << 10 | SAMPLE(x + 2u, r) << 20 | 3u << 30;
+				p[0] = (uint8_t)v;
+				p[1] = (uint8_t)(v >> 8);
+				p[2] = (uint8_t)(v >> 16);
+				p[3] = (uint8_t)(v >> 24);
+			}
+	rpivid_sand30_to_p010(sand, out, w, h);
+	for (uint32_t y = 0; y < h; y++)
+		for (uint32_t x = 0; x < w; x++)
+			bad += out[y * w + x] != (uint16_t)(SAMPLE(x, y) << 6);
+	for (uint32_t y = 0; y < h / 2u; y++)
+		for (uint32_t x = 0; x < w; x++)
+			bad += out[w * h + y * w + x] != (uint16_t)(SAMPLE(x, h + y) << 6);
+	CHECK(cols == 4 && bad == 0, "SAND30 to P010, 96-pixel columns, partial last column, top bits ignored (%u wrong)", bad);
+	free(sand);
+	free(out);
+}
+
 int main(void)
 {
 	test_probs();
 	test_small();
 	test_sand();
 	test_stream();
+	test_scaling();
+	test_ten();
+	test_sand30();
 	printf("rpivid: %u passed, %u failed\n", passed, failed);
 	return failed != 0;
 }

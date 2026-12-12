@@ -1,17 +1,23 @@
 # The Pi 5 HEVC engine's pure parts on the build machine (Doc.Plans.Pi5GPU
-# 7.1): gmake (in this directory).
+# 7.1), and the RK3399 rkvdec's scaling table: gmake (in this directory).
 WORK   := ../work-host
-CFLAGS := -O2 -Wall -Wextra -Werror -std=gnu11 -I$(WORK)/inc
+CFLAGS := -O2 -Wall -Wextra -Werror -std=gnu11 -I$(WORK)/inc -I$(WORK)
 
 .PHONY: all clean
 
 all: $(WORK)/rpivid
 	$(WORK)/rpivid
 
-$(WORK)/rpivid: rpivid.c ../c/rpivid ../c/hevc ../h/rpivid ../h/hevc
+$(WORK)/scale.h $(WORK)/ten.h: mkstream.py
+	@mkdir -p $(WORK)
+	python3 -I mkstream.py $(WORK)/scale.h265 scale $(WORK)/scale.h >/dev/null
+	python3 -I mkstream.py $(WORK)/ten.h265 ten $(WORK)/ten.h >/dev/null
+
+$(WORK)/rpivid: rpivid.c gstlists.h $(WORK)/scale.h $(WORK)/ten.h ../c/rpivid ../c/hevc ../c/rkvscale \
+                ../h/rpivid ../h/hevc ../h/rkvdec
 	@mkdir -p $(WORK)/inc
-	for h in hevc rpivid; do ln -sf ../../h/$$h $(WORK)/inc/$$h.h; done
-	cc $(CFLAGS) -x c ../c/rpivid ../c/hevc -x c rpivid.c -o $@
+	for h in hevc rpivid rkvdec vp9; do ln -sf ../../h/$$h $(WORK)/inc/$$h.h; done
+	cc $(CFLAGS) -x c ../c/rpivid ../c/hevc ../c/rkvscale -x c rpivid.c -o $@
 
 clean:
 	rm -rf $(WORK)
