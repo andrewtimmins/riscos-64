@@ -83,8 +83,8 @@ MODS_M1 := \
 # VideoCore for *HVS, *HVS Check, *HVSDump and *HVSVideo on it (each asks
 # the HAL, and says so when the firmware has the display); and
 # HDMI1Display, HDMI 1 as a further display when the HAL has taken it
-# (config-pi5.txt's max_framebuffers=2 and hdmi_force_hotplug:1=1 with
-# display=hvs), which otherwise refuses to start with one line saying why.
+# (config-pi5.txt's max_framebuffers=2 and hdmi_force_hotplug:1=1, commented
+# out by default, with display=hvs), which otherwise refuses to start with one line saying why.
 MODS_DESKTOP := \
   Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
   Video/HWSupport/HDMI1Display:HDMI1Display \
