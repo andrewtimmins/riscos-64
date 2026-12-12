@@ -137,6 +137,8 @@ LINUXSS  := ../../Sources/Linux/LinuxSubsystem
 WINSS    := ../../Sources/Windows/WindowsSubsystem
 # Keyring: each account's saved passwords (Doc.Plans.Keyring).
 KEYRING  := ../../Sources/Programmer/Keyring
+# FSExtend: the filing system extension interface (Doc.Plans.FSExtensions).
+FSEXTEND := ../../Sources/FileSys/FSExtend
 # DDEUtils: throwback and the long command line (Sources.Programmer.DDEUtils ReadMe).
 DDEUTILS := ../../Sources/Programmer/DDEUtils
 # SpellCheck: the desktop's spell checking (Doc.Plans.SpellCheck).
@@ -232,7 +234,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(MSGTRANS)/$(WORK)/MessageTrans $(TERRMGR)/$(WORK)/TerritoryManager $(TERRUK)/$(WORK)/UK \
             $(RAMFS)/$(WORK)/RAMFS $(PIPEFS)/$(WORK)/PipeFS $(PROCFS)/$(WORK)/ProcFS $(FREE)/$(WORK)/Free \
             $(OBEY)/$(WORK)/Obey $(BOOTCMDS)/$(WORK)/BootCmds $(USERS)/$(WORK)/Users $(SCHEDULER)/$(WORK)/Scheduler $(SQUASH)/$(WORK)/Squash \
-            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(DDEUTILS)/$(WORK)/DDEUtils $(SPELL)/$(WORK)/SpellCheck \
+            $(TRANSLATOR)/$(WORK)/Translator $(LINUXSS)/$(WORK)/LinuxSubsystem $(WINSS)/$(WORK)/WindowsSubsystem $(KEYRING)/$(WORK)/Keyring $(FSEXTEND)/$(WORK)/FSExtend $(DDEUTILS)/$(WORK)/DDEUtils $(SPELL)/$(WORK)/SpellCheck \
             $(TERMINAL)/$(WORK)/Terminal $(DASH)/$(WORK)/Dash $(VDU)/$(WORK)/VDU $(SPREXTEND)/$(WORK)/SprExtend \
             $(HOURGLASS)/$(WORK)/Hourglass $(SCRBLANK)/$(WORK)/ScreenBlanker $(SCRMODES)/$(WORK)/ScreenModes $(RKVIDEO)/$(WORK)/RKVideo $(RKDP)/$(WORK)/RKDisplayPort \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
@@ -255,7 +257,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
 
 COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $(TERRMGR) \
               $(TERRUK) $(RAMFS) $(PIPEFS) $(PROCFS) $(FREE) $(OBEY) $(BOOTCMDS) $(USERS) $(SCHEDULER) \
-              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(DDEUTILS) $(SPELL) $(VDU) $(SPREXTEND) \
+              $(SQUASH) $(TRANSLATOR) $(TERMINAL) $(DASH) $(LINUXSS) $(WINSS) $(KEYRING) $(FSEXTEND) $(DDEUTILS) $(SPELL) $(VDU) $(SPREXTEND) \
               $(HOURGLASS) $(SCRBLANK) $(SCRMODES) $(COLOURS) $(DRAW) $(FONTS) $(WIMP) \
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(PICKER) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
