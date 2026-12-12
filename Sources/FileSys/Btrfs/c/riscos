@@ -1,0 +1,1232 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* A Btrfs volume as RISC OS and POSIX see it (h.riscos): the operations
+ * the VFS core calls (vfs_driver_t), and the names and types a file has
+ * (Doc.Plans.Btrfs, "How RISC OS sees it").
+ *
+ * Names are ExtFS's (ExtFS c.riscos): "notes.txt" is "notes/txt"; a name
+ * ending in a comma and three hexadecimal digits carries its RISC OS file
+ * type; a name without one gets its type from its extension where that is
+ * well known, else it is data (&FFD).  Only regular files are typed.
+ *
+ * The mode, owner, group, link count and times are given to POSIX exactly
+ * (VFS_ATTR_*), with RISC OS's access bits worked out from the mode, and
+ * locked: nothing here writes.  A subvolume is a directory. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+
+#include "btrfs.h"
+#include "bwfs.h"
+#include "riscos.h"
+#include "vfs.h"
+
+/* --- names and types ----------------------------------------------------------- */
+
+static char fold(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+
+static bool same_ci(const char *a, size_t an, const char *b, size_t bn)
+{
+  if (an != bn)
+    return false;
+  for (size_t i = 0; i < an; i++)
+    if (fold(a[i]) != fold(b[i]))
+      return false;
+  return true;
+}
+
+static int hexval(char c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* The type a ",xxx" suffix gives, or -1; the name's length without it. */
+static int32_t suffix_type(const char *s, size_t n, size_t *base)
+{
+  *base = n;
+  if (n > 4 && s[n - 4] == ',') {
+    int a = hexval(s[n - 3]), b = hexval(s[n - 2]), c = hexval(s[n - 1]);
+
+    if (a >= 0 && b >= 0 && c >= 0) {
+      *base = n - 4;
+      return (int32_t)(a << 8 | b << 4 | c);
+    }
+  }
+  return -1;
+}
+
+static const struct {
+  const char *extension;
+  uint32_t    type;
+} known[] = {
+  { "txt", 0xFFFu },  { "text", 0xFFFu },
+  { "htm", 0xFAFu },  { "html", 0xFAFu },
+  { "bmp", 0x69Cu },  { "gif", 0x695u },  { "jpg", 0xC85u }, { "jpeg", 0xC85u },
+  { "png", 0xB60u },  { "pdf", 0xADFu },  { "zip", 0xA91u },
+  { "wav", 0xFB1u },  { "css", 0xF79u },  { "xml", 0xF80u },
+  { "exe", 0xFD9u },  { "msi", 0xA4Eu },  { "deb", 0xA4Du },
+};
+
+static uint32_t type_of_extension(const char *name, size_t n)
+{
+  size_t dot = n;
+
+  for (size_t i = 0; i < n; i++)
+    if (name[i] == '.')
+      dot = i;
+  if (dot < n)
+    for (unsigned i = 0; i < sizeof known / sizeof known[0]; i++)
+      if (same_ci(name + dot + 1, n - dot - 1, known[i].extension, strlen(known[i].extension)))
+        return known[i].type;
+  return 0xFFDu;
+}
+
+void btrfs_riscos_name(const char *stored, size_t stored_len, bool is_file, char *out,
+                       uint32_t *type)
+{
+  size_t  base = stored_len;
+  int32_t t = -1;
+
+  if (is_file) {
+    t = suffix_type(stored, stored_len, &base);
+    if (base == 0) {                         /* ",e1f" alone is a name, not a type */
+      base = stored_len;
+      t = -1;
+    }
+  }
+  for (size_t i = 0; i < base; i++)
+    out[i] = stored[i] == '.' ? '/' : stored[i];
+  out[base] = 0;
+  if (type != NULL)
+    *type = !is_file ? 0xFFDu : t >= 0 ? (uint32_t)t : type_of_extension(stored, base);
+}
+
+/* --- the type cache ---------------------------------------------------------------- */
+
+#define TC_WAYS 4u
+
+static unsigned tc_set(uint64_t ino)
+{
+  return (unsigned)(((ino ^ (ino >> 32)) * 2654435761u) >> 8) % (BTRFS_TC_SLOTS / TC_WAYS);
+}
+
+static void tc_put(btrfs_volume_t *v, uint64_t ino, uint32_t type)
+{
+  struct btrfs_tc *set;
+  unsigned         use;
+
+  if (v->tc == NULL && (v->tc = calloc(BTRFS_TC_SLOTS, sizeof v->tc[0])) == NULL)
+    return;
+  set = &v->tc[tc_set(ino) * TC_WAYS];
+  for (unsigned i = 0; i < TC_WAYS; i++)
+    if (set[i].ino == ino || set[i].ino == 0) {
+      use = i;
+      goto put;
+    }
+  use = v->tc_next++ % TC_WAYS;
+put:
+  set[use].ino = ino;
+  set[use].type = type;
+}
+
+static bool tc_get(const btrfs_volume_t *v, uint64_t ino, uint32_t *type)
+{
+  const struct btrfs_tc *set;
+
+  if (v->tc == NULL)
+    return false;
+  set = &v->tc[tc_set(ino) * TC_WAYS];
+  for (unsigned i = 0; i < TC_WAYS; i++)
+    if (set[i].ino == ino) {
+      *type = set[i].type;
+      return true;
+    }
+  return false;
+}
+
+/* --- attributes ----------------------------------------------------------------------- */
+
+#define S_IFMT_   0170000u
+#define S_IFSOCK_ 0140000u
+#define S_IFLNK_  0120000u
+#define S_IFREG_  0100000u
+#define S_IFDIR_  0040000u
+#define S_IFIFO_  0010000u
+
+static uint64_t centiseconds(int64_t ns)
+{
+  int64_t sec = ns / 1000000000, rem = ns % 1000000000;
+
+  if (rem < 0) {
+    rem += 1000000000;
+    sec--;
+  }
+  sec += 2208988800ll;
+  if (sec < 0)
+    return 0;
+  return (uint64_t)sec * 100u + (uint64_t)(rem / 10000000);
+}
+
+static int64_t nanoseconds(uint64_t cs)
+{
+  return ((int64_t)(cs / 100u) - 2208988800ll) * 1000000000ll + (int64_t)(cs % 100u) * 10000000ll;
+}
+
+/* ExtFS's rule (ExtFS c.riscos access_of): locked if nobody may write it,
+ * or nothing on the volume (or in this read-only snapshot) may change. */
+static uint32_t access_of(const btrfs_volume_t *v, const btrfs_inode_t *in)
+{
+  uint32_t a = 0, mode = in->mode;
+
+  if ((mode & 0400u) != 0) a |= VFS_ACCESS_READ;
+  if ((mode & 0200u) != 0) a |= VFS_ACCESS_WRITE;
+  if ((mode & 0004u) != 0) a |= VFS_ACCESS_PUBLIC_READ;
+  if ((mode & 0002u) != 0) a |= VFS_ACCESS_PUBLIC_WRITE;
+  if ((mode & 0222u) == 0 || v->w == NULL || in->read_only || (in->flags & BTRFS_INODE_IMMUTABLE) != 0)
+    a |= VFS_ACCESS_LOCKED;
+  return a;
+}
+
+static uint32_t kind_of(uint32_t mode)
+{
+  switch (mode & S_IFMT_) {
+    case S_IFDIR_:  return VFS_DIRECTORY;
+    case S_IFLNK_:  return VFS_SYMLINK;
+    case S_IFIFO_:  return VFS_FIFO;
+    case S_IFSOCK_: return VFS_SOCKET;
+    default:        return VFS_FILE;           /* regular files, and devices shown as empty files */
+  }
+}
+
+static void fill_attr(const btrfs_volume_t *v, const btrfs_inode_t *in, uint32_t type, vfs_attr_t *a)
+{
+  uint32_t fmt = in->mode & S_IFMT_;
+
+  memset(a, 0, sizeof *a);
+  a->kind = kind_of(in->mode);
+  a->access = access_of(v, in);
+  a->size = fmt == S_IFREG_ || fmt == S_IFLNK_ ? in->size : 0;
+  a->have = VFS_ATTR_MODE | VFS_ATTR_OWNER | VFS_ATTR_LINKS | VFS_ATTR_TIMES;
+  a->mode = in->mode & 07777u;               /* exactly: a snapshot's are locked, not changed */
+  a->uid = in->uid;
+  a->gid = in->gid;
+  a->links = in->nlink;
+  a->mtime = in->mtime;
+  a->ctime = in->ctime;
+  a->atime = in->atime;
+  if (in->otime != 0) {
+    a->have |= VFS_ATTR_BTIME;
+    a->btime = in->otime;
+  }
+  if (a->kind == VFS_FILE) {
+    uint64_t cs = centiseconds(a->mtime);
+
+    a->load = 0xFFF00000u | (type << 8) | (uint32_t)((cs >> 32) & 0xFFu);
+    a->exec = (uint32_t)cs;
+  }
+}
+
+/* --- finding by name -------------------------------------------------------------------- */
+
+/* The entry of dir that RISC OS name means: the name as it is on the disc
+ * first (by its hash, which is quick), then any entry it means without
+ * regard to case or with a type suffix, the first of those. */
+static _kernel_oserror *find_by_name(btrfs_volume_t *v, uint64_t dir, const char *name,
+                                     btrfs_dirent_t *out, uint32_t *type)
+{
+  char             stored[BTRFS_NAME_MAX + 2];
+  size_t           nlen = strlen(name), i;
+  uint64_t         index = 0;
+  bool             end = false;
+  btrfs_dirent_t   d;
+  _kernel_oserror *e;
+
+  out->ino = 0;
+  if (nlen == 0 || nlen > BTRFS_NAME_MAX)
+    return NULL;
+  for (i = 0; i < nlen; i++)
+    stored[i] = name[i] == '/' ? '.' : name[i];
+  if ((e = btrfs_dir_find(v, dir, stored, nlen, out)) != NULL)
+    return e;
+  if (out->ino != 0) {
+    btrfs_riscos_name(out->name, out->name_len, out->type == BTRFS_FT_REG, stored, type);
+    return NULL;
+  }
+  while ((e = btrfs_dir_next(v, dir, &index, &d, &end)) == NULL && !end) {
+    char     shown[BTRFS_NAME_MAX + 2];
+    uint32_t t = 0xFFDu;
+    bool     file = d.type == BTRFS_FT_REG;
+
+    btrfs_riscos_name(d.name, d.name_len, false, shown, NULL);
+    if (!same_ci(shown, strlen(shown), name, nlen)) {
+      if (!file)
+        continue;
+      btrfs_riscos_name(d.name, d.name_len, true, shown, &t);
+      if (!same_ci(shown, strlen(shown), name, nlen))
+        continue;
+    } else if (file) {
+      btrfs_riscos_name(d.name, d.name_len, true, shown, &t);
+    }
+    *out = d;
+    *type = t;
+    return NULL;
+  }
+  return e;
+}
+
+/* --- the operations --------------------------------------------------------------------- */
+
+static _kernel_oserror *b_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_dirent_t   d;
+  uint32_t         type = 0xFFDu;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  btrfs_lock(v);
+  if ((e = find_by_name(v, dir, name, &d, &type)) == NULL && d.ino != 0) {
+    *ino = d.ino;
+    tc_put(v, d.ino, type);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_inode_t    in;
+  uint32_t         type = 0xFFDu;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = btrfs_inode_get(v, ino, &in)) == NULL) {
+    if (!tc_get(v, ino, &type))
+      type = 0xFFDu;
+    fill_attr(v, &in, type, attr);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *out,
+                                   bool *end)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_dirent_t   d;
+  btrfs_inode_t    in;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  for (;;) {
+    uint32_t type;
+    bool     file;
+
+    if ((e = btrfs_dir_next(v, dir, index, &d, end)) != NULL || *end)
+      break;
+    if ((e = btrfs_inode_get(v, d.ino, &in)) != NULL) {
+      if (e == &btrfs_err_not_found) {          /* a subvolume since deleted: nothing to show */
+        e = NULL;
+        continue;
+      }
+      break;
+    }
+    file = (in.mode & S_IFMT_) == S_IFREG_;
+    btrfs_riscos_name(d.name, d.name_len, file, out->name, &type);
+    fill_attr(v, &in, type, &out->attr);
+    tc_put(v, d.ino, type);
+    break;
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_read(void *disc, uint64_t ino, void *data, uint64_t offset, void *buffer,
+                               uint64_t length, uint64_t *done)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_inode_t    in;
+  _kernel_oserror *e;
+
+  (void)data;
+  *done = 0;
+  btrfs_lock(v);
+  if ((e = btrfs_inode_get(v, ino, &in)) == NULL) {
+    uint32_t fmt = in.mode & S_IFMT_;
+
+    if (fmt == S_IFREG_)
+      e = btrfs_file_read(v, &in, offset, buffer, length, done);
+    else if (fmt == S_IFDIR_)
+      e = &btrfs_err_unsupported;
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+/* What more data would fit: the data block groups' free space, and the
+ * device's unallocated space as data chunks of the volume's data profile
+ * would take it (as df on Linux estimates it).  Read only: the size less
+ * what is used. */
+static uint64_t free_estimate(btrfs_volume_t *v)
+{
+  btrfs_write_t *w = v->w;
+  uint64_t       f = 0, unalloc, dev_used = btrfs_le64(v->sb + 0xC9 + 16), dev_size = btrfs_le64(v->sb + 0xC9 + 8);
+  unsigned       copies = 1;
+
+  if (w == NULL)
+    return v->total_bytes > v->bytes_used ? v->total_bytes - v->bytes_used : 0;
+  for (unsigned i = 0; i < w->nbgs; i++)
+    if ((w->bgs[i].flags & BTRFS_BG_DATA) != 0 && w->bgs[i].len > w->bgs[i].used)
+      f += w->bgs[i].len - w->bgs[i].used;
+  for (unsigned i = 0; i < v->chunk_count; i++)
+    if ((v->chunks[i].type & BTRFS_BG_DATA) != 0 && v->chunks[i].num_stripes > copies)
+      copies = v->chunks[i].num_stripes;
+  if (w->dev_bytes_used > dev_used)
+    dev_used = w->dev_bytes_used;
+  unalloc = dev_size > dev_used ? dev_size - dev_used : 0;
+  return f + unalloc / copies;
+}
+
+static _kernel_oserror *b_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  btrfs_volume_t *v = disc;
+
+  btrfs_lock(v);
+  *size = v->total_bytes;
+  *free_bytes = free_estimate(v);
+  btrfs_unlock(v);
+  return NULL;
+}
+
+static void b_forget(void *disc, uint64_t ino)
+{
+  (void)disc;
+  (void)ino;
+}
+
+static _kernel_oserror *b_read_link(void *disc, uint64_t ino, char *buffer, uint64_t size,
+                                    uint64_t *length)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_inode_t    in;
+  _kernel_oserror *e;
+
+  *length = 0;
+  btrfs_lock(v);
+  if ((e = btrfs_inode_get(v, ino, &in)) == NULL) {
+    if ((in.mode & S_IFMT_) != S_IFLNK_) {
+      e = &btrfs_err_unsupported;
+    } else {
+      uint64_t want = in.size < size ? in.size : size, got = 0;
+
+      e = btrfs_file_read(v, &in, 0, buffer, want, &got);
+      if (e == NULL)
+        *length = in.size;
+    }
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_get_xattr(void *disc, uint64_t ino, const char *name, void *buffer,
+                                    uint64_t size, uint64_t *length, bool *found)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  e = btrfs_xattr_get(v, ino, name, buffer, size, length, found);
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_list_xattr(void *disc, uint64_t ino, char *buffer, uint64_t size,
+                                     uint64_t *length)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  e = btrfs_xattr_list(v, ino, buffer, size, length);
+  btrfs_unlock(v);
+  return e;
+}
+
+
+/* --- changing the volume (Doc.Plans.Btrfs, "P2") ------------------------------------------------ *
+ *
+ * Each operation is one transaction, committed before it returns (as
+ * ExtFS's are), except write and truncate: those stay in the open
+ * transaction, committed when the file is closed or flushed, when the
+ * transaction grows big (btrfs_trans_big), by the next change to a
+ * directory, or at dismount.  A failure part way drops the open
+ * transaction (btrfs_abort): the last committed generation is what the
+ * disc has, untouched.  A directory operation commits writes still open
+ * first, so that its failure cannot take them with it. */
+
+#define S_IFCHR_ 0020000u
+#define S_IFBLK_ 0060000u
+
+/* The volume's default compression: the top level's root directory's
+ * btrfs.compression property, which new files and directories under it
+ * inherit, in Linux as here. */
+static unsigned vol_comp(btrfs_volume_t *v)
+{
+  (void)v;
+  return BTRFS_COMPRESS_NONE;                   /* the property itself is inherited (c.write) */
+}
+
+static _kernel_oserror *wbegin(btrfs_volume_t *v, bool settle)
+{
+  _kernel_oserror *e;
+
+  if (v->w == NULL)
+    return &btrfs_err_read_only;
+  if (settle && ((btrfs_write_t *)v->w)->open && (e = btrfs_commit(v)) != NULL)
+    return e;
+  return btrfs_begin(v);
+}
+
+static _kernel_oserror *wdone(btrfs_volume_t *v, _kernel_oserror *e, bool commit)
+{
+  if (e != NULL) {
+    btrfs_abort(v);
+    return e;
+  }
+  if (commit || btrfs_trans_big(v))
+    return btrfs_commit(v);
+  return NULL;
+}
+
+/* A RISC OS name as it is kept on the disc: full stops and slashes change
+ * places, and a file's type, if its name does not say it already, as a
+ * ",xxx" suffix (ExtFS c.riscos ext_riscos_stored). */
+static size_t riscos_stored(const char *name, uint32_t type, bool is_file, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (const char *p = name; *p != 0 && n + 1 < size; p++)
+    out[n++] = *p == '/' ? '.' : *p;
+  out[n] = 0;
+  if (is_file && type < 0x1000u && type != 0xFFDu) {
+    uint32_t got;
+    char     scratch[VFS_NAME_MAX + 8];
+
+    btrfs_riscos_name(out, n, true, scratch, &got);
+    if (got != type && n + 4 < size) {
+      static const char digits[] = "0123456789abcdef";
+
+      out[n++] = ',';
+      out[n++] = digits[(type >> 8) & 0xF];
+      out[n++] = digits[(type >> 4) & 0xF];
+      out[n++] = digits[type & 0xF];
+      out[n] = 0;
+    }
+  }
+  return n;
+}
+
+/* RISC OS's access bits as the bits of a mode (ADFS G's rule, as ExtFS). */
+static uint32_t mode_from_access(uint32_t access)
+{
+  uint32_t m = 0;
+
+  if ((access & VFS_ACCESS_READ) != 0)         m |= 0400u;
+  if ((access & VFS_ACCESS_WRITE) != 0)        m |= 0200u;
+  if ((access & VFS_ACCESS_PUBLIC_READ) != 0)  m |= 0044u;
+  if ((access & VFS_ACCESS_PUBLIC_WRITE) != 0) m |= 0022u;
+  if ((access & VFS_ACCESS_LOCKED) != 0)       m &= ~0222u;
+  return m;
+}
+
+static uint32_t perm_from(const vfs_attr_t *a, bool is_dir, uint32_t type)
+{
+  uint32_t m;
+
+  if ((a->have & VFS_ATTR_MODE) != 0)
+    return a->mode & 07777u;
+  m = mode_from_access(a->access);
+  if (is_dir)
+    m |= 0100u | ((m & 0044u) >> 2);
+  else if (type == 0xE1Fu)
+    m |= (m & 0444u) >> 2;
+  return m;
+}
+
+static int64_t stamp_of(const vfs_attr_t *a, bool is_file)
+{
+  if ((a->have & VFS_ATTR_TIMES) != 0)
+    return a->mtime;
+  if (is_file && (a->load & 0xFFF00000u) == 0xFFF00000u) {
+    uint64_t cs = ((uint64_t)(a->load & 0xFFu) << 32) | a->exec;
+
+    if (cs != 0)
+      return nanoseconds(cs);
+  }
+  return INT64_MIN;
+}
+
+/* The entry of dir for ino, by the name given if it is that, else any. */
+static _kernel_oserror *entry_for(btrfs_volume_t *v, uint64_t dir, uint64_t ino, const char *name,
+                                  btrfs_dirent_t *d)
+{
+  uint32_t         type;
+  uint64_t         index = 0;
+  bool             end = false;
+  _kernel_oserror *e;
+
+  if (name != NULL && (e = find_by_name(v, dir, name, d, &type)) != NULL)
+    return e;
+  if (name != NULL && d->ino == ino)
+    return NULL;
+  while ((e = btrfs_dir_next(v, dir, &index, d, &end)) == NULL && !end)
+    if (d->ino == ino)
+      return NULL;
+  d->ino = 0;
+  return e != NULL ? e : &btrfs_err_not_found;
+}
+
+static _kernel_oserror *b_create(void *disc, uint64_t dir, const char *name, const vfs_attr_t *attr,
+                                 uint64_t *ino)
+{
+  btrfs_volume_t  *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  size_t           n;
+  uint32_t         type, mode;
+  bool             is_dir = attr->kind == VFS_DIRECTORY, is_file = attr->kind == VFS_FILE;
+  btrfs_dirent_t   d;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  if (!is_dir && !is_file && attr->kind != VFS_FIFO && attr->kind != VFS_SOCKET)
+    return &btrfs_err_unsupported;
+  if (name[0] == 0 || strcmp(name, "@") == 0)
+    return &btrfs_err_name;
+  type = (attr->load & 0xFFF00000u) == 0xFFF00000u ? (attr->load >> 8) & 0xFFFu : 0x1000u;
+  n = riscos_stored(name, type, is_file, stored, sizeof stored);
+  if (n == 0 || n > BTRFS_NAME_MAX || strlen(name) > VFS_NAME_MAX)
+    return &btrfs_err_name;
+  if (type >= 0x1000u) {
+    char scratch[VFS_NAME_MAX + 8];
+
+    btrfs_riscos_name(stored, n, is_file, scratch, &type);
+  }
+  mode = perm_from(attr, is_dir, type);
+  mode |= is_dir ? S_IFDIR_ : attr->kind == VFS_FIFO ? S_IFIFO_ : attr->kind == VFS_SOCKET ? S_IFSOCK_ : S_IFREG_;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = btrfs_dir_find(v, dir, stored, n, &d);
+    if (e == NULL && d.ino != 0)
+      e = &btrfs_err_exists;
+    if (e == NULL)
+      e = btrfs_w_create(v, dir, stored, n, mode, (attr->have & VFS_ATTR_OWNER) != 0 ? attr->uid : 0,
+                         (attr->have & VFS_ATTR_OWNER) != 0 ? attr->gid : 0, stamp_of(attr, is_file),
+                         NULL, 0, ino);
+    e = wdone(v, e, true);
+    if (e == NULL)
+      tc_put(v, *ino, type);
+    else
+      *ino = 0;
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_symlink(void *disc, uint64_t dir, const char *name, const char *target,
+                                  uint64_t *ino)
+{
+  btrfs_volume_t  *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  size_t           n;
+  btrfs_dirent_t   d;
+  _kernel_oserror *e;
+
+  *ino = 0;
+  n = riscos_stored(name, 0x1000u, false, stored, sizeof stored);
+  if (n == 0 || n > BTRFS_NAME_MAX)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = btrfs_dir_find(v, dir, stored, n, &d);
+    if (e == NULL && d.ino != 0)
+      e = &btrfs_err_exists;
+    if (e == NULL)
+      e = btrfs_w_create(v, dir, stored, n, S_IFLNK_ | 0777u, 0, 0, INT64_MIN, target, strlen(target), ino);
+    e = wdone(v, e, true);
+    if (e != NULL)
+      *ino = 0;
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_link(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  btrfs_volume_t  *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  size_t           n;
+  uint32_t         type = 0x1000u;
+  btrfs_inode_t    in;
+  btrfs_dirent_t   d;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = btrfs_inode_get(v, ino, &in);
+    if (e == NULL) {
+      bool is_file = (in.mode & S_IFMT_) == S_IFREG_;
+
+      if (!is_file || !tc_get(v, ino, &type))
+        type = 0x1000u;
+      n = riscos_stored(name, type, is_file, stored, sizeof stored);
+      if (n == 0 || n > BTRFS_NAME_MAX)
+        e = &btrfs_err_name;
+      else if ((in.mode & S_IFMT_) == S_IFDIR_)
+        e = &btrfs_err_unsupported;
+    }
+    if (e == NULL)
+      e = btrfs_dir_find(v, dir, stored, n, &d);
+    if (e == NULL && d.ino != 0)
+      e = &btrfs_err_exists;
+    if (e == NULL)
+      e = btrfs_w_link(v, dir, stored, n, ino);
+    e = wdone(v, e, true);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_dirent_t   d;
+  bool             gone = false;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = entry_for(v, dir, ino, name, &d);
+    if (e == NULL)
+      e = btrfs_w_unlink(v, dir, d.name, d.name_len, ino, &gone);
+    e = wdone(v, e, true);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_rename(void *disc, uint64_t ino, uint64_t from_dir, const char *from,
+                                 uint64_t to_dir, const char *to)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_dirent_t   d, clash;
+  btrfs_inode_t    in;
+  char             stored[VFS_NAME_MAX + 8], shown[BTRFS_NAME_MAX + 2];
+  size_t           n = 0;
+  uint32_t         type = 0xFFDu;
+  bool             is_file = false;
+  _kernel_oserror *e;
+
+  if (to[0] == 0)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = entry_for(v, from_dir, ino, from, &d);
+    if (e == NULL)
+      e = btrfs_inode_get(v, ino, &in);
+    if (e == NULL) {
+      /* a rename changes what a thing is called, not what it is */
+      is_file = (in.mode & S_IFMT_) == S_IFREG_;
+      btrfs_riscos_name(d.name, d.name_len, is_file, shown, &type);
+      n = riscos_stored(to, is_file ? type : 0x1000u, is_file, stored, sizeof stored);
+      if (n == 0 || n > BTRFS_NAME_MAX)
+        e = &btrfs_err_name;
+    }
+    if (e == NULL)
+      e = btrfs_dir_find(v, to_dir, stored, n, &clash);
+    if (e == NULL && clash.ino != 0 && !(to_dir == from_dir && clash.ino == ino))
+      e = &btrfs_err_exists;
+    if (e == NULL && (in.mode & S_IFMT_) == S_IFDIR_ && to_dir != from_dir) {
+      /* not into itself or anything under it */
+      uint64_t at = to_dir;
+
+      for (unsigned depth = 0; e == NULL && depth < 4096; depth++) {
+        uint64_t up;
+        char     nm[BTRFS_NAME_MAX + 2];
+        size_t   nl;
+
+        if (at == ino) {
+          e = &btrfs_err_unsupported;
+          break;
+        }
+        if ((at & BTRFS_INO_MASK) == BTRFS_FIRST_FREE)
+          break;
+        if (btrfs_w_name_of(v, at, &up, nm, &nl) != NULL)
+          break;
+        at = up;
+      }
+    }
+    if (e == NULL && !(n == d.name_len && memcmp(stored, d.name, n) == 0 && to_dir == from_dir))
+      e = btrfs_w_rename(v, ino, from_dir, d.name, d.name_len, to_dir, stored, n);
+    e = wdone(v, e, true);
+    if (e == NULL && is_file)
+      tc_put(v, ino, type);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_write(void *disc, uint64_t ino, void *data, uint64_t offset,
+                                const void *buffer, uint64_t length)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  (void)data;
+  btrfs_lock(v);
+  if ((e = wbegin(v, false)) == NULL)
+    e = wdone(v, btrfs_w_write(v, ino, offset, buffer, length, vol_comp(v)), false);
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = wbegin(v, false)) == NULL)
+    e = wdone(v, btrfs_w_truncate(v, ino, size, vol_comp(v)), false);
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_flush(void *disc, uint64_t ino, unsigned how)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e = NULL;
+
+  (void)ino;
+  (void)how;                                    /* a close commits as well: nothing waits in memory */
+  btrfs_lock(v);
+  if (v->w != NULL)
+    e = btrfs_commit(v);
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  btrfs_volume_t  *v = disc;
+  btrfs_inode_t    in;
+  uint32_t         mode, old_type = 0xFFDu, what = 0;
+  bool             typed;
+  int64_t          mtime = 0, atime = 0;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) != NULL)
+    goto out;
+  if ((e = btrfs_inode_get(v, ino, &in)) != NULL) {
+    btrfs_abort(v);
+    goto out;
+  }
+  typed = tc_get(v, ino, &old_type);
+  mode = in.mode;
+  if ((attr->have & VFS_ATTR_MODE) != 0) {
+    mode = (mode & S_IFMT_) | (attr->mode & 07777u);
+  } else if (attr->access != 0 || (attr->load | attr->exec) != 0) {
+    uint32_t now = access_of(v, &in);
+
+    /* what access_of shows as locked for the volume's sake is not the file's */
+    if ((in.mode & 0222u) != 0)
+      now &= ~VFS_ACCESS_LOCKED;
+    if (now != attr->access && (attr->access & VFS_ACCESS_LOCKED) == (now & VFS_ACCESS_LOCKED))
+      mode = (mode & ~0666u) | (mode_from_access(attr->access) & 0666u);
+    else if (now != attr->access && (attr->access & VFS_ACCESS_LOCKED) != 0)
+      mode &= ~0222u;                            /* locked: nobody may write it */
+    else if (now != attr->access)
+      mode = (mode & ~0666u) | (mode_from_access(attr->access) & 0666u);
+  }
+  if (mode != in.mode)
+    what |= BTRFS_SET_MODE;
+  if ((attr->have & VFS_ATTR_OWNER) != 0)
+    what |= BTRFS_SET_OWNER;
+  if ((attr->have & VFS_ATTR_TIMES) != 0) {
+    what |= BTRFS_SET_MTIME | BTRFS_SET_ATIME;
+    mtime = attr->mtime;
+    atime = attr->atime;
+  } else if ((in.mode & S_IFMT_) == S_IFREG_ && (attr->load & 0xFFF00000u) == 0xFFF00000u) {
+    uint64_t cs = ((uint64_t)(attr->load & 0xFFu) << 32) | attr->exec;
+
+    if (cs != 0 && cs != centiseconds(in.mtime)) {
+      what |= BTRFS_SET_MTIME;
+      mtime = nanoseconds(cs);
+    }
+  }
+  if (what != 0)
+    e = btrfs_w_setattr(v, ino, what, mode, attr->uid, attr->gid, atime, mtime);
+  /* A new type is a new name. */
+  if (e == NULL && (in.mode & S_IFMT_) == S_IFREG_ && (attr->load & 0xFFF00000u) == 0xFFF00000u) {
+    uint32_t want = (attr->load >> 8) & 0xFFFu;
+
+    if (!typed)
+      old_type = 0x1000u;                       /* not known: the name decides */
+    if (want != old_type) {
+      uint64_t dir = 0;
+      char     name[BTRFS_NAME_MAX + 2], shown[BTRFS_NAME_MAX + 2], stored[VFS_NAME_MAX + 8];
+      size_t   len = 0, n;
+      uint32_t t;
+
+      e = btrfs_w_name_of(v, ino, &dir, name, &len);
+      if (e == NULL) {
+        btrfs_riscos_name(name, len, true, shown, &t);
+        n = riscos_stored(shown, want, true, stored, sizeof stored);
+        if (n == 0 || n > BTRFS_NAME_MAX)
+          e = &btrfs_err_name;
+        else if (n != len || memcmp(stored, name, n) != 0)
+          e = btrfs_w_rename(v, ino, dir, name, len, dir, stored, n);
+      }
+    }
+  }
+  e = wdone(v, e, true);
+  if (e == NULL && (attr->load & 0xFFF00000u) == 0xFFF00000u && (in.mode & S_IFMT_) == S_IFREG_)
+    tc_put(v, ino, (attr->load >> 8) & 0xFFFu);
+out:
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *xattr_change(void *disc, uint64_t ino, const char *name, const void *value,
+                                     uint64_t length)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  if (name[0] == 0 || strlen(name) > 255)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL)
+    e = wdone(v, btrfs_w_xattr_set(v, ino, name, value, length), true);
+  btrfs_unlock(v);
+  return e;
+}
+
+static _kernel_oserror *b_set_xattr(void *disc, uint64_t ino, const char *name, const void *value,
+                                    uint64_t length)
+{
+  static const uint8_t none = 0;
+
+  return xattr_change(disc, ino, name, value != NULL ? value : &none, length);
+}
+
+static _kernel_oserror *b_remove_xattr(void *disc, uint64_t ino, const char *name)
+{
+  return xattr_change(disc, ino, name, NULL, 0);
+}
+
+/* The label: in every copy of the superblock, at the next commit, which
+ * this makes now. */
+static _kernel_oserror *b_name_disc(void *disc, const char *name)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  if (name[0] == 0)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL)
+    e = wdone(v, btrfs_w_label(v, name), true);
+  btrfs_unlock(v);
+  return e;
+}
+
+/* --- the tools (c.module's * commands and the disc manager) -------------------------------- */
+
+_kernel_oserror *btrfs_tool_subvol_create(void *disc, uint64_t dir, const char *name, uint64_t snapshot_of,
+                                          bool read_only, uint32_t uid, uint32_t gid, uint64_t *ino)
+{
+  btrfs_volume_t  *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  size_t           n = riscos_stored(name, 0x1000u, false, stored, sizeof stored);
+  btrfs_dirent_t   d;
+  _kernel_oserror *e;
+
+  if (n == 0 || n > BTRFS_NAME_MAX || strcmp(name, "@") == 0)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL) {
+    e = btrfs_dir_find(v, dir, stored, n, &d);
+    if (e == NULL && d.ino != 0)
+      e = &btrfs_err_exists;
+    if (e == NULL)
+      e = btrfs_w_subvol_create(v, dir, stored, n, 0755, uid, gid, snapshot_of, read_only, ino);
+    e = wdone(v, e, true);
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+_kernel_oserror *btrfs_tool_subvol_delete(void *disc, uint64_t dir, const char *name)
+{
+  btrfs_volume_t  *v = disc;
+  char             stored[VFS_NAME_MAX + 8];
+  size_t           n = riscos_stored(name, 0x1000u, false, stored, sizeof stored);
+  _kernel_oserror *e;
+
+  if (n == 0 || n > BTRFS_NAME_MAX)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL)
+    e = wdone(v, btrfs_w_subvol_delete(v, dir, stored, n), true);
+  btrfs_unlock(v);
+  return e;
+}
+
+_kernel_oserror *btrfs_tool_subvol_readonly(void *disc, uint64_t ino, bool read_only)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL)
+    e = wdone(v, btrfs_w_subvol_readonly(v, ino, read_only), true);
+  btrfs_unlock(v);
+  return e;
+}
+
+/* The compression new files in a directory (and below it) get: "none",
+ * "zlib", "lzo" or "zstd" (the btrfs.compression property), or "" to
+ * inherit the volume's (no property). */
+_kernel_oserror *btrfs_tool_compression(void *disc, uint64_t ino, const char *how)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+  static const char *const names[] = { "none", "zlib", "lzo", "zstd" };
+  bool             ok = how[0] == 0;
+
+  for (unsigned i = 0; i < 4 && !ok; i++)
+    ok = strcmp(how, names[i]) == 0;
+  if (!ok)
+    return &btrfs_err_name;
+  btrfs_lock(v);
+  if ((e = wbegin(v, true)) == NULL)
+    e = wdone(v, btrfs_w_xattr_set(v, ino, "btrfs.compression", how[0] != 0 ? how : NULL, strlen(how)), true);
+  btrfs_unlock(v);
+  return e;
+}
+
+_kernel_oserror *btrfs_tool_check(void *disc, bool mend, char *report, size_t size)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if (mend && v->w == NULL)
+    e = &btrfs_err_read_only;
+  else {
+    v->repairing = mend;
+    e = btrfs_check(v, mend, report, size);
+    v->repairing = false;
+  }
+  btrfs_unlock(v);
+  return e;
+}
+
+_kernel_oserror *btrfs_tool_scrub(void *disc, char *report, size_t size, uint64_t *unmended)
+{
+  btrfs_volume_t  *v = disc;
+  _kernel_oserror *e;
+
+  btrfs_lock(v);
+  if (v->w != NULL && ((btrfs_write_t *)v->w)->open && (e = btrfs_commit(v)) != NULL) {
+    btrfs_unlock(v);
+    return e;
+  }
+  e = btrfs_scrub(v, report, size, unmended);
+  btrfs_unlock(v);
+  return e;
+}
+
+/* A subvolume's path from the top of the volume, as RISC OS names it
+ * ("$" for the top, "$.Snapshots.Monday"), from its ROOT_BACKREF and the
+ * directories above it in its parent. */
+static void subvol_path(btrfs_volume_t *v, uint64_t id, char *out, size_t size, unsigned depth)
+{
+  btrfs_path_t   p;
+  btrfs_key_t    key = { id, BTRFS_ROOT_BACKREF, 0 }, k;
+  const uint8_t *d;
+  uint32_t       s;
+  uint64_t       parent = 0, dirid = 0;
+  char           name[VFS_NAME_MAX + 8], stored[BTRFS_NAME_MAX + 1], tail[600];
+  size_t         len = 0;
+  uint32_t       type;
+
+  snprintf(out, size, "$");
+  if (id == BTRFS_FS_TREE || depth > 16 || btrfs_path_init(v, &p) != NULL)
+    return;
+  if (btrfs_search(&p, v->root, v->root_level, &key) == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid == id && k.type == BTRFS_ROOT_BACKREF && s >= 18 && 18u + btrfs_le16(d + 16) <= s) {
+      parent = k.offset;
+      dirid = btrfs_le64(d);
+      len = btrfs_le16(d + 16);
+      memcpy(stored, d + 18, len);
+    }
+  }
+  btrfs_path_free(&p);
+  if (parent == 0) {
+    snprintf(out, size, "(%llu, not linked)", (unsigned long long)id);
+    return;
+  }
+  btrfs_riscos_name(stored, len, false, name, &type);
+  snprintf(tail, sizeof tail, "%s", name);
+  {
+    unsigned idx;
+
+    /* the directories between the parent's top and it */
+    if (btrfs_subvol_index(v, parent, &idx) == NULL)
+      for (uint64_t dir = (uint64_t)idx << BTRFS_INO_SHIFT | dirid, n = 0;
+           (dir & BTRFS_INO_MASK) != BTRFS_FIRST_FREE && n < 64; n++) {
+        char   one[BTRFS_NAME_MAX + 1], up[VFS_NAME_MAX + 8], joined[600];
+        size_t ol;
+
+        if (btrfs_w_name_of(v, dir, &dir, one, &ol) != NULL)
+          break;
+        btrfs_riscos_name(one, ol, false, up, &type);
+        if (strlen(up) + 1 + strlen(tail) >= sizeof joined)
+          break;
+        memcpy(joined, up, strlen(up));
+        joined[strlen(up)] = '.';
+        memcpy(joined + strlen(up) + 1, tail, strlen(tail) + 1);
+        memcpy(tail, joined, strlen(joined) + 1);
+      }
+  }
+  subvol_path(v, parent, out, size, depth + 1);
+  snprintf(out + strlen(out), size - strlen(out), ".%s", tail);
+}
+
+/* What *BtrfsInfo prints and the disc manager's Btrfs window shows: one
+ * "Key: value" a line, then a "Subvolume: id rw|ro path" line for each. */
+_kernel_oserror *btrfs_tool_info(void *disc, char *out, size_t size)
+{
+  static const char *const sums[] = { "CRC-32C", "xxHash64", "SHA-256", "BLAKE2b" };
+  btrfs_volume_t  *v = disc;
+  size_t           n = 0;
+  char             comp[16] = "";
+  uint64_t         got = 0, free_bytes = 0;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { 0, BTRFS_ROOT_ITEM, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+#define LINE(...) do { if (n < size) n += (size_t)snprintf(out + n, size - n, __VA_ARGS__); } while (0)
+  btrfs_lock(v);
+  bool found = false;
+
+  if (btrfs_xattr_get(v, BTRFS_FIRST_FREE, "btrfs.compression", comp, sizeof comp - 1, &got, &found) == NULL &&
+      found && got < sizeof comp)
+    comp[got] = 0;
+  else
+    comp[0] = 0;
+  free_bytes = free_estimate(v);
+  LINE("Label: %s\n", v->label);
+  LINE("Profile: %s\n", v->profile);
+  LINE("Checksum: %s\n", v->csum_type < 4 ? sums[v->csum_type] : "unknown");
+  LINE("Compression: %s\n", comp[0] != 0 ? comp : "none");
+  LINE("Size: %llu\n", (unsigned long long)v->total_bytes);
+  LINE("Used: %llu\n", (unsigned long long)v->bytes_used);
+  LINE("Free: %llu\n", (unsigned long long)free_bytes);
+  LINE("Node size: %u\n", (unsigned)v->nodesize);
+  LINE("Generation: %llu\n", (unsigned long long)v->generation);
+  if (v->w != NULL)
+    LINE("Mode: read/write\n");
+  else
+    LINE("Mode: read only (%s)\n", v->ro_reason[0] != 0 ? v->ro_reason : "as configured");
+  {
+    /* the subvolumes first (subvol_path searches the root tree itself) */
+    uint64_t *ids = NULL;
+    uint8_t  *kind = NULL;                      /* bit 0 read only, bit 1 a snapshot */
+    unsigned  count = 0, room = 0;
+
+    if ((e = btrfs_path_init(v, &p)) == NULL) {
+      for (e = btrfs_search(&p, v->root, v->root_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+        btrfs_item(&p, &k, &d, &s);
+        if (k.type != BTRFS_ROOT_ITEM || s < 239 || btrfs_le32(d + 216) == 0 ||
+            (k.objectid != BTRFS_FS_TREE && (k.objectid < BTRFS_FIRST_FREE || k.objectid >= BTRFS_LAST_FREE)))
+          continue;
+        if (count == room) {
+          uint64_t *ni;
+          uint8_t  *nk;
+
+          room = room == 0 ? 32 : room * 2;
+          ni = realloc(ids, room * sizeof *ids);
+          nk = realloc(kind, room);
+          if (ni != NULL)
+            ids = ni;
+          if (nk != NULL)
+            kind = nk;
+          if (ni == NULL || nk == NULL) {
+            e = &btrfs_err_memory;
+            break;
+          }
+        }
+        ids[count] = k.objectid;
+        kind[count] = (uint8_t)(((btrfs_le64(d + 208) & BTRFS_ROOT_SUBVOL_RDONLY) != 0 ? 1 : 0) |
+                                (k.objectid != BTRFS_FS_TREE && k.offset != 0 ? 2 : 0));
+        count++;
+      }
+      btrfs_path_free(&p);
+    }
+    for (unsigned i = 0; e == NULL && i < count; i++) {
+      char path[700];
+
+      subvol_path(v, ids[i], path, sizeof path, 0);
+      LINE("Subvolume: %llu %s %s %s\n", (unsigned long long)ids[i], (kind[i] & 1) != 0 ? "ro" : "rw",
+           ids[i] == BTRFS_FS_TREE ? "top" : (kind[i] & 2) != 0 ? "snapshot" : "subvolume", path);
+    }
+    free(ids);
+    free(kind);
+  }
+  btrfs_unlock(v);
+#undef LINE
+  return e;
+}
+
+const vfs_driver_t btrfs_driver = {
+  VFS_DRIVER_VERSION,
+  VFS_DRIVER_LINKS | VFS_DRIVER_FIFOS | VFS_DRIVER_XATTRS | VFS_DRIVER_DISC_OPS |
+    VFS_DRIVER_FORMAT_OPS | VFS_DRIVER_FLUSH,
+  "Btrfs", "Btrfs", BTRFS_NUMBER,
+  b_lookup, b_get_attr, b_set_attr, b_create, b_remove, b_rename,
+  b_read_dir, b_read, b_write, b_truncate, b_space, b_forget,
+  NULL, NULL,
+  b_link, b_symlink, b_read_link,
+  b_get_xattr, b_list_xattr, b_set_xattr, b_remove_xattr,
+  btrfs_module_dismount, b_name_disc,
+  btrfs_module_check, btrfs_module_format,
+  b_flush
+};

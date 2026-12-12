@@ -1,0 +1,685 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* btrfs: the Btrfs driver on the host (c.volume and the files beside it,
+ * and c.riscos' operations as the VFS core calls them), reading an image
+ * file, so that what it makes of a volume can be compared with what Linux
+ * makes of it (test.btrfstest).
+ *
+ *   btrfs <image> info          the volume's geometry, features and state
+ *   btrfs <image> walk          every object: kind, path, size, mode, owner,
+ *                               links, mtime, contents' CRC-32, link target
+ *                               and xattrs, one per line
+ *   btrfs <image> cat <path>    one file's contents, by RISC OS path
+ *   btrfs <image> free          free and total bytes
+ *
+ * Errors in one object are reported and the walk goes on, which is how a
+ * damaged image is read: the test damages images on purpose and expects
+ * errors, never a fault (built with the address and undefined behaviour
+ * sanitisers for that). */
+
+#include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "btrfs.h"
+#include "bwfs.h"
+#include "riscos.h"
+#include "vfs.h"
+
+static int           image = -1;
+static uint64_t      image_sectors;
+static unsigned      image_sector = 512;
+static unsigned long errors_seen;
+
+_kernel_oserror *btrfs_block_read(void *device, uint64_t sector, uint32_t count, void *to)
+{
+  static _kernel_oserror failed = { 1, "read failed" };
+  size_t  want = (size_t)count * image_sector;
+
+  (void)device;
+  if (sector >= image_sectors || count > image_sectors - sector)
+    return &failed;
+  return pread(image, to, want, (off_t)(sector * image_sector)) == (ssize_t)want ? NULL : &failed;
+}
+
+/* Writes, with the power cut the tests ask for: BTRFS_CUT=n stops every
+ * write after the nth (they fail, as a device gone would). */
+static unsigned long writes_done, cut_after;
+
+_kernel_oserror *btrfs_block_write(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  static _kernel_oserror failed = { 1, "write failed" }, cut = { 2, "power cut" };
+  size_t want = (size_t)count * image_sector;
+
+  (void)device;
+  if (sector >= image_sectors || count > image_sectors - sector)
+    return &failed;
+  if (cut_after != 0 && writes_done >= cut_after)
+    return &cut;
+  writes_done++;
+  return pwrite(image, from, want, (off_t)(sector * image_sector)) == (ssize_t)want ? NULL : &failed;
+}
+
+_kernel_oserror *btrfs_block_flush(void *device)
+{
+  static _kernel_oserror cut = { 2, "power cut" };
+
+  (void)device;
+  if (cut_after != 0 && writes_done >= cut_after)
+    return &cut;
+  return fsync(image) == 0 ? NULL : &cut;
+}
+
+int64_t btrfs_now_ns(void)
+{
+  struct timespec t;
+
+  if (getenv("BTRFS_NOW") != NULL)
+    return (int64_t)strtoll(getenv("BTRFS_NOW"), NULL, 10) * 1000000000;
+  clock_gettime(CLOCK_REALTIME, &t);
+  return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+void btrfs_lock(btrfs_volume_t *v) { (void)v; }
+void btrfs_unlock(btrfs_volume_t *v) { (void)v; }
+_kernel_oserror *btrfs_module_dismount(void *disc) { (void)disc; return NULL; }
+
+_kernel_oserror *btrfs_module_check(void *disc, uint32_t flags, char *report, size_t size)
+{
+  (void)disc; (void)flags; (void)report; (void)size;
+  return NULL;
+}
+
+_kernel_oserror *btrfs_module_format(void *device, const char *name, uint32_t flags, char *report,
+                                     size_t size, uint32_t uid, uint32_t gid)
+{
+  (void)device; (void)name; (void)flags; (void)report; (void)size; (void)uid; (void)gid;
+  return NULL;
+}
+
+static uint32_t crc_table[256];
+
+static void crc_init(void)
+{
+  for (uint32_t i = 0; i < 256; i++) {
+    uint32_t c = i;
+
+    for (int k = 0; k < 8; k++)
+      c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+    crc_table[i] = c;
+  }
+}
+
+static uint32_t crc_more(uint32_t crc, const uint8_t *p, size_t n)
+{
+  crc = ~crc;
+  while (n-- != 0)
+    crc = crc_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+  return ~crc;
+}
+
+static void report(const char *path, _kernel_oserror *e)
+{
+  errors_seen++;
+  printf("ERROR\t%s\t%x %s\n", path, (unsigned)e->errnum, e->errmess);
+}
+
+static btrfs_volume_t      vol;
+static const vfs_driver_t *drv = &btrfs_driver;
+static uint64_t            root_ino = BTRFS_FIRST_FREE;
+
+static _kernel_oserror *resolve(const char *path, uint64_t *ino);
+
+/* The contents of ino, read in pieces of an awkward size. */
+static _kernel_oserror *contents(uint64_t ino, uint64_t size, FILE *out, uint32_t *crc)
+{
+  uint8_t         *buf = malloc(70001);
+  uint64_t         at = 0;
+  _kernel_oserror *e = NULL;
+
+  *crc = 0;
+  while (at < size) {
+    uint64_t done = 0;
+
+    if ((e = drv->read(&vol, ino, NULL, at, buf, 70001, &done)) != NULL)
+      break;
+    if (done == 0)
+      break;
+    *crc = crc_more(*crc, buf, (size_t)done);
+    if (out != NULL)
+      fwrite(buf, 1, (size_t)done, out);
+    at += done;
+  }
+  if (e == NULL && at != size) {
+    static _kernel_oserror shortread = { 3, "file shorter than its size" };
+
+    e = &shortread;
+  }
+  free(buf);
+  return e;
+}
+
+static void walk(uint64_t dir, const char *path, unsigned depth)
+{
+  uint64_t         cookie = 0;
+  bool             end = false;
+  vfs_entry_t      entry;
+  _kernel_oserror *e;
+
+  if (depth > 64)
+    return;
+  for (;;) {
+    char        child[8192];
+    uint64_t    ino = 0;
+    vfs_attr_t *a;
+
+    if ((e = drv->read_dir(&vol, dir, &cookie, &entry, &end)) != NULL) {
+      report(path, e);
+      return;
+    }
+    if (end)
+      return;
+    a = &entry.attr;
+    snprintf(child, sizeof child, "%s.%s", path, entry.name);
+    if ((e = drv->lookup(&vol, dir, entry.name, &ino)) != NULL) {
+      report(child, e);
+      continue;
+    }
+    if (ino == 0) {
+      static _kernel_oserror lost = { 4, "listed but not found by its name" };
+
+      report(child, &lost);
+      continue;
+    }
+    {
+      vfs_attr_t again;
+
+      if ((e = drv->get_attr(&vol, ino, &again)) != NULL) {
+        report(child, e);
+        continue;
+      }
+      if (again.load != a->load || again.exec != a->exec || again.size != a->size ||
+          again.mode != a->mode) {
+        static _kernel_oserror differ = { 5, "get_attr differs from read_dir (another name found first?)" };
+
+        report(child, &differ);
+      }
+    }
+    {
+      char     kind = a->kind == VFS_DIRECTORY ? 'D' : a->kind == VFS_SYMLINK ? 'L'
+                    : a->kind == VFS_FIFO ? 'P' : a->kind == VFS_SOCKET ? 'S' : 'F';
+      char     extras[4096] = "";
+      uint64_t xl = 0;
+      char    *xbuf = malloc(65536);
+
+      if (xbuf != NULL && drv->list_xattr(&vol, ino, xbuf, 65536, &xl) == NULL && xl != 0) {
+        size_t at = 0;
+
+        for (const char *p = xbuf; p < xbuf + xl && at < sizeof extras - 600; p += strlen(p) + 1) {
+          uint8_t  val[4096];
+          uint64_t vl = 0;
+          bool     found = false;
+          uint32_t c;
+
+          if (drv->get_xattr(&vol, ino, p, val, sizeof val, &vl, &found) != NULL || !found) {
+            at += (size_t)snprintf(extras + at, sizeof extras - at, "%s=?;", p);
+            continue;
+          }
+          c = crc_more(0, val, vl < sizeof val ? vl : sizeof val);
+          at += (size_t)snprintf(extras + at, sizeof extras - at, "%s=%" PRIu64 ":%08X;", p, vl, c);
+        }
+      }
+      free(xbuf);
+      printf("%c\t%s\t%" PRIu64 "\t%03X\t%o\t%u\t%u\t%u\t%" PRId64 "\t", kind, child,
+             a->kind == VFS_FILE ? a->size : a->kind == VFS_SYMLINK ? a->size : 0,
+             a->kind == VFS_FILE ? (unsigned)((a->load >> 8) & 0xFFFu) : 0u,
+             (unsigned)a->mode, (unsigned)a->uid, (unsigned)a->gid, (unsigned)a->links, a->mtime);
+      if (a->kind == VFS_SYMLINK) {
+        char     target[4200];
+        uint64_t length = 0;
+
+        if ((e = drv->read_link(&vol, ino, target, sizeof target - 1, &length)) != NULL) {
+          printf("-\t-\t%s\n", extras);
+          report(child, e);
+          continue;
+        }
+        target[length < sizeof target ? length : sizeof target - 1] = 0;
+        printf("-\t%s\t%s\n", target, extras);
+      } else if (a->kind == VFS_FILE) {
+        uint32_t crc = 0;
+
+        if ((e = contents(ino, a->size, NULL, &crc)) != NULL) {
+          printf("-\t-\t%s\n", extras);
+          report(child, e);
+          continue;
+        }
+        printf("%08X\t-\t%s\n", (unsigned)crc, extras);
+      } else {
+        printf("-\t-\t%s\n", extras);
+      }
+    }
+    if (a->kind == VFS_DIRECTORY)
+      walk(ino, child, depth + 1);
+  }
+}
+
+/* The parent of a path and its last part. */
+static _kernel_oserror *parent_of(const char *path, uint64_t *dir, char *leaf)
+{
+  char        copy[4096];
+  char       *dot;
+
+  snprintf(copy, sizeof copy, "%s", path);
+  dot = strrchr(copy, '.');
+  if (dot == NULL) {
+    *dir = root_ino;
+    snprintf(leaf, 256, "%.255s", copy);
+    return NULL;
+  }
+  *dot = 0;
+  snprintf(leaf, 256, "%.255s", dot + 1);
+  return resolve(copy, dir);
+}
+
+static uint8_t *slurp(const char *file, uint64_t *len)
+{
+  FILE    *f = fopen(file, "rb");
+  uint8_t *buf;
+  long     n;
+
+  if (f == NULL)
+    return NULL;
+  fseek(f, 0, SEEK_END);
+  n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  buf = malloc((size_t)n + 1);
+  if (buf != NULL && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+    free(buf);
+    buf = NULL;
+  }
+  fclose(f);
+  *len = (uint64_t)n;
+  return buf;
+}
+
+/* The data written as a program would: in pieces of an awkward size. */
+static _kernel_oserror *put_data(uint64_t ino, uint64_t at, const uint8_t *buf, uint64_t len)
+{
+  _kernel_oserror *e = NULL;
+  uint64_t         piece = getenv("BTRFS_PIECE") != NULL ? strtoull(getenv("BTRFS_PIECE"), NULL, 10) : 65531;
+
+  for (uint64_t o = 0; o < len && e == NULL; o += piece)
+    e = drv->write(&vol, ino, NULL, at + o, buf + o, len - o < piece ? len - o : piece);
+  if (e == NULL && len == 0)
+    e = drv->truncate(&vol, ino, at);
+  return e;
+}
+
+/* One line of a script of changes (test/btrfstest's write tests). */
+static _kernel_oserror *run_line(char *line)
+{
+  char            *argv[8];
+  int              argc = 0;
+  char             leaf[256];
+  uint64_t         dir, ino;
+  _kernel_oserror *e = NULL;
+  static _kernel_oserror bad = { 9, "bad script line" }, nofile = { 10, "no such host file" };
+
+  for (char *p = strtok(line, " \t\n"); p != NULL && argc < 8; p = strtok(NULL, " \t\n"))
+    argv[argc++] = p;
+  if (argc == 0 || argv[0][0] == '#')
+    return NULL;
+#define NEED(n) do { if (argc < (n)) return &bad; } while (0)
+  if (strcmp(argv[0], "mkdir") == 0) {
+    vfs_attr_t a = { .kind = VFS_DIRECTORY, .access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ };
+
+    NEED(2);
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL)
+      e = drv->create(&vol, dir, leaf, &a, &ino);
+  } else if (strcmp(argv[0], "put") == 0 || strcmp(argv[0], "puttyped") == 0) {
+    vfs_attr_t a = { .kind = VFS_FILE, .access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ };
+    uint64_t   len;
+    uint8_t   *buf;
+
+    NEED(3);
+    if (strcmp(argv[0], "puttyped") == 0) {
+      NEED(4);
+      a.load = 0xFFF00000u | ((uint32_t)strtoul(argv[3], NULL, 16) << 8);
+    }
+    if ((buf = slurp(argv[2], &len)) == NULL)
+      return &nofile;
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL)
+      e = drv->create(&vol, dir, leaf, &a, &ino);
+    if (e == NULL)
+      e = put_data(ino, 0, buf, len);
+    if (e == NULL)
+      e = drv->flush(&vol, ino, VFS_FLUSH_CLOSE);
+    free(buf);
+  } else if (strcmp(argv[0], "write") == 0) {
+    uint64_t len;
+    uint8_t *buf;
+
+    NEED(4);
+    if ((buf = slurp(argv[3], &len)) == NULL)
+      return &nofile;
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = put_data(ino, strtoull(argv[2], NULL, 10), buf, len);
+    free(buf);
+  } else if (strcmp(argv[0], "trunc") == 0) {
+    NEED(3);
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = drv->truncate(&vol, ino, strtoull(argv[2], NULL, 10));
+  } else if (strcmp(argv[0], "rm") == 0) {
+    NEED(2);
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL && (e = resolve(argv[1], &ino)) == NULL)
+      e = drv->remove(&vol, dir, leaf, ino);
+  } else if (strcmp(argv[0], "mv") == 0) {
+    uint64_t to_dir;
+    char     to_leaf[256];
+
+    NEED(3);
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL && (e = resolve(argv[1], &ino)) == NULL &&
+        (e = parent_of(argv[2], &to_dir, to_leaf)) == NULL)
+      e = drv->rename(&vol, ino, dir, leaf, to_dir, to_leaf);
+  } else if (strcmp(argv[0], "settype") == 0 || strcmp(argv[0], "chmod") == 0 ||
+             strcmp(argv[0], "stamp") == 0 || strcmp(argv[0], "access") == 0) {
+    vfs_attr_t a;
+
+    NEED(3);
+    if ((e = resolve(argv[1], &ino)) == NULL && (e = drv->get_attr(&vol, ino, &a)) == NULL) {
+      if (strcmp(argv[0], "settype") == 0) {
+        a.load = (a.load & ~0xFFF00u) | ((uint32_t)strtoul(argv[2], NULL, 16) << 8);
+        a.have = 0;
+      } else if (strcmp(argv[0], "chmod") == 0) {
+        a.mode = (uint32_t)strtoul(argv[2], NULL, 8);
+        a.have = VFS_ATTR_MODE;
+      } else if (strcmp(argv[0], "access") == 0) {
+        a.access = (uint32_t)strtoul(argv[2], NULL, 16);
+        a.have = 0;
+        a.load = a.exec = 0;
+      } else {
+        a.mtime = (int64_t)strtoll(argv[2], NULL, 10) * 1000000000;
+        a.atime = a.mtime;
+        a.have = VFS_ATTR_TIMES;
+      }
+      e = drv->set_attr(&vol, ino, &a);
+    }
+  } else if (strcmp(argv[0], "xattr") == 0) {
+    NEED(4);
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = drv->set_xattr(&vol, ino, argv[2], argv[3], strlen(argv[3]));
+  } else if (strcmp(argv[0], "rmxattr") == 0) {
+    NEED(3);
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = drv->remove_xattr(&vol, ino, argv[2]);
+  } else if (strcmp(argv[0], "ln") == 0) {
+    NEED(3);
+    if ((e = resolve(argv[1], &ino)) == NULL && (e = parent_of(argv[2], &dir, leaf)) == NULL)
+      e = drv->link(&vol, dir, leaf, ino);
+  } else if (strcmp(argv[0], "symlink") == 0) {
+    NEED(3);
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL)
+      e = drv->symlink(&vol, dir, leaf, argv[2], &ino);
+  } else if (strcmp(argv[0], "label") == 0) {
+    NEED(2);
+    e = drv->name_disc(&vol, argv[1]);
+  } else if (strcmp(argv[0], "subvol") == 0 || strcmp(argv[0], "snap") == 0 || strcmp(argv[0], "rosnap") == 0) {
+    /* subvol PATH; snap FROM PATH; rosnap FROM PATH */
+    uint64_t from = 0;
+
+    NEED(argv[0][0] == 's' && argv[0][1] == 'u' ? 2 : 3);
+    if (argv[0][1] != 'u' && (e = resolve(argv[1], &from)) != NULL)
+      return e;
+    if ((e = parent_of(argv[argv[0][1] == 'u' ? 1 : 2], &dir, leaf)) == NULL)
+      e = btrfs_tool_subvol_create(&vol, dir, leaf, from, argv[0][0] == 'r', 1000, 1000, &ino);
+  } else if (strcmp(argv[0], "rmsubvol") == 0) {
+    NEED(2);
+    if ((e = parent_of(argv[1], &dir, leaf)) == NULL)
+      e = btrfs_tool_subvol_delete(&vol, dir, leaf);
+  } else if (strcmp(argv[0], "subvolro") == 0) {
+    NEED(3);
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = btrfs_tool_subvol_readonly(&vol, ino, argv[2][0] == '1');
+  } else if (strcmp(argv[0], "compression") == 0) {
+    NEED(2);
+    if ((e = resolve(argv[1], &ino)) == NULL)
+      e = btrfs_tool_compression(&vol, ino, argc > 2 ? argv[2] : "");
+  } else if (strcmp(argv[0], "info") == 0) {
+    static char text[16384];
+
+    if ((e = btrfs_tool_info(&vol, text, sizeof text)) == NULL)
+      fputs(text, stdout);
+  } else if (strcmp(argv[0], "poke") == 0) {
+    /* poke TREE OBJECTID TYPE OFFSET AT HEX: an item's bytes changed and nothing else (damage, for the checker's tests) */
+    btrfs_root_t *r;
+    btrfs_wpath_t p;
+    btrfs_key_t   k, kk;
+    bool          found;
+    uint8_t      *d;
+    uint32_t      size;
+    const char   *hex;
+    uint32_t      at;
+
+    NEED(7);
+    k.objectid = strtoull(argv[2], NULL, 0);
+    k.type = (uint8_t)strtoul(argv[3], NULL, 0);
+    k.offset = strtoull(argv[4], NULL, 0);
+    at = (uint32_t)strtoul(argv[5], NULL, 0);
+    hex = argv[6];
+    if ((e = btrfs_begin(&vol)) == NULL && (e = btrfs_root_get(&vol, strtoull(argv[1], NULL, 0), &r)) == NULL &&
+        (e = btrfs_wsearch(r, &vol, &k, 0, &p, &found)) == NULL) {
+      if (!found)
+        return &bad;
+      btrfs_witem(&p, &kk, &d, &size);
+      for (uint32_t i = 0; hex[2 * i] != 0 && hex[2 * i + 1] != 0 && at + i < size; i++) {
+        char two[3] = { hex[2 * i], hex[2 * i + 1], 0 };
+
+        d[at + i] = (uint8_t)strtoul(two, NULL, 16);
+      }
+      e = btrfs_commit(&vol);
+    }
+  } else if (strcmp(argv[0], "pokesuper") == 0) {
+    /* pokesuper AT VALUE: a 64-bit superblock field changed, at the next commit */
+    NEED(3);
+    if ((e = btrfs_begin(&vol)) == NULL) {
+      btrfs_put64(vol.sb + strtoul(argv[1], NULL, 0), strtoull(argv[2], NULL, 0));
+      e = btrfs_commit(&vol);
+    }
+  } else if (strcmp(argv[0], "commit") == 0) {
+    e = drv->flush(&vol, root_ino, VFS_FLUSH_SYNC);
+  } else {
+    return &bad;
+  }
+  return e;
+}
+
+/* A RISC OS path from the root, "a.b.c", to an ino. */
+static _kernel_oserror *resolve(const char *path, uint64_t *ino)
+{
+  char  copy[4096];
+  char *p = copy, *dot;
+
+  *ino = root_ino;
+  snprintf(copy, sizeof copy, "%s", path);
+  if (*p == '$')
+    p += p[1] == '.' ? 2 : 1;
+  while (*p != 0) {
+    _kernel_oserror *e;
+    uint64_t         next = 0;
+
+    if ((dot = strchr(p, '.')) != NULL)
+      *dot = 0;
+    if ((e = drv->lookup(&vol, *ino, p, &next)) != NULL)
+      return e;
+    if (next == 0) {
+      static _kernel_oserror none = { 0xD6, "not found" };
+
+      *ino = 0;
+      return &none;
+    }
+    *ino = next;
+    if (dot == NULL)
+      break;
+    p = dot + 1;
+  }
+  return NULL;
+}
+
+int main(int argc, char **argv)
+{
+  struct stat      st;
+  _kernel_oserror *e;
+  const char      *mode;
+  bool             writing;
+
+  if (argc < 3) {
+    fprintf(stderr, "usage: btrfs <image> info|walk|cat <path>|free\n");
+    return 2;
+  }
+  crc_init();
+  mode = argv[2];
+  if (getenv("BTRFS_SECTOR") != NULL)
+    image_sector = (unsigned)atoi(getenv("BTRFS_SECTOR"));
+  writing = strcmp(mode, "run") == 0 || strcmp(mode, "do") == 0 || strcmp(mode, "mkfs") == 0 ||
+            strcmp(mode, "repair") == 0 || strcmp(mode, "scrub") == 0;
+  if (getenv("BTRFS_CUT") != NULL)
+    cut_after = strtoul(getenv("BTRFS_CUT"), NULL, 10);
+  if ((image = open(argv[1], writing ? O_RDWR : O_RDONLY)) < 0 || fstat(image, &st) != 0) {
+    perror(argv[1]);
+    return 2;
+  }
+  image_sectors = (uint64_t)st.st_size / image_sector;
+  if (strcmp(mode, "mkfs") == 0) {
+    btrfs_mkfs_t o;
+    char         report[400];
+
+    btrfs_mkfs_variant(argc > 3 ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u, &o);
+    o.label = argc > 4 ? argv[4] : "";
+    e = btrfs_mkfs(NULL, image_sector, image_sectors, &o, 1000, 1000, report, sizeof report);
+    printf("%s\n", e != NULL ? e->errmess : report);
+    close(image);
+    return e != NULL ? 1 : 0;
+  }
+  if ((e = btrfs_mount(NULL, image_sector, image_sectors, &vol)) != NULL) {
+    printf("MOUNT\t%x %s\n", (unsigned)e->errnum, e->errmess);
+    btrfs_free_volume(&vol);
+    return 1;
+  }
+  if (strcmp(mode, "repair") == 0 || strcmp(mode, "scrub") == 0) {
+    static char report[16384];
+    uint64_t    bad = 0;
+
+    vol.repairing = strcmp(mode, "repair") == 0;
+    if (btrfs_writable(&vol) && (e = btrfs_write_open(&vol)) != NULL)
+      printf("WRITEOPEN\t%s\t%s\n", e->errmess, vol.ro_reason);
+    vol.repairing = false;
+    e = strcmp(mode, "repair") == 0 ? btrfs_check(&vol, true, report, sizeof report)
+                                    : btrfs_scrub(&vol, report, sizeof report, &bad);
+    printf("%s\n", e != NULL ? e->errmess : report);
+    if (e != NULL || bad != 0)
+      errors_seen++;
+  } else if (strcmp(mode, "check") == 0) {
+    static char report[16384];
+
+    e = btrfs_check(&vol, false, report, sizeof report);
+    printf("%s\n", e != NULL ? e->errmess : report);
+    if (e != NULL || strncmp(report, "No problems", 11) != 0)
+      errors_seen++;
+  } else if (writing) {
+    if (!btrfs_writable(&vol)) {
+      printf("READONLY\t%s\n", vol.ro_reason);
+      errors_seen++;
+    } else if ((e = btrfs_write_open(&vol)) != NULL) {
+      printf("WRITEOPEN\t%x %s\t%s\n", (unsigned)e->errnum, e->errmess, vol.ro_reason);
+      errors_seen++;
+    } else {
+      /* "run" takes a script file, "do" the lines as arguments */
+      FILE *f = strcmp(mode, "run") == 0 && argc > 3 ? fopen(argv[3], "r") : NULL;
+      char  line[8192];
+      int   n = 0, ai = 3;
+
+      for (;;) {
+        if (f != NULL) {
+          if (fgets(line, sizeof line, f) == NULL)
+            break;
+        } else if (strcmp(mode, "do") == 0 && ai < argc) {
+          snprintf(line, sizeof line, "%s", argv[ai++]);
+        } else {
+          break;
+        }
+        n++;
+        {
+          char copy[8192];
+
+          snprintf(copy, sizeof copy, "%s", line);
+          copy[strcspn(copy, "\n")] = 0;
+          if ((e = run_line(line)) != NULL) {
+            printf("ERROR\t%d\t%s\t%x %s\n", n, copy, (unsigned)e->errnum, e->errmess);
+            errors_seen++;
+            if (vol.w != NULL && ((btrfs_write_t *)vol.w)->failed)
+              break;
+          }
+        }
+      }
+      if (f != NULL)
+        fclose(f);
+      if (vol.w != NULL && !((btrfs_write_t *)vol.w)->failed && (e = btrfs_commit(&vol)) != NULL) {
+        printf("COMMIT\t%x %s\n", (unsigned)e->errnum, e->errmess);
+        errors_seen++;
+      }
+      printf("WRITES\t%lu\n", writes_done);
+    }
+  } else if (strcmp(mode, "info") == 0) {
+    printf("label\t%s\nsectorsize\t%u\nnodesize\t%u\ncsum\t%u\ngeneration\t%" PRIu64
+           "\nsuper\t%" PRIx64 "\ndevices\t%" PRIu64 "\nincompat\t%" PRIx64 "\nprofile\t%s\nchunks\t%u\n"
+           "log\t%" PRIu64 "\n",
+           vol.label, vol.sectorsize, vol.nodesize, vol.csum_type, vol.generation, vol.sb_offset,
+           vol.num_devices, vol.incompat, vol.profile, vol.chunk_count, vol.log_root);
+  } else if (strcmp(mode, "free") == 0) {
+    uint64_t fr, total;
+
+    drv->space(&vol, &fr, &total);
+    printf("free\t%" PRIu64 "\ntotal\t%" PRIu64 "\n", fr, total);
+  } else if (strcmp(mode, "walk") == 0) {
+    walk(root_ino, "$", 0);
+  } else if (strcmp(mode, "cat") == 0 && argc > 3) {
+    uint64_t   ino = 0;
+    vfs_attr_t attr;
+    uint32_t   crc;
+
+    if ((e = resolve(argv[3], &ino)) != NULL || (e = drv->get_attr(&vol, ino, &attr)) != NULL ||
+        (e = contents(ino, attr.size, stdout, &crc)) != NULL) {
+      fprintf(stderr, "ERROR\t%s\n", e->errmess);
+      errors_seen++;
+    }
+  } else {
+    fprintf(stderr, "unknown command\n");
+    errors_seen++;
+  }
+  if (vol.csum_errors != 0)
+    fprintf(stderr, "CSUMERRORS\t%lu\n", vol.csum_errors);
+  if (vol.w != NULL)
+    btrfs_write_close(&vol);
+  btrfs_free_volume(&vol);
+  close(image);
+  return errors_seen != 0 ? 1 : 0;
+}

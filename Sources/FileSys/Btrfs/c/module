@@ -1,0 +1,930 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Btrfs (cmhg.BtrfsHdr): Btrfs volumes, read and written, as a format driver on
+ * the kernel's VFS core (Doc.Kernel.Architecture, "Storage"; Doc.Plans.
+ * Btrfs), made the way ExtFS, NTFS and FatFS are (ExtFS c.module).
+ *
+ * When the module starts it looks at every block device the kernel has and
+ * mounts each partition (GPT, MBR, a whole device or a *Loop image file)
+ * that turns out to be Btrfs; a disc put in later is mounted when the
+ * block layer says so, and one taken out is dismounted the same way.  A
+ * disc is named by its label, or the device it is on if it has none.
+ * A volume is mounted to be written (P2, Doc.Plans.Btrfs "Writing") unless
+ * *Configure BtrfsReadOnly says otherwise or it has something this cannot
+ * keep consistent (a log to replay, a missing device, quotas, a feature it
+ * does not know), when it is mounted read only and the log says why; one
+ * this cannot read is not mounted, and the log says why.
+ *
+ * The tools are * commands here and the disc manager's (Configure, Discs):
+ * *BtrfsFormat (OS_VFS 55, c.mkfs), *BtrfsCheck (OS_VFS 54, c.check),
+ * *BtrfsScrub, *BtrfsInfo, *BtrfsSubvolume and *BtrfsCompression.
+ *
+ * The format is read by c.volume and the files beside it; the VFS
+ * operations are c.riscos; the host test (test.c.host) runs the same files
+ * against volumes Linux made and filled (test.btrfstest).
+ *
+ * Every operation holds its volume's lock: the cache and the buffers are
+ * the volume's. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "btrfs.h"
+#include "kernel.h"
+#include "riscos.h"
+#include "runtime.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "modlog.h"
+#include "vfs.h"
+
+#include "BtrfsHdr.h"
+#include "bwfs.h"
+
+#define VOLUMES 8u
+
+static btrfs_volume_t volumes[VOLUMES];
+static char         names[VOLUMES][24];
+static bool         in_use[VOLUMES];
+
+/* --- what c.volume needs ------------------------------------------------------------ */
+
+_kernel_oserror *btrfs_block_read(void *device, uint64_t sector, uint32_t count, void *to)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, device, (long)sector, (long)count, to);
+}
+
+_kernel_oserror *btrfs_block_write(void *device, uint64_t sector, uint32_t count, const void *from)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, device, (long)sector, (long)count, from);
+}
+
+_kernel_oserror *btrfs_block_flush(void *device)
+{
+  return _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, device);
+}
+
+int64_t btrfs_now_ns(void)
+{
+  long ns = 0;
+
+  if (_swix(OS_Clock, _INR(0, 1) | _OUT(0), 0L, 0L, &ns) != NULL)
+    return 0;
+  return ns;
+}
+
+/* *Configure BtrfsReadOnly: kept in Choices:Btrfs.ReadOnly ("1" or "0"),
+ * read when the module starts and by *BtrfsMount, and applied to the
+ * volumes mounted when it changes. */
+static bool config_read_only;
+
+static void config_read(void)
+{
+  long handle = 0;
+  char c = '0';
+
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, "Choices:Btrfs.ReadOnly", &handle) != NULL || handle == 0)
+    return;
+  (void)_swix(OS_BGet, _IN(1) | _OUT(0), handle, &c);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+  config_read_only = c == '1';
+}
+
+static void config_write(void)
+{
+  long handle = 0;
+
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, "<Choices$Write>.Btrfs", 0L);
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, "<Choices$Write>.Btrfs.ReadOnly", &handle) != NULL ||
+      handle == 0)
+    return;
+  (void)_swix(OS_BPut, _INR(0, 1), (long)(config_read_only ? '1' : '0'), handle);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, handle);
+}
+
+/* A sleeping ticket lock (ADFS's dirs lock, ADFS c.module): fair, and a
+ * waiter sleeps on a futex rather than spinning. */
+void btrfs_lock(btrfs_volume_t *v)
+{
+  uint32_t mine = __atomic_fetch_add(&v->lock_next, 1u, __ATOMIC_ACQ_REL);
+
+  for (;;) {
+    uint32_t now = __atomic_load_n(&v->lock_serving, __ATOMIC_ACQUIRE);
+
+    if (now == mine)
+      return;
+    (void)runtime_futex_wait(&v->lock_serving, now, -1);
+  }
+}
+
+void btrfs_unlock(btrfs_volume_t *v)
+{
+  uint32_t now = __atomic_add_fetch(&v->lock_serving, 1u, __ATOMIC_ACQ_REL);
+
+  if (__atomic_load_n(&v->lock_next, __ATOMIC_ACQUIRE) != now)
+    runtime_futex_wake(&v->lock_serving, UINT32_MAX);
+}
+
+/* The table of volumes, held while a slot is chosen and filled (NTFS
+ * c.module, volumes_lock). */
+static volatile int volumes_held;
+
+static void volumes_lock(void)
+{
+  while (__atomic_exchange_n(&volumes_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void volumes_unlock(void)
+{
+  __atomic_store_n(&volumes_held, 0, __ATOMIC_RELEASE);
+}
+
+/* The kind of each disc ("DUP", "single/DUP": its profiles), for the Discs page to say
+ * (Disc$Variant$Btrfs$name). */
+static void set_variant(const char *name, const char *text)
+{
+  char var[80];
+
+  snprintf(var, sizeof var, "Disc$Variant$Btrfs$%s", name);
+  if (text != NULL)
+    (void)_swix(OS_SetVarVal, _INR(0, 4), var, text, (long)strlen(text), 0L, 4L);
+  else
+    (void)_swix(OS_SetVarVal, _INR(0, 4), var, 0L, -1L, 0L, 4L);
+}
+
+static void say(const char *line)
+{
+  modlog_say(line);                   /* the VDU in a command, else the log (KernelLib h.modlog) */
+}
+
+/* "DUP, read/write", "single/DUP, read only": the profiles for the
+ * Discs page's format column and the mode for its state column. */
+static void variant_of(unsigned slot)
+{
+  char text[64];
+
+  snprintf(text, sizeof text, "%s, %s", volumes[slot].profile,
+           volumes[slot].w != NULL ? "read/write" : "read only");
+  set_variant(names[slot], text);
+}
+
+/* --- mounting what is there ---------------------------------------------------------- */
+
+/* One device, tried as Btrfs and mounted if it is; true if it was.  With the
+ * table held. */
+static bool mount_device(long device)
+{
+  block_info_t     info;
+  btrfs_volume_t    *v = NULL;
+  char            *name = NULL;
+  unsigned         slot = 0;
+  long             mount = 0;
+  _kernel_oserror *e;
+
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i] && volumes[i].device == (void *)(uintptr_t)device)
+      return false;
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, device, &info) != NULL)
+    return false;
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (!in_use[i]) {
+      v = &volumes[i];
+      name = names[i];
+      slot = i;
+      break;
+    }
+  if (v == NULL)
+    return false;
+
+  if ((e = btrfs_mount((void *)(uintptr_t)device, info.sector_size, info.sectors, v)) != NULL) {
+    btrfs_free_volume(v);
+    if (e != &btrfs_err_not_btrfs) {
+      char line[300];
+
+      snprintf(line, sizeof line, "Btrfs: %s is not mounted: %s", info.name, e->errmess);
+      say(line);
+    }
+    return false;
+  }
+
+  snprintf(name, sizeof names[0], "%s", v->label[0] != 0 ? v->label : info.name);
+  vfs_disc_name_clean(name);                /* the kernel's rule (vfs.h) */
+
+  /* To be written, if it can be kept consistent (btrfs_writable says why not). */
+  if (config_read_only) {
+    if (v->ro_reason[0] == 0)
+      snprintf(v->ro_reason, sizeof v->ro_reason, "*Configure BtrfsReadOnly");
+  } else if (btrfs_writable(v) && (e = btrfs_write_open(v)) != NULL) {
+    snprintf(v->ro_reason, sizeof v->ro_reason, "it could not be opened for writing: %s", e->errmess);
+    btrfs_write_close(v);
+  }
+
+  e = _swix(OS_VFS, _INR(0, 8) | _OUT(0), (long)VFS_Mount, &btrfs_driver, v, "Btrfs",
+            (long)BTRFS_NUMBER, name, (uint64_t)BTRFS_FIRST_FREE,
+            (long)((v->w != NULL ? 0u : VFS_MOUNT_READ_ONLY) | VFS_MOUNT_DEVICE), device, &mount);
+  if (e != NULL) {
+    char line[300];
+
+    snprintf(line, sizeof line, "Btrfs: %s could not be mounted as Btrfs::%s: %s", info.name,
+             name, e->errmess);
+    say(line);
+    btrfs_free_volume(v);
+    return false;
+  }
+  v->mount = (void *)(uintptr_t)mount;
+  in_use[slot] = true;
+  variant_of(slot);
+  {
+    char line[500];
+
+    snprintf(line, sizeof line,
+             "Btrfs: %s is Btrfs (%s) on %s, %u bytes a sector, %u a node, %llu MB, as Btrfs::%s, %s%s%s",
+             info.name, v->profile, info.kind, (unsigned)v->sectorsize, (unsigned)v->nodesize,
+             (unsigned long long)(v->total_bytes >> 20), name,
+             v->w != NULL ? "read/write" : "read only (", v->w != NULL ? "" : v->ro_reason,
+             v->w != NULL ? "" : ")");
+    say(line);
+    if (v->num_devices > 1) {
+      snprintf(line, sizeof line,
+               "Btrfs: %s is one of %llu devices of its volume: only what has a copy on it can be read",
+               info.name, (unsigned long long)v->num_devices);
+      say(line);
+    }
+  }
+  return true;
+}
+
+static void mount_everything(void)
+{
+  long     device = 0;
+  unsigned there = 0;
+
+  volumes_lock();
+  for (;;) {
+    long next = 0;
+
+    if (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NextBlock, device, &next) != NULL ||
+        next == 0)
+      break;
+    device = next;
+    (void)mount_device(device);
+  }
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i])
+      there++;
+  volumes_unlock();
+  if (there == 0)
+    say("Btrfs: no Btrfs volumes were found");
+}
+
+/* A device has gone: every volume on it dismounted, in use or not, and
+ * Service_DiscDismounted issued (NTFS c.module, dismount_device). */
+static void dismount_device(long device)
+{
+  for (;;) {
+    int  slot = -1;
+    char disc[40];
+
+    volumes_lock();
+    for (unsigned i = 0; i < VOLUMES && slot < 0; i++)
+      if (in_use[i] && volumes[i].device == (void *)(uintptr_t)device) {
+        slot = (int)i;
+        snprintf(disc, sizeof disc, "Btrfs::%s", names[i]);
+        (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_DismountGone, volumes[i].mount);
+        set_variant(names[i], NULL);
+        in_use[i] = false;
+        /* The device is gone: nothing can be written to it. */
+        volumes[i].device = NULL;
+        btrfs_free_volume(&volumes[i]);
+      }
+    volumes_unlock();
+    if (slot < 0)
+      return;
+    {
+      char line[80];
+
+      snprintf(line, sizeof line, "Btrfs: %s dismounted: its disc has gone", disc);
+      say(line);
+    }
+    (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, disc);
+  }
+}
+
+/* Dismount (OS_VFS 52): VFS_Dismount, refused while the disc is in use;
+ * then what the volume keeps is written back and Service_DiscDismounted
+ * issued. */
+_kernel_oserror *btrfs_module_dismount(void *disc)
+{
+  btrfs_volume_t    *v = disc;
+  _kernel_oserror *e = NULL;
+  char             name[40] = "";
+  int              slot = -1;
+
+  volumes_lock();
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i] && &volumes[i] == v)
+      slot = (int)i;
+  if (slot >= 0 && (e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, v->mount)) == NULL) {
+    snprintf(name, sizeof name, "Btrfs::%s", names[slot]);
+    set_variant(names[slot], NULL);
+    in_use[slot] = false;
+    btrfs_free_volume(v);
+  }
+  volumes_unlock();
+  if (slot < 0)
+    return e;
+  {
+    char line[100];
+
+    snprintf(line, sizeof line, "Btrfs: %s dismounted%s", name, e != NULL ? " (with an error)" : "");
+    say(line);
+  }
+  (void)_swix(OS_ServiceCall, _INR(1, 2), (long)Service_DiscDismounted, name);
+  return e;
+}
+
+void btrfs_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == (int)Service_BlockDeviceAdded) {
+    volumes_lock();
+    (void)mount_device((long)r->r[2]);
+    volumes_unlock();
+  } else if (service_number == (int)Service_BlockDeviceRemoved) {
+    dismount_device((long)r->r[2]);
+  }
+}
+
+/* --- the module ---------------------------------------------------------------------- */
+
+_kernel_oserror *btrfs_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &btrfs_driver);
+  if (e != NULL)
+    return e;
+  config_read();
+  mount_everything();
+  (void)_swix(Free_Register, _INR(0, 2), (long)BTRFS_NUMBER, btrfs_free_entry, pw);
+  return NULL;
+}
+
+static bool mounted_at_directory(void *mount)
+{
+  long flags = 0, root = 0;
+
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(3) | _OUT(4), (long)VFS_MountInfo, mount, &root,
+            &flags) != NULL)
+    return false;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_ReleaseNode, root);
+  return (flags & VFS_MOUNT_AT_DIRECTORY) != 0;
+}
+
+/* A volume still in use cannot be dismounted (VFS_Dismount refuses), and
+ * then the module refuses to go, since the kernel would call into it. */
+_kernel_oserror *btrfs_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  for (unsigned pass = 0; pass < 2; pass++)
+    for (unsigned i = 0; i < VOLUMES; i++)
+      if (in_use[i] && (pass == 1 || mounted_at_directory(volumes[i].mount))) {
+        if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, volumes[i].mount)) != NULL)
+          return e;
+        set_variant(names[i], NULL);
+        in_use[i] = false;
+        btrfs_free_volume(&volumes[i]);
+      }
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &btrfs_driver)) != NULL)
+    return e;
+  (void)_swix(Free_DeRegister, _INR(0, 2), (long)BTRFS_NUMBER, btrfs_free_entry, pw);
+  return NULL;
+}
+
+/* --- check and format (OS_VFS 54 and 55), and the tools --------------------------------- */
+
+static _kernel_oserror err_no_disc = { BTRFS_ERROR(0xC0), "No Btrfs disc of that name is mounted" };
+static _kernel_oserror err_not_btrfs_path = { BTRFS_ERROR(0xC1), "That is not on a Btrfs disc" };
+static _kernel_oserror err_no_access = { BTRFS_ERROR(0xC2), "Access denied: the directory cannot be written" };
+static _kernel_oserror err_syntax = { BTRFS_ERROR(0xC3), "Bad parameters: *Help gives the syntax" };
+
+/* Check (OS_VFS 54): c.check, the safe repairs with VFS_CHECK_REPAIR
+ * (the kernel lets only an administrator ask). */
+_kernel_oserror *btrfs_module_check(void *disc, uint32_t flags, char *report, size_t size)
+{
+  if ((flags & VFS_CHECK_AT_MOUNT) != 0) {
+    snprintf(report, size, "Btrfs mends what it can while the disc is mounted: check it with repair now");
+    return &btrfs_err_unsupported;
+  }
+  return btrfs_tool_check(disc, (flags & VFS_CHECK_REPAIR) != 0, report, size);
+}
+
+/* Format (OS_VFS 55): c.mkfs with the variant in the low byte (h.bwfs),
+ * then mounted as any disc that comes is. */
+_kernel_oserror *btrfs_module_format(void *device, const char *name, uint32_t flags, char *report,
+                                     size_t size, uint32_t uid, uint32_t gid)
+{
+  block_info_t     info;
+  btrfs_mkfs_t     o;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, (long)(uintptr_t)device, &info)) != NULL)
+    return e;
+  btrfs_mkfs_variant(flags & 0xFFu, &o);
+  o.label = name;
+  if ((e = btrfs_mkfs(device, info.sector_size, info.sectors, &o, uid, gid, report, size)) != NULL)
+    return e;
+  volumes_lock();
+  (void)mount_device((long)(uintptr_t)device);
+  volumes_unlock();
+  return NULL;
+}
+
+static void print_report(const char *report)
+{
+  for (const char *p = report; *p != 0; p++)
+    if (*p == '\n')
+      (void)_swix(OS_NewLine, 0);
+    else
+      (void)_swix(OS_WriteC, _IN(0), *p);
+  if (report[0] != 0 && report[strlen(report) - 1] != '\n')
+    (void)_swix(OS_NewLine, 0);
+}
+
+/* The words of a command's tail, up to max, each ended by a zero in copy. */
+static int words(const char *tail, char *copy, size_t size, char **w, int max)
+{
+  int n = 0;
+
+  /* A command's tail ends at its first control character (a CR, as often as not), not at a zero. */
+  {
+    size_t k = 0;
+
+    while (k + 1 < size && (unsigned char)tail[k] >= ' ')
+      copy[k] = tail[k], k++;
+    copy[k] = 0;
+  }
+  for (char *p = copy; *p != 0 && n < max;) {
+    while (*p == ' ')
+      p++;
+    if ((unsigned char)*p < ' ')
+      break;
+    w[n++] = p;
+    while ((unsigned char)*p > ' ')
+      p++;
+    if (*p == 0)
+      break;
+    *p++ = 0;
+  }
+  return n;
+}
+
+static bool same(const char *a, const char *b)
+{
+  for (; *a != 0 && *b != 0; a++, b++)
+    if ((*a | 0x20) != (*b | 0x20))
+      return false;
+  return *a == *b;
+}
+
+/* A mounted volume by its disc name ("Btrfs::Data", ":Data", "Data"); with the table held. */
+static int slot_of_disc(const char *disc)
+{
+  char   name[40];
+  size_t n = 0;
+
+  if (strncmp(disc, "Btrfs:", 6) == 0 || strncmp(disc, "btrfs:", 6) == 0)
+    disc += 6;
+  while (*disc == ':')
+    disc++;
+  while (disc[n] != 0 && disc[n] != '.' && n < sizeof name - 1) {
+    name[n] = disc[n];
+    n++;
+  }
+  name[n] = 0;
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i] && (name[0] == 0 || same(names[i], name)))
+      return (int)i;
+  return -1;
+}
+
+/* A path on a Btrfs disc: its volume, the object's ino (0 if it is not
+ * there) and its directory's, and its leaf name.  Canonicalised by
+ * FileSwitch first, so that it may be relative to the current directory. */
+static _kernel_oserror *resolve(const char *path, int *slot, uint64_t *ino, uint64_t *dir, char *leaf,
+                                size_t leaf_size)
+{
+  char             full[1024];
+  char            *p, *next;
+  uint64_t         at;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_FSControl, _INR(0, 5), 37L, path, full, 0L, 0L, (long)sizeof full)) != NULL)
+    return e;
+  if (strncmp(full, "Btrfs::", 7) != 0)
+    return &err_not_btrfs_path;
+  if ((*slot = slot_of_disc(full + 7)) < 0)
+    return &err_no_disc;
+  p = strchr(full + 7, '.');
+  if (p == NULL || p[1] != '$')
+    return &err_not_btrfs_path;
+  p += 2;
+  at = BTRFS_FIRST_FREE;
+  *dir = BTRFS_FIRST_FREE;
+  snprintf(leaf, leaf_size, "$");
+  while (*p == '.') {
+    p++;
+    next = strchr(p, '.');
+    if (next != NULL)
+      *next = 0;
+    snprintf(leaf, leaf_size, "%s", p);
+    *dir = at;
+    if (at == 0)
+      return &btrfs_err_not_found;
+    if ((e = btrfs_driver.lookup(&volumes[*slot], at, p, &at)) != NULL) {
+      if (next != NULL)
+        return e;
+      at = 0;                               /* the last: may not be there yet */
+    }
+    if (next == NULL)
+      break;
+    p = next;
+    *p = '.';
+  }
+  *ino = at;
+  return NULL;
+}
+
+/* Whether the caller may write the directory (FileSwitch's access, as the
+ * kernel derives it for them: bit 1, W). */
+static bool may_write(const char *path)
+{
+  long type = 0, attr = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(5), 17L, path, &type, &attr) != NULL || type == 0)
+    return false;
+  return (attr & 2) != 0;
+}
+
+static void parent_path(const char *path, char *out, size_t size)
+{
+  char *dot;
+
+  snprintf(out, size, "%s", path);
+  dot = strrchr(out, '.');
+  if (dot != NULL && dot != out && strchr(out, ':') < dot)
+    *dot = 0;
+  else
+    snprintf(out, size, "@");
+}
+
+/* *BtrfsFormat <device> [<name>] [-Data single|DUP] [-Metadata single|DUP]
+ * [-Checksum crc32c|xxhash|sha256|blake2] [-Compress none|zlib|lzo|zstd]
+ * [-NodeSize 4K|16K|32K|64K] [-Boot]: OS_VFS 55. */
+static _kernel_oserror *cmd_format(const char *tail)
+{
+  static const char *const sums[4] = { "crc32c", "xxhash", "sha256", "blake2" };
+  static const char *const comps[4] = { "none", "zlib", "lzo", "zstd" };
+  static const char *const nodes[4] = { "16K", "4K", "32K", "64K" };
+  char             copy[256], *w[16], report[512];
+  const char      *name = "";
+  uint32_t         variant = 0, flags = 0;
+  int              n = words(tail, copy, sizeof copy, w, 16);
+  _kernel_oserror *e;
+
+  if (n < 1)
+    return &err_syntax;
+  for (int i = 1; i < n; i++) {
+    const char *val = i + 1 < n ? w[i + 1] : "";
+    bool        known = false;
+
+    if (w[i][0] != '-') {
+      name = w[i];
+      continue;
+    }
+    if (same(w[i], "-Boot")) {
+      flags |= VFS_FORMAT_BOOT_OK;
+      continue;
+    }
+    if (same(w[i], "-Data") || same(w[i], "-Metadata")) {
+      bool dup = same(val, "DUP");
+
+      known = dup || same(val, "single");
+      if (same(w[i], "-Data"))
+        variant = (variant & ~1u) | (dup ? 1u : 0u);
+      else
+        variant = (variant & ~2u) | (dup ? 0u : 2u);
+    } else if (same(w[i], "-Checksum")) {
+      for (unsigned k = 0; k < 4; k++)
+        if (same(val, sums[k])) {
+          variant = (variant & ~0x0Cu) | (k << 2);
+          known = true;
+        }
+    } else if (same(w[i], "-Compress")) {
+      for (unsigned k = 0; k < 4; k++)
+        if (same(val, comps[k])) {
+          variant = (variant & ~0x30u) | (k << 4);
+          known = true;
+        }
+    } else if (same(w[i], "-NodeSize")) {
+      for (unsigned k = 0; k < 4; k++)
+        if (same(val, nodes[k]) || (val[0] != 0 && strncmp(val, nodes[k], strlen(val)) == 0 &&
+                                    strlen(val) + 1 == strlen(nodes[k]))) {
+          variant = (variant & ~0xC0u) | (k << 6);
+          known = true;
+        }
+    }
+    if (!known)
+      return &err_syntax;
+    i++;
+  }
+  report[0] = 0;
+  e = _swix(OS_VFS, _INR(0, 6), (long)VFS_FormatDevice, w[0], "Btrfs", name, (long)(variant | flags), report,
+            (long)sizeof report);
+  if (report[0] != 0)
+    print_report(report);
+  return e;
+}
+
+/* *BtrfsCheck [<disc>] [-Repair]: OS_VFS 54. */
+static _kernel_oserror *cmd_check(const char *tail)
+{
+  char             copy[256], *w[4], disc[40] = "", *report;
+  bool             repair = false;
+  int              n = words(tail, copy, sizeof copy, w, 4), slot;
+  const size_t     size = 64u * 1024u;
+  _kernel_oserror *e;
+
+  for (int i = 0; i < n; i++)
+    if (same(w[i], "-Repair"))
+      repair = true;
+    else if (w[i][0] == '-')
+      return &err_syntax;
+    else
+      snprintf(disc, sizeof disc, "%s", w[i]);
+  volumes_lock();
+  slot = slot_of_disc(disc);
+  if (slot >= 0)
+    snprintf(disc, sizeof disc, "%s", names[slot]);
+  volumes_unlock();
+  if (slot < 0)
+    return &err_no_disc;
+  if ((report = malloc(size)) == NULL)
+    return &btrfs_err_memory;
+  report[0] = 0;
+  e = _swix(OS_VFS, _INR(0, 5), (long)VFS_CheckDisc, "Btrfs", disc, (long)(repair ? VFS_CHECK_REPAIR : 0u), report,
+            (long)size);
+  print_report(report);
+  free(report);
+  return e;
+}
+
+/* *BtrfsScrub [<disc>]: every copy of everything read and checked, a bad
+ * copy mended from a good one. */
+static _kernel_oserror *cmd_scrub(const char *tail)
+{
+  char             copy[64], *w[2], report[300];
+  int              slot;
+  uint64_t         lost = 0;
+  _kernel_oserror *e;
+
+  (void)words(tail, copy, sizeof copy, w, 2);
+  volumes_lock();
+  slot = slot_of_disc(w[0] != NULL && tail[0] > ' ' ? w[0] : "");
+  volumes_unlock();
+  if (slot < 0)
+    return &err_no_disc;
+  report[0] = 0;
+  e = btrfs_tool_scrub(&volumes[slot], report, sizeof report, &lost);
+  print_report(report);
+  return e;
+}
+
+/* *BtrfsInfo [<disc>]: c.riscos btrfs_tool_info's lines. */
+static _kernel_oserror *cmd_info(const char *tail)
+{
+  char             copy[64], *w[2] = { NULL, NULL }, *text;
+  int              slot;
+  _kernel_oserror *e;
+
+  (void)words(tail, copy, sizeof copy, w, 2);
+  volumes_lock();
+  slot = slot_of_disc(w[0] != NULL ? w[0] : "");
+  volumes_unlock();
+  if (slot < 0)
+    return &err_no_disc;
+  if ((text = malloc(32768)) == NULL)
+    return &btrfs_err_memory;
+  text[0] = 0;
+  if ((e = btrfs_tool_info(&volumes[slot], text, 32768)) == NULL) {
+    char line[80];
+
+    snprintf(line, sizeof line, "Disc: Btrfs::%s\n", names[slot]);
+    print_report(line);
+    print_report(text);
+  }
+  free(text);
+  return e;
+}
+
+/* *BtrfsSubvolume Create <path> | Snapshot <from> <to> [-ReadOnly] |
+ * Delete <path> | ReadOnly <path> On|Off | List [<disc>] */
+static _kernel_oserror *cmd_subvolume(const char *tail)
+{
+  char             copy[512], *w[5], leaf[256], parent[512];
+  int              n = words(tail, copy, sizeof copy, w, 5), slot;
+  uint64_t         ino, dir, from_ino, from_dir, made;
+  _kernel_oserror *e;
+
+  if (n < 1)
+    return &err_syntax;
+  if (same(w[0], "List"))
+    return cmd_info(n > 1 ? w[1] : "");
+  if (n < 2)
+    return &err_syntax;
+  if ((e = resolve(w[1], &slot, &ino, &dir, leaf, sizeof leaf)) != NULL)
+    return e;
+  if (same(w[0], "Create")) {
+    if (ino != 0)
+      return &btrfs_err_exists;
+    parent_path(w[1], parent, sizeof parent);
+    if (!may_write(parent))
+      return &err_no_access;
+    return btrfs_tool_subvol_create(&volumes[slot], dir, leaf, 0, false, 0, 0, &made);
+  }
+  if (same(w[0], "Snapshot")) {
+    int  to_slot;
+    bool ro = n > 3 && (same(w[3], "-ReadOnly") || same(w[3], "-R"));
+
+    if (n < 3 || (n > 3 && !ro))
+      return &err_syntax;
+    if (ino == 0)
+      return &btrfs_err_not_found;
+    from_ino = ino;
+    from_dir = dir;
+    (void)from_dir;
+    if ((e = resolve(w[2], &to_slot, &ino, &dir, leaf, sizeof leaf)) != NULL)
+      return e;
+    if (to_slot != slot)
+      return &err_not_btrfs_path;
+    if (ino != 0)
+      return &btrfs_err_exists;
+    parent_path(w[2], parent, sizeof parent);
+    if (!may_write(parent))
+      return &err_no_access;
+    return btrfs_tool_subvol_create(&volumes[slot], dir, leaf, from_ino, ro, 0, 0, &made);
+  }
+  if (same(w[0], "Delete")) {
+    if (ino == 0)
+      return &btrfs_err_not_found;
+    parent_path(w[1], parent, sizeof parent);
+    if (!may_write(parent))
+      return &err_no_access;
+    return btrfs_tool_subvol_delete(&volumes[slot], dir, leaf);
+  }
+  if (same(w[0], "ReadOnly")) {
+    if (n < 3 || ino == 0)
+      return ino == 0 ? &btrfs_err_not_found : &err_syntax;
+    return btrfs_tool_subvol_readonly(&volumes[slot], ino, same(w[2], "On") || same(w[2], "Yes"));
+  }
+  return &err_syntax;
+}
+
+/* *BtrfsCompression <directory> [none|zlib|lzo|zstd|Default]: what new
+ * files there and below are written with (btrfs.compression). */
+static _kernel_oserror *cmd_compression(const char *tail)
+{
+  char             copy[512], *w[3], leaf[256], value[16];
+  int              n = words(tail, copy, sizeof copy, w, 3), slot;
+  uint64_t         ino, dir, got = 0;
+  bool             found = false;
+  _kernel_oserror *e;
+
+  if (n < 1)
+    return &err_syntax;
+  if ((e = resolve(w[0], &slot, &ino, &dir, leaf, sizeof leaf)) != NULL)
+    return e;
+  if (ino == 0)
+    return &btrfs_err_not_found;
+  if (n == 1) {
+    char line[80];
+
+    btrfs_lock(&volumes[slot]);
+    e = btrfs_xattr_get(&volumes[slot], ino, "btrfs.compression", value, sizeof value - 1, &got, &found);
+    btrfs_unlock(&volumes[slot]);
+    if (e != NULL)
+      return e;
+    value[found && got < sizeof value ? got : 0] = 0;
+    snprintf(line, sizeof line, "Compression: %s", value[0] != 0 ? value : "as the directory above");
+    print_report(line);
+    return NULL;
+  }
+  if (!may_write(w[0]))
+    return &err_no_access;
+  return btrfs_tool_compression(&volumes[slot], ino, same(w[1], "Default") ? "" : w[1]);
+}
+
+/* *Configure BtrfsReadOnly On|Off; *Status BtrfsReadOnly. */
+static _kernel_oserror *cmd_configure(const char *tail)
+{
+  uintptr_t reason = (uintptr_t)tail;
+  char      copy[32], *w[1];
+
+  if (reason == 0) {
+    print_report("BtrfsReadOnly  On|Off\n");
+    return NULL;
+  }
+  if (reason == 1) {
+    print_report(config_read_only ? "BtrfsReadOnly  On\n" : "BtrfsReadOnly  Off\n");
+    return NULL;
+  }
+  if (words(tail, copy, sizeof copy, w, 1) != 1 || (!same(w[0], "On") && !same(w[0], "Off")))
+    return &err_syntax;
+  config_read_only = same(w[0], "On");
+  config_write();
+  /* The volumes mounted now: written no more, or written again. */
+  volumes_lock();
+  for (unsigned i = 0; i < VOLUMES; i++)
+    if (in_use[i]) {
+      btrfs_volume_t *v = &volumes[i];
+
+      btrfs_lock(v);
+      if (config_read_only && v->w != NULL) {
+        (void)btrfs_commit(v);
+        btrfs_write_close(v);
+        snprintf(v->ro_reason, sizeof v->ro_reason, "*Configure BtrfsReadOnly");
+      } else if (!config_read_only && v->w == NULL && strcmp(v->ro_reason, "*Configure BtrfsReadOnly") == 0) {
+        v->ro_reason[0] = 0;
+        if (btrfs_writable(v) && btrfs_write_open(v) != NULL)
+          btrfs_write_close(v);
+      }
+      btrfs_unlock(v);
+      variant_of(i);
+    }
+  volumes_unlock();
+  return NULL;
+}
+
+/* *Btrfs makes it the current filing system; *BtrfsMount looks for Btrfs
+ * volumes again; then the tools. */
+static _kernel_oserror *command(const char *arg_string, int cmd_no)
+{
+  switch (cmd_no) {
+  case 0:
+    return _swix(OS_FSControl, _INR(0, 1), 14, "Btrfs");
+  case 1:
+    config_read();
+    mount_everything();
+    return NULL;
+  case 2: return cmd_format(arg_string);
+  case 3: return cmd_check(arg_string);
+  case 4: return cmd_scrub(arg_string);
+  case 5: return cmd_info(arg_string);
+  case 6: return cmd_subvolume(arg_string);
+  case 7: return cmd_compression(arg_string);
+  case 8: return cmd_configure(arg_string);
+  }
+  return NULL;
+}
+
+/* A command is the module's own work (OS_VFS 61, VFS_OwnWork), as
+ * FileSwitch's calls into a filing system are: what it hands the kernel and
+ * FileSwitch from its stack (a canonical name, a block) is checked as its
+ * memory, not as the program's that ran the command.  Without it every
+ * tool run by a program (the disc manager) was refused "No writable memory
+ * at this address", while the same command at the * prompt worked. */
+_kernel_oserror *btrfs_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)argc;
+  (void)pw;
+  (void)_swix(OS_VFS, _INR(0, 1), VFS_OwnWork, 1);
+  e = command(arg_string, cmd_no);
+  (void)_swix(OS_VFS, _INR(0, 1), VFS_OwnWork, 0);
+  return e;
+}
