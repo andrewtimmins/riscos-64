@@ -175,10 +175,102 @@ static void test_colour(void)
   EQ(avi[1], 0x04281221u);                /* Q = limited */
 }
 
+/* Scaled and YCbCr entries (Pi5Display 12.2), worked by hand from the
+ * fields and formulas of vc6_plane_mode_set, vc4_write_ppf, vc4_write_tpz
+ * and __vc6_lbm_size [LX]. */
+static void test_scaled(void)
+{
+  uint32_t       w[DISP_PLANE_WORDS_MOST], k[DISP_KERNEL_WORDS], lbm;
+  disp_plane_t   p;
+  disp_decoded_t d;
+
+  /* NV12 640 by 360 shown 960 by 540 at 200, 150, BT.709 limited. */
+  p = (disp_plane_t){ .addr = 0x10000000ull, .pitch = 640, .width = 960, .height = 540,
+                      .x = 200, .y = 150, .format = DISP_FMT_YUV420_2,
+                      .order = DISP_ORDER_XYCBCR, .src_w = 640, .src_h = 360,
+                      .addr1 = 0x10040000ull, .pitch1 = 640, .upm = 0x00100000u,
+                      .upm1 = 0x00200400u, .lbm = 512, .kernel = 0x4F0, .csc = 1 };
+  EQ(disp_plane_words_lbm(DISP_HVS_D0, &p, 1920, 1080, w, &lbm), 23);
+  EQ(w[0], 0x570C0009u);                  /* 23 words, D0 fixed alpha, PPF both, NV12 */
+  EQ(w[1], 0x009600C8u);
+  EQ(w[2], 0x2018FFF0u);                  /* CSC on, CFC 1 (BT.709 limited) */
+  EQ(w[3], 0x021B03BFu);                  /* POS1: 960 by 540 */
+  EQ(w[4], 0x0167027Fu);                  /* POS2: 640 by 360 */
+  EQ(w[5], 0xC0C0C0C0u);
+  EQ(w[6], 0x00100000u);
+  EQ(w[7], 0x10000000u);
+  EQ(w[8], 640u);
+  EQ(w[9], 0x00200400u);
+  EQ(w[10], 0x10040000u);
+  EQ(w[12], 512u);                        /* LBM */
+  EQ(w[13], 0x40555570u);                 /* chroma H-PPF: 0.333, phase -16 */
+  EQ(w[14], 0x40555570u);                 /* chroma V-PPF */
+  EQ(w[15], 0xC0C0C0C0u);
+  EQ(w[16], 0x40AAAA60u);                 /* luma H-PPF: 0.667, phase -32 */
+  EQ(w[17], 0x40AAAA60u);
+  EQ(w[18], 0xC0C0C0C0u);
+  EQ(w[19], 0x4F0u);
+  EQ(w[22], 0x4F0u);
+  EQ(lbm, 40u);                           /* chroma: 320 x 4 x 2 / 64 */
+  CHECK(disp_plane_decode(w, 23, &d), "decode NV12");
+  EQ(d.words, 23);
+  EQ(d.width, 960);
+  EQ(d.height, 540);
+  EQ(d.src_width, 640);
+  EQ(d.src_height, 360);
+  EQ(d.planes, 2);
+  EQ(d.addr[1], 0x10040000ull);
+  EQ(d.x, 200);
+  /* C0 puts the conversion elsewhere. */
+  EQ(disp_plane_words_lbm(DISP_HVS_C0, &p, 1920, 1080, w, &lbm), 23);
+  EQ(w[2] & 0x02FF0000u, 0x02010000u);
+
+  /* RGB 1920 by 1080 down to 640 by 360: TPZ both ways, no kernel. */
+  p = (disp_plane_t){ .addr = 0x20000000ull, .pitch = 7680, .width = 640, .height = 360,
+                      .format = DISP_FMT_RGBA8888, .order = DISP_ORDER_ARGB, .src_w = 1920,
+                      .src_h = 1080, .lbm = 7 };
+  EQ(disp_plane_words_lbm(DISP_HVS_C0, &p, 1920, 1080, w, &lbm), 15);
+  EQ(w[0], 0x4F004367u);
+  EQ(w[2], 0x4000FFF0u);
+  EQ(w[9], 7u);
+  EQ(w[10], 0x03000000u);                 /* scale 3.0 */
+  EQ(w[11], 0x5555u);
+  EQ(w[14], 0xC0C0C0C0u);
+  EQ(lbm, 40u);                           /* 640 x 2 x 4 / 128 */
+
+  /* Scaled 2x and half off the left: the source cut in proportion. */
+  p = (disp_plane_t){ .addr = 0x30000000ull, .pitch = 400, .width = 200, .height = 200,
+                      .x = -50, .format = DISP_FMT_RGBA8888, .order = DISP_ORDER_ARGB,
+                      .src_w = 100, .src_h = 100 };
+  CHECK(disp_plane_words_lbm(DISP_HVS_D0, &p, 1920, 1080, w, &lbm) > 8, "clipped scaled");
+  EQ(w[1], 0);
+  EQ(w[3], 0x00C70095u);                  /* 150 by 200 shown */
+  EQ(w[4], 0x0063004Au);                  /* from 75 by 100 */
+  EQ(w[7], 0x30000064u);                  /* 25 pixels in */
+  /* Wholly off: nothing. */
+  p.x = 1920;
+  EQ(disp_plane_words_lbm(DISP_HVS_D0, &p, 1920, 1080, w, &lbm), 0);
+
+  disp_ppf_kernel(k);
+  EQ(k[0], 0x07EBFC00u);
+  EQ(k[5], 0x0001C6E3u);
+  EQ(k[6], k[4]);
+  EQ(k[10], k[0]);
+
+  {
+    uint32_t from, to;
+
+    CHECK(disp_upm_pool(262144u, &from, &to), "UPM pool");
+    EQ(from, 66048u);
+    EQ(to, 128000u);
+    CHECK(!disp_upm_pool(65536u, &from, &to), "no pool in a small arena");
+  }
+}
+
 static void test_planes(void)
 {
-  disp_plane_t p = { 0x123456000ull, 7680, 1920, 1080, 0, 0, DISP_FMT_RGBA8888,
-                     DISP_ORDER_ARGB, false, 0 };
+  disp_plane_t p = { .addr = 0x123456000ull, .pitch = 7680, .width = 1920, .height = 1080,
+                     .format = DISP_FMT_RGBA8888, .order = DISP_ORDER_ARGB };
   uint32_t     w[DISP_PLANE_WORDS], arena = disp_upm_arena(0x400);
   uint32_t     ctl0, ctl2;
 
@@ -208,8 +300,9 @@ static void test_planes(void)
   EQ(w[2], 0x4000FFF0u);                  /* C0 fixed alpha */
   EQ(disp_plane_words(0x52, &p, 1920, 1080, w), 0);
   /* The pointer, half off the top left: the start moves, the size shrinks. */
-  p = (disp_plane_t){ 0x40000000ull, 128, 32, 32, -8, -4, DISP_FMT_RGBA8888,
-                      DISP_ORDER_ARGB, true, 0 };
+  p = (disp_plane_t){ .addr = 0x40000000ull, .pitch = 128, .width = 32, .height = 32,
+                      .x = -8, .y = -4, .format = DISP_FMT_RGBA8888, .order = DISP_ORDER_ARGB,
+                      .per_pixel_alpha = true };
   EQ(disp_plane_words(DISP_HVS_D0, &p, 1920, 1080, w), 8);
   EQ(w[0] & (3u << 18), 0);               /* per-pixel alpha */
   EQ(w[2], 0x0000FFF0u);                  /* pipeline alpha, not premultiplied */
@@ -528,6 +621,67 @@ static void test_sequences(bool c0)
   lp = peek(chreg(0, DISP_CH_LPTRS));
   EQ(list_at(lp + 6), 0x3E000000u + 7680u * 1080u);
 
+  /* Planes between (Pi5Display 12.2): a window under the video, the
+   * video scaled NV12, then the pointer; the kernel in list RAM. */
+  {
+    disp_plane_t   pl[DISP_EXTRA_MAX];
+    uint32_t       w[DISP_SLOT_WORDS_BIG], gen = 0, gen2 = 0, live, where;
+    unsigned       n, i, ents;
+    disp_decoded_t d;
+
+    EQ(h->slot_words, DISP_SLOT_WORDS_BIG);
+    CHECK(h->kernel != 0, "kernel placed");
+    EQ(list_at(h->kernel), 0x07EBFC00u);
+    pl[0] = (disp_plane_t){ .addr = 0x31000000ull, .pitch = 3200, .width = 800, .height = 600,
+                            .x = 100, .y = 80, .format = DISP_FMT_RGBA8888,
+                            .order = DISP_ORDER_ABGR };
+    pl[1] = (disp_plane_t){ .addr = 0x32000000ull, .pitch = 640, .width = 960, .height = 540,
+                            .x = 200, .y = 150, .format = DISP_FMT_YUV420_2,
+                            .src_w = 640, .src_h = 360, .addr1 = 0x32040000ull,
+                            .pitch1 = 640, .csc = 1 };
+    CHECK(disp_planes_set(h, &io, pl, 2, 0, &gen), "planes: %s", h->why);
+    EQ(gen, 1u);
+    EQ(h->handles_used, 3u);
+    EQ(h->lbm_used, 40u);
+    lp = peek(chreg(0, DISP_CH_LPTRS));
+    EQ(list_at(lp + 6), 0x3E000000u + 7680u * 1080u);          /* the desktop first */
+    EQ(list_at(lp + 8) & 0x3F00601Fu, 0x08006007u);              /* the window: 8, ABGR */
+    EQ(list_at(lp + 9), 80u << 16 | 100u);
+    EQ(list_at(lp + 13) >> 10 & 0x1Fu, DISP_UPM_POOL_FIRST - 1u);
+    EQ(list_at(lp + 13) >> 16 & 0x1FFFu, 66048u / 256u);
+    EQ(list_at(lp + 16) & 0x3F00001Fu, 0x17000009u);             /* the video: 23, NV12 */
+    EQ(list_at(lp + 16 + 19), h->kernel);                        /* its kernel words */
+    EQ(list_at(lp + 39) & 0x1Fu, DISP_FMT_RGBA8888);             /* the pointer last */
+    EQ(list_at(lp + 47), DISP_CTL0_END);
+    /* Read back entry by entry as the HVS has it, once it takes it. */
+    m_delay(NULL, 40000);
+    live = disp_live_gen(h, &io);
+    EQ(live, gen);
+    n = disp_list_read(h, &io, w, DISP_SLOT_WORDS_BIG, &where);
+    EQ(n, 48u);
+    EQ(where, lp);
+    for (i = 0, ents = 0; i < n && (w[i] & DISP_CTL0_END) == 0; i += d.words, ents++)
+      CHECK(disp_plane_decode(w + i, n - i, &d), "decode entry %u", ents);
+    EQ(ents, 4u);
+    /* Too many for the handles: refused, nothing changed. */
+    for (i = 0; i < 23u; i++)
+      pl[i] = (disp_plane_t){ .addr = 0x33000000ull, .pitch = 256, .width = 64, .height = 64,
+                              .x = (int32_t)i * 70, .format = DISP_FMT_RGBA8888,
+                              .order = DISP_ORDER_ABGR };
+    CHECK(!disp_planes_set(h, &io, pl, 23, 0, &gen2), "23 planes refused");
+    EQ(h->extras, 2u);
+    CHECK(disp_planes_set(h, &io, pl, 22, 0, &gen2), "22 planes: %s", h->why);
+    /* An overlay under the desktop comes before it. */
+    CHECK(disp_planes_set(h, &io, pl, 1, 1, &gen2), "under: %s", h->why);
+    lp = peek(chreg(0, DISP_CH_LPTRS));
+    EQ(list_at(lp + 6), 0x33000000u);
+    EQ(list_at(lp + 14), 0x3E000000u + 7680u * 1080u);
+    /* None: back to the desktop and the pointer. */
+    CHECK(disp_planes_set(h, &io, NULL, 0, 0, &gen2), "none");
+    lp = peek(chreg(0, DISP_CH_LPTRS));
+    EQ(list_at(lp + 16), DISP_CTL0_END);
+  }
+
   /* Blank: END alone. */
   CHECK(disp_blank(h, &io, true), "blank");
   EQ(list_at(peek(chreg(0, DISP_CH_LPTRS))), DISP_CTL0_END);
@@ -686,6 +840,7 @@ int main(void)
   test_timing();
   test_colour();
   test_planes();
+  test_scaled();
   test_edid_parse();
   test_sequences(false);
   test_sequences(true);
