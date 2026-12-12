@@ -93,7 +93,19 @@ int main(void)
   report(0, 0, 0, "U4C U3C U52 ", "all let go: the modifier, then the keys");
   /* A key with no character (F1, usage &3A, low-level &01) still goes. */
   report(0, 0x3A, 0, "D1 ", "a key with no character still goes along KeyV");
+  report(0, 0, 0, "U1 ", "F1 let go");
+  /* Tab (usage &2B, low-level &26) has no character of its own here: the
+   * kernel's KeyV claimant makes it from OS_Byte 219, as 5.30's IntKey
+   * (ProcessKTab), so the Wimp's *FX 219,&8A reaches it. */
+  report(0, 0x2B, 0, "D26 ", "Tab goes along KeyV only");
+  report(0, 0, 0, "U26 ", "Tab let go");
+  /* A character of &80 and up goes in as a NUL and the character, as
+   * IntKey's ReturnNULChar, so OS_ReadC does not take it for a function
+   * key's code: Shift-3 on a UK keyboard is the pound sign, &A3. */
+  report(2, 0x20, 0, "c0 c163 D4C D13 ", "the pound sign is a NUL and &A3");
+  report(0, 0, 0, "U4C U13 ", "and let go");
   /* The keyboard going: everything held is let go. */
+  report(0, 0x3A, 0, "D1 ", "F1 again");
   log_[0] = '\0';
   bt_keyboard_release();
   check(log_, "U1 ", "the keyboard going lets go of the keys held");
