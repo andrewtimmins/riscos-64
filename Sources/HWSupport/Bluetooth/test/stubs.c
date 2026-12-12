@@ -192,3 +192,9 @@ void a2dp_stream_state(const bdaddr_t *a, int state) { (void)a; if (avdtp_nstate
 
 unsigned hci_acl_mtu(void) { return 1021u; }
 unsigned hci_acl_free(void) { return 8u; }
+
+/* KernelLib h.machname (c.gatt's GAP Device Name). */
+void machine_name(char *out, size_t size)
+{
+  snprintf(out, size, "Pi3B-test");
+}

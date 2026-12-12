@@ -1931,7 +1931,7 @@ static void test_att_server(void)
         get16(out + 5) == 3 && get16(out + 7) == 0x2A00 && get16(out + 14) == 0x2A01,
         "ATT server: characteristics Device Name and Appearance");
   n = att_serve(NULL, name, sizeof name, out, 23);
-  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "RiscOS-64", 9) == 0, "ATT server: Device Name read");
+  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "Pi3B-test", 9) == 0, "ATT server: Device Name read: the machine's name");
   n = att_serve(NULL, svc, sizeof svc, out, 23);
   CHECK(n == 5 && out[0] == 0x07 && get16(out + 1) == 1 && get16(out + 3) == 5,
         "ATT server: Find By Type Value finds &1800");
