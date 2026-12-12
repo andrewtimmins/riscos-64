@@ -68,7 +68,8 @@ MODS_M1 := \
 # USB, the SD card, the RTC (Portable), GPIO, the CPU clock and the fan
 # (CPUPerf, HAL c.cpuperf), and networking: Ethernet (EtherGEM), and Wi-Fi
 # then Bluetooth, the two halves of the CYW43455, in Linux's order as on the
-# Pi 3 (Images.BCM2837), all before the stack.
+# Pi 3 (Images.BCM2837), all before the stack.  PCI and NVMe: an NVMe SSD on
+# an M.2 HAT, on pcie1 through the HAL's own driver (Doc.Plans.Pi5PCIe).
 MODS_DESKTOP := \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
@@ -76,7 +77,8 @@ MODS_DESKTOP := \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
   Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
-  HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
+  HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe \
+  HWSupport/Portable:Portable \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
   Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
