@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := memory bus rk3399 swis
+SOURCES  := memory bus rk3399 halpcie swis
 OBJECTS  := $(OBJ)/PCIHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc

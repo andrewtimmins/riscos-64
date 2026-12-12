@@ -75,6 +75,8 @@ MODS_M1 := \
 # c.audio; without one it refuses to start, a line in the log), SoundDMA
 # to SoundStream, which PulseAudio and SDL programs play through.  SoundDMA
 # tries the device enumerated last first, so RP1Sound before HDMIAudio.
+# PCI and NVMe: an NVMe SSD on an M.2 HAT, on pcie1 through the HAL's own
+# driver (Doc.Plans.Pi5PCIe).
 # First, BCMVideo built for the Pi 5 (Video.HWSupport.BCM2712Video,
 # Doc.Plans.Pi5Display 5.2), which drives the display only when the HAL does
 # ("display=hvs" in cmdline5.txt) and otherwise stays out of the way; and
@@ -92,7 +94,8 @@ MODS_DESKTOP := \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
   Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
-  HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
+  HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe \
+  HWSupport/Portable:Portable \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
   Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
   HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound \
