@@ -15,8 +15,10 @@
 #
 # HAL_BCM2712's host tests: c.fdt against the firmware's own Pi 5 device
 # trees (Tools.pi5.firmware), c.rp1irq against a model of RP1's interrupt
-# controller, and c.brcmpcie, c.pcieenum and c.mip against a model of a
-# root complex (pcietest), on the build machine.
+# controller, c.brcmpcie, c.pcieenum and c.mip against a model of a
+# root complex (pcietest), and the display driver (c.dispcalc, c.disp6)
+# against a register model (Doc.Plans.Pi5Display 10.1), on the build
+# machine.
 #
 #   gmake          build and run
 #   gmake clean
@@ -26,13 +28,14 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 FW      := $(abspath ../../../../Tools/pi5/firmware)
 
-TESTS   := fdttest rp1irqtest pcietest dwiictest
+TESTS   := fdttest rp1irqtest pcietest dwiictest disptest
 
 all: $(addprefix work/,$(TESTS))
 	@./work/fdttest $(FW)/bcm2712-rpi-5-b.dtb 121 && ./work/fdttest $(FW)/bcm2712d0-rpi-5-b.dtb 120
 	@./work/rp1irqtest
 	@./work/pcietest
 	@./work/dwiictest
+	@./work/disptest
 
 work/inc:
 	@mkdir -p work/inc
@@ -40,6 +43,8 @@ work/inc:
 	@ln -sf $(HALINC)/rp1irq work/inc/rp1irq.h
 	@ln -sf $(HALINC)/pcie work/inc/pcie.h
 	@ln -sf $(HALINC)/dwiic work/inc/dwiic.h
+	@ln -sf $(HALINC)/disp6 work/inc/disp6.h
+	@ln -sf $(abspath ../../HAL_BCM2837/h/ceamodes) work/inc/ceamodes.h
 
 work/fdttest: fdttest.c ../c/fdt ../h/bcm2712 | work/inc
 	$(CC) $(CFLAGS) -o $@ fdttest.c -x c ../c/fdt -x none
@@ -54,6 +59,8 @@ work/dwiictest: dwiictest.c ../c/dwiic ../h/dwiic | work/inc
 	@ln -sf $(HALINC)/dwiic work/inc/dwiic.h
 	@ln -sf $(abspath ../../../Kernel/h/halapi) work/inc/halapi.h
 	$(CC) $(CFLAGS) -o $@ dwiictest.c -x c ../c/dwiic -x none
+work/disptest: disptest.c ../c/dispcalc ../c/disp6 ../h/disp6 | work/inc
+	$(CC) $(CFLAGS) -o $@ disptest.c -x c ../c/dispcalc ../c/disp6 -x none
 
 clean:
 	rm -rf work

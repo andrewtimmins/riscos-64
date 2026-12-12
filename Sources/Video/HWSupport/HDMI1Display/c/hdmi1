@@ -1,0 +1,645 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* hdmi1.c: the Pi 5's second HDMI port as a further display (Doc.Plans.
+ * Pi5Display 8; Doc.Plans.Displays 2.2, primary plus further displays).
+ *
+ * The HAL (HAL_BCM2712 c.display, "display=hvs") takes HDMI 1 over when
+ * the firmware lit it, which it does with max_framebuffers=2 and
+ * hdmi_force_hotplug:1=1 in config.txt, and drives it through
+ * HAL_VideoHVS 32 to 38.  This module:
+ *
+ *   - makes a framestore of physically contiguous RAM (OS_Memory 12,
+ *     reserved with 23, a dynamic area of specific pages, cacheable and
+ *     cleaned after every write, as RKDisplayPort's c.screen), and has
+ *     the HAL show it at the mode the port runs (HAL_VideoHVS 38 if the
+ *     pitch is the port's, else 34 with the same timings);
+ *   - registers a GraphicsV driver (OS_ScreenMode 64, 65) whose one head
+ *     is the monitor, NeedsDamage as Doc.Plans.Displays 3.4 gives a
+ *     further display: the Wimp composes the desktop's part on it and
+ *     gives the changed rectangles with GraphicsV 33, copied in here;
+ *   - draws the pointer in the HAL's plane for HDMI 1 (HAL_VideoHVS 35
+ *     and 36) from GraphicsV 5's 2-bit shape and GraphicsV 10/11's
+ *     colours.
+ *
+ * The Wimp's pixels are &00BBGGRR; the HAL says the order the port's
+ * plane reads (hal_hvs_head_t order), and they are swapped on the way
+ * in if it is &xRGB.  Without the HAL's HDMI 1 the module refuses to
+ * start, saying why. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+
+#include "HDMI1DisplayHdr.h"
+
+#define GraphicsV            0x2Au
+#define EntryNo_HAL_VideoHVS 131
+
+#define GV_SETMODE          2u
+#define GV_SET_BLANK        4u
+#define GV_UPDATE_POINTER   5u
+#define GV_DISPLAY_FEATURES 8u
+#define GV_FRAMESTORE       9u
+#define GV_WRITE_PALETTE   10u
+#define GV_WRITE_PALETTES  11u
+#define GV_READ_INFO       18u
+#define GV_VET_MODE2       19u
+#define GV_DAMAGE          33u
+#define GV_HEAD_FEATURES   35u
+
+#define FEATURE_HARDWARE_POINTER (1u << 1)
+#define FEATURE_NO_VSYNC         (1u << 4)
+#define FEATURE_NEEDS_DAMAGE     (1u << 7)
+
+#define PAGE_SIZE         4096u
+#define DA_SPECIFIC_PAGES (1u << 8)
+#define DA_RESV           0x56534552u   /* "RESV" */
+#define MEM_RECOMMEND_DMA (12u + 256u)
+#define MEM_RESERVE       23u
+#define MEM_UNRESERVE     (23u + 256u)
+#define PTR_SIDE          32u
+
+/* Kernel h.halapi: hal_video_timing_t, hal_hvs_head_t, hal_hvs_head_mode_t. */
+typedef struct {
+  uint32_t pixel_khz;
+  uint32_t h_sync, h_back_porch, h_left_border, h_display, h_right_border, h_front_porch;
+  uint32_t v_sync, v_back_porch, v_top_border, v_display, v_bottom_border, v_front_porch;
+  uint32_t sync_pol, flags;
+} timing_t;
+#define HEAD_TAKEN   (1u << 0)
+#define HEAD_HOTPLUG (1u << 1)
+#define HEAD_EDID    (1u << 2)
+typedef struct {
+  uint32_t flags, width, height, pixel_khz, centihz, pitch;
+  uint64_t fb;
+  uint32_t frame, order;
+  char     why[112];
+  timing_t timing;
+} head_t;
+typedef struct {
+  timing_t timing;
+  uint32_t depth, pitch;
+  uint64_t fb;
+} head_mode_t;
+
+/* A VIDC list type 3 (Kernel hdr.VIDCList). */
+typedef struct {
+  uint32_t type, depth;
+  uint32_t hsw, hbp, hlb, hds, hrb, hfp;
+  uint32_t vsw, vbp, vtb, vds, vbb, vfp;
+  uint32_t pixel_rate, sync_polarity;
+  int32_t  control[2];
+} vidc3_t;
+
+extern void h1_area_entry(void);
+extern void h1_graphics_entry(void);
+
+static struct {
+  head_t        head;
+  /* The framestore. */
+  uint8_t      *log;
+  uint64_t      phys, ppn, size;
+  long          da;
+  bool          reserved, dying, shown;
+  uint32_t      width, height, pitch;
+  bool          swap;                   /* &xBGR in, &xRGB out */
+  vidc3_t       list;
+  char          name[48];
+  /* The driver. */
+  bool          claimed, registered, started;
+  unsigned      driver;
+  volatile bool live;                   /* Damage may write the framestore */
+  volatile int  inside;                 /* Damage calls under way */
+  unsigned long damages, rects;
+  /* The pointer (under ptr_lock). */
+  uint8_t       shape[PTR_SIDE][PTR_SIDE];
+  uint32_t      colour[4];              /* &BBGGRRxx */
+  uint32_t      argb[PTR_SIDE * PTR_SIDE];
+  bool          ptr_have;
+  char          status[120];
+} s = { .colour = { 0, 0x00FFFF00u, 0x99000000u, 0x0000FF00u } };
+
+static volatile int ptr_held;
+
+static uint64_t ptr_lock(void)
+{
+  uint64_t daif;
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&ptr_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void ptr_unlock(uint64_t daif)
+{
+  __atomic_store_n(&ptr_held, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+static void logline(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), "HDMI1Display: ");
+  modlog_say(line);
+}
+
+static long hvs(long reason, long arg, void *block)
+{
+  long r = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), reason, arg, block, 0L,
+            (long)EntryNo_HAL_VideoHVS, &r) != NULL)
+    return 0;
+  return r;
+}
+
+static uint64_t line_size(void)
+{
+  uint64_t ctr;
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  return 4u << ((ctr >> 16) & 0xFu);
+}
+
+/* Written lines out to memory, where the HVS reads them. */
+static void clean(const void *p, size_t n)
+{
+  uint64_t l = line_size(), a = (uint64_t)(uintptr_t)p & ~(l - 1u), end = (uint64_t)(uintptr_t)p + n;
+  for (; a < end; a += l)
+    __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+  __asm__ volatile("dsb sy" : : : "memory");
+}
+
+/* --- the framestore's area ------------------------------------------------ */
+
+_kernel_oserror *h1_area(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *h1_area(_kernel_swi_regs *r, void *pw)
+{
+  static _kernel_oserror unknown = { 0x1C9, "Unknown dynamic area handler call" };
+  (void)pw;
+  switch (r->r[0]) {
+    case 0: {                                     /* PreGrow: the run's next pages */
+      uint64_t *block = (uint64_t *)(uintptr_t)r->r[1];
+      uint64_t  page = s.ppn + (uint64_t)r->r[4] / PAGE_SIZE;
+      for (long i = 0; i < r->r[2]; i++)
+        block[i] = page + (uint64_t)i;
+      r->r[0] = s.reserved ? (long)DA_RESV : 0;
+      return NULL;
+    }
+    case 1:
+    case 3:
+      return NULL;
+    case 2:                                       /* PreShrink: only as it goes */
+      if (!s.dying)
+        r->r[3] = 0;
+      return NULL;
+    default:
+      return &unknown;
+  }
+}
+
+static void area_free(void)
+{
+  s.dying = true;
+  if (s.da != 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, s.da);
+  s.da = 0;
+  if (s.reserved)
+    (void)_swix(OS_Memory, _INR(0, 2), (long)MEM_UNRESERVE, (long)s.ppn, (long)(s.size / PAGE_SIZE));
+  s.reserved = false;
+  s.log = NULL;
+  s.dying = false;
+}
+
+static const char *area_make(uint64_t bytes, void *pw)
+{
+  long     size = (long)((bytes + 0x3FFFFFu) & ~(uint64_t)0x3FFFFFu), ppn = 0;
+  long     number = 0, base = 0;
+  uint64_t entry[3];
+
+  if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), (long)MEM_RECOMMEND_DMA, size, 22L, &ppn) != NULL)
+    return "no free run of contiguous memory for the framestore (OS_Memory 12)";
+  s.ppn = (uint64_t)ppn;
+  s.size = (uint64_t)size;
+  s.reserved = _swix(OS_Memory, _INR(0, 2), (long)MEM_RESERVE, ppn, size / (long)PAGE_SIZE) == NULL;
+  entry[0] = s.ppn;
+  entry[1] = entry[2] = 0;
+  if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 8) | (1L << 13), entry, 1L) != NULL ||
+      entry[2] == 0) {
+    area_free();
+    return "the framestore's physical address is unknown";
+  }
+  s.phys = entry[2];
+  if (_swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, size, -1L,
+            (long)DA_SPECIFIC_PAGES, size, h1_area_entry, pw, "HDMI 1 screen", &number,
+            &base) != NULL) {
+    area_free();
+    return "the framestore's dynamic area was refused";
+  }
+  s.da = number;
+  s.log = (uint8_t *)(uintptr_t)base;
+  return NULL;
+}
+
+/* The framestore made for the mode the port runs, black, and shown. */
+static const char *screen_make(void *pw)
+{
+  const head_t   *h = &s.head;
+  const timing_t *t = &h->timing;
+  const char     *e;
+
+  s.width = h->width;
+  s.height = h->height;
+  s.pitch = (s.width * 4u + 63u) & ~63u;
+  if (s.width == 0 || s.height == 0 || t->h_display != s.width || t->v_display != s.height)
+    return "the HAL gave no mode for HDMI 1";
+  if (s.log == NULL && (e = area_make((uint64_t)s.pitch * s.height, pw)) != NULL)
+    return e;
+  memset(s.log, 0, (size_t)s.pitch * s.height);
+  clean(s.log, (size_t)s.pitch * s.height);
+  if (s.pitch == h->pitch) {
+    /* Reason 38: our bank at the port's mode and pitch. */
+    if (hvs(38L, 0L, (void *)(uintptr_t)s.phys) != 1)
+      return "the HAL would not show the framestore on HDMI 1 (reason 38)";
+  } else {
+    head_mode_t m;
+
+    memset(&m, 0, sizeof m);
+    m.timing = *t;
+    m.timing.flags = 0;
+    m.depth = 32;
+    m.pitch = s.pitch;
+    m.fb = s.phys;
+    if (hvs(34L, 0L, &m) != 1)
+      return "the HAL would not set HDMI 1's mode with the framestore (reason 34)";
+    (void)hvs(32L, (long)sizeof s.head, &s.head);
+  }
+  s.swap = s.head.order == 0;
+  s.shown = true;
+  memset(&s.list, 0, sizeof s.list);
+  s.list.type = 3;
+  s.list.depth = 5;
+  s.list.hsw = t->h_sync;
+  s.list.hbp = t->h_back_porch;
+  s.list.hds = t->h_display;
+  s.list.hfp = t->h_front_porch;
+  s.list.vsw = t->v_sync;
+  s.list.vbp = t->v_back_porch;
+  s.list.vds = t->v_display;
+  s.list.vfp = t->v_front_porch;
+  s.list.pixel_rate = t->pixel_khz;
+  s.list.sync_polarity = t->sync_pol;
+  s.list.control[0] = -1;
+  return NULL;
+}
+
+/* --- the pointer ------------------------------------------------------------ */
+
+/* Lock held.  The shape in its colours, ARGB, not premultiplied (the HAL
+ * blends it as the Pi 3's pointer), given to the HAL. */
+static void ptr_draw(void)
+{
+  for (unsigned y = 0; y < PTR_SIDE; y++)
+    for (unsigned x = 0; x < PTR_SIDE; x++) {
+      unsigned c = s.shape[y][x];
+      uint32_t k = s.colour[c];
+
+      s.argb[y * PTR_SIDE + x] = c == 0 ? 0u : 0xFF000000u | ((k >> 8) & 0xFFu) << 16 |
+                                                  ((k >> 16) & 0xFFu) << 8 | ((k >> 24) & 0xFFu);
+    }
+  (void)hvs(35L, (long)(PTR_SIDE | PTR_SIDE << 8), s.argb);
+}
+
+/* Lock held.  The pointer's top left at x, y (GraphicsV 5's): the HAL's
+ * hot spot is 0, 0, so this is where it goes. */
+static void ptr_place(bool shown, int32_t x, int32_t y)
+{
+  uint32_t arg = ((uint32_t)x & 0x7FFFu) | ((uint32_t)y & 0x7FFFu) << 15 |
+                 (shown && s.ptr_have ? 1u << 30 : 0u);
+
+  (void)hvs(36L, (long)arg, NULL);
+}
+
+/* --- GraphicsV ---------------------------------------------------------------- */
+
+static void damage(const int32_t *rect, unsigned n, const uint8_t *from, size_t pitch)
+{
+  __atomic_add_fetch(&s.inside, 1, __ATOMIC_ACQUIRE);
+  if (s.live && from != NULL && s.log != NULL) {
+    s.damages++;
+    for (unsigned i = 0; i < n; i++, rect += 4) {
+      int x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3];
+
+      if (x0 < 0) x0 = 0;
+      if (y0 < 0) y0 = 0;
+      if (x1 > (int)s.width - 1) x1 = (int)s.width - 1;
+      if (y1 > (int)s.height - 1) y1 = (int)s.height - 1;
+      if ((size_t)(x1 + 1) * 4u > pitch)
+        x1 = (int)(pitch / 4u) - 1;
+      s.rects++;
+      for (int y = y0; y <= y1 && x0 <= x1; y++) {
+        uint32_t       *to = (uint32_t *)(void *)(s.log + (size_t)y * s.pitch + (size_t)x0 * 4u);
+        const uint32_t *fr = (const uint32_t *)(const void *)(from + (size_t)y * pitch + (size_t)x0 * 4u);
+        size_t          w = (size_t)(x1 - x0 + 1);
+
+        if (s.swap)
+          for (size_t k = 0; k < w; k++) {
+            uint32_t p = fr[k];
+            to[k] = (p & 0xFF00FF00u) | (p & 0xFFu) << 16 | (p >> 16 & 0xFFu);
+          }
+        else if (to != fr)
+          memcpy(to, fr, w * 4u);
+        clean(to, w * 4u);
+      }
+    }
+  }
+  __atomic_sub_fetch(&s.inside, 1, __ATOMIC_RELEASE);
+}
+
+int h1_graphics(_kernel_swi_regs *r, void *pw);
+int h1_graphics(_kernel_swi_regs *r, void *pw)
+{
+  unsigned reason = (unsigned)r->r[4] & 0xFFFFu;
+  unsigned head = ((unsigned)r->r[4] >> 16) & 0xFFu;
+  uint64_t daif;
+
+  (void)pw;
+  if (!s.registered || ((unsigned)r->r[4] >> 24) != s.driver || head != 0)
+    return 1;
+  switch (reason) {
+    case GV_DISPLAY_FEATURES:
+      r->r[0] = FEATURE_NEEDS_DAMAGE | FEATURE_HARDWARE_POINTER | FEATURE_NO_VSYNC;
+      r->r[1] = 1u << 5;                  /* 32 bits a pixel only */
+      r->r[2] = 16;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_FRAMESTORE:
+      r->r[0] = (long)(uintptr_t)s.log;
+      r->r[1] = (long)((size_t)s.pitch * s.height);
+      r->r[4] = 0;
+      return 0;
+
+    case GV_READ_INFO:
+      switch ((unsigned)r->r[0]) {
+        case 0: r->r[1] = 0x00000001; break;
+        case 1: r->r[1] = (long)(uintptr_t)"HDMI1Display"; break;
+        case 2: r->r[1] = (long)(uintptr_t)s.name; break;
+        case 3: r->r[1] = (long)(uintptr_t)"Raspberry Pi 5 HDMI 1 (HVS6 channel 1, the HAL's)"; break;
+        default: return 1;
+      }
+      r->r[4] = 0;
+      return 0;
+
+    case GV_HEAD_FEATURES:
+      if (r->r[0] != 0)
+        return 1;
+      r->r[0] = 1 | 2;                    /* connected, removable */
+      r->r[1] = 0;
+      r->r[2] = (long)(uintptr_t)s.name;
+      r->r[3] = (long)(uintptr_t)&s.list;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_VET_MODE2: {
+      const vidc3_t *m = (const vidc3_t *)(uintptr_t)r->r[0];
+      r->r[0] = m != NULL && m->type == 3 && m->depth == 5 && m->hds == s.width &&
+                m->vds == s.height ? 2 : 0;
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_SETMODE:
+      r->r[4] = 0;                        /* the monitor's mode is the one it runs */
+      return 0;
+
+    case GV_SET_BLANK:
+      (void)hvs(37L, r->r[0] != 0 ? 1L : 0L, NULL);
+      r->r[4] = 0;
+      return 0;
+
+    case GV_DAMAGE:
+      /* R0 flags, R1 the rectangles (pixels from the top left,
+       * inclusive), R2 how many, R3 the pixels, R5 their pitch. */
+      damage((const int32_t *)(uintptr_t)r->r[1], (unsigned)r->r[2],
+             (const uint8_t *)(uintptr_t)r->r[3], (size_t)r->r[5]);
+      r->r[0] = 0;
+      r->r[4] = 0;
+      return 0;
+
+    case GV_UPDATE_POINTER: {
+      /* R0 bit 0 on, bit 1 a new shape; R1, R2 its top left; R3 the
+       * shape: width in bytes, height, padding, its address. */
+      const struct {
+        uint8_t  width, height, padding[6];
+        uint64_t logical, physical;
+      }       *shape = (const void *)(uintptr_t)r->r[3];
+      unsigned flags = (unsigned)r->r[0];
+
+      daif = ptr_lock();
+      if ((flags & 2u) != 0 && shape != NULL && shape->logical != 0) {
+        const uint8_t *bits = (const uint8_t *)(uintptr_t)shape->logical;
+        unsigned       tall = shape->height > PTR_SIDE ? PTR_SIDE : shape->height;
+        unsigned       wide = shape->width > 8 ? 8u : shape->width;
+
+        memset(s.shape, 0, sizeof s.shape);
+        for (unsigned row = 0; row < tall; row++)
+          for (unsigned col = 0; col < wide * 4u; col++)
+            s.shape[row][col] = (uint8_t)((bits[row * shape->width + col / 4u] >>
+                                           ((col % 4u) * 2u)) & 3u);
+        s.ptr_have = true;
+        ptr_draw();
+      }
+      ptr_place((flags & 1u) != 0, (int32_t)r->r[1], (int32_t)r->r[2]);
+      ptr_unlock(daif);
+      r->r[4] = 0;
+      return 0;
+    }
+
+    case GV_WRITE_PALETTE:
+    case GV_WRITE_PALETTES:
+      if (r->r[0] != 2)
+        return 1;
+      daif = ptr_lock();
+      if (reason == GV_WRITE_PALETTE) {
+        if ((uint64_t)r->r[2] < 4u)
+          s.colour[r->r[2]] = (uint32_t)r->r[1];
+      } else {
+        const uint32_t *c = (const uint32_t *)(uintptr_t)r->r[1];
+        for (uint64_t i = 0; i < (uint64_t)r->r[3]; i++)
+          if ((uint64_t)r->r[2] + i < 4u)
+            s.colour[r->r[2] + i] = c[i];
+      }
+      if (s.ptr_have)
+        ptr_draw();
+      ptr_unlock(daif);
+      r->r[4] = 0;
+      return 0;
+
+    default:
+      return 1;
+  }
+}
+
+/* --- start and end -------------------------------------------------------- */
+
+static void screen_end(void *pw)
+{
+  uint64_t daif;
+
+  if (s.started)
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 66L, (long)s.driver);
+  s.started = false;
+  if (s.registered)
+    (void)_swix(OS_ScreenMode, _INR(0, 1), 67L, (long)s.driver);
+  s.registered = false;
+  if (s.claimed)
+    (void)_swix(OS_Release, _INR(0, 2), (long)GraphicsV, h1_graphics_entry, pw);
+  s.claimed = false;
+  s.live = false;
+  while (__atomic_load_n(&s.inside, __ATOMIC_ACQUIRE) != 0)
+    ;
+  daif = ptr_lock();
+  ptr_place(false, 0, 0);
+  ptr_unlock(daif);
+  if (s.shown) {
+    /* Back to the port's own framestore (the firmware's, or the last the
+     * HAL was given), so the HVS never reads freed memory. */
+    (void)hvs(38L, 0L, (void *)(uintptr_t)s.head.fb);
+    (void)hvs(37L, 1L, NULL);
+  }
+  s.shown = false;
+  area_free();
+}
+
+static const char *screen_start(void *pw)
+{
+  static char      why[160];
+  _kernel_oserror *e;
+  long             number = -1;
+  head_t           first = s.head;
+  const char      *m;
+
+  if ((m = screen_make(pw)) != NULL)
+    return m;
+  s.head.fb = first.fb;                   /* what to give back at the end */
+  snprintf(s.name, sizeof s.name, "HDMI 1 (%ux%u)", (unsigned)s.width, (unsigned)s.height);
+  if ((e = _swix(OS_Claim, _INR(0, 2), (long)GraphicsV, h1_graphics_entry, pw)) != NULL) {
+    snprintf(why, sizeof why, "GraphicsV could not be claimed: %s", e->errmess);
+    return why;
+  }
+  s.claimed = true;
+  s.live = true;
+  /* RegisterDriver: R1 the flags (0), R2 the module's title. */
+  if ((e = _swix(OS_ScreenMode, _INR(0, 2) | _OUT(0), 64L, 0L, "HDMI1Display", &number)) != NULL) {
+    snprintf(why, sizeof why, "the OS would not register the driver: %s", e->errmess);
+    return why;
+  }
+  s.driver = (unsigned)number;
+  s.registered = true;
+  s.started = true;
+  if ((e = _swix(OS_ScreenMode, _INR(0, 1), 65L, (long)s.driver)) != NULL) {
+    s.started = false;
+    snprintf(why, sizeof why, "driver %u registered but not started: %s", s.driver, e->errmess);
+    return why;
+  }
+  return NULL;
+}
+
+_kernel_oserror *h1_init(const char *cmd_tail, int podule_base, void *pw);
+_kernel_oserror *h1_init(const char *cmd_tail, int podule_base, void *pw)
+{
+  static _kernel_oserror err = { 0x1E6, "" };
+  const char            *why;
+
+  (void)cmd_tail;
+  (void)podule_base;
+  memset(&s.head, 0, sizeof s.head);
+  if (hvs(32L, (long)sizeof s.head, &s.head) != 1) {
+    snprintf(err.errmess, sizeof err.errmess,
+             "HDMI 1 is not a display here: the HAL has no second head (HAL_VideoHVS 32)");
+    logline(err.errmess);
+    return &err;
+  }
+  if ((s.head.flags & HEAD_TAKEN) == 0) {
+    snprintf(err.errmess, sizeof err.errmess,
+             "HDMI 1 is not the HAL's (%s); it needs display=hvs in cmdline5.txt and "
+             "max_framebuffers=2 with hdmi_force_hotplug:1=1 in config.txt",
+             s.head.why[0] != 0 ? s.head.why : "not lit by the firmware");
+    logline(err.errmess);
+    return &err;
+  }
+  if ((why = screen_start(pw)) != NULL) {
+    screen_end(pw);
+    snprintf(err.errmess, sizeof err.errmess, "%s", why);
+    logline(err.errmess);
+    return &err;
+  }
+  snprintf(s.status, sizeof s.status,
+           "HDMI 1 %ux%u at %u kHz, framestore &%09llX (pitch %u%s), GraphicsV driver %u",
+           (unsigned)s.width, (unsigned)s.height, (unsigned)s.head.timing.pixel_khz,
+           (unsigned long long)s.phys, (unsigned)s.pitch, s.swap ? ", R/B swapped in" : "",
+           s.driver);
+  logline(s.status);
+  return NULL;
+}
+
+_kernel_oserror *h1_final(int fatal, int podule_base, void *pw);
+_kernel_oserror *h1_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  screen_end(pw);
+  return NULL;
+}
+
+_kernel_oserror *h1_command(const char *arg_string, int argc, int cmd_no, void *pw);
+_kernel_oserror *h1_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  head_t h;
+  char   line[200];
+
+  (void)arg_string;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  memset(&h, 0, sizeof h);
+  if (hvs(32L, (long)sizeof h, &h) != 1) {
+    modlog_say("HDMI1Display: the HAL has no second head");
+    return NULL;
+  }
+  snprintf(line, sizeof line, "HDMI 1: %s, monitor %s, EDID %s; %ux%u at %u kHz, frame %u",
+           (h.flags & HEAD_TAKEN) != 0 ? "the HAL's" : "not the HAL's",
+           (h.flags & HEAD_HOTPLUG) != 0 ? "present" : "absent",
+           (h.flags & HEAD_EDID) != 0 ? "read" : "not read", (unsigned)h.width,
+           (unsigned)h.height, (unsigned)h.pixel_khz, (unsigned)h.frame);
+  modlog_say(line);
+  if (h.why[0] != 0) {
+    snprintf(line, sizeof line, "  last refusal: %s", h.why);
+    modlog_say(line);
+  }
+  snprintf(line, sizeof line, "  %s", s.status[0] != 0 ? s.status : "no framestore");
+  modlog_say(line);
+  snprintf(line, sizeof line, "  shows &%09llX; %lu Damage calls, %lu rectangles",
+           (unsigned long long)h.fb, s.damages, s.rects);
+  modlog_say(line);
+  return NULL;
+}

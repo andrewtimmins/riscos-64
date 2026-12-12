@@ -39,7 +39,8 @@ SMOKEFLAGS :=
 endif
 INC      := work/inc
 
-C_SOURCES := boot init fdt uart serial entries exception gic timer smp random mailbox video rp1 rp1irq storage watchdog gpio bmu cpuperf wifi hdmiaudio brcmpcie pcieenum mip pcie audio dwiic iic camera
+C_SOURCES := boot init fdt uart serial entries exception gic timer smp random mailbox video rp1 rp1irq storage watchdog gpio bmu cpuperf wifi hdmiaudio brcmpcie pcieenum mip pcie audio dwiic iic camera \
+             dispcalc disp6 display
 SHARED    := log cmos
 S_SOURCES := start entries
 
@@ -59,6 +60,7 @@ all: $(BUILD)/hal.elf
 
 headers:
 	$(call link_headers,$(INC))
+	@ln -sf $(abspath $(BCM)/h/ceamodes) $(INC)/ceamodes.h
 	@$(MAKE) -s -C $(KERNEL) headers
 
 LIBRARIES := $(AARCH64)/work/libaarch64.a $(KERNELLIB)/work/libkernellib.a
