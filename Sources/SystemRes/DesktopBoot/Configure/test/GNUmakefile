@@ -74,8 +74,13 @@ work/inc/archfiles.h: ../h/archfiles
 work/archtest: archtest.c ../c/archfiles work/inc/archfiles.h
 	$(CC) $(CFLAGS) -o $@ archtest.c -x c ../c/archfiles
 
-# The Board page's Install to eMMC (c.bootcopy): two image files in work/,
-# a card laid out as Tools.rk3399.mkcard lays it out and an "eMMC".
+# The Board page's Install to another disc (c.bootcopy, c.bootargs): two
+# image files in work/, a card laid out as Tools.rk3399.mkcard lays it out
+# and a target disc.
+work/inc/bootargs.h: ../h/bootargs
+	@mkdir -p work/inc
+	cp $< $@
+
 work/inc/bootcopy.h: ../h/bootcopy
 	@mkdir -p work/inc
 	cp $< $@
@@ -84,8 +89,9 @@ work/inc/adfsmap.h: ../h/adfsmap
 	@mkdir -p work/inc
 	cp $< $@
 
-work/boardtest: boardtest.c ../c/bootcopy ../c/adfsmap work/inc/bootcopy.h work/inc/adfsmap.h
-	$(CC) $(CFLAGS) -o $@ boardtest.c -x c ../c/bootcopy -x c ../c/adfsmap
+work/boardtest: boardtest.c ../c/bootcopy ../c/adfsmap ../c/bootargs work/inc/bootcopy.h \
+                work/inc/adfsmap.h work/inc/bootargs.h
+	$(CC) $(CFLAGS) -o $@ boardtest.c -x c ../c/bootcopy -x c ../c/adfsmap -x c ../c/bootargs
 
 # The Network page's files (c.netfiles): nettest, against 5.30's Startup,
 # Routes and Hosts files in the tree.

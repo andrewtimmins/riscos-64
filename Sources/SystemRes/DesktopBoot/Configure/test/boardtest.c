@@ -30,6 +30,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "bootargs.h"
 #include "bootcopy.h"
 
 #define SS        512u
@@ -258,11 +259,12 @@ static bool all(int fd, uint64_t from, uint64_t to, uint8_t value)
 static uint8_t  buffer[CHUNK * SS], back[CHUNK * SS], scratch[SS];
 static uint32_t crc[4096];
 static uint8_t  used[1024];
+static uint32_t run_signature;           /* bc_job_t new_signature for the next run */
 
 static bc_result_t run(bc_device_t *src, bc_device_t *dst, bc_job_t *job, bc_plan_t *plan)
 {
   char        detail[160];
-  bc_result_t r = bc_plan(src, dst, scratch, plan, detail, sizeof detail);
+  bc_result_t r = bc_plan(src, dst, BC_LOADER_SECTOR, scratch, plan, detail, sizeof detail);
   size_t      need;
 
   if (r != BC_OK)
@@ -281,6 +283,7 @@ static bc_result_t run(bc_device_t *src, bc_device_t *dst, bc_job_t *job, bc_pla
   job->chunk = CHUNK;
   job->crc = crc;
   job->used = used;
+  job->new_signature = run_signature;
   ((file_dev_t *)src->handle)->job = job;
   ((file_dev_t *)dst->handle)->job = job;
   bc_run(job);
@@ -359,8 +362,35 @@ static int adfs_case(const char *card, const char *emmc)
   return failed != 0;
 }
 
+/* bootdisk= in a boot arguments file (c.bootargs). */
+static void bootargs_cases(void)
+{
+  char out[512];
+
+  bootargs_set("console=serial0 quiet\n", BOOTARGS_LINE, NULL, "bootdisk", "1234ABCD", out,
+               sizeof out);
+  check(strcmp(out, "console=serial0 quiet bootdisk=1234ABCD\n") == 0,
+        "bootdisk= added to a one-line cmdline.txt, its newline kept");
+  bootargs_set("a bootdisk=00000001 b", BOOTARGS_LINE, NULL, "bootdisk", "1234ABCD", out,
+               sizeof out);
+  check(strcmp(out, "a b bootdisk=1234ABCD") == 0, "an old bootdisk= replaced, not doubled");
+  bootargs_set("a bootdisk=00000001 b\n", BOOTARGS_LINE, NULL, "bootdisk", NULL, out,
+               sizeof out);
+  check(strcmp(out, "a b\n") == 0, "bootdisk= taken out");
+  bootargs_set("x=1\nrbootargs=emmcro\ny=2\n", BOOTARGS_KEY, "rbootargs", "bootdisk",
+               "DEADBEEF", out, sizeof out);
+  check(strcmp(out, "x=1\nrbootargs=emmcro bootdisk=DEADBEEF\ny=2\n") == 0,
+        "bootdisk= added to riscos.txt's rbootargs= line, other lines kept");
+  bootargs_set("x=1\n", BOOTARGS_KEY, "rbootargs", "bootdisk", "DEADBEEF", out, sizeof out);
+  check(strcmp(out, "x=1\nrbootargs=bootdisk=DEADBEEF\n") == 0,
+        "an rbootargs= line added where there is none");
+  check(bootargs_set("abc", BOOTARGS_LINE, NULL, "bootdisk", "DEADBEEF", out, 8) == 0,
+        "too small a buffer refused");
+}
+
 int main(int argc, char **argv)
 {
+  bootargs_cases();
   int         sfd, dfd;
   file_dev_t  sd, dd;
   bc_device_t src, dst;
@@ -398,33 +428,53 @@ int main(int argc, char **argv)
 
   /* 2: refusals. */
   dst.sectors = END - 1u;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_TOO_SMALL,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_TOO_SMALL,
         "a target a sector too small is refused");
   dst.sectors = END;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_OK,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_OK,
         "a target exactly big enough is not");
   dst.sectors = DST_SIZE;
   dst.sector_size = 4096;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_SECTOR_SIZES,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_SECTOR_SIZES,
         "devices with different sector sizes are refused");
   dst.sector_size = SS;
   src.sectors = END - 10u;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_BEYOND_SOURCE,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_BEYOND_SOURCE,
         "a table whose partitions run past the source's end is refused");
   src.sectors = SRC_SIZE;
   close(sfd);
   sfd = make_source(true, true);
   sd.fd = sfd;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_GPT,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_GPT,
         "a GPT (protective MBR) is refused");
   close(sfd);
   sfd = make_source(false, false);
   sd.fd = sfd;
-  check(bc_plan(&src, &dst, scratch, &plan, detail, sizeof detail) == BC_NO_TABLE,
+  check(bc_plan(&src, &dst, BC_LOADER_SECTOR, scratch, &plan, detail, sizeof detail) == BC_NO_TABLE,
         "a sector 0 without the &55AA signature is refused");
   close(sfd);
   sfd = make_source(false, true);
   sd.fd = sfd;
+
+  /* 2a: a board whose firmware is files (loader_at 0, a Raspberry Pi):
+   * no loader sector needed, the first partition may start anywhere. */
+  check(bc_plan(&src, &dst, 0, scratch, &plan, detail, sizeof detail) == BC_OK && plan.loader,
+        "loader_at 0 (firmware in a partition) is planned, the loader counted as there");
+  check(bc_plan(&src, &dst, P1, scratch, &plan, detail, sizeof detail) == BC_NO_ROOM_FOR_LOADER,
+        "a loader place at or past the first partition is refused");
+
+  /* 2b: the target given a new disk signature (bootdisk=). */
+  run_signature = 0x1234ABCDu;
+  check(run(&src, &dst, &job, &plan) == BC_OK, "a copy with a new disk signature works");
+  {
+    uint8_t a[SS], b[SS];
+    check(pread(sfd, a, SS, 0) == SS && pread(dfd, b, SS, 0) == SS && b[440] == 0xCD &&
+          b[441] == 0xAB && b[442] == 0x34 && b[443] == 0x12 && memcmp(a, b, 440) == 0 &&
+          memcmp(a + 444, b + 444, SS - 444) == 0,
+          "the target's sector 0 is the source's with the new signature at 440");
+    check(same(sfd, dfd, 1, END), "and every other sector is the source's");
+  }
+  run_signature = 0;
 
   /* 3: a stop while copying: no table and no boot loader left. */
   close(dfd);
