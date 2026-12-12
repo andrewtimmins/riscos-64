@@ -1,0 +1,714 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The HAL's own display driver for the Pi 5 (Doc.Plans.Pi5Display): the
+ * glue between the HAL's video entries and c.disp6's register sequences.
+ *
+ * Off unless "display=hvs" is in cmdline5.txt; then, if the port the
+ * firmware lit passes every check (Pi5Display 3.1), the display is the
+ * HAL's: our display list, real modes from VIDC lists' timings, the
+ * pointer as a plane, the vertical blank interrupt, the EDID over DDC.
+ * Anything short of that leaves the firmware's framestore (c.video) as
+ * the display, as phase 2 has it, and says why in one log line.
+ *
+ * The entries here (38 HAL_VideoFlybackDevice, 44 HAL_VideoSetBlank, 126
+ * HAL_VideoSetMode, 127 HAL_VideoPointer, 128 HAL_VideoEDID, 131
+ * HAL_VideoHVS) answer as the stubs they replace did (0, or -1 for the
+ * flyback device) while the firmware has the display. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "bcm2712.h"
+#include "disp6.h"
+#include "display.h"
+#include "halapi.h"
+#include "log.h"
+#include "mailbox.h"
+#include "video.h"
+
+int HAL_VideoFlybackDevice(void);
+hal_video_set_blank_fn      HAL_VideoSetBlank;
+hal_video_set_mode_fn       HAL_VideoSetMode;
+hal_video_pointer_fn        HAL_VideoPointer;
+hal_video_edid_fn           HAL_VideoEDID;
+hal_video_hvs_fn            HAL_VideoHVS;
+hal_counter_delay_fn        HAL_CounterDelay;
+hal_video_info_fn           HAL_VideoInfo;
+
+/* --- the RAM kept for framestores (Pi5Display 7.2) ------------------------------ */
+
+#define MB             (1ull << 20)
+#define AREA_FB        (64ull * MB)       /* two banks of 3840 by 2160 at 32 bpp */
+#define AREA_BYTES     (66ull * MB)       /* and the pointers' pixels, 2 MB aligned */
+#define AREA_ALIGN     (2ull * MB)
+#define POINTER_AT     AREA_FB            /* four buffers of 64 by 64 ARGB */
+#define POINTER_BYTES  (64u * 64u * 4u)
+#define POINTER_MAP    (4u * POINTER_BYTES)
+
+static bool     wanted;                   /* display=hvs */
+static uint64_t area;                     /* its physical address, 0 none */
+static volatile uint32_t *pointer_px;     /* POINTER_AT, mapped as device memory */
+static bool     native;                   /* head 0 is the HAL's */
+static disp_head_t head[2];
+static bool     head1_taken;
+static char     declined[112];
+
+void display_reserve(void)
+{
+  uint64_t top, start;
+
+  if (!soc_bootarg("display=hvs")) {
+    hlog("display: the firmware's framestore (phase 2); \"display=hvs\" in cmdline5.txt "
+         "would try the HAL's own driver (Doc.Plans.Pi5Display)");
+    return;
+  }
+  wanted = true;
+  if (board.banks == 0 || board.reserved >= SOC_RESERVED) {
+    snprintf(declined, sizeof declined, "no RAM bank to keep framestores in");
+    return;
+  }
+  /* The top of the first bank, below the firmware's framestore if it is
+   * in there, and below anything else already kept. */
+  top = board.bank[0].end;
+  for (int tries = 0; tries < SOC_RESERVED; tries++) {
+    bool moved = false;
+
+    start = ((top & ~(AREA_ALIGN - 1)) - AREA_BYTES);
+    for (unsigned r = 0; r < board.reserved; r++)
+      if (board.reserve[r].start < start + AREA_BYTES && board.reserve[r].end > start) {
+        top = board.reserve[r].start;
+        moved = true;
+      }
+    if (!moved)
+      break;
+  }
+  if (top < board.bank[0].start + 256u * MB + AREA_BYTES) {
+    snprintf(declined, sizeof declined, "no room for %u MB of framestores in the first bank",
+             (unsigned)(AREA_BYTES / MB));
+    return;
+  }
+  start = (top & ~(AREA_ALIGN - 1)) - AREA_BYTES;
+  board.reserve[board.reserved].start = start;
+  board.reserve[board.reserved].end = start + AREA_BYTES;
+  board.reserved++;
+  area = start;
+  hlog("display: display=hvs: &%09lX to &%09lX kept from the kernel for framestores (%u MB) and "
+       "the pointer", (unsigned long)start, (unsigned long)(start + AREA_BYTES),
+       (unsigned)(AREA_BYTES / MB));
+}
+
+/* --- access, for c.disp6 --------------------------------------------------------- */
+
+static uint32_t io_rd(void *ctx, uint64_t pa)
+{
+  (void)ctx;
+  return soc_read(pa);
+}
+
+static void io_wr(void *ctx, uint64_t pa, uint32_t v)
+{
+  (void)ctx;
+  soc_write(pa, v);
+}
+
+static void io_delay(void *ctx, uint32_t us)
+{
+  (void)ctx;
+  HAL_CounterDelay(us);
+}
+
+/* SET_CLOCK_RATE to at least hz, if the clock is below it now: Linux's
+ * clk_set_min_rate on the firmware's clocks 13 (HSM) and 14 (pixel BVB)
+ * [LX vc4_hdmi_encoder_pre_crtc_configure; RONE hsmclock.h]. */
+#define TAG_SET_CLOCK_RATE 0x00038002u
+
+static bool io_clock_min(void *ctx, uint32_t id, uint32_t hz)
+{
+  uint32_t w[3] = { id, 0, 0 };
+
+  (void)ctx;
+  if (mailbox_property(TAG_CLOCK_RATE, w, 1, 2) && w[1] >= hz)
+    return true;
+  w[0] = id;
+  w[1] = hz;
+  w[2] = 0;
+  if (!mailbox_property(TAG_SET_CLOCK_RATE, w, 3, 2)) {
+    hlog("display: the firmware did not set clock %u to %u Hz", (unsigned)id, (unsigned)hz);
+    return false;
+  }
+  hlog("display: clock %u at %u Hz (at least %u asked for)", (unsigned)id, (unsigned)w[1],
+       (unsigned)hz);
+  return true;
+}
+
+static void io_say(void *ctx, const char *line)
+{
+  (void)ctx;
+  hlog("%s", line);
+}
+
+static const disp_io_t io = { io_rd, io_wr, io_delay, io_clock_min, io_say, NULL };
+
+/* --- the lock -------------------------------------------------------------------- */
+
+/* Any CPU may call the entries; the vertical blank comes on whichever
+ * CPU the GIC sends it to, and only ever tries the lock, so it never
+ * waits on a mode set. */
+static volatile uint32_t lock_word;
+
+static uint64_t lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif\n\tmsr daifset, #3" : "=r"(daif) : : "memory");
+  while (__atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) != 0)
+    __asm__ volatile("yield");
+  return daif;
+}
+
+static bool trylock(void)
+{
+  return __atomic_exchange_n(&lock_word, 1u, __ATOMIC_ACQUIRE) == 0;
+}
+
+static void unlock_only(void)
+{
+  __atomic_store_n(&lock_word, 0u, __ATOMIC_RELEASE);
+}
+
+static void unlock(uint64_t daif)
+{
+  unlock_only();
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* Is the vertical blank being served?  One in the last 100 ms (the Pi
+ * 3's rule, HAL_BCM2837 c.hvs vblank_running): then a change that finds
+ * no free list waits for it rather than here. */
+static uint64_t vbl_last;
+
+static uint64_t now_ticks(void)
+{
+  uint64_t t;
+
+  __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(t));
+  return t;
+}
+
+static bool vbl_alive(void)
+{
+  uint64_t f;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return vbl_last != 0 && now_ticks() - vbl_last < f / 10u;
+}
+
+static void before(disp_head_t *h)
+{
+  h->vbl_on = h == &head[0] && vbl_alive();
+}
+
+/* --- the EDID ------------------------------------------------------------------- */
+
+#define EDID_MAX 512u
+static uint8_t  edid[2][EDID_MAX];
+static uint32_t edid_len[2];
+
+/* Block 0, then as many extensions as it says (up to three), into the
+ * head's copy; the HF-VSDB's limits to the head (c.disp6 checks modes
+ * against them). */
+static bool edid_refresh(unsigned n)
+{
+  disp_head_t *h = &head[n];
+  uint32_t     blocks, max;
+  bool         scdc, qs;
+  uint64_t     daif;
+
+  edid_len[n] = 0;
+  daif = lock();
+  if (!disp_edid_block(&io, h->port->ddc, 0, edid[n])) {
+    unlock(daif);
+    return false;
+  }
+  blocks = 1u + (edid[n][126] < 3u ? edid[n][126] : 3u);
+  for (uint32_t b = 1; b < blocks; b++)
+    if (!disp_edid_block(&io, h->port->ddc, b, edid[n] + 128u * b)) {
+      blocks = b;
+      break;
+    }
+  edid_len[n] = 128u * blocks;
+  (void)disp_edid_hdmi(edid[n], edid_len[n], &max, &scdc, &qs);
+  h->max_tmds_khz = max;
+  h->scdc = scdc;
+  h->qs = qs;
+  unlock(daif);
+  return true;
+}
+
+static int edid_read(unsigned n, uint32_t offset, uint8_t *buffer, uint32_t count)
+{
+  uint32_t i;
+
+  if (offset == 0 || edid_len[n] == 0)
+    if (!edid_refresh(n))
+      return -1;
+  for (i = 0; i < count && offset + i < edid_len[n]; i++)
+    buffer[i] = edid[n][offset + i];
+  return (int)i;
+}
+
+/* --- taking the display (Pi5Display 7.3) ----------------------------------------- */
+
+static void describe_boot(const disp_head_t *h)
+{
+  hlog("display: %s: HVS %s; the firmware's mode %u by %u, %u.%03u MHz (totals %u by %u), "
+       "framestore &%09lX pitch %u, its list at word &%X; facts &%02X",
+       h->port->name, h->c0 ? "C0" : "D0", (unsigned)h->boot.width, (unsigned)h->boot.height,
+       (unsigned)(h->boot.khz / 1000u), (unsigned)(h->boot.khz % 1000u),
+       (unsigned)h->boot.htotal, (unsigned)h->boot.vtotal, (unsigned long)h->boot.fb,
+       (unsigned)h->boot.fb_pitch, (unsigned)h->boot.list, (unsigned)h->facts);
+}
+
+void display_start(void *(*map_in_io)(unsigned flags, uint64_t address, uint64_t size))
+{
+#ifdef HAL_SMOKE
+  (void)map_in_io;
+#else
+  if (!wanted)
+    return;
+  if (area == 0 || !video.present) {
+    hlog("display: the native driver (display=hvs) declined: %s; the firmware's framestore "
+         "stays (phase 2)", area == 0 ? declined : "the firmware gave no framestore to start from");
+    return;
+  }
+  pointer_px = (volatile uint32_t *)map_in_io(0, area + POINTER_AT, POINTER_MAP);
+  if (pointer_px == NULL) {
+    hlog("display: the native driver (display=hvs) declined: the pointer's buffers could not be "
+         "mapped; the firmware's framestore stays (phase 2)");
+    return;
+  }
+  if (!disp_capture(&head[0], &disp_ports[0], &io)) {
+    if (head[0].facts & DISP_F_VERSION)
+      describe_boot(&head[0]);
+    hlog("display: the native driver (display=hvs) declined: %s; the firmware's framestore "
+         "stays (phase 2)", head[0].why);
+    return;
+  }
+  describe_boot(&head[0]);
+  if (!disp_take(&head[0], &io)) {
+    hlog("display: the native driver (display=hvs) declined: %s; the firmware's framestore "
+         "stays (phase 2)", head[0].why);
+    return;
+  }
+  disp_vblank_enable(&head[0], &io, true);
+  native = true;
+  hlog("display: HDMI 0 is the HAL's: our list at word &%X on the firmware's framestore; "
+       "vertical blank on device %u; the monitor is %s", (unsigned)head[0].slot[0],
+       (unsigned)head[0].port->irq, disp_hotplug(&head[0], &io) ? "there" : "not said to be there");
+  if (edid_refresh(0))
+    hlog("display: HDMI 0's EDID: %u bytes; HF-VSDB maximum TMDS %u kHz, SCDC %s, RGB range "
+         "%s", (unsigned)edid_len[0], (unsigned)head[0].max_tmds_khz,
+         head[0].scdc ? "yes" : "no", head[0].qs ? "selectable" : "by the mode");
+  else
+    hlog("display: HDMI 0's EDID did not read; modes up to 340 MHz only");
+
+  /* HDMI 1, if the firmware lit it (config.txt max_framebuffers=2,
+   * hdmi_force_hotplug:1=1): taken the same way, or left alone. */
+  if ((soc_read(disp_ports[1].pv) & 1u) == 0) {
+    hlog("display: HDMI 1 is not lit by the firmware; left alone");
+  } else if (!disp_capture(&head[1], &disp_ports[1], &io)) {
+    describe_boot(&head[1]);
+    hlog("display: HDMI 1 left to the firmware: %s", head[1].why);
+  } else {
+    describe_boot(&head[1]);
+    if (disp_take(&head[1], &io)) {
+      head1_taken = true;
+      (void)edid_refresh(1);
+      hlog("display: HDMI 1 is the HAL's (HAL_VideoHVS 32-38 for a second-display driver)");
+    } else {
+      hlog("display: HDMI 1 left to the firmware: %s", head[1].why);
+    }
+  }
+#endif
+}
+
+bool display_native(void)
+{
+  return native;
+}
+
+/* --- the framestore -------------------------------------------------------------- */
+
+static struct {
+  bool     ours;                          /* one of ours (else the firmware's) */
+  uint64_t base;
+  uint32_t size, width, height, pitch, depth;
+} fs;
+
+bool display_info(video_t *v)
+{
+  if (!native || !fs.ours)
+    return false;
+  *v = video;
+  v->present = true;
+  v->base = fs.base;
+  v->size = fs.size;
+  v->width = fs.width;
+  v->height = fs.height;
+  v->rows = fs.size / fs.pitch;
+  v->pitch = fs.pitch;
+  v->depth = fs.depth;
+  v->order = 1;                           /* &00RRGGBB, as the firmware's */
+  v->yoffset = 0;
+  return true;
+}
+
+bool display_set_dag(uint32_t dag, uint64_t physical)
+{
+  uint64_t daif;
+  bool     ok;
+
+  if (!native)
+    return false;
+  if (dag != 0)
+    return true;                          /* only Vinit means anything (h.halapi) */
+  daif = lock();
+  before(&head[0]);
+  ok = disp_flip(&head[0], &io, physical);
+  unlock(daif);
+  return ok;
+}
+
+/* --- the entries ----------------------------------------------------------------- */
+
+int HAL_VideoFlybackDevice(void)
+{
+  return native ? (int)head[0].port->irq : -1;
+}
+
+int HAL_VideoSetBlank(uint32_t blank, uint32_t dpms)
+{
+  uint64_t daif;
+  bool     ok;
+
+  (void)dpms;
+  if (!native)
+    return 0;
+  daif = lock();
+  before(&head[0]);
+  ok = disp_blank(&head[0], &io, blank != 0);
+  unlock(daif);
+  return ok ? 1 : 0;
+}
+
+static bool mode_from(const hal_video_timing_t *t, disp_mode_t *m)
+{
+  disp_vidc_t v = { t->pixel_khz,    t->h_sync,         t->h_back_porch, t->h_left_border,
+                    t->h_display,    t->h_right_border, t->h_front_porch, t->v_sync,
+                    t->v_back_porch, t->v_top_border,   t->v_display,    t->v_bottom_border,
+                    t->v_front_porch, t->sync_pol };
+
+  if (!disp_mode_from_vidc(&v, m))
+    return false;
+  (void)disp_mode_cea(m);
+  return true;
+}
+
+int HAL_VideoSetMode(uint32_t width, uint32_t height, uint32_t depth,
+                     const hal_video_timing_t *timing, hal_video_t *v)
+{
+  bool        vet = timing != NULL && (timing->flags & HAL_VIDEO_TIMING_VET) != 0;
+  uint32_t    pitch, size;
+  disp_mode_t m;
+  uint64_t    daif;
+  bool        ok;
+
+  if (!native || width == 0 || height == 0 || (depth != 16u && depth != 32u))
+    return 0;
+  pitch = (width * (depth / 8u) + 63u) & ~63u;         /* whole 64-byte fetches */
+  size = pitch * height * 2u;                           /* two banks */
+  if ((uint64_t)size > AREA_FB)
+    return 0;
+  if (timing != NULL && timing->pixel_khz != 0) {
+    if (!mode_from(timing, &m) || m.hdisplay != width || m.vdisplay != height)
+      return 0;
+    daif = lock();
+    ok = disp_set_mode(&head[0], &io, &m, area, pitch, depth, vet, AREA_FB);
+    unlock(daif);
+    if (vet)
+      return ok ? 1 : 0;
+    if (!ok) {
+      hlog("display: %u by %u at %u kHz not set: %s", (unsigned)width, (unsigned)height,
+           (unsigned)m.khz, head[0].why);
+      return 0;
+    }
+    hlog("display: HDMI 0 now %u by %u at %u.%02u Hz (%u kHz, VIC %u, %s range), %u bpp",
+         (unsigned)width, (unsigned)height, (unsigned)(disp_mode_centihz(&m) / 100u),
+         (unsigned)(disp_mode_centihz(&m) % 100u), (unsigned)m.khz, (unsigned)m.vic,
+         disp_mode_limited(&m) ? "limited" : "full", (unsigned)depth);
+  } else {
+    /* The size only: unscaled on the mode running, centred if smaller. */
+    if (vet)
+      return width <= head[0].width && height <= head[0].height ? 1 : 0;
+    daif = lock();
+    before(&head[0]);
+    ok = disp_set_framestore(&head[0], &io, area, pitch, width, height, depth);
+    unlock(daif);
+    if (!ok)
+      return 0;
+  }
+  fs.ours = true;
+  fs.base = area;
+  fs.size = size;
+  fs.width = width;
+  fs.height = height;
+  fs.pitch = pitch;
+  fs.depth = depth;
+  return HAL_VideoInfo(v);
+}
+
+/* The pointer's pixels go into one of the head's two buffers, the one
+ * the list does not name, before the list that names it is written. */
+static unsigned ptr_next[2];
+
+static bool pointer_shape(unsigned n, uint32_t w, uint32_t hh, const uint32_t *argb,
+                          uint32_t hx, uint32_t hy)
+{
+  unsigned  b = 2u * n + ptr_next[n];
+  volatile uint32_t *px;
+  uint64_t  daif;
+  bool      ok;
+
+  if (pointer_px == NULL || argb == NULL || w == 0 || hh == 0 || w > 64u || hh > 64u)
+    return false;
+  px = pointer_px + b * (POINTER_BYTES / 4u);
+  for (uint32_t i = 0; i < w * hh; i++)
+    px[i] = argb[i];
+  __asm__ volatile("dsb sy" : : : "memory");
+  daif = lock();
+  before(&head[n]);
+  ok = disp_pointer_shape(&head[n], &io, area + POINTER_AT + (uint64_t)b * POINTER_BYTES, w, hh,
+                          hx, hy);
+  unlock(daif);
+  if (ok)
+    ptr_next[n] ^= 1u;
+  return ok;
+}
+
+static bool pointer_at(unsigned n, int32_t x, int32_t y, bool shown)
+{
+  uint64_t daif = lock();
+  bool     ok;
+
+  before(&head[n]);
+  ok = disp_pointer_at(&head[n], &io, x, y, shown);
+  unlock(daif);
+  return ok;
+}
+
+static uint32_t told_shapes;
+
+int HAL_VideoPointer(uint32_t reason, uint32_t width, uint32_t height, const void *argb,
+                     int32_t x, int32_t y)
+{
+  if (!native)
+    return 0;
+  switch (reason) {
+    case 0:
+      return 1;
+    case 1:
+      if (!pointer_shape(0, width, height, (const uint32_t *)argb, (uint32_t)x, (uint32_t)y))
+        return 0;
+      told_shapes++;
+      return 1;
+    case 2:
+      return pointer_at(0, x, y, width != 0) ? 1 : 0;
+    case 3: {
+      hal_video_pointer_told_t *t = (hal_video_pointer_told_t *)(uintptr_t)argb;
+      const disp_head_t        *h = &head[0];
+      unsigned                  b = ptr_next[0] ^ 1u;
+
+      if (t == NULL || !h->ptr_have)
+        return 0;
+      t->width = h->ptr_w;
+      t->height = h->ptr_h;
+      t->hot_x = h->ptr_hx;
+      t->hot_y = h->ptr_hy;
+      t->x = h->ptr_x;
+      t->y = h->ptr_y;
+      t->shown = h->ptr_shown ? 1u : 0u;
+      t->shapes = told_shapes;
+      for (uint32_t i = 0; i < HAL_VIDEO_POINTER_SIDE * HAL_VIDEO_POINTER_SIDE; i++) {
+        uint32_t r = i / HAL_VIDEO_POINTER_SIDE, c = i % HAL_VIDEO_POINTER_SIDE;
+
+        t->argb[i] = r < h->ptr_h && c < h->ptr_w
+                         ? pointer_px[b * (POINTER_BYTES / 4u) + r * h->ptr_w + c]
+                         : 0u;
+      }
+      return 1;
+    }
+    default:
+      return 0;
+  }
+}
+
+int HAL_VideoEDID(uint32_t offset, uint8_t *buffer, uint32_t count)
+{
+  if (!native || buffer == NULL)
+    return -1;
+  return edid_read(0, offset, buffer, count);
+}
+
+void display_irq(int device)
+{
+  if (!native || device != (int)head[0].port->irq)
+    return;
+  vbl_last = now_ticks();
+  if (trylock()) {
+    head[0].vbl_on = true;
+    (void)disp_vblank(&head[0], &io);
+    unlock_only();
+  } else {
+    /* A mode set or a change holds the lock: the interrupt is only
+     * cleared at the pixel valve; whatever waits is made at the next. */
+    soc_write(head[0].port->pv + 0x28u, 1u << 7);
+  }
+}
+
+/* --- HAL_VideoHVS ---------------------------------------------------------------- */
+
+static int head1_state(hal_hvs_head_t *s, uint32_t size)
+{
+  const disp_head_t *h = &head[1];
+  uint64_t           daif;
+
+  if (s == NULL || size < sizeof *s)
+    return 0;
+  daif = lock();
+  *s = (hal_hvs_head_t){ 0 };
+  if (head1_taken) {
+    s->flags = HAL_HVS_HEAD_TAKEN | (disp_hotplug(h, &io) ? HAL_HVS_HEAD_HOTPLUG : 0u) |
+               (edid_len[1] != 0 ? HAL_HVS_HEAD_EDID : 0u);
+    s->width = h->width;
+    s->height = h->height;
+    s->pixel_khz = disp_tmds_khz(h);
+    s->centihz = h->mode_ours ? disp_mode_centihz(&h->mode) : 0;
+    s->pitch = h->fb_pitch;
+    s->fb = h->fb;
+    s->frame = disp_frame(h, &io);
+  }
+  for (unsigned i = 0; i + 1 < sizeof s->why && h->why[i] != 0; i++)
+    s->why[i] = h->why[i];
+  unlock(daif);
+  return 1;
+}
+
+static int head1_mode(const hal_hvs_head_mode_t *s)
+{
+  disp_mode_t m;
+  bool        vet, ok;
+  uint64_t    daif;
+
+  if (s == NULL || !mode_from(&s->timing, &m) || (s->depth != 16u && s->depth != 32u))
+    return 0;
+  vet = (s->timing.flags & HAL_VIDEO_TIMING_VET) != 0;
+  daif = lock();
+  ok = disp_set_mode(&head[1], &io, &m, s->fb, s->pitch, s->depth, vet, 0);
+  unlock(daif);
+  if (!vet)
+    hlog("display: HDMI 1 %u by %u at %u kHz: %s", (unsigned)m.hdisplay, (unsigned)m.vdisplay,
+         (unsigned)m.khz, ok ? "set" : head[1].why);
+  return ok ? 1 : 0;
+}
+
+int HAL_VideoHVS(uint32_t reason, uint32_t arg, hal_hvs_t *s)
+{
+  const disp_head_t *h = &head[0];
+  uint64_t           daif;
+  int                r = 0;
+
+  if (reason == 0) {
+    if (s == NULL)
+      return 0;
+    *s = (hal_hvs_t){ 0 };
+    if (!native)
+      return 1;
+    daif = lock();
+    s->flags = HAL_HVS_ON | HAL_HVS_FOUND | HAL_HVS_UNITY |
+               (h->ptr_have && h->ptr_shown ? HAL_HVS_POINTER : 0u);
+    s->channel = h->port->channel;
+    s->list = h->shown >= 0 ? h->slot[h->shown] : h->boot.list;
+    s->planes = h->blanked ? 0u : 1u + (h->ptr_have && h->ptr_shown ? 1u : 0u);
+    s->width = h->width;
+    s->height = h->height;
+    s->frame = disp_frame(h, &io);
+    s->finds = h->lists;
+    s->changed = h->waits;
+    s->pointer_x = h->ptr_x;
+    s->pointer_y = h->ptr_y;
+    s->pointer_shown = h->ptr_shown ? 1u : 0u;
+    s->list_planes = s->planes;
+    s->list_words = 8u * s->planes + 1u;
+    s->list_size = DISP_LIST_TO;
+    s->fb_bytes = (uint32_t)AREA_FB;
+    unlock(daif);
+    return 1;
+  }
+  if (reason == 1 || reason == 3)
+    return 1;
+  if (reason == 17) {
+    /* Doc.Plans.HDMIHotplug's bits: known, and the display the HAL's;
+     * the hotplug line.  No late take-over on the Pi 5. */
+    if (!native)
+      return 0;
+    return (int)(1u << 30 | 1u | (disp_hotplug(h, &io) ? 1u << 2 : 0u));
+  }
+  if (reason < 32 || reason > 38)
+    return 0;
+  if (reason == 32)
+    return head1_state((hal_hvs_head_t *)s, arg);
+  if (!head1_taken)
+    return 0;
+  switch (reason) {
+    case 33:
+      return edid_read(1, arg, (uint8_t *)s, 128u);
+    case 34:
+      return head1_mode((const hal_hvs_head_mode_t *)s);
+    case 35:
+      return pointer_shape(1, arg & 0xFFu, (arg >> 8) & 0xFFu, (const uint32_t *)s,
+                           (arg >> 16) & 0xFFu, arg >> 24) ? 1 : 0;
+    case 36: {
+      int32_t x = (int32_t)(arg << 17) >> 17, y = (int32_t)(arg << 2) >> 17;
+
+      return pointer_at(1, x, y, (arg & (1u << 30)) != 0) ? 1 : 0;
+    }
+    case 37:
+      daif = lock();
+      r = disp_blank(&head[1], &io, arg != 0) ? 1 : 0;
+      unlock(daif);
+      return r;
+    case 38:
+      daif = lock();
+      r = disp_flip(&head[1], &io, (uint64_t)(uintptr_t)s) ? 1 : 0;
+      unlock(daif);
+      return r;
+    default:
+      return 0;
+  }
+}
