@@ -327,6 +327,7 @@ static long memfd(const char *what, unsigned flags)
  * is what Linux says when it cannot, and an allocator then copies itself.
  * Application space, below 4 GB, is not a mapping: EFAULT. */
 #define VM_FLOOR 0x100000000ul
+#define APP_SPACE_BASE 0x8000ul
 
 static long copy_runs(unsigned long from, unsigned long to, unsigned long length)
 {
@@ -432,7 +433,7 @@ static long remap(unsigned long old, unsigned long old_size, unsigned long new_s
 /* mincore: whether each page is in memory.  OS_VM's committed pages are
  * (it has no swap); a reserved page is not; a free one is ENOMEM.
  * Application space below 4 GB is the task's, paged in as touched, and
- * said to be in. */
+ * said to be in; below it (&8000) is ENOMEM. */
 static long in_core(unsigned long at, unsigned long length, unsigned char *vec)
 {
 	unsigned long end, pages, i = 0;
@@ -444,6 +445,13 @@ static long in_core(unsigned long at, unsigned long length, unsigned char *vec)
 	pages = (length + 4095) / 4096;
 	while (i < pages) {
 		unsigned long page = at + i * 4096, run_end;
+		/* Below application space (&8000) is never the task's: ENOMEM,
+		 * as Linux for an unmapped page.  Mesa's EGL asks mincore
+		 * whether a wl_egl_window's first word is a pointer (version 3
+		 * puts the number 3 there, _eglPointerIsDereferenceable), and
+		 * "in" for page 0 sent every Wayland GL program to
+		 * wl_proxy_create_wrapper((void *)3) (tpi53d, 12/12/2026). */
+		if (page < APP_SPACE_BASE) return -ENOMEM;
 		if (page < VM_FLOOR) {
 			if (!__riscos_user_writable(vec + i, 1)) return -EFAULT;
 			vec[i++] = 1;
