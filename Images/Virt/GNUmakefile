@@ -44,7 +44,7 @@ MODS := \
   FileSys/FileSwitch:FileSwitch FileSys/ResourceFS:ResourceFS Internat/MsgTrans:MessageTrans \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Programmer/Obey:Obey \
-  Programmer/BootCmds:BootCmds FileSys/FSExtend:FSExtend Utilities/Terminal:Terminal Programmer/Debugger:Debugger \
+  Programmer/BootCmds:BootCmds FileSys/FSExtend:FSExtend FileSys/FSXDemo:FSXDemo Utilities/Terminal:Terminal Programmer/Debugger:Debugger \
   HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk FileSys/FatFS:FatFS FileSys/ADFS:ADFS \
   HWSupport/VirtioNet:VirtioNet HWSupport/VirtioInput:VirtioInput Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver Programmer/RemoteDebug:RemoteDebug \
   Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
