@@ -84,7 +84,8 @@ BOARD_GPU := HWSupport/VCHIQ:VCHIQ Video/HWSupport/V3D:V3D \
 # first, so the monitor is used when it takes audio and the jack otherwise.
 BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/BCMSound:BCMSound
 BOARD_NET :=
-BOARD_LATE :=
+# The start-up order (OS_BootOrder, Doc.Interface.BootDevices 3).
+BOARD_LATE := HWSupport/StartOrder:BCM2837Start
 # MMAL (*MMALDecode) is *RMLoaded for a decode; TryBoot is loaded from the
 # card.
 BOARD_BUILD := HWSupport/MMAL:MMAL Programmer/TryBoot:TryBoot

@@ -63,7 +63,8 @@ BOARD_NET :=
 # *TryBoot through boot.scr (TryBoot's c.rk3399), and the Pinebook Pro
 # keyboard and touchpad firmware updater (Doc.Interface.KBFlash), in the ROM
 # so that *KBFlash is there for recovery even with !Boot damaged.
-BOARD_LATE := Programmer/TryBoot:TryBootRK Programmer/KBFlash:KBFlash
+# The start-up order (OS_BootOrder, Doc.Interface.BootDevices 3).
+BOARD_LATE := Programmer/TryBoot:TryBootRK Programmer/KBFlash:KBFlash HWSupport/StartOrder:RK3399Start
 BOARD_BUILD :=
 
 include ../Common.mk

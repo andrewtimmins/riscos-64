@@ -45,7 +45,7 @@ MODS := \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Programmer/Obey:Obey \
   Programmer/BootCmds:BootCmds Utilities/Terminal:Terminal Programmer/Debugger:Debugger \
-  HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk FileSys/FatFS:FatFS FileSys/ADFS:ADFS \
+  HWSupport/PCI:PCI HWSupport/VirtioBlk:VirtioBlk HWSupport/StartOrder:VirtStart FileSys/FatFS:FatFS FileSys/ADFS:ADFS \
   HWSupport/VirtioNet:VirtioNet HWSupport/VirtioInput:VirtioInput Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver Programmer/RemoteDebug:RemoteDebug \
   Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
   Video/Render/ScrBlank:ScreenBlanker Video/UserI/ScrModes:ScreenModes Video/HWSupport/RKVideo:RKVideo \
