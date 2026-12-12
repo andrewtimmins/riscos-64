@@ -48,12 +48,10 @@ QEMU     ?= qemu-system-aarch64
 SMOKEARGS := -M virt,gic-version=2,virtualization=on -cpu cortex-a76 -smp 4 -m 2048 \
              -display none -monitor none -serial stdio -no-reboot
 
-# Milestone 1: the serial console and the * prompt.  The ROM is the
-# hardware-independent part of the Pi's, as the Pinebook's M1 was: the VDU
-# and render modules (the kernel's self-tests use them) but no display, USB,
-# disc, network or sound driver, and no desktop (Doc.Plans.RaspberryPi5 6).
+# The QEMU smoke ROM (milestone 1): the serial console and the * prompt,
+# the hardware-independent part of the Pi's, as the Pinebook's M1 was.
 S := ../../Sources
-MODS := \
+MODS_M1 := \
   FileSys/FileSwitch:FileSwitch FileSys/ResourceFS:ResourceFS Internat/MsgTrans:MessageTrans \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Desktop/Free:Free \
@@ -63,11 +61,29 @@ MODS := \
   Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
   Video/Render/ScrBlank:ScreenBlanker Video/UserI/ScrModes:ScreenModes \
   Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
-  Programmer/Debugger:Debugger FileSys/FatFS:FatFS FileSys/ADFS:ADFS \
-  Kernel/test:TestLegacy Kernel/test:TestSMP
+  Programmer/Debugger:Debugger FileSys/FatFS:FatFS FileSys/ADFS:ADFS
+
+# The Pi 5's ROM (Doc.Plans.RaspberryPi5 6, phase 2): the above, the desktop
+# on the firmware's framestore (as the Virt image runs its desktop), RP1's
+# USB, the SD card, and networking for when the Ethernet driver comes.
+MODS_DESKTOP := \
+  Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
+  Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
+  FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct FileSys/ResFiler:ResFiler \
+  Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
+  Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
+  Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
+  HWSupport/USB:USB HWSupport/SDCard:SDCard \
+  Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
+  Programmer/RemoteDebug:RemoteDebug Desktop/Desktop:Desktop
+MODS_TEST := Kernel/test:TestLegacy Kernel/test:TestSMP
+MODS := $(MODS_M1) $(MODS_DESKTOP) $(MODS_TEST)
+MODS_SMOKE := $(MODS_M1) $(MODS_TEST)
 
 MODDIRS  := $(sort $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))))
-MODULES  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
+modpaths = $(foreach m,$(1),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
+MODULES  := $(call modpaths,$(MODS))
+MODULES_SMOKE := $(call modpaths,$(MODS_SMOKE))
 COMPONENTS := $(TOOLS) $(KERNEL) $(MODDIRS)
 
 .PHONY: all components card smoke smoke-image clean
@@ -90,7 +106,7 @@ smoke-image: components
 	@$(MAKE) -s -C $(HAL) SMOKE=1
 	@mkdir -p $(WORK)
 	$(ROMLINK) -b $(SMOKEBASE) -o $(SMOKEIMG) $(HAL)/work-smoke/hal.elf@0 \
-	           $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES)
+	           $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES_SMOKE)
 	python3 -I $(TOOLS)/rk3399/imagesize $(SMOKEIMG)
 
 # The boot, to the * prompt, kept in work/smoke.log; QEMU is stopped after
