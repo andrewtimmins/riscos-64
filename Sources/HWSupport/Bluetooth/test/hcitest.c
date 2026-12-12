@@ -121,6 +121,13 @@ bool le_is_handle(uint16_t h) { (void)h; return false; }
 void inquiry_event(uint8_t c, const uint8_t *e, size_t n) { (void)c; (void)e; (void)n; }
 void pair_event(uint8_t c, const uint8_t *e, size_t n) { (void)c; (void)e; (void)n; }
 void l2cap_acl_in(uint16_t h, unsigned f, const uint8_t *p, size_t n) { (void)h; (void)f; (void)p; (void)n; }
+static uint16_t sco_handle_in;
+static size_t   sco_len_in;
+static uint8_t  sco_first_in;
+static unsigned sync_events;
+void sco_data_in(uint16_t h, const uint8_t *p, size_t n) { sco_handle_in = h; sco_len_in = n; sco_first_in = n ? p[0] : 0; }
+void sco_event(uint8_t c, const uint8_t *e, size_t n) { (void)e; (void)n; if (c == 0x2C || c == 0x2D) sync_events++; }
+void sco_command_status(uint16_t o, uint8_t s) { (void)o; (void)s; }
 
 /* --- helpers ------------------------------------------------------------------- */
 
@@ -250,8 +257,31 @@ static void test_refusal_said(void)
   hci_info(bt_say);
 }
 
+/* SCO: H4 type 3, the handle (packet status in bits 12-13 dropped), a
+ * one-byte length (Core Vol 4 Part E 5.4.3); ours framed the same. */
+bool packet_for_test(uint8_t type, const uint8_t *p, size_t n);
+void event_for_test(const uint8_t *p, size_t n);
+
+static void test_sco(void)
+{
+  static const uint8_t pkt[] = { 0x41, 0x30, 4, 0xAA, 1, 2, 3 };
+  uint8_t ev[19] = { 0x2C, 17 };
+
+  sco_len_in = 0;
+  (void)packet_for_test(H4_SCO, pkt, sizeof pkt);
+  CHECK(sco_handle_in == 0x041 && sco_len_in == 4 && sco_first_in == 0xAA);
+  sync_events = 0;
+  event_for_test(ev, sizeof ev);
+  CHECK(sync_events == 1);
+  sent_n = 0;
+  CHECK(hci_sco(0x041, pkt + 3, 4) && sent_n == 8 && sent[0] == H4_SCO && sent[1] == 0x41 && sent[2] == 0x00 &&
+        sent[3] == 4 && sent[4] == 0xAA);
+  sent_n = 0;
+}
+
 int main(void)
 {
+  test_sco();
   test_answered();
   test_lost_answer();
   test_never_answered();

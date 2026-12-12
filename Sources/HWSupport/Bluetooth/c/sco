@@ -1,0 +1,481 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Synchronous links for voice (h.sco; Doc.Plans.BluetoothVoice 2.3).
+ *
+ *   - Routing: the Broadcom chips on both boards send SCO to their PCM
+ *     pins unless told otherwise, and neither board wires those pins.
+ *     hci_bcm.c bcm_setup reads the PCM parameters (btbcm_read_pcm_int_
+ *     params, &FC1D) and writes them back with the device tree's
+ *     brcm,bt-pcm-int-params (btbcm_write_pcm_int_params, &FC1C: routing,
+ *     rate, frame sync, sync mode, clock mode); the binding's routing 1
+ *     is "Transport", which is what is written here, the other four bytes
+ *     kept as the chip had them (or the binding's example 02 00 01 01 if
+ *     it would not say).
+ *   - Ours: Setup Synchronous Connection (Core Vol 4 Part E 7.1.26) as
+ *     hci_conn.c hci_setup_sync_conn: bandwidth &1F40 both ways, the
+ *     voice setting, and the parameter sets of esco_param_msbc (T2, T1)
+ *     or esco_param_cvsd (S3, S2, S1, D1, D0; sco_param_cvsd D1, D0 when
+ *     the link has no eSCO), the next tried when the controller refuses
+ *     one with the statuses hci_sync_conn_complete_evt retries on (&0D,
+ *     &10, &11, &1A, &1C, &1E, &1F, &20).  Linux skips the 2-EV3 sets
+ *     when the remote has no EDR eSCO 2M; its features are not read
+ *     here, so those sets are tried and refused instead.
+ *   - Theirs: Accept Synchronous Connection Request as sco.c
+ *     sco_conn_defer_accept, from a device we expect it from (c.hfp has
+ *     a service level connection with it); otherwise Reject, &0F.
+ *   - Data: what comes goes to c.voice; c.voice sends as much back
+ *     (hci_sco), so the controller's own clock paces both directions. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm.h"
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "hfp.h"
+#include "sco.h"
+#include "stdio.h"
+#include "string.h"
+#include "voice.h"
+
+#define ESCO_HV1  0x0001u
+#define ESCO_HV3  0x0004u
+#define ESCO_EV3  0x0008u
+#define ESCO_2EV3 0x0040u
+#define EDR_ESCO_MASK 0x03C0u
+
+typedef struct { uint16_t pkt_type, max_latency; uint8_t retrans; } param_t;
+
+/* hci_conn.c */
+static const param_t esco_cvsd[] = {
+  { EDR_ESCO_MASK & ~ESCO_2EV3, 0x000A, 0x01 },   /* S3 */
+  { EDR_ESCO_MASK & ~ESCO_2EV3, 0x0007, 0x01 },   /* S2 */
+  { EDR_ESCO_MASK | ESCO_EV3,   0x0007, 0x01 },   /* S1 */
+  { EDR_ESCO_MASK | ESCO_HV3,   0xFFFF, 0x01 },   /* D1 */
+  { EDR_ESCO_MASK | ESCO_HV1,   0xFFFF, 0x01 },   /* D0 */
+};
+static const param_t sco_cvsd[] = {
+  { EDR_ESCO_MASK | ESCO_HV3,   0xFFFF, 0xFF },   /* D1 */
+  { EDR_ESCO_MASK | ESCO_HV1,   0xFFFF, 0xFF },   /* D0 */
+};
+static const param_t esco_msbc[] = {
+  { EDR_ESCO_MASK & ~ESCO_2EV3, 0x000D, 0x02 },   /* T2 */
+  { EDR_ESCO_MASK | ESCO_EV3,   0x0008, 0x02 },   /* T1 */
+};
+
+enum { L_FREE, L_SETUP, L_UP };
+
+static struct {
+  int      state;
+  bdaddr_t addr;
+  uint16_t handle, acl;
+  unsigned codec, attempt;
+  bool     ours;
+  unsigned packet;                          /* the controller's rx packet length */
+  uint8_t  air_mode, link_type;
+  uint64_t in, out, since;
+} link;
+
+static struct {
+  bool     used;
+  bdaddr_t addr;
+  unsigned codec;
+} expect;
+
+static unsigned  sco_mtu, sco_packets;
+static bool      routed;
+static char      why[96] = "the controller is not up yet";
+static bt_lock_t lock;
+
+void sco_set_limits(unsigned mtu, unsigned packets)
+{
+  sco_mtu = mtu;
+  sco_packets = packets;
+}
+
+bool sco_available(void)
+{
+  return routed;
+}
+
+const char *sco_why(void)
+{
+  return routed ? "" : why;
+}
+
+void sco_route_to_host(void)
+{
+  uint8_t r[8], p[5];
+  size_t  got = 0;
+  int     st;
+  bool    had = false;
+
+  if ((bcm.features[3] & 0x80u) == 0 && (bcm.features[1] & 0x08u) == 0) {
+    snprintf(why, sizeof why, "the controller has neither SCO nor eSCO links");
+    bt_log("voice: %s", why);
+    return;
+  }
+  st = hci_cmd_sync(BCM_OP_READ_PCM_INT, NULL, 0, r, sizeof r, &got, 2000);
+  if (st == 0 && got >= 6) {
+    memcpy(p, r + 1, 5);
+    had = true;
+  } else {
+    /* broadcom-bluetooth.yaml's example: [01 02 00 01 01] */
+    p[1] = 0x02; p[2] = 0x00; p[3] = 0x01; p[4] = 0x01;
+  }
+  bt_log("voice: the chip's PCM parameters %s: routing %u (0 PCM pins, 1 transport), rate %u, frame %u, "
+         "sync %u, clock %u", had ? "read" : "not readable, the binding's example used", had ? r[1] : 0u,
+         p[1], p[2], p[3], p[4]);
+  p[0] = 0x01;                              /* sco-routing 1: Transport */
+  st = hci_cmd_sync(BCM_OP_WRITE_PCM_INT, p, 5, NULL, 0, NULL, 2000);
+  if (st != 0) {
+    snprintf(why, sizeof why, "the chip refused SCO routing over HCI (Write PCM Int Params: %s &%02X)",
+             st < 0 ? "no answer" : "status", st < 0 ? 0u : (unsigned)st);
+    bt_log("voice: %s", why);
+    return;
+  }
+  routed = true;
+  why[0] = '\0';
+  bt_log("voice: SCO routed over HCI (Write PCM Int Params routing 1); SCO packets of %u bytes x %u; "
+         "%s", sco_mtu, sco_packets, (bcm.features[3] & 0x80u) ? "eSCO" : "SCO only");
+}
+
+/* --- the command blocks ---------------------------------------------------- */
+
+bool sco_setup_params(uint16_t acl, unsigned codec, unsigned attempt, bool esco, uint8_t out[17])
+{
+  const param_t *t;
+  unsigned       n;
+
+  if (codec == VOICE_MSBC) {
+    t = esco_msbc;
+    n = 2;
+  } else if (esco) {
+    t = esco_cvsd;
+    n = 5;
+  } else {
+    t = sco_cvsd;
+    n = 2;
+  }
+  if (attempt == 0 || attempt > n)
+    return false;
+  t += attempt - 1;
+  put16(out, acl);
+  out[2] = 0x40; out[3] = 0x1F; out[4] = 0; out[5] = 0;     /* transmit bandwidth &1F40 */
+  out[6] = 0x40; out[7] = 0x1F; out[8] = 0; out[9] = 0;     /* receive */
+  put16(out + 10, t->max_latency);
+  put16(out + 12, codec == VOICE_MSBC ? VOICE_SETTING_TRANSP : VOICE_SETTING_CVSD);
+  out[14] = t->retrans;
+  put16(out + 15, t->pkt_type);
+  return true;
+}
+
+/* hdev->esco_type from the local features (hci_event.c
+ * hci_cc_read_local_features; HV1 always, hci_core.c hci_alloc_dev). */
+uint16_t sco_esco_type(const uint8_t f[8])
+{
+  uint16_t t = ESCO_HV1;
+
+  if (f[1] & 0x10u) t |= 0x0002u;           /* LMP_HV2: ESCO_HV2 */
+  if (f[1] & 0x20u) t |= ESCO_HV3;          /* LMP_HV3 */
+  if (f[3] & 0x80u) t |= ESCO_EV3;          /* LMP_ESCO */
+  if (f[4] & 0x01u) t |= 0x0010u;           /* LMP_EV4: ESCO_EV4 */
+  if (f[4] & 0x02u) t |= 0x0020u;           /* LMP_EV5: ESCO_EV5 */
+  if (f[5] & 0x20u) t |= ESCO_2EV3;         /* LMP_EDR_ESCO_2M */
+  if (f[5] & 0x40u) t |= 0x0080u;           /* LMP_EDR_ESCO_3M: ESCO_3EV3 */
+  if (f[5] & 0x80u) t |= 0x0300u;           /* LMP_EDR_3S_ESCO: ESCO_2EV5 | ESCO_3EV5 */
+  return t;
+}
+
+size_t sco_accept_params(const bdaddr_t *a, unsigned codec, uint8_t link_type, const uint8_t features[8],
+                         uint8_t out[21])
+{
+  uint16_t esco = sco_esco_type(features), pkt;
+
+  /* hci_conn.c hci_conn_add for the request's link type: eSCO (2),
+   * esco_type & ~EDR_ESCO_MASK (every EDR type allowed); SCO (0) on an
+   * eSCO-capable controller, (esco_type & SCO_ESCO_MASK) | (esco_type &
+   * EDR_ESCO_MASK); else the HV types (pkt_type & SCO_PTYPE_MASK). */
+  if (link_type == 2)
+    pkt = (uint16_t)(esco & ~EDR_ESCO_MASK);
+  else if (features[3] & 0x80u)
+    pkt = (uint16_t)((esco & 0x0007u) | (esco & EDR_ESCO_MASK));
+  else
+    pkt = (uint16_t)(esco & 0x0007u);
+
+  memcpy(out, a->b, 6);
+  out[6] = 0x40; out[7] = 0x1F; out[8] = 0; out[9] = 0;    /* &1F40 */
+  out[10] = 0x40; out[11] = 0x1F; out[12] = 0; out[13] = 0;
+  if (codec == VOICE_MSBC) {
+    put16(out + 14, (pkt & ESCO_2EV3) ? 0x0008u : 0x000Du);
+    put16(out + 16, VOICE_SETTING_TRANSP);
+    out[18] = 0x02;
+  } else {
+    put16(out + 14, 0xFFFFu);
+    put16(out + 16, VOICE_SETTING_CVSD);
+    out[18] = 0xFF;
+  }
+  put16(out + 19, pkt);
+  return 21;
+}
+
+/* --- links ---------------------------------------------------------------- */
+
+static bool esco_capable(void)
+{
+  return (bcm.features[3] & 0x80u) != 0;    /* LMP_ESCO */
+}
+
+static bool send_setup(void)
+{
+  uint8_t p[17];
+
+  if (!sco_setup_params(link.acl, link.codec, link.attempt, esco_capable(), p))
+    return false;
+  bt_log("voice: Setup Synchronous Connection, %s, attempt %u (packet types &%04X, latency %u ms)",
+         link.codec == VOICE_MSBC ? "mSBC" : "CVSD", link.attempt, get16(p + 15), get16(p + 10));
+  return hci_cmd(HCI_OP_SETUP_SYNC_CONN, p, sizeof p);
+}
+
+bool sco_connect(conn_t *c, unsigned codec)
+{
+  if (c == NULL || c->state != CONN_UP || !routed)
+    return false;
+  bt_lock(&lock);
+  if (link.state != L_FREE) {
+    bool same = bt_addr_equal(&link.addr, &c->addr);
+    bt_unlock(&lock);
+    return same;
+  }
+  memset(&link, 0, sizeof link);
+  link.state = L_SETUP;
+  link.addr = c->addr;
+  link.acl = c->handle;
+  link.codec = codec;
+  link.attempt = 1;
+  link.ours = true;
+  link.since = bt_now_us();
+  bt_unlock(&lock);
+  if (!send_setup()) {
+    link.state = L_FREE;
+    return false;
+  }
+  return true;
+}
+
+void sco_expect(const bdaddr_t *a, unsigned codec)
+{
+  if (codec == 0) {
+    if (expect.used && bt_addr_equal(&expect.addr, a))
+      expect.used = false;
+    return;
+  }
+  expect.used = true;
+  expect.addr = *a;
+  expect.codec = codec;
+}
+
+void sco_disconnect(const bdaddr_t *a)
+{
+  uint8_t p[3];
+
+  if (link.state != L_UP || !bt_addr_equal(&link.addr, a))
+    return;
+  put16(p, link.handle);
+  p[2] = 0x13;                              /* remote user terminated */
+  (void)hci_cmd(HCI_OP_DISCONNECT, p, 3);
+}
+
+bool sco_link(const bdaddr_t *a, uint16_t *handle, unsigned *codec, unsigned *packet)
+{
+  if (link.state != L_UP || (a != NULL && !bt_addr_equal(&link.addr, a)))
+    return false;
+  if (handle != NULL) *handle = link.handle;
+  if (codec != NULL) *codec = link.codec;
+  if (packet != NULL) *packet = link.packet;
+  return true;
+}
+
+bool sco_conn_request(const uint8_t *e, size_t n)
+{
+  bdaddr_t a;
+  uint8_t  p[21];
+  char     t[BDADDR_TEXT];
+
+  if (n < 10 || e[9] == 0x01)
+    return false;                           /* ACL: c.conn's */
+  memcpy(a.b, e, 6);
+  bt_addr_text(&a, t);
+  if (!routed || !expect.used || !bt_addr_equal(&expect.addr, &a) || link.state != L_FREE) {
+    memcpy(p, a.b, 6);
+    p[6] = 0x0F;                            /* unacceptable BD_ADDR */
+    bt_log("voice: %s link from %s refused (%s)", e[9] == 2 ? "eSCO" : "SCO", t,
+           !routed ? why : link.state != L_FREE ? "a voice link is already up" : "no hands-free connection with it");
+    (void)hci_cmd(HCI_OP_REJECT_SYNC_CONN_REQ, p, 7);
+    return true;
+  }
+  bt_lock(&lock);
+  memset(&link, 0, sizeof link);
+  link.state = L_SETUP;
+  link.addr = a;
+  link.codec = expect.codec;
+  link.ours = false;
+  link.since = bt_now_us();
+  bt_unlock(&lock);
+  (void)sco_accept_params(&a, expect.codec, e[9], bcm.features, p);
+  bt_log("voice: %s link from %s accepted for %s", e[9] == 2 ? "eSCO" : "SCO", t,
+         expect.codec == VOICE_MSBC ? "mSBC" : "CVSD");
+  (void)hci_cmd(HCI_OP_ACCEPT_SYNC_CONN_REQ, p, sizeof p);
+  return true;
+}
+
+static bool retry_status(uint8_t s)
+{
+  return s == 0x0D || s == 0x10 || s == 0x11 || s == 0x1A || s == 0x1C || s == 0x1E || s == 0x1F ||
+         s == 0x20;
+}
+
+void sco_event(uint8_t code, const uint8_t *e, size_t n)
+{
+  char t[BDADDR_TEXT];
+
+  if (code == HCI_EV_SYNC_CONN_COMPLETE && n >= 17) {
+    /* status, handle, bdaddr, link type, tx interval, retransmission
+     * window, rx packet length, tx packet length, air mode (7.7.35) */
+    bdaddr_t a;
+    memcpy(a.b, e + 3, 6);
+    bt_addr_text(&a, t);
+    if (link.state != L_SETUP || !bt_addr_equal(&link.addr, &a))
+      return;
+    if (e[0] != 0) {
+      if (link.ours && retry_status(e[0])) {
+        link.attempt++;
+        if (send_setup())
+          return;
+      }
+      bt_log("voice: the voice link with %s failed: HCI status &%02X", t, e[0]);
+      link.state = L_FREE;
+      hfp_sco_state(&a, false, link.codec);
+      return;
+    }
+    link.handle = (uint16_t)(get16(e + 1) & 0x0FFFu);
+    link.link_type = e[9];
+    link.packet = get16(e + 12);
+    link.air_mode = e[16];
+    link.state = L_UP;
+    if (link.packet == 0 || link.packet > 255)
+      link.packet = sco_mtu != 0 && sco_mtu < 60 ? sco_mtu : 60;
+    bt_log("voice: %s link with %s up (handle %u, %s air mode %u, packets of %u/%u bytes, interval %u slots)",
+           e[9] == 2 ? "eSCO" : "SCO", t, link.handle, link.codec == VOICE_MSBC ? "mSBC," : "CVSD,",
+           e[16], get16(e + 12), get16(e + 14), e[10]);
+    voice_link_up(&a, link.handle, link.codec, link.packet);
+    hfp_sco_state(&a, true, link.codec);
+    return;
+  }
+  if (code == HCI_EV_SYNC_CONN_CHANGED && n >= 9 && link.state == L_UP &&
+      (get16(e + 1) & 0x0FFFu) == link.handle && e[0] == 0) {
+    link.packet = get16(e + 5) != 0 ? get16(e + 5) : link.packet;
+    bt_log("voice: link changed: interval %u, packets of %u bytes", e[3], link.packet);
+  }
+}
+
+/* Setup Synchronous Connection refused outright (Command Status): the
+ * next parameter set, as for a refused Complete. */
+void sco_command_status(uint16_t opcode, uint8_t status)
+{
+  bdaddr_t a;
+
+  if (status == 0 || link.state != L_SETUP)
+    return;
+  if (opcode == HCI_OP_SETUP_SYNC_CONN && link.ours) {
+    if (retry_status(status)) {
+      link.attempt++;
+      if (send_setup())
+        return;
+    }
+  } else if (opcode != HCI_OP_ACCEPT_SYNC_CONN_REQ) {
+    return;
+  }
+  a = link.addr;
+  bt_log("voice: the controller refused the voice link: status &%02X", status);
+  link.state = L_FREE;
+  hfp_sco_state(&a, false, link.codec);
+}
+
+bool sco_disconnected(uint16_t handle, uint8_t reason)
+{
+  bdaddr_t a;
+
+  if (link.state != L_UP || link.handle != handle)
+    return false;
+  a = link.addr;
+  bt_log("voice: the voice link ended (reason &%02X; %llu packets in, %llu out)", reason,
+         (unsigned long long)link.in, (unsigned long long)link.out);
+  link.state = L_FREE;
+  voice_link_down(&a);
+  hfp_sco_state(&a, false, link.codec);
+  return true;
+}
+
+void sco_acl_gone(const bdaddr_t *a)
+{
+  if (link.state != L_FREE && bt_addr_equal(&link.addr, a)) {
+    bdaddr_t b = link.addr;
+    bool     up = link.state == L_UP;
+    link.state = L_FREE;
+    if (up)
+      voice_link_down(&b);
+  }
+  if (expect.used && bt_addr_equal(&expect.addr, a))
+    expect.used = false;
+}
+
+void sco_data_in(uint16_t handle, const uint8_t *p, size_t n)
+{
+  if (link.state != L_UP || handle != link.handle)
+    return;
+  link.in++;
+  voice_sco_in(p, n);
+}
+
+void sco_counted_out(void)
+{
+  link.out++;
+}
+
+void sco_reset(void)
+{
+  memset(&link, 0, sizeof link);
+  expect.used = false;
+  routed = false;
+  snprintf(why, sizeof why, "the controller was reset");
+}
+
+void sco_info(void (*out)(const char *format, ...))
+{
+  char t[BDADDR_TEXT] = "-";
+
+  if (link.state != L_FREE)
+    bt_addr_text(&link.addr, t);
+  out("  Voice link: %s%s; routing over HCI %s%s; SCO buffers %u x %u; state %d with %s, codec %s, "
+      "attempt %u, packets of %u, in %llu out %llu", routed ? "available" : "unavailable: ", routed ? "" : why,
+      routed ? "set" : "not set", "", sco_mtu, sco_packets, link.state, t,
+      link.codec == VOICE_MSBC ? "mSBC" : link.codec == VOICE_CVSD ? "CVSD" : "-", link.attempt, link.packet,
+      (unsigned long long)link.in, (unsigned long long)link.out);
+}
