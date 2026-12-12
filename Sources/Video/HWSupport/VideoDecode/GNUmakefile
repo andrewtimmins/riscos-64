@@ -34,8 +34,15 @@ BOARD    ?= rk3399
 ifeq ($(BOARD),bcm2837)
 WORK     := work-bcm2837
 ENGINE   := vcengine
+else ifeq ($(BOARD),bcm2712)
+# The Pi 5: the BCM2712's HEVC block (c.rpivid, c.rpiengine; Doc.Plans.
+# Pi5GPU 3.7), stateless as rkvdec is; HEVC only.  The RK3399's parsers
+# for the other codecs are built (c.v4l2 names them) but never offered.
+WORK     := work-bcm2712
+ENGINE   := rpiengine rpivid hevc mpeg2 vp8 vp8tables vp9 vp9tables
+ENGINE_CFLAGS := -DVDEC_RKVDEC -DVDEC_RPIVID -DVDEC_HEVC_ONLY
 else
-ENGINE   := hantro rkengine hevc rkvdec mpeg2 vp8 vp8tables vp9 vp9tables
+ENGINE   := hantro rkengine hevc rkvdec rkvpure mpeg2 vp8 vp8tables vp9 vp9tables
 ENGINE_CFLAGS := -DVDEC_RKVDEC
 endif
 OBJ      := $(WORK)/o
@@ -74,7 +81,7 @@ $(OBJ)/VideoDecodeHdr.s $(OBJ)/VideoDecodeHdr.h &: cmhg/VideoDecodeHdr VersionNu
 $(OBJ)/VideoDecodeHdr.o: $(OBJ)/VideoDecodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/h264 h/hantro h/hevc h/rkvdec h/mpeg2 h/vp8 h/vp9 h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% h/h264 h/hantro h/hevc h/rkvdec h/rpivid h/mpeg2 h/vp8 h/vp9 h/vdec h/engine h/mmalmsg $(OBJ)/VideoDecodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/VideoDecode.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

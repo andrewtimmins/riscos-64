@@ -1,0 +1,695 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v7hw.c: the V3D 7.1 block (Doc.Plans.Pi5GPU 2.1, 3.4, 4): its start,
+ * MMU, interrupts and the job queue.
+ *
+ * Facts from Linux's drivers/gpu/drm/v3d (v3d_drv.c v3d_platform_drm_probe,
+ * v3d_idle_sms, v3d_power_off_sms; v3d_gem.c v3d_init_core, v3d_reset,
+ * v3d_reset_sms; v3d_mmu.c v3d_mmu_set_page_table, v3d_mmu_flush_all;
+ * v3d_irq.c v3d_irq, v3d_hub_irq, v3d_irq_enable, v3d_overflow_mem_work;
+ * v3d_sched.c the timeouts; GPL-2.0, nothing copied).
+ *
+ * The queue is the Panfrost module's shape (its c.gpu, our own code): jobs
+ * in submission order, one at a time; a job is the steps of one submit
+ * (c.v7enc), each started when the one before ends (from the interrupt),
+ * so the block does one thing at a time.  A job's sequence number is its
+ * fence; since jobs end in order, "seqno has ended" is
+ * v7_completed() >= seqno.  BOs are given back by the done worker, never at
+ * interrupt time.
+ *
+ * Hangs (v3d_sched.c's timeouts, 500 ms): whoever waits looks at the
+ * running step; if it has run 500 ms since it last moved (the CLE's
+ * current and return addresses, the CSD's batches left), the GPU is reset
+ * (the SMS reset, the power domain off and on through HAL_GPU 2 and 1,
+ * the core set up again, the MMU and interrupts on again), the job failed
+ * and the next one started.
+ *
+ * Binner memory (v3d_irq.c): the binner says it is out of memory
+ * (OUTOMEM, edge-signalled, and it waits); the overflow worker gives it
+ * 256 KB from the pool at PTB BPOA/BPOS, kept with the job until it ends
+ * (its render step reads the tile lists written there). */
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "linuxbits.h"
+#include "v3d7.h"
+
+#define EntryNo_HAL_GPU    145            /* Kernel h.halapi */
+#define QUEUE              64u
+#define OVERFLOWS          32u
+#define OVERFLOW_BYTES     (256u * 1024u)
+#define HANG_NS            500000000LL
+#define RECENT             16u
+
+typedef struct {
+	uint64_t       seqno;
+	v7_work_t      w;
+	struct v7_bo **bos;
+	uint32_t       count;
+	struct v7_bo  *overflow[OVERFLOWS];
+	unsigned       noverflow;
+	unsigned       step;              /* index into w.steps */
+	bool           failed;
+	uint64_t       moved_ns;          /* when the step last made progress */
+	uint32_t       prog_a, prog_b;
+} job_t;
+
+v7_ident_t        v7_ident;
+volatile uint32_t v7_done_word;
+
+static volatile uint8_t *hub, *core, *sms;
+static bool              started;
+static spinlock_t        job_lock;
+static job_t             queue[QUEUE], done[QUEUE];
+static unsigned          q_head, q_count, d_head, d_count;
+static bool              running;
+static uint64_t          next_seqno = 1;
+static volatile uint64_t completed;
+static uint64_t          failed_recent[RECENT];
+static unsigned          failed_next;
+static struct mutex      reset_lock;
+static volatile uint32_t outomem_pending;
+static unsigned          irqs[2], resets, mmu_faults, overflows_given;
+static uint64_t          jobs_done, busy_ns, busy_since;
+
+/* --- the registers ------------------------------------------------------------------ */
+
+static volatile uint32_t *reg(unsigned block, uint32_t off)
+{
+	volatile uint8_t *b = block == V7_BLOCK_HUB ? hub : block == V7_BLOCK_CORE ? core : sms;
+
+	return (volatile uint32_t *)(b + off);
+}
+
+static uint32_t io_rd(void *ctx, unsigned block, uint32_t off)
+{
+	(void)ctx;
+	return *reg(block, off);
+}
+
+static void io_wr(void *ctx, unsigned block, uint32_t off, uint32_t v)
+{
+	(void)ctx;
+	*reg(block, off) = v;
+}
+
+static const v7_io_t io = { io_rd, io_wr, NULL };
+
+uint32_t v7_hub_read(uint32_t off)
+{
+	return *reg(V7_BLOCK_HUB, off);
+}
+
+uint32_t v7_core_read(uint32_t off)
+{
+	return *reg(V7_BLOCK_CORE, off);
+}
+
+static long hal_gpu(long reason)
+{
+	long result = 0;
+
+	if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), reason, 0L, 0L,
+		  (long)EntryNo_HAL_GPU, &result) != NULL)
+		return 0;
+	return result;
+}
+
+/* Wait until (reg & mask) == want, for at most us microseconds. */
+static bool wait_reg(unsigned block, uint32_t off, uint32_t mask, uint32_t want, unsigned us)
+{
+	uint64_t until = v3d_now_ns() + (uint64_t)us * 1000u;
+
+	do {
+		if ((*reg(block, off) & mask) == want)
+			return true;
+	} while (v3d_now_ns() < until);
+	return (*reg(block, off) & mask) == want;
+}
+
+static bool sms_state_not(uint32_t a, uint32_t b, unsigned us)
+{
+	uint64_t until = v3d_now_ns() + (uint64_t)us * 1000u;
+
+	for (;;) {
+		uint32_t s = V7_SMS_STATE(*reg(V7_BLOCK_SMS, V7_SMS_REE_CS));
+
+		if (s != a && s != b)
+			return true;
+		if (v3d_now_ns() >= until)
+			return false;
+	}
+}
+
+/* v3d_reset_sms. */
+static bool sms_reset(void)
+{
+	*reg(V7_BLOCK_SMS, V7_SMS_REE_CS) = V7_SMS_RESET_REQUEST;
+	if (!sms_state_not(V7_SMS_ISOLATING, V7_SMS_RESETTING, 100000u)) {
+		v3d_log("V3D 7.1: the SMS did not finish its reset (REE_CS &%08X)",
+			(unsigned)*reg(V7_BLOCK_SMS, V7_SMS_REE_CS));
+		return false;
+	}
+	return true;
+}
+
+/* v3d_idle_sms: out of power off, then reset. */
+static bool sms_start(void)
+{
+	uint32_t before = *reg(V7_BLOCK_SMS, V7_SMS_TEE_CS);
+
+	*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS) = V7_SMS_CLEAR_POWER_OFF;
+	if (!wait_reg(V7_BLOCK_SMS, V7_SMS_TEE_CS, 0xFu, V7_SMS_IDLE, 100000u)) {
+		v3d_log("V3D 7.1: the SMS did not come out of power off (TEE_CS &%08X, was &%08X)",
+			(unsigned)*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS), (unsigned)before);
+		return false;
+	}
+	if (!sms_reset())
+		return false;
+	v3d_log("V3D 7.1: SMS idle (TEE_CS was &%08X, now &%08X; REE_CS &%08X)", (unsigned)before,
+		(unsigned)*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS),
+		(unsigned)*reg(V7_BLOCK_SMS, V7_SMS_REE_CS));
+	return true;
+}
+
+static void sms_power_off(void)
+{
+	*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS) = V7_SMS_POWER_OFF;
+	if (!wait_reg(V7_BLOCK_SMS, V7_SMS_TEE_CS, 0xFu, V7_SMS_POWERED_OFF, 100000u))
+		v3d_log("V3D 7.1: the SMS did not power off (TEE_CS &%08X)",
+			(unsigned)*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS));
+}
+
+/* v3d_init_core: every L2T flush flushes the whole cache. */
+static void core_init(void)
+{
+	*reg(V7_BLOCK_CORE, V7_CTL_L2TFLSTA) = 0;
+	*reg(V7_BLOCK_CORE, V7_CTL_L2TFLEND) = ~0u;
+}
+
+static bool mmu_flush(void)
+{
+	bool ok = true;
+
+	*reg(V7_BLOCK_HUB, V7_MMUC_CONTROL) = V7_MMUC_FLUSH | V7_MMUC_ENABLE;
+	if (!wait_reg(V7_BLOCK_HUB, V7_MMUC_CONTROL, V7_MMUC_FLUSHING, 0, 100000u)) {
+		v3d_log("V3D 7.1: the MMU cache did not finish its flush");
+		ok = false;
+	}
+	*reg(V7_BLOCK_HUB, V7_MMU_CTL) = *reg(V7_BLOCK_HUB, V7_MMU_CTL) | V7_MMU_CTL_TLB_CLEAR;
+	if (!wait_reg(V7_BLOCK_HUB, V7_MMU_CTL, V7_MMU_CTL_TLB_CLEARING, 0, 100000u)) {
+		v3d_log("V3D 7.1: the MMU's TLB did not finish clearing");
+		ok = false;
+	}
+	return ok;
+}
+
+/* v3d_mmu_set_page_table. */
+static bool mmu_on(void)
+{
+	*reg(V7_BLOCK_HUB, V7_MMU_PT_PA_BASE) = (uint32_t)(v7_pt_phys() >> V7_PAGE_SHIFT);
+	*reg(V7_BLOCK_HUB, V7_MMU_CTL) = V7_MMU_CTL_ON;
+	*reg(V7_BLOCK_HUB, V7_MMU_ILLEGAL_ADDR) =
+		(uint32_t)(v7_scratch_phys() >> V7_PAGE_SHIFT) | V7_MMU_ILLEGAL_ENABLE;
+	*reg(V7_BLOCK_HUB, V7_MMUC_CONTROL) = V7_MMUC_ENABLE;
+	return mmu_flush();
+}
+
+/* v3d_irq_enable: ours on, every other masked; anything pending cleared. */
+static void irqs_on(void)
+{
+	*reg(V7_BLOCK_CORE, V7_CTL_INT_CLR) = V7_CORE_IRQS;
+	*reg(V7_BLOCK_HUB, V7_HUB_INT_CLR) = V7_HUB_IRQS;
+	*reg(V7_BLOCK_CORE, V7_CTL_INT_MSK_SET) = ~V7_CORE_IRQS;
+	*reg(V7_BLOCK_CORE, V7_CTL_INT_MSK_CLR) = V7_CORE_IRQS;
+	*reg(V7_BLOCK_HUB, V7_HUB_INT_MSK_SET) = ~V7_HUB_IRQS;
+	*reg(V7_BLOCK_HUB, V7_HUB_INT_MSK_CLR) = V7_HUB_IRQS;
+}
+
+static void irqs_off(void)
+{
+	*reg(V7_BLOCK_CORE, V7_CTL_INT_MSK_SET) = ~0u;
+	*reg(V7_BLOCK_HUB, V7_HUB_INT_MSK_SET) = ~0u;
+	*reg(V7_BLOCK_CORE, V7_CTL_INT_CLR) = ~0u;
+	*reg(V7_BLOCK_HUB, V7_HUB_INT_CLR) = ~0u;
+}
+
+static void read_ident(void)
+{
+	uint32_t mmu = *reg(V7_BLOCK_HUB, V7_MMU_DEBUG_INFO);
+
+	for (unsigned i = 0; i < 4; i++)
+		v7_ident.hub_ident[i] = *reg(V7_BLOCK_HUB, V7_HUB_IDENT0 + 4u * i);
+	for (unsigned i = 0; i < 3; i++)
+		v7_ident.core_ident[i] = *reg(V7_BLOCK_CORE, V7_CTL_IDENT0 + 4u * i);
+	v7_ident.uifcfg = *reg(V7_BLOCK_HUB, V7_HUB_UIFCFG);
+	v7_ident.version = V7_IDENT1_TVER(v7_ident.hub_ident[1]) * 10u +
+			   V7_IDENT1_REV(v7_ident.hub_ident[1]);
+	v7_ident.va_width = V7_MMU_VA_WIDTH(mmu);
+	v7_ident.pa_width = V7_MMU_PA_WIDTH(mmu);
+}
+
+bool v7_hw_start(uint64_t base, uint32_t length)
+{
+	long mapped = 0;
+
+	if (length < V7_MAP_LENGTH) {
+		v3d_log("V3D 7.1: the HAL's range (&%X bytes) is shorter than hub, core and SMS",
+			(unsigned)length);
+		return false;
+	}
+	if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)base, (long)V7_MAP_LENGTH, &mapped) !=
+	    NULL || mapped == 0) {
+		v3d_log("V3D 7.1: the registers at &%lX could not be mapped (OS_Memory 13)",
+			(unsigned long)base);
+		return false;
+	}
+	hub = (volatile uint8_t *)(uintptr_t)mapped;
+	core = hub + V7_CORE0_OFFSET;
+	sms = hub + V7_SMS_OFFSET;
+	if (!sms_start())
+		return false;
+	read_ident();
+	v3d_log("V3D 7.1: HUB_IDENT0-3 &%08X &%08X &%08X &%08X, CORE0_IDENT0-2 &%08X &%08X &%08X; "
+		"version %u.%u, %u core(s), VA %u bits, PA %u bits",
+		(unsigned)v7_ident.hub_ident[0], (unsigned)v7_ident.hub_ident[1],
+		(unsigned)v7_ident.hub_ident[2], (unsigned)v7_ident.hub_ident[3],
+		(unsigned)v7_ident.core_ident[0], (unsigned)v7_ident.core_ident[1],
+		(unsigned)v7_ident.core_ident[2], v7_ident.version / 10u, v7_ident.version % 10u,
+		(unsigned)V7_IDENT1_NCORES(v7_ident.hub_ident[1]), v7_ident.va_width,
+		v7_ident.pa_width);
+	if (v7_ident.version / 10u != 7u) {
+		v3d_log("V3D 7.1: this block says version %u.%u, not 7.x; left alone",
+			v7_ident.version / 10u, v7_ident.version % 10u);
+		return false;
+	}
+	if ((v7_ident.hub_ident[2] & V7_IDENT2_WITH_MMU) == 0) {
+		v3d_log("V3D 7.1: HUB_IDENT2 says there is no MMU; left alone");
+		return false;
+	}
+	core_init();
+	if (!v7_mem_init())
+		return false;
+	if (!mmu_on())
+		return false;
+	irqs_on();
+	started = true;
+	return true;
+}
+
+void v7_hw_stop(void)
+{
+	if (!started)
+		return;
+	irqs_off();
+	started = false;
+	sms_power_off();
+	(void)hal_gpu(2);
+}
+
+bool v7_hw_running(void)
+{
+	return started;
+}
+
+/* --- the queue ------------------------------------------------------------------------ */
+
+uint64_t v7_completed(void)
+{
+	return __atomic_load_n(&completed, __ATOMIC_ACQUIRE);
+}
+
+bool v7_job_failed(uint64_t seqno)
+{
+	for (unsigned i = 0; i < RECENT; i++)
+		if (failed_recent[i] == seqno && seqno != 0)
+			return true;
+	return false;
+}
+
+/* The running job's current step from its index: its start (job_lock
+ * held), going on past steps that finish at once. */
+static void start_step(job_t *j)
+{
+	while (j->step < j->w.nsteps) {
+		int r = v7_step_start(&io, &j->w, j->w.steps[j->step]);
+
+		if (r == 0) {
+			j->moved_ns = v3d_now_ns();
+			j->prog_a = j->prog_b = 0;
+			return;
+		}
+		if (r < 0) {
+			j->failed = true;
+			v3d_log("V3D 7.1: job %llu: the %s did not finish", (unsigned long long)j->seqno,
+				v7_step_name(j->w.steps[j->step]));
+		}
+		j->step++;
+	}
+}
+
+static void finish_running(void);
+
+/* The queue's head, started (job_lock held). */
+static void start_head(void)
+{
+	while (q_count != 0 && !running) {
+		job_t *j = &queue[q_head];
+
+		running = true;
+		busy_since = v3d_now_ns();
+		j->step = 0;
+		start_step(j);
+		if (j->step >= j->w.nsteps)
+			finish_running();             /* nothing waits for an interrupt */
+	}
+}
+
+/* The head ends: to the done list, the next one started (job_lock held). */
+static void finish_running(void)
+{
+	job_t *j = &queue[q_head];
+
+	if (j->failed) {
+		failed_recent[failed_next++ % RECENT] = j->seqno;
+		v3d_log("V3D 7.1: job %llu failed", (unsigned long long)j->seqno);
+	}
+	__atomic_store_n(&completed, j->seqno, __ATOMIC_RELEASE);
+	done[(d_head + d_count) % QUEUE] = *j;
+	d_count++;
+	q_head = (q_head + 1u) % QUEUE;
+	q_count--;
+	running = false;
+	jobs_done++;
+	busy_ns += v3d_now_ns() - busy_since;
+	__atomic_add_fetch(&v7_done_word, 1u, __ATOMIC_RELEASE);
+}
+
+static void reset_if_hung(void);
+
+uint64_t v7_submit(const v7_work_t *w, struct v7_bo **bos, uint32_t count, int *err)
+{
+	if (!started) {
+		*err = -ENODEV;
+		return 0;
+	}
+	for (unsigned tries = 0;; tries++) {
+		uint32_t word = __atomic_load_n(&v7_done_word, __ATOMIC_ACQUIRE);
+
+		reset_if_hung();
+		spin_lock(&job_lock);
+		if (q_count + d_count < QUEUE) {
+			job_t   *j = &queue[(q_head + q_count) % QUEUE];
+			uint64_t seqno = next_seqno++;
+
+			*j = (job_t){ .seqno = seqno, .w = *w, .bos = bos, .count = count };
+			for (uint32_t i = 0; i < count; i++)
+				bos[i]->last_seqno = seqno;
+			q_count++;
+			start_head();
+			spin_unlock(&job_lock);
+			v3d_futex_wake(&v7_done_word);
+			v3d_worker_wake(v7_done_worker);
+			return seqno;
+		}
+		spin_unlock(&job_lock);
+		v3d_worker_wake(v7_done_worker);
+		if (tries > 100) {
+			*err = -EBUSY;
+			return 0;
+		}
+		v3d_futex_wait(&v7_done_word, word, 50000000L);
+	}
+}
+
+int v7_wait_seqno(uint64_t seqno, int64_t deadline)
+{
+	for (;;) {
+		uint32_t word = __atomic_load_n(&v7_done_word, __ATOMIC_ACQUIRE);
+		int64_t  now, left;
+
+		if (v7_completed() >= seqno)
+			return 0;
+		reset_if_hung();
+		if (v7_completed() >= seqno)
+			return 0;
+		now = (int64_t)v3d_now_ns();
+		if (deadline <= now)
+			return -ETIMEDOUT;
+		left = deadline - now;
+		v3d_futex_wait(&v7_done_word, word, left < 100000000LL ? left : 100000000LL);
+	}
+}
+
+void v7_done_work(void)
+{
+	for (;;) {
+		job_t j;
+		bool  any = false;
+
+		spin_lock(&job_lock);
+		if (d_count != 0) {
+			j = done[d_head];
+			d_head = (d_head + 1u) % QUEUE;
+			d_count--;
+			any = true;
+		}
+		spin_unlock(&job_lock);
+		if (!any)
+			break;
+		for (uint32_t i = 0; i < j.count; i++)
+			v7_bo_put(j.bos[i]);
+		free(j.bos);
+		for (unsigned i = 0; i < j.noverflow; i++)
+			v7_bo_put(j.overflow[i]);
+	}
+	(void)_swix(OS_Descriptor, _IN(0), 21L);       /* Changed: sync files may be ready */
+}
+
+/* --- interrupts ------------------------------------------------------------------------ */
+
+/* The running step ended if bit of block's status is its interrupt. */
+static void step_ended(unsigned block, uint32_t sts)
+{
+	job_t   *j;
+	unsigned want_block;
+	uint32_t bit;
+
+	if (!running)
+		return;
+	j = &queue[q_head];
+	if (j->step >= j->w.nsteps)
+		return;
+	bit = v7_step_irq(j->w.steps[j->step], &want_block);
+	if (bit == 0 || want_block != block || (sts & bit) == 0)
+		return;
+	j->step++;
+	start_step(j);
+	if (j->step >= j->w.nsteps) {
+		finish_running();
+		start_head();
+	}
+}
+
+void v7_irq(unsigned block)
+{
+	if (!started)
+		return;
+	if (block == V7_BLOCK_CORE) {
+		uint32_t sts = *reg(V7_BLOCK_CORE, V7_CTL_INT_STS);
+
+		irqs[0]++;
+		if (sts == 0)
+			return;
+		*reg(V7_BLOCK_CORE, V7_CTL_INT_CLR) = sts;
+		if ((sts & V7_INT_OUTOMEM) != 0) {
+			__atomic_store_n(&outomem_pending, 1u, __ATOMIC_RELEASE);
+			v3d_worker_wake(v7_overflow_worker);
+		}
+		spin_lock(&job_lock);
+		step_ended(V7_BLOCK_CORE, sts);
+		spin_unlock(&job_lock);
+	} else {
+		uint32_t sts = *reg(V7_BLOCK_HUB, V7_HUB_INT_STS);
+
+		irqs[1]++;
+		if (sts == 0)
+			return;
+		*reg(V7_BLOCK_HUB, V7_HUB_INT_CLR) = sts;
+		if ((sts & V7_HUB_MMU_FAULTS) != 0) {
+			uint32_t id = *reg(V7_BLOCK_HUB, V7_MMU_VIO_ID) >> 5;
+			uint64_t addr = (uint64_t)*reg(V7_BLOCK_HUB, V7_MMU_VIO_ADDR)
+					<< (v7_ident.va_width > 32u ? v7_ident.va_width - 32u : 0u);
+			static const char *const client[8] = { "L2T", "PTB", "PSE", "TLB",
+							       "CLE", "TFU", "MMU", "GMP" };
+
+			/* The sticky bits: written back to clear them. */
+			*reg(V7_BLOCK_HUB, V7_MMU_CTL) = *reg(V7_BLOCK_HUB, V7_MMU_CTL);
+			mmu_faults++;
+			v3d_log("V3D 7.1: MMU fault from %s (%u) at &%llX%s%s%s", id < 8u ? client[id] : "?",
+				(unsigned)id, (unsigned long long)addr,
+				(sts & V7_HUB_INT_MMU_WRV) ? ", write violation" : "",
+				(sts & V7_HUB_INT_MMU_PTI) ? ", page table entry invalid" : "",
+				(sts & V7_HUB_INT_MMU_CAP) ? ", capacity exceeded" : "");
+			spin_lock(&job_lock);
+			if (running)
+				queue[q_head].failed = true;
+			spin_unlock(&job_lock);
+		}
+		if ((sts & V7_HUB_INT_GMPV) != 0)
+			v3d_log("V3D 7.1: GMP violation");
+		spin_lock(&job_lock);
+		step_ended(V7_BLOCK_HUB, sts);
+		spin_unlock(&job_lock);
+	}
+	v3d_futex_wake(&v7_done_word);
+	v3d_worker_wake(v7_done_worker);
+}
+
+/* The binner wants memory (v3d_overflow_mem_work). */
+void v7_overflow_work(void)
+{
+	struct v7_bo *bo;
+	bool          given = false;
+
+	if (__atomic_exchange_n(&outomem_pending, 0u, __ATOMIC_ACQ_REL) == 0)
+		return;
+	if ((bo = v7_bo_create(OVERFLOW_BYTES)) == NULL) {
+		v3d_log("V3D 7.1: no binner overflow memory (256 KB) in the pool");
+		return;
+	}
+	spin_lock(&job_lock);
+	if (running) {
+		job_t *j = &queue[q_head];
+
+		/* As Linux: given to a bin step, even if it is not the one that
+		 * asked (the binner signals before it is quite out). */
+		if (j->step < j->w.nsteps && j->w.steps[j->step] == V7_STEP_BIN &&
+		    j->noverflow < OVERFLOWS) {
+			j->overflow[j->noverflow++] = bo;
+			*reg(V7_BLOCK_CORE, V7_PTB_BPOA) = bo->gpu_va;
+			*reg(V7_BLOCK_CORE, V7_PTB_BPOS) = (uint32_t)bo->size;
+			overflows_given++;
+			given = true;
+		}
+	}
+	spin_unlock(&job_lock);
+	if (!given)
+		v7_bo_put(bo);
+}
+
+/* --- hangs ------------------------------------------------------------------------------- */
+
+static void reset_gpu(void)
+{
+	resets++;
+	v3d_log("V3D 7.1: resetting the GPU; ERR_STAT &%08X, CT0CA &%08X, CT1CA &%08X, "
+		"TFU_CS &%08X, CSD_STATUS &%08X", (unsigned)*reg(V7_BLOCK_CORE, V7_ERR_STAT),
+		(unsigned)*reg(V7_BLOCK_CORE, V7_CLE_CT0CA), (unsigned)*reg(V7_BLOCK_CORE, V7_CLE_CT1CA),
+		(unsigned)*reg(V7_BLOCK_HUB, V7_TFU_CS), (unsigned)*reg(V7_BLOCK_CORE, V7_CSD_STATUS));
+	irqs_off();
+	(void)sms_reset();
+	/* The power manager's reset 0: the domain off and on (Linux's
+	 * reset_control_reset through bcm2835-power). */
+	(void)hal_gpu(2);
+	if (hal_gpu(1) != 1)
+		v3d_log("V3D 7.1: the HAL could not power the GPU again (HAL_GPU 1)");
+	(void)sms_start();
+	core_init();
+	(void)mmu_on();
+	irqs_on();
+}
+
+static void reset_if_hung(void)
+{
+	bool     hung = false;
+	uint64_t now = v3d_now_ns();
+
+	spin_lock(&job_lock);
+	if (running) {
+		job_t   *j = &queue[q_head];
+		uint32_t a = 0, b = 0;
+
+		if (j->step < j->w.nsteps && (int64_t)(now - j->moved_ns) > HANG_NS) {
+			v7_step_progress(&io, j->w.steps[j->step], &a, &b);
+			if ((a != j->prog_a || b != j->prog_b) && (a | b) != 0) {
+				j->prog_a = a;
+				j->prog_b = b;
+				j->moved_ns = now;
+			} else
+				hung = true;
+		}
+	}
+	spin_unlock(&job_lock);
+	if (!hung)
+		return;
+	mutex_lock(&reset_lock);
+	spin_lock(&job_lock);
+	hung = running && (int64_t)(v3d_now_ns() - queue[q_head].moved_ns) > HANG_NS;
+	if (hung)
+		v3d_log("V3D 7.1: job %llu's %s has not moved for 500 ms",
+			(unsigned long long)queue[q_head].seqno,
+			v7_step_name(queue[q_head].w.steps[queue[q_head].step]));
+	spin_unlock(&job_lock);
+	if (hung) {
+		reset_gpu();
+		spin_lock(&job_lock);
+		if (running) {
+			queue[q_head].failed = true;
+			finish_running();
+			start_head();
+		}
+		spin_unlock(&job_lock);
+		v3d_futex_wake(&v7_done_word);
+		v3d_worker_wake(v7_done_worker);
+	}
+	mutex_unlock(&reset_lock);
+}
+
+/* --- *V3DInfo ----------------------------------------------------------------------------- */
+
+void v7_hw_info(void (*out)(const char *line))
+{
+	char line[200], mem[100];
+
+	snprintf(line, sizeof line, "V3D %u.%u (HUB_IDENT1 &%08X, CORE0_IDENT0 &%08X); %s",
+		 v7_ident.version / 10u, v7_ident.version % 10u, (unsigned)v7_ident.hub_ident[1],
+		 (unsigned)v7_ident.core_ident[0], started ? "running" : "stopped");
+	out(line);
+	v7_mem_info(mem, sizeof mem);
+	snprintf(line, sizeof line,
+		 "  jobs submitted %llu, ended %llu (%u queued); interrupts core %u hub %u; MMU "
+		 "faults %u; binner overflows %u; resets %u; busy %llu ms",
+		 (unsigned long long)(next_seqno - 1u), (unsigned long long)jobs_done,
+		 q_count, irqs[0], irqs[1], mmu_faults, overflows_given, resets,
+		 (unsigned long long)(busy_ns / 1000000u));
+	out(line);
+	snprintf(line, sizeof line, "  %s", mem);
+	out(line);
+	if (started) {
+		snprintf(line, sizeof line,
+			 "  MMU_CTL &%08X, ERR_STAT &%08X, CT0CA &%08X, CT1CA &%08X, TFU_CS &%08X, "
+			 "SMS &%08X", (unsigned)*reg(V7_BLOCK_HUB, V7_MMU_CTL),
+			 (unsigned)*reg(V7_BLOCK_CORE, V7_ERR_STAT),
+			 (unsigned)*reg(V7_BLOCK_CORE, V7_CLE_CT0CA),
+			 (unsigned)*reg(V7_BLOCK_CORE, V7_CLE_CT1CA),
+			 (unsigned)*reg(V7_BLOCK_HUB, V7_TFU_CS),
+			 (unsigned)*reg(V7_BLOCK_SMS, V7_SMS_TEE_CS));
+		out(line);
+	}
+}
