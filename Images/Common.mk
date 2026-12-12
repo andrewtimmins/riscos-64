@@ -41,6 +41,9 @@
 # module here starts on any board, or refuses quietly with one line in the
 # boot log when its hardware is absent.
 
+# A board's bare "gmake" is its "all", whatever Common.mk defines first.
+.DEFAULT_GOAL := all
+
 S := $(ROOT)/Sources
 
 # --- the generic modules, in start order -----------------------------------
@@ -196,6 +199,11 @@ OSVER     := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h
 
 .PHONY: boot
 boot: components
+	@# The SDK in its final state (with the C++ runtime's crtbegin and crtend,
+	@# which "cxx" puts in) before anything on the card links with it, so
+	@# that every board's card has the same programs (Tools/parity found
+	@# !Camera and !Network differing by crtbegin, 12/12/2026).
+	@$(MAKE) -s -C $(S)/Lib/CLib sdk cxx
 	@$(MAKE) -s -C $(DESKBOOT)/Natives
 	@$(MAKE) -s -C $(DESKBOOT)/Configure
 	@rm -rf '$(WORK)/disc'
