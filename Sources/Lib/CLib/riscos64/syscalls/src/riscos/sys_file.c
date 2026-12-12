@@ -539,9 +539,9 @@ static long io_control(long fd, unsigned long request, void *arg)
 		/* Its foreground group, for its own session only (5). */
 		return descriptor(D_TERMINAL, fd, 5, *(int *)arg, NULL);
 	default: {
-		/* A DRM device's (the V3D module's or the Panfrost module's):
-		 * the request and its block as they are, Linux's (the
-		 * module's DRM SWI 0).  Anything else knows no other request. */
+		/* A device's (a GPU's DRM, V4L2, evdev; sys_device.c): the
+		 * request and its block as they are, Linux's (the module's
+		 * device SWI 0).  Anything else knows no other request. */
 		long r[10];
 		unsigned long swi;
 		if ((h = __riscos_socket_handle(fd, &source)) < 0)
@@ -551,7 +551,7 @@ static long io_control(long fd, unsigned long request, void *arg)
 		r[0] = 0; r[1] = h; r[2] = (long)(unsigned)request; r[3] = (long)arg;
 		if ((e = __riscos_call(swi, r)) < 0) return e;
 		/* evdev's answers that are lengths (Joystick_Evdev's R0). */
-		return source == RISCOS_JOYSTICK_SOURCE ? r[0] : 0;
+		return riscos_device_is_input(source) ? r[0] : 0;
 	}
 	}
 }

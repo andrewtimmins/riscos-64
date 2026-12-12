@@ -67,7 +67,7 @@ static void check(bool ok, const char *fmt, ...)
   printf("\n");
 }
 
-/* --- the Wimp and the V3D, as the test's ----------------------------------------- */
+/* --- the Wimp and the kernel, as the test's ------------------------------------- */
 
 static const char *scale_text;
 
@@ -94,15 +94,29 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
     *len = (long)strlen(buf);
     return NULL;
   }
-  if (swi == 0x81C80) {                   /* V3D_GetParam IDENT0 */
-    long *out;
+  if (swi == OS_Descriptor) {             /* the kernel's list of devices */
+    static _kernel_oserror not_source = { 0x4EC, "That descriptor is not a module's handle" };
+    long reason = va_arg(ap, long);
 
-    (void)va_arg(ap, long);
-    (void)va_arg(ap, long);
-    out = va_arg(ap, long *);
-    *out = 0x02443356;
-    va_end(ap);
-    return NULL;
+    if (reason == 40) {                   /* DeviceSources: one GPU, the V3D's */
+      long  index = va_arg(ap, long);
+      char *name = va_arg(ap, char *);
+      long  size = va_arg(ap, long);
+      long *chunk = va_arg(ap, long *), *next = va_arg(ap, long *);
+
+      if (index == 0) {
+        snprintf(name, (size_t)size, "dri/renderD128");
+        *chunk = 0x81C80;
+        *next = 1;
+      } else {
+        *chunk = -1;
+        *next = 16;
+      }
+      va_end(ap);
+      return NULL;
+    }
+    va_end(ap);                           /* 26, Handle: a memfd is no module's */
+    return &not_source;
   }
   if (swi == Wimp_Extend) {
     long *out, reason;

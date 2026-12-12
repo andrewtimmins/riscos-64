@@ -96,8 +96,8 @@ static long shared_anonymous(long where, long length, long protect, long fixed)
 	return out[0];
 }
 
-/* A DRM device's buffer object (/dev/dri/renderD128, the V3D module's or
- * the Panfrost module's): MMAP_BO's offset is the BO's address in the
+/* A device's buffer (a GPU's DRM buffer object, /dev/dri/renderD128, or
+ * a V4L2 buffer; sys_device.c): MMAP_BO's offset is the BO's address in the
  * shared space already, so the module's DRM SWI 1 checks it is this
  * file's BO and gives it back; nothing is mapped.  -ENOTSOCK if fd is
  * not a GPU driver's. */
@@ -469,34 +469,16 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		return map(a, b, c, d, e, f);
 	}
 	case SYS_munmap: {
-		long r[10];
 		if (a & 4095) return -EINVAL;
-		/* A DRM buffer object's (drm_map) is in a shared window, below
+		/* A device's buffer (drm_map) is in a shared window, below
 		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB) or above 4 GB
 		 * (Kernel h.memmap SHARED_HIGH_BASE, where the Panfrost pool
-		 * has been since 25/11/2026): nothing was mapped, and the GPU
-		 * driver (V3D's or Panfrost's, whichever is there) says
-		 * whether it is a BO's. */
+		 * has been since 25/11/2026): nothing was mapped, and the
+		 * device's module (a GPU's, a V4L2 decoder's or camera's:
+		 * whichever the kernel lists, sys_device.c) says whether it
+		 * is one of its buffers. */
 		if ((unsigned long)a < 0x100000000ul || in_shared_high((unsigned long)a, 1)) {
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(V3D_DRM, r) == 0 && r[0] == 1) return 0;
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(PANFROST_DRM, r) == 0 && r[0] == 1) return 0;
-			/* A V4L2 buffer (VideoDecode's /dev/video10, mapped by
-			 * drm_map too): the module says. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(VDEC_V4L2, r) == 0 && r[0] == 1) return 0;
-			/* The Camera module's /dev/video0 buffers: the same. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(CAMERA_V4L2, r) == 0 && r[0] == 1) return 0;
-			/* VideoEncode's /dev/video11: the same question. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(VENC_V4L2, r) == 0 && r[0] == 1) return 0;
+			if (riscos_device_unmap((unsigned long)a, (unsigned long)b)) return 0;
 		}
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
 	}
