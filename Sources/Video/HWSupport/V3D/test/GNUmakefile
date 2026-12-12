@@ -51,3 +51,18 @@ clean:
 	rm -rf work
 
 .PHONY: all clean hosttest
+
+# The V3D 7.1 2D engine's shaders and streams (c.v7eng, h.v7shaders) from a
+# program through the DRM device: work/v7e/v7etest,e1f is run on the Pi 5
+# with its output file as its argument (Doc.Plans.Pi5GPU 12).
+v7etest: work/v7e/v7etest,e1f
+
+work/v7e/v7etest: v7etest.c ../c/v7eng ../c/qpu ../h/v7eng ../h/v7shaders ../h/engine
+	@mkdir -p work/v7e/inc
+	for h in engine v7eng v7shaders qpu vc4_qpu_defines; do ln -sf ../../../../h/$$h work/v7e/inc/$$h.h; done
+	$(CC) -O2 -Wall -Wextra -Werror -Iwork/v7e/inc -o $@ v7etest.c -x c ../c/v7eng -x c ../c/qpu
+
+work/v7e/v7etest,e1f: work/v7e/v7etest
+	$(STRIP) -o $@ $<
+
+.PHONY: v7etest
