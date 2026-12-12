@@ -533,14 +533,22 @@ static void filer(void)
                      "Filer_Truncation -LargeIconDisplay 300 -SmallIconDisplay 400 -FullInfoDisplay 4096\n"
                      "Filer_Layout -SmallIcons -SortByDate -ReverseSort\n"
                      "Filer_DClickHold 30\n"
-                     "Filer_Visibility -ExcludeOS -HideSystem\n"
+                     "Filer_Visibility -ExcludeOS -HideSystem -DiscBadges\n"
                      "Echo mine\n") == 0);
   /* Show system folders (RemovedInUse at a disc's root): kept through a read and a write. */
   CHECK(!s.show_system);
   fl_read_filer("Filer_Visibility -IncludeOS -ShowSystem\n", &s);
   CHECK(s.show_system && !s.hide_os);
   fl_filer_commands(&s, text, sizeof text);
-  CHECK(strstr(text, "Filer_Visibility -IncludeOS -ShowSystem\n") != NULL);
+  CHECK(strstr(text, "Filer_Visibility -IncludeOS -ShowSystem -DiscBadges\n") != NULL);
+  /* The icon bar discs' filing system circles (Doc.Plans.FSBadge): on by
+   * default and with neither switch, off only with -NoDiscBadges. */
+  CHECK(s.disc_badges);
+  fl_read_filer("Filer_Visibility -IncludeOS -NoDiscBadges\n", &s);
+  CHECK(!s.disc_badges);
+  fl_filer_commands(&s, text, sizeof text);
+  CHECK(strstr(text, "-HideSystem -NoDiscBadges\n") != NULL);
+  fl_read_filer("Filer_Visibility -IncludeOS -ShowSystem\n", &s);
   fl_read_filer(old, &s);
   CHECK(!s.show_system && s.hide_os);
   s.dclick = false;
