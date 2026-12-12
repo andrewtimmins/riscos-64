@@ -523,7 +523,7 @@ static void test_ten(void)
 	hevc_reset(&s);
 	e = parse_all(&s, ten_stream, sizeof ten_stream, &p);
 	CHECK(e != NULL && strcmp(e, "only 8-bit 4:2:0 (Main) is supported") == 0,
-	      "Main 10 refused as before where the engine is 8-bit (the RK3399's) (%s)", e ? e : "");
+	      "Main 10 refused with the old words where the driver has not said 10 bits (%s)", e ? e : "");
 	memset(&s, 0, sizeof s);
 	hevc_reset(&s);
 	s.max_bit_depth = 10;
@@ -588,6 +588,42 @@ static void test_sand30(void)
 	free(out);
 }
 
+/* --- Main 10 on the RK3399 ---------------------------------------------------------- */
+
+/* NV15 packed here from Linux's pixfmt-yuv-planar.rst (four 10-bit
+ * samples over five bytes, little-endian), then converted. */
+static void test_rk10(void)
+{
+	const uint32_t w = 352, h = 32, pitch = RKVDEC_HEVC_PITCH(w, 10u);
+	uint8_t       *nv15 = calloc(1, pitch * h * 3u / 2u);
+	uint16_t      *out = calloc(2, w * h * 3u / 2u);
+	unsigned       bad = 0;
+
+#define RKS(x, r) ((uint32_t)(((x) * 11u + (r) * 5u + ((x) >> 2)) & 0x3FFu))
+	for (uint32_t r = 0; r < h * 3u / 2u; r++)
+		for (uint32_t g = 0; g < w / 4u; g++) {
+			uint64_t v = 0;
+			for (uint32_t k = 0; k < 4u; k++)
+				v |= (uint64_t)RKS(g * 4u + k, r) << (10u * k);
+			for (uint32_t b = 0; b < 5u; b++)
+				nv15[r * pitch + g * 5u + b] = (uint8_t)(v >> (8u * b));
+		}
+	rkvdec_nv15_to_p010(nv15, pitch, out, w, h);
+	for (uint32_t r = 0; r < h * 3u / 2u; r++)
+		for (uint32_t x = 0; x < w; x++)
+			bad += out[r * w + x] != (uint16_t)(RKS(x, r) << 6);
+	CHECK(pitch == 480u && bad == 0, "RK3399: NV15 to P010 (pitch 384 x 5 / 4), luma and CbCr (%u wrong)", bad);
+	free(nv15);
+	free(out);
+	/* The buffer: unchanged at 8 bits; P010, NV15 and the MVs at 10. */
+	CHECK(RKVDEC_HEVC_BUFFER_BYTES(1920u, 1080u, 8u) == 1920u * 1088u * 3u / 2u + 128u * 120u * 68u &&
+	      RKVDEC_HEVC_DECODE_AT(1920u, 1080u, 8u) == 0u && RKVDEC_HEVC_PITCH(1920u, 8u) == 1920u,
+	      "RK3399 8-bit buffer as before (NV12 at 0, pitch 1920, MVs)");
+	CHECK(RKVDEC_HEVC_PITCH(1920u, 10u) == 2400u && RKVDEC_HEVC_DECODE_AT(1920u, 1080u, 10u) == 1920u * 2u * 1632u &&
+	      RKVDEC_HEVC_BUFFER_BYTES(1920u, 1080u, 10u) == 1920u * 2u * 1632u + 2400u * 1632u + 128u * 120u * 68u,
+	      "RK3399 10-bit buffer: P010, then NV15 at a pitch of 2400, then the MVs");
+}
+
 int main(void)
 {
 	test_probs();
@@ -597,6 +633,7 @@ int main(void)
 	test_scaling();
 	test_ten();
 	test_sand30();
+	test_rk10();
 	printf("rpivid: %u passed, %u failed\n", passed, failed);
 	return failed != 0;
 }

@@ -42,7 +42,7 @@ WORK     := work-bcm2712
 ENGINE   := rpiengine rpivid hevc mpeg2 vp8 vp8tables vp9 vp9tables
 ENGINE_CFLAGS := -DVDEC_RKVDEC -DVDEC_RPIVID -DVDEC_HEVC_ONLY
 else
-ENGINE   := hantro rkengine hevc rkvdec rkvscale mpeg2 vp8 vp8tables vp9 vp9tables
+ENGINE   := hantro rkengine hevc rkvdec rkvpure mpeg2 vp8 vp8tables vp9 vp9tables
 ENGINE_CFLAGS := -DVDEC_RKVDEC
 endif
 OBJ      := $(WORK)/o
