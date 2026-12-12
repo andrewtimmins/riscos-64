@@ -268,8 +268,9 @@ tree v2 and raid stripe tree formats, quotas.
   refused.
 * **QEMU** (Images.BCM2837 test.btrfs): a card made by
   test.mkbtrfscard, auto-mounted, catalogued, small and large files of
-  each compression typed and dumped, a copy to RAM disc, a subvolume and a
-  snapshot read, and a Save refused as read only.
+  each compression typed, dumped at their ends and copied whole (three
+  compressed extents each), a subvolume and a snapshot read, and a Save
+  refused as read only.
 
 ### On the board (a USB stick)
 
