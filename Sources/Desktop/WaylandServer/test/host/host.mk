@@ -93,7 +93,7 @@ $(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
 	$(CC_HOST) $(FLAGS) -no-pie -Itest/clients -o $@ $< $(WL_CLIENT) $(WL_PROTO) $(shell pkg-config --libs libffi) -lpthread
 
 # Step 5's clients too (Doc.Plans.Wayland 12.9), but wl-dmabuf, which needs
-# the V3D driver.
+# the GPU driver.
 HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco $(HOST)/wl-framelate $(HOST)/wl-frames $(HOST)/wl-winframe $(HOST)/wl-csd $(HOST)/wl-edge \
                 $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 

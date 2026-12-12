@@ -472,8 +472,8 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		if (a & 4095) return -EINVAL;
 		/* A device's buffer (drm_map) is in a shared window, below
 		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB) or above 4 GB
-		 * (Kernel h.memmap SHARED_HIGH_BASE, where the Panfrost pool
-		 * has been since 25/11/2026): nothing was mapped, and the
+		 * (Kernel h.memmap SHARED_HIGH_BASE, where a GPU module's pool
+		 * may be): nothing was mapped, and the
 		 * device's module (a GPU's, a V4L2 decoder's or camera's:
 		 * whichever the kernel lists, sys_device.c) says whether it
 		 * is one of its buffers. */

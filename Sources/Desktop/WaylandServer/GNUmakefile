@@ -163,7 +163,7 @@ $(WORK)/WaylandServer: $(WORK)/WaylandServer.elf | tools
 
 -include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d $(OBJ)/weston/*/*.d $(OBJ)/clients/*.d)
 
-# c.ext on the host (cc, the host's libwayland), with the Wimp, the V3D
+# c.ext on the host (cc, the host's libwayland), with the Wimp, the GPU
 # and c.server's part played by the test.
 HOST_PROTOCOLS := $(addprefix $(WAYLAND)/riscos64/,viewporter-protocol.c \
                   fractional-scale-v1-protocol.c presentation-time-protocol.c \
