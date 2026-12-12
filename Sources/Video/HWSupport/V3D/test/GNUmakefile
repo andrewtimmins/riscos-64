@@ -38,7 +38,16 @@ work/drmtri: drmtri.c ../c/qpu ../h/qpu ../h/vc4_qpu_defines
 work/drmtri,e1f: work/drmtri
 	$(STRIP) -o $@ $<
 
+# The V3D 7.1 backend's pure parts on the build machine (Doc.Plans.Pi5GPU 7.1).
+hosttest: work/host/v7host
+	work/host/v7host
+
+work/host/v7host: v7host.c v7uapi.c ../c/v7enc ../h/v3d7 ../h/v3d7regs ../h/v3d_drm
+	@mkdir -p work/host/inc
+	for h in v3d7 v3d7regs v3d_drm; do ln -sf ../../../../h/$$h work/host/inc/$$h.h; done
+	cc -O2 -Wall -Wextra -Werror -std=gnu11 -Iwork/host/inc -x c ../c/v7enc v7host.c -x c v7uapi.c -o $@
+
 clean:
 	rm -rf work
 
-.PHONY: all clean
+.PHONY: all clean hosttest
