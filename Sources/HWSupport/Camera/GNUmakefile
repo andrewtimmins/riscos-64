@@ -27,7 +27,7 @@ KERNELLIB := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module uvc uvcparse v4l2
+SOURCES  := module uvc uvcparse v4l2 csi camsensor debayer
 OBJECTS  := $(OBJ)/CameraHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc

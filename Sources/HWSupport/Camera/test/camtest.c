@@ -289,6 +289,8 @@ static void test_sensors(void)
   CHECK(cs_set_exposure(&io, &cs_imx708, 101) && be16(m, 0x0202) == 100);
   CHECK(cs_set_gain(&io, &cs_imx708, 0) && be16(m, 0x0204) == 112);
   CHECK(cs_gain_x256(&cs_imx708, 512) == 512);
+  CHECK(cs_line_ns(&cs_imx219) == 18903 && cs_line_ns(&cs_imx708) == 9209);
+  CHECK(cs_line_ns(&cs_imx219) * cs_imx219.frame_lines / 1000u == 33325u);
   /* SPC gains not wanted: none written */
   memset(m, 0, sizeof *m);
   CHECK(cs_start(&io, &cs_imx708));
