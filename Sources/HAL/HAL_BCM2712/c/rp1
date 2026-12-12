@@ -47,6 +47,7 @@
 #include "bcm2712.h"
 #include "halapi.h"
 #include "log.h"
+#include "mailbox.h"
 #include "rp1.h"
 
 #define PCIE2             0x1000120000ull   /* bcm2712.dtsi pcie@1000120000 */
@@ -168,7 +169,237 @@ int HAL_USBControllerInfo(unsigned n, hal_usb_t *u)
   u->flags = HAL_USB_FLAG_DWC3_AS_LEFT;
   u->base = rp1_bar + (n == 0 ? RP1_XHCI0 : RP1_XHCI1);
   u->size = RP1_XHCI_SIZE;
-  u->device = HAL_DEVICE_NONE;
+  u->device = rp1_irq_on ? RP1_IDEV_FIRST + (n == 0 ? RP1_LINE_XHCI0 : RP1_LINE_XHCI1)
+                         : HAL_DEVICE_NONE;
   u->dma_offset = 0;
   return 1;
+}
+
+/* HAL_NetControllerInfo (h.halapi, entry 150): RP1's Cadence GEM, the
+ * Gigabit Ethernet socket, for the EtherGEM module (Networking.EtherGEM).
+ * The GEM is at RP1 &100000 (rp1.dtsi ethernet@100000); the module also
+ * reaches RP1's clocks and the PHY's reset pin, so RP1's whole BAR is given
+ * as the bridge.  The address is the board's, from the firmware (property
+ * tag &10003, "Get board MAC address": six bytes, as Linux's and RISC OS
+ * One's Pi drivers read it).  Polled: RP1's interrupts are not routed. */
+#define TAG_BOARD_MAC  0x00010003u
+
+hal_net_controller_info_fn HAL_NetControllerInfo;
+
+int HAL_NetControllerInfo(unsigned n, hal_net_t *info)
+{
+  uint32_t w[2] = { 0, 0 };
+
+  if (!rp1_up || n != 0)
+    return 0;
+  info->type = HAL_NET_RP1_GEM;
+  info->flags = 0;
+  info->base = rp1_bar + RP1_ETH;
+  info->size = 0x4000u;
+  info->device = HAL_DEVICE_NONE;
+  info->dma_offset = 0;
+  info->bridge = rp1_bar;
+  info->bridge_size = RP1_BAR_SIZE;
+  info->mac_valid = 0;
+  info->spare = 0;
+  if (mailbox_property(TAG_BOARD_MAC, w, 0, 2)) {
+    const uint8_t *b = (const uint8_t *)w;
+    for (unsigned i = 0; i < 6; i++)
+      info->mac[i] = b[i];
+    info->mac_valid = (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) != 0;
+  }
+  return 1;
+}
+
+/* --- RP1's interrupts through pcie2's INTA ---------------------------------
+ *
+ * RP1 has 64 interrupt lines.  Linux takes them as MSI-X through BCM2712's
+ * MIP; nothing here knows the MIP well enough to set it up (RISC OS One's
+ * docs/pci-msi.md says the same and does not use it).  The other way, which
+ * RISC OS One built behind a gate that is off by default (its rp1.c and
+ * docs/pci-msi.md, "reasoned from the RiscOS-C drop, not verified" there;
+ * the drop says USB runs this way on a Pi 500+), is legacy INTx: RP1's PCI
+ * command register's INTx-disable bit (10) cleared and its MSI-X capability
+ * (&11) turned off, every routed line then raising pcie2's INTA, GIC SPI 229,
+ * level high (bcm2712.dtsi pcie@1000120000 interrupt-map).
+ *
+ * RP1's interrupt block is at BAR+&108000: a word per line at &08+4n (bit 0
+ * enable, bit 2 acknowledge, bit 3 acknowledge enable), with set and clear
+ * aliases at +&800 and +&C00, and the lines' state in the words at &108 and
+ * &10C (Linux drivers/mfd/rp1.c, as RISC OS One lists it).  Lines 31, 36,
+ * 50 and 51 are edges (the xHCIs among them) and are not acknowledged;
+ * every other line is a level, acknowledged once its handler has run.
+ *
+ * Each line is a HAL device of its own, RP1_IDEV_FIRST + n, so drivers
+ * claim, enable and clear it as any other; HAL_IRQSource reads which line
+ * raised INTA.  The whole is used only with "rp1_irq=1" in cmdline5.txt:
+ * without it RP1's drivers poll, as on the first boots, and the line in
+ * the log says so.  A line that fires 20000 times in one second is
+ * switched off and logged (a storm would otherwise stop the machine), and
+ * its driver's own polling must then carry it. */
+
+#define RP1_INTC          0x108000u
+#define INTC_CFG(n)       (0x008u + 4u * (n))
+#define INTC_SET          0x800u
+#define INTC_CLR          0xC00u
+#define INTC_STAT_LO      0x108u
+#define INTC_STAT_HI      0x10Cu
+#define INTC_ENABLE       (1u << 0)
+#define INTC_IACK         (1u << 2)
+#define INTC_IACK_EN      (1u << 3)
+#define RP1_EDGES         ((1ull << 31) | (1ull << 36) | (1ull << 50) | (1ull << 51))
+#define PCIE2_INTA        229u
+#define CMD_INTX_OFF      (1u << 10)
+#define CAP_PTR           0x34u
+#define CAP_MSIX          0x11u
+#define MSIX_ENABLE       (1u << 31)       /* in the capability's first word: Message Control bit 15 */
+#define STORM_PER_SECOND  20000u
+
+bool                     rp1_irq_on;
+static volatile uint64_t rp1_enabled;
+static volatile int      rp1_irq_lock;
+static unsigned          rp1_active[SOC_CPUS_MAX];   /* the line each CPU is in, or 64 */
+static uint32_t          rp1_count[64];
+static uint64_t          rp1_count_since;
+
+static volatile uint32_t *intc(uint32_t offset)
+{
+  return (volatile uint32_t *)(rp1_regs + RP1_INTC + offset);
+}
+
+void rp1_irq_start(void)
+{
+#ifndef HAL_SMOKE
+  uint32_t command, cap, at, guard;
+
+  for (unsigned c = 0; c < SOC_CPUS_MAX; c++)
+    rp1_active[c] = 64;
+  if (!rp1_up)
+    return;
+  if (!soc_bootarg("rp1_irq=1")) {
+    hlog("RP1: interrupts not routed (no \"rp1_irq=1\" in cmdline5.txt): USB and Ethernet "
+         "are polled");
+    return;
+  }
+  for (at = cfg_read(CAP_PTR) & 0xFCu, guard = 0; at != 0 && guard < 48; guard++) {
+    cap = cfg_read(at);
+    if ((cap & 0xFFu) == CAP_MSIX) {
+      cfg_write(at, cap & ~MSIX_ENABLE);
+      hlog("RP1: MSI-X (capability at &%02X, &%08X) turned off", (unsigned)at, (unsigned)cap);
+      break;
+    }
+    at = (cap >> 8) & 0xFCu;
+  }
+  command = cfg_read(CFG_COMMAND) & 0xFFFFu;
+  cfg_write(CFG_COMMAND, command & ~CMD_INTX_OFF);
+  for (unsigned n = 0; n < 64; n++)
+    *intc(INTC_CLR + INTC_CFG(n)) = INTC_ENABLE;
+  rp1_irq_on = true;
+  hlog("RP1: interrupts by INTx: command &%04X, every line off until a driver enables it; "
+       "pcie2's INTA is GIC SPI 229, RP1 line n is HAL device %u+n", (unsigned)(cfg_read(
+       CFG_COMMAND) & 0xFFFFu), (unsigned)RP1_IDEV_FIRST);
+#endif
+}
+
+bool rp1_irq_owns(int device)
+{
+  return device >= (int)RP1_IDEV_FIRST && device < (int)(RP1_IDEV_FIRST + 64u);
+}
+
+static uint64_t irq_lock(void)
+{
+  uint64_t daif;
+
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  __asm__ volatile("msr daifset, #3" : : : "memory");
+  while (__atomic_exchange_n(&rp1_irq_lock, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  return daif;
+}
+
+static void irq_unlock(uint64_t daif)
+{
+  __atomic_store_n(&rp1_irq_lock, 0, __ATOMIC_RELEASE);
+  __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* Enable or disable line device; returns whether it was enabled. */
+int rp1_irq_enable(int device, bool on)
+{
+  unsigned n = (unsigned)device - RP1_IDEV_FIRST;
+  uint64_t bit = 1ull << n, daif;
+  bool     was;
+
+  if (!rp1_irq_on)
+    return 0;
+  daif = irq_lock();
+  was = (rp1_enabled & bit) != 0;
+  if (on) {
+    *intc(INTC_SET + INTC_CFG(n)) = INTC_ENABLE | ((RP1_EDGES & bit) ? 0u : INTC_IACK_EN);
+    rp1_enabled |= bit;
+  } else {
+    *intc(INTC_CLR + INTC_CFG(n)) = INTC_ENABLE;
+    rp1_enabled &= ~bit;
+  }
+  irq_unlock(daif);
+  if (on)
+    (void)gic_enable_spi(PCIE2_INTA, true);
+  return was;
+}
+
+static uint64_t now_ticks(uint64_t *hz)
+{
+  uint64_t v;
+
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(*hz));
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+/* From HAL_IRQSource, the GIC having given INTA to CPU c: the lowest line
+ * that is up and enabled, as its device; -1 (and INTA ended) if none. */
+int rp1_irq_source(unsigned c)
+{
+  uint64_t pending, hz, t;
+  unsigned n;
+
+  pending = ((uint64_t)*intc(INTC_STAT_HI) << 32 | *intc(INTC_STAT_LO)) & rp1_enabled;
+  if (pending == 0) {
+    gic_end_spi(PCIE2_INTA);
+    return -1;
+  }
+  n = (unsigned)__builtin_ctzll(pending);
+  rp1_active[c] = n;
+  t = now_ticks(&hz);
+  if (t - rp1_count_since > hz) {
+    rp1_count_since = t;
+    for (unsigned i = 0; i < 64; i++)
+      rp1_count[i] = 0;
+  }
+  if (++rp1_count[n] > STORM_PER_SECOND) {
+    *intc(INTC_CLR + INTC_CFG(n)) = INTC_ENABLE;
+    __atomic_and_fetch(&rp1_enabled, ~(1ull << n), __ATOMIC_RELAXED);
+    hlog("board NOTICE: RP1 interrupt line %u fired %u times in a second and is switched "
+         "off; its driver must poll", n, (unsigned)STORM_PER_SECOND);
+  }
+  return (int)(RP1_IDEV_FIRST + n);
+}
+
+/* From HAL_IRQClear: the line acknowledged if it is a level, then INTA
+ * ended. */
+void rp1_irq_clear(unsigned c, int device)
+{
+  unsigned n = (unsigned)device - RP1_IDEV_FIRST;
+
+  if (rp1_active[c] != n)
+    return;
+  if (!(RP1_EDGES & (1ull << n)))
+    *intc(INTC_SET + INTC_CFG(n)) = INTC_IACK;
+  rp1_active[c] = 64;
+  gic_end_spi(PCIE2_INTA);
+}
+
+bool rp1_irq_is_inta(int intid)
+{
+  return rp1_irq_on && intid == (int)PCIE2_INTA;
 }
