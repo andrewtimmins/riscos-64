@@ -1,0 +1,658 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* c.seats: the Wimp's half of the remote seats, phase R2 of
+ * Doc.Plans.RDPServer (5.2, 5.3).  RiscOS-64's own.
+ *
+ * The kernel keeps the seats (OS_Seat &92, Doc.Interface.Seats; KernelLib
+ * h.seats): which login session is on which, each seat's keyboard and
+ * mouse, its screen (a framestore of the seat's owner, 32 bits a pixel,
+ * two OS units a pixel).  This file reads that table when it changes and
+ * gives each session on a remote seat a context of its own (c.session),
+ * which every other file's per-seat state is moved in and out of here
+ * (wimp_ctx_xfer_all).  Then, from the Wimp's own threads:
+ *
+ *  - input: each attached seat's mouse and keys pumped in its context,
+ *    the thread told to read that seat (OS_Seat 8), exactly as the
+ *    console's are (c.input, c.keys);
+ *  - composition: each seat whose screen has damage composed in its
+ *    context into a 32 bpp target (c.redraw, wimp_compose_context), the
+ *    rectangle copied into the seat's framestore and its driver told
+ *    (GraphicsV 33, R3 0: the driver's own framestore), once a driver has
+ *    been named for the seat (Wimp_Extend 72, 0, by the seat's owner:
+ *    RDPServer in R5).
+ *
+ * *WimpSeat is a test seat driver for QEMU until RDPServer exists
+ * (root only): it makes a seat with a framestore of its own, attaches a
+ * session, feeds input and saves the screen as a PPM. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+#include "wimp.h"
+#include "buffers.h"
+#include "seats.h"
+
+#define GraphicsV 0x2AL                  /* the vector's number */
+#define GV_DAMAGE 33u
+
+/* --- every file's per-seat state ------------------------------------------ */
+
+size_t wimp_ctx_xfer_all(uint8_t *blob, int op)
+{
+  size_t n = 0;
+
+  n += wimp_input_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_menu_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_keys_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_caret_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_iconbar_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_panel_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_screenlock_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_desks_ctx(blob != NULL ? blob + n : NULL, op);
+  n += wimp_frame_ctx(blob != NULL ? blob + n : NULL, op);
+  return n;
+}
+
+int wimp_ctx_use_seat(int seat)
+{
+  int was = -1;
+
+  if (seats_use(seat, &was) != NULL)
+    return -1;
+  return was;
+}
+
+/* --- the kernel's table ----------------------------------------------------- */
+
+/* What the Wimp keeps of each remote seat: its screen and where it is
+ * composed (a target of the Wimp's own, the framestore the owner's), the
+ * driver to tell, and counts for *WimpSeat. */
+typedef struct {
+  uint32_t      session;                  /* attached, 0 none */
+  uint32_t      width, height, pitch;     /* pixels; bytes a row */
+  uint8_t      *base;                     /* the framestore */
+  void         *area, *sprite;            /* the compose target */
+  uint8_t      *pixels;
+  long          driver1;                  /* GraphicsV's driver + 1, 0 none */
+  unsigned long frames, rects;
+  unsigned long pumps, events;            /* input passes, events read */
+  uint8_t       again;                    /* WIMP_SEATS_MORE, _BUSY after its pump */
+  /* Made by *WimpSeat: the token and our own framestore. */
+  uint64_t      token;
+  uint8_t      *own;
+} seat_t;
+
+static seat_t   seats[SEATS_MAX];
+static uint32_t generation_seen = 0xFFFFFFFFu;
+static const seat_state_t *state;
+static bool     state_read;
+
+typedef struct {
+  uint32_t end, number, first, free;
+} area_t;
+
+typedef struct {
+  uint32_t next;
+  char     name[12];
+  uint32_t width, height, first_bit, last_bit, image, mask, mode;
+} header_t;
+
+#define TARGET_MODE (1u | (90u << 1) | (90u << 14) | (6u << 27))   /* 32 bpp */
+
+static void target_free(seat_t *s)
+{
+  if (s->area != NULL)
+    wimp_buffer_free(s->area);
+  s->area = s->sprite = NULL;
+  s->pixels = NULL;
+}
+
+/* As c.displays' target_make: a 32 bit sprite the seat's size. */
+static void target_make(seat_t *s)
+{
+  unsigned  bytes;
+  area_t   *a;
+  header_t *h;
+
+  target_free(s);
+  if (s->width == 0 || s->height == 0)
+    return;
+  bytes = (unsigned)(sizeof(area_t) + sizeof(header_t) + (size_t)s->width * s->height * 4u);
+  if ((a = wimp_buffer_get(bytes)) == NULL) {
+    wimp_log("Wimp: seat: no room for a %ux%u compose target", (unsigned)s->width,
+             (unsigned)s->height);
+    return;
+  }
+  a->end = bytes;
+  a->number = 1;
+  a->first = (uint32_t)sizeof *a;
+  a->free = bytes;
+  h = (header_t *)(a + 1);
+  memset(h, 0, sizeof *h);
+  h->next = (uint32_t)(sizeof *h + (size_t)s->width * s->height * 4u);
+  memcpy(h->name, "seat", 4);
+  h->width = s->width - 1u;
+  h->height = s->height - 1u;
+  h->first_bit = 0;
+  h->last_bit = 31;
+  h->image = (uint32_t)sizeof *h;
+  h->mask = (uint32_t)sizeof *h;
+  h->mode = TARGET_MODE;
+  a->free = bytes;
+  s->area = a;
+  s->sprite = h;
+  s->pixels = (uint8_t *)(h + 1);
+  memset(s->pixels, 0, (size_t)s->width * s->height * 4u);
+}
+
+/* Under the lock (wimp_composite): the kernel's table read again when it
+ * has changed (OS_Seat 10's generation word), each seat's session given
+ * its context or let go of it. */
+void wimp_seats_refresh(void)
+{
+  if (!state_read) {
+    state_read = true;
+    state = seats_state();
+  }
+  if (state == NULL || state->generation == generation_seen)
+    return;
+  generation_seen = state->generation;
+  for (unsigned n = 1; n < SEATS_MAX; n++) {
+    seat_t     *s = &seats[n];
+    seat_info_t i;
+    bool        on;
+
+    memset(&i, 0, sizeof i);
+    on = seats_info(n, &i) == NULL && (i.flags & SEAT_INFO_EXISTS) != 0 &&
+         (i.flags & SEAT_INFO_ATTACHED) != 0 && i.session != 0 && i.width != 0;
+    if (!on) {
+      if (s->session != 0) {
+        wimp_ctx_detach(n);
+        s->session = 0;
+        target_free(s);
+      }
+      if ((i.flags & SEAT_INFO_EXISTS) == 0) {
+        s->driver1 = 0;
+        s->base = NULL;
+      }
+      continue;
+    }
+    if (s->session != i.session || s->width != i.width || s->height != i.height ||
+        s->base != (uint8_t *)(uintptr_t)i.base) {
+      wimp_box_t box = { 0, 0, (int32_t)(i.width << i.xeig), (int32_t)(i.height << i.yeig) };
+      bool       resized = s->session == i.session &&
+                           (s->width != i.width || s->height != i.height);
+      /* A session put on a seat (a reconnection, perhaps at another
+       * size than its last seat's): its tasks told as for a resize. */
+      bool       arrived = s->session != i.session && i.session != 0;
+
+      s->width = i.width;
+      s->height = i.height;
+      s->pitch = i.pitch != 0 ? i.pitch : i.width * 4u;
+      s->base = (uint8_t *)(uintptr_t)i.base;
+      target_make(s);
+      if (s->session != i.session) {
+        if (s->session != 0)
+          wimp_ctx_detach(n);
+        s->session = i.session;
+        (void)wimp_ctx_attach(n, i.session, &box);
+      } else {
+        wimp_ctx_set_box(wimp_ctx_of_seat(n), &box);
+      }
+      /* Its own OS units a pixel, whatever the console's mode: the
+       * furniture, fonts and buffers of its windows made for them. */
+      wimp_ctx_set_eig(wimp_ctx_of_seat(n), i.xeig, i.yeig);
+      if (resized || arrived) {
+        /* The client's new size (OS_Seat 7), or the session arrived: the session's bar laid out
+         * again for it, and its tasks told as for a mode change
+         * (Message_ModeChange, which the Pinboard's backdrop and every
+         * task that sizes a window to the screen act on; Doc.Plans.
+         * RDPServer 3.5).  Only that session's: the console and the other
+         * seats keep theirs. */
+        uint32_t token = wimp_ctx_enter(wimp_ctx_of_seat(n));
+        struct {
+          uint32_t size, sender, my_ref, your_ref, action;
+        } changed = { sizeof changed, 0, 0, 0, Message_ModeChange };
+
+        wimp_iconbar_resize();
+        wimp_log("Wimp: seat %u is now %u by %u: Message_ModeChange to %u of login session %u's tasks",
+                 n, (unsigned)i.width, (unsigned)i.height,
+                 wimp_task_broadcast_session(i.session, Wimp_EMessage, &changed, sizeof changed),
+                 (unsigned)i.session);
+        wimp_ctx_leave(token);
+      }
+    }
+  }
+}
+
+/* --- input ------------------------------------------------------------------ */
+
+/* Under the lock, from pump_if_wanted (c.wimp): each attached seat's
+ * mouse and keys, in its context, the thread reading that seat's (the
+ * context's enter does OS_Seat 8).  The raw ring (OS_Seat 3) is drained
+ * as well: the Wimp reads through the readers, and RDPServer's events
+ * are all in them.  A seat is pumped when input has come (input: the
+ * input word moved, which OS_Seat 2 does) or when its last pump left
+ * something to do; each pump costs two context loads, so an idle seat is
+ * not pumped on every pass.  Returns WIMP_SEATS_MORE if a seat has
+ * readings waiting, WIMP_SEATS_BUSY if one changes with time alone (a
+ * press waiting to become a drag, an autoscroll: wimp_input_busy). */
+unsigned wimp_seats_pump(bool input)
+{
+  unsigned out = 0;
+
+  for (unsigned n = 1; n < SEATS_MAX; n++) {
+    unsigned i = wimp_ctx_of_seat(n);
+    uint32_t token;
+    bool     more;
+
+    if (i == 0) {
+      seats[n].again = 0;
+      continue;
+    }
+    if (!input && seats[n].again == 0)
+      continue;
+    for (unsigned k = 0; k < 64; k++) {
+      int      kind;
+      int32_t  a, b;
+      uint32_t t;
+
+      if (seats_read_input(n, &kind, &a, &b, &t) != NULL || kind < 0)
+        break;
+      seats[n].events++;
+    }
+    seats[n].pumps++;
+    token = wimp_ctx_enter(i);
+    more = true;
+    for (unsigned k = 0; k < 16 && more; k++) {
+      wimp_input_pump(true);
+      more = wimp_input_again();
+    }
+    seats[n].again = (uint8_t)((more ? WIMP_SEATS_MORE : 0u) |
+                               (wimp_input_busy() ? WIMP_SEATS_BUSY : 0u));
+    wimp_ctx_leave(token);
+    out |= seats[n].again;
+  }
+  return out;
+}
+
+/* Under the lock, from Wimp_Poll (c.wimp): the seat whose context is ctx
+ * is to be pumped on the next pass whether or not input comes, because
+ * its caret's task has room again for keys left in the seat's buffer
+ * (c.keys, wimp_keys_room).  False if no seat has that context. */
+bool wimp_seats_look_again(unsigned ctx)
+{
+  for (unsigned n = 1; n < SEATS_MAX; n++)
+    if (wimp_ctx_of_seat(n) == ctx) {
+      seats[n].again |= WIMP_SEATS_MORE;
+      return true;
+    }
+  return false;
+}
+
+/* --- composition ------------------------------------------------------------ */
+
+/* Whether a seat still has damage waiting: a window that was owing its
+ * redraw when the seat was composed, or damage marked with nobody
+ * polling since.  The thread waiting for input then looks again each
+ * centisecond (c.wimp), as it does for a press becoming a drag, so the
+ * seat's screen is put together without waiting for the console to
+ * change.  Under the lock. */
+bool wimp_seats_pending(void)
+{
+  if (wimp_ctx_count() == 0)
+    return false;
+  for (unsigned n = 1; n < SEATS_MAX; n++) {
+    unsigned          i = wimp_ctx_of_seat(n);
+    const wimp_ctx_t *c = i != 0 ? wimp_ctx_get(i) : NULL;
+
+    if (c != NULL && c->dirty && seats[n].area != NULL)
+      return true;
+  }
+  return false;
+}
+
+/* Under the lock, at the end of every wimp_composite, in the console's
+ * context: every attached seat with damage composed in its own, then the
+ * rectangle copied into its framestore and its driver told. */
+void wimp_seats_compose(void)
+{
+  if (wimp_ctx_count() == 0)
+    return;
+  for (unsigned n = 1; n < SEATS_MAX; n++) {
+    seat_t    *s = &seats[n];
+    unsigned   i = wimp_ctx_of_seat(n);
+    wimp_box_t box;
+    uint32_t   token;
+    bool       all;
+    int32_t    px0, px1, row0, row1;
+
+    if (i == 0 || s->area == NULL || !wimp_ctx_take_damage(i, &box))
+      continue;
+    token = wimp_ctx_enter(i);
+    all = wimp_compose_context(s->area, s->sprite, &box);
+    wimp_ctx_leave(token);
+    if (!all)
+      wimp_ctx_mark_session(s->session, &box);   /* the owing window next time */
+    px0 = box.x0 >> 1;
+    px1 = box.x1 >> 1;
+    row0 = (int32_t)s->height - (box.y1 >> 1);
+    row1 = (int32_t)s->height - (box.y0 >> 1);
+    if (px0 < 0) px0 = 0;
+    if (row0 < 0) row0 = 0;
+    if (px1 > (int32_t)s->width) px1 = (int32_t)s->width;
+    if (row1 > (int32_t)s->height) row1 = (int32_t)s->height;
+    if (px0 >= px1 || row0 >= row1)
+      continue;
+    if (s->base != NULL)
+      for (int32_t y = row0; y < row1; y++)
+        memcpy(s->base + (size_t)y * s->pitch + (size_t)px0 * 4u,
+               s->pixels + ((size_t)y * s->width + (size_t)px0) * 4u, (size_t)(px1 - px0) * 4u);
+    __atomic_store_n(&s->frames, s->frames + 1u, __ATOMIC_RELEASE);
+    s->rects++;
+    if (s->driver1 > 0) {
+      int32_t rect[4] = { px0, row0, px1 - 1, row1 - 1 };
+
+      (void)_swix(OS_CallAVector, _INR(0, 5) | _IN(9), 0L, rect, 1L, 0L,
+                  (long)(GV_DAMAGE | ((uint32_t)(s->driver1 - 1) << 24)), (long)s->pitch,
+                  (long)GraphicsV);
+    }
+  }
+}
+
+/* --- Wimp_Extend 72 --------------------------------------------------------- */
+
+/* Root's programs and privileged code only (as c.session's switch). */
+static bool may_drive(void)
+{
+  uint32_t ids[6];
+
+  return _swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) == NULL && ids[1] == 0;
+}
+
+/* R1 2, without the Wimp's lock (wimp_swi): R2 the seat: R0 its session
+ * as the Wimp last had it, R1 the frames composed.  RDPServer's
+ * RDPSession asks this between reading its client's input, and with R1 1
+ * it waited behind whoever held the lock (seconds, on a busy desktop in
+ * QEMU), so typing reached the seat a key every second or more. */
+_kernel_oserror *wimp_seats_frames(_kernel_swi_regs *r)
+{
+  unsigned n = (unsigned)r->r[2];
+
+  if (n == 0 || n >= SEATS_MAX)
+    return &wimp_err_bad_reason_code;
+  r->r[0] = (long)__atomic_load_n(&seats[n].session, __ATOMIC_ACQUIRE);
+  r->r[1] = (long)__atomic_load_n(&seats[n].frames, __ATOMIC_ACQUIRE);
+  return NULL;
+}
+
+/* R1 0: R2 the seat, R3 its driver's number for GraphicsV 33 (-1 none),
+ * from the seat's owner (RDPServer, R5).  R1 1: R2 the seat: R0 the
+ * session on it as the Wimp has it, R1 the frames composed, R2 its
+ * context (0 none).  Doc.Plans.Allocations. */
+_kernel_oserror *wimp_seats_swi(_kernel_swi_regs *r)
+{
+  unsigned n = (unsigned)r->r[2];
+
+  if (n == 0 || n >= SEATS_MAX)
+    return &wimp_err_bad_reason_code;
+  switch (r->r[1]) {
+    case 0:
+      if (!may_drive())
+        return &wimp_err_bad_task_handle;
+      seats[n].driver1 = (long)(int32_t)r->r[3] + 1;
+      if (seats[n].driver1 < 0)
+        seats[n].driver1 = 0;
+      return NULL;
+    case 1:
+      wimp_seats_refresh();
+      r->r[0] = seats[n].session;
+      r->r[1] = (long)seats[n].frames;
+      r->r[2] = wimp_ctx_of_seat(n);
+      return NULL;
+    default:
+      return &wimp_err_bad_reason_code;
+  }
+}
+
+/* --- *WimpSeat -------------------------------------------------------------- */
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static long arg(const char **p)
+{
+  char *end;
+  long  v;
+
+  while (**p == ' ')
+    (*p)++;
+  v = strtol(*p, &end, 0);
+  *p = end;
+  return v;
+}
+
+static bool option(const char **p, const char *name)
+{
+  size_t n = strlen(name);
+
+  while (**p == ' ')
+    (*p)++;
+  for (size_t k = 0; k < n; k++)
+    if (((*p)[k] | 0x20) != (name[k] | 0x20))
+      return false;
+  if ((*p)[n] > ' ')
+    return false;
+  *p += n;
+  return true;
+}
+
+static _kernel_oserror bad_seat = { 0x562, "No such seat made by *WimpSeat" };
+
+static seat_t *own_seat(long n)
+{
+  if (n < 1 || n >= (long)SEATS_MAX || seats[n].own == NULL)
+    return NULL;
+  return &seats[n];
+}
+
+/* The seat's screen as a PPM (P6), the framestore as it is. */
+static _kernel_oserror *save(unsigned n, const char *name)
+{
+  seat_info_t      i;
+  _kernel_oserror *e;
+  char             head[32];
+  size_t           hl, bytes;
+  uint8_t         *out;
+  const uint8_t   *base;
+
+  memset(&i, 0, sizeof i);
+  if ((e = seats_info(n, &i)) != NULL)
+    return e;
+  if (i.base == 0 || i.width == 0)
+    return &bad_seat;
+  base = (const uint8_t *)(uintptr_t)i.base;
+  hl = (size_t)snprintf(head, sizeof head, "P6\n%u %u\n255\n", (unsigned)i.width,
+                        (unsigned)i.height);
+  bytes = hl + (size_t)i.width * i.height * 3u;
+  if ((out = malloc(bytes)) == NULL)
+    return wimp_buffer_error();
+  memcpy(out, head, hl);
+  for (uint32_t y = 0; y < i.height; y++) {
+    const uint8_t *row = base + (size_t)y * (i.pitch != 0 ? i.pitch : i.width * 4u);
+    uint8_t       *to = out + hl + (size_t)y * i.width * 3u;
+
+    for (uint32_t x = 0; x < i.width; x++) {
+      to[3 * x] = row[4 * x];             /* &xxBBGGRR: red is the low byte */
+      to[3 * x + 1] = row[4 * x + 1];
+      to[3 * x + 2] = row[4 * x + 2];
+    }
+  }
+  e = _swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, name, 0xFFDL, out, out + bytes);
+  free(out);
+  return e;
+}
+
+_kernel_oserror *wimp_seats_command(const char *args)
+{
+  const char      *p = args;
+  _kernel_oserror *e = NULL;
+  char             line[160];
+
+  while (*p == ' ')
+    p++;
+  if (*p >= ' ' && !may_drive())
+    return &wimp_err_bad_task_handle;
+  if (option(&p, "-Create")) {
+    long     w = arg(&p), h = arg(&p);
+    unsigned n = 0;
+    uint64_t token = 0;
+    uint8_t *own;
+
+    if (w < 64 || h < 64 || w > 4096 || h > 4096)
+      return &wimp_err_bad_reason_code;
+    if ((own = calloc((size_t)w * (size_t)h, 4u)) == NULL)
+      return wimp_buffer_error();
+    if ((e = seats_create((unsigned)w, (unsigned)h, (uint64_t)(uintptr_t)own, 0, &n,
+                          &token)) != NULL) {
+      free(own);
+      return e;
+    }
+    wimp_lock();
+    seats[n].own = own;
+    seats[n].token = token;
+    seats[n].driver1 = 0;
+    wimp_unlock();
+    snprintf(line, sizeof line, "Seat %u made, %ld by %ld", n, w, h);
+    say(line);
+    wimp_log("Wimp: *WimpSeat: seat %u made, %ld by %ld, framestore &%lX", n, w, h,
+             (unsigned long)(uintptr_t)own);
+    return NULL;
+  }
+  if (option(&p, "-Attach")) {
+    long n = arg(&p), session = arg(&p);
+
+    if (own_seat(n) == NULL)
+      return &bad_seat;
+    e = seats_attach((unsigned)n, (uint32_t)session);
+    wimp_log("Wimp: *WimpSeat: login session %ld attached to seat %ld%s", session, n,
+             e != NULL ? " refused" : "");
+    if (e == NULL) {
+      wimp_lock();
+      (void)wimp_composite();             /* read now: the next task is the seat's */
+      wimp_unlock();
+    }
+    return e;
+  }
+  if (option(&p, "-Input")) {
+    long    n = arg(&p), kind = arg(&p), a = arg(&p), b = arg(&p);
+    seat_t *s = own_seat(n);
+
+    if (s == NULL)
+      return &bad_seat;
+    return seats_input((unsigned)n, s->token, (unsigned)kind, (int32_t)a, (int32_t)b);
+  }
+  if (option(&p, "-Click")) {
+    long    n = arg(&p), x = arg(&p), y = arg(&p), buttons = arg(&p);
+    seat_t *s = own_seat(n);
+
+    if (s == NULL)
+      return &bad_seat;
+    if (buttons == 0)
+      buttons = 4;                        /* Select */
+    if ((e = seats_input((unsigned)n, s->token, SEAT_INPUT_POINTER, (int32_t)x, (int32_t)y)) ==
+            NULL &&
+        (e = seats_input((unsigned)n, s->token, SEAT_INPUT_BUTTONS, (int32_t)buttons, 0)) == NULL)
+      e = seats_input((unsigned)n, s->token, SEAT_INPUT_BUTTONS, 0, 0);
+    return e;
+  }
+  if (option(&p, "-Save")) {
+    long n = arg(&p);
+
+    while (*p == ' ')
+      p++;
+    if (n < 1 || n >= (long)SEATS_MAX || *p < ' ')
+      return &wimp_err_bad_reason_code;
+    return save((unsigned)n, p);
+  }
+  if (option(&p, "-Destroy")) {
+    long    n = arg(&p);
+    seat_t *s = own_seat(n);
+    uint8_t *own;
+
+    if (s == NULL)
+      return &bad_seat;
+    if ((e = seats_destroy((unsigned)n, s->token)) != NULL)
+      return e;
+    wimp_lock();
+    (void)wimp_composite();               /* its context let go first */
+    own = s->own;
+    s->own = NULL;
+    s->token = 0;
+    wimp_unlock();
+    free(own);
+    return NULL;
+  }
+  if (*p >= ' ')
+    return &wimp_err_bad_reason_code;
+  wimp_lock();
+  wimp_seats_refresh();
+  wimp_unlock();
+  for (unsigned n = 1; n < SEATS_MAX; n++) {
+    seat_info_t i;
+
+    memset(&i, 0, sizeof i);
+    if (seats_info(n, &i) != NULL || (i.flags & SEAT_INFO_EXISTS) == 0)
+      continue;
+    {
+      /* Where the pointer is on that seat, read as the Wimp reads it
+       * there (OS_Seat 8, then OS_Mouse's current state, OS_Pointer). */
+      long px = 0, py = 0, pb = 0;
+      int  was = -1;
+
+      wimp_lock();
+      if (seats_use((int)n, &was) == NULL) {
+        (void)_swix(OS_Mouse, _OUTR(0, 2), &px, &py, &pb);
+        (void)seats_use(was, NULL);
+      }
+      snprintf(line, sizeof line,
+               "  seat %u: %ux%u, login session %u, context %u, %lu frames composed, %lu input "
+               "passes, %lu events, pointer %ld,%ld buttons %ld%s%s",
+               n, (unsigned)i.width, (unsigned)i.height, (unsigned)i.session,
+               wimp_ctx_of_seat(n), seats[n].frames, seats[n].pumps, seats[n].events, px, py,
+               pb, seats[n].driver1 > 0 ? ", a driver" : "",
+               seats[n].own != NULL ? ", *WimpSeat's" : "");
+      wimp_unlock();
+    }
+    say(line);
+  }
+  wimp_lock();
+  snprintf(line, sizeof line, "Remote contexts: %u (state %u bytes each)", wimp_ctx_count(),
+           (unsigned)wimp_ctx_xfer_all(NULL, WIMP_CTX_SIZE));
+  wimp_unlock();
+  say(line);
+  return NULL;
+}

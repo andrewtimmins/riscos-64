@@ -1,0 +1,1379 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: RDPServer (Doc.Plans.RDPServer 6.2, phase R5).
+ *
+ * The module owns the port, the policy, the certificate and each
+ * connection's seat; the protocol is a process's (RDPSession, FreeRDP's
+ * server, in this module's ResourceFS files), one per connection, with an
+ * unprivileged account's ids (65534, nobody).  As SSHServer:
+ *
+ *   - A ticker (OS_CallEvery, every 10 centiseconds while listening) only
+ *     wakes the worker: it never calls the Internet module.
+ *   - The worker (OS_Worker) takes each connection waiting on the
+ *     listening socket, checks it against the allow list, says so on the
+ *     serial line and starts RDPSession for it, given the socket, the
+ *     connection's number and key (which every SWI below from it must
+ *     give back) and an AcornSSL template handle holding the machine's RDP
+ *     certificate and key (FreeRDP$TLSServer: the key never enters the
+ *     process; Ports.recipes.freerdp patch 5).  Once a minute it asks the
+ *     Users module for Users_RemoteSettings 0, which runs the disconnected
+ *     limit.
+ *   - RDPSession calls this module (RDPServer_Check, Attach, Frame, Input,
+ *     Detach, Log, State): NLA's NTLMv2 answer goes to Users_CheckNTLM with
+ *     R8 bit 1 and the client's address (which the module, not the
+ *     process, gives); Attach makes the seat (OS_Seat 0, a framestore of
+ *     the module's, which the Window Manager composes the session into)
+ *     and asks Users_AttachSession; Frame copies the seat's pixels into
+ *     the process's buffer when the Wimp has composed since (Wimp_Extend
+ *     72, 1: the frames count); Input is OS_Seat 2 with the seat's token.
+ *   - Service_UserSessionSeat (why 4 taken to another seat, 6 taken back
+ *     to the screen, 7 ended) for a connection's seat marks it to end;
+ *     RDPSession reads that with RDPServer_State and disconnects the client
+ *     with the reason.  Service_ProcessEnded: the session is detached
+ *     (left Disconnected) and the seat ended, whatever the process did.
+ *
+ * Files: <UnixFS$/etc>.rdp.cert and .key (PEM), made by AcornSSL_Make
+ * Certificate (a P-256 key, ten years, CN the machine's name) the first
+ * time the server starts or by *RDPServer Certificate New.  The settings
+ * the Configure page writes (<Boot$ChoicesRW>.Boot.PreDesk.RDPSetup) are
+ * *RDPServer commands run at boot.
+ *
+ * One spin lock (held) guards the tables; nothing is called while it is
+ * held but the worker's non-blocking socket calls. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "resourcefiles.h"
+#include "seats.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "RDPServerHdr.h"
+
+const void *Resources(void);
+void sha256(const void *data, size_t len, uint8_t out[32]);
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Listen     0x41202
+#define Socket_Accept     0x41203
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Ioctl      0x41212
+
+#define AcornSSL_Creat           0x50F80
+#define AcornSSL_Close           0x50F84
+#define AcornSSL_Certificate     0x50F93
+#define AcornSSL_MakeCertificate 0x50F97
+
+#define Users_Enumerate      0x81E08
+#define Users_CheckNTLM      0x81E13
+#define Users_AttachSession  0x81E17
+#define Users_DetachSession  0x81E18
+#define Users_RemoteSettings 0x81E19
+
+#define AF_INET       2L
+#define SOCK_STREAM   1L
+#define SOL_SOCKET    0xFFFFL
+#define SO_REUSEADDR  0x0004L
+#define FIONBIO       0x8004667EL
+
+#define PROCESS_START      1L
+#define PROCESS_KILL       3L
+#define PROCESS_READ_IDS   20L
+#define PROCESS_BACKGROUND 2L
+#define PROCESS_ATTR_GROUP    1u
+#define PROCESS_ATTR_DETACHED 16u
+#define PROCESS_ATTR_IDS      256u
+#define NOBODY                65534u
+
+#define GID_WHEEL     10u
+
+#ifndef RESDIR
+#define RESDIR    "RDPServer"
+#endif
+#define RDPSESSION "Resources:$.Resources." RESDIR ".RDPSession"
+#define ETC_RDP    "<UnixFS$/etc>.rdp"
+#define CERT_FILE  ETC_RDP ".cert"
+#define KEY_FILE   ETC_RDP ".key"
+
+#define CONNS      8u                  /* connections at once (the seats are 7) */
+#define ALLOWS     8u                  /* as VNC's and the page's */
+#define MIN_SIZE   64u
+#define MAX_W      1920u               /* Doc.Plans.RDPServer 8: the Pi's cap */
+#define MAX_H      1200u
+
+static _kernel_oserror syntax     = { 0x4B0, "Syntax: *RDPServer [Start [<port>] | Stop | Status | Allow <address>[/<bits>] | Allow None | Access Remote|Admins | EndDisconnected <hours> | Certificate [New] | Kill <connection> [SignOut]]" };
+static _kernel_oserror bad_addr   = { 0x4B0, "*RDPServer Allow takes an address as a.b.c.d, with /bits if a network" };
+static _kernel_oserror full       = { 0x4B3, "*RDPServer has no room for another address" };
+static _kernel_oserror no_tick    = { 0x4B3, "RDPServer could not start its ticker" };
+static _kernel_oserror no_worker  = { 0x4B3, "RDPServer could not start its worker thread" };
+static _kernel_oserror not_admin  = { 0x46D, "Only root or an administrator (group wheel) may change the RDP server" };
+static _kernel_oserror no_conn    = { 0x4B0, "There is no RDP connection with that number (*RDPServer Status)" };
+static _kernel_oserror bad_conn   = { 0x46D, "RDPServer: not this connection's process" };
+static _kernel_oserror no_cert    = { 0x4B3, "RDPServer has no certificate (*RDPServer Certificate New)" };
+static _kernel_oserror bad_size   = { 0x4B0, "RDPServer: the client's screen size is not allowed" };
+static _kernel_oserror no_memory  = { 0x4B3, "RDPServer has no memory for the seat's screen" };
+static _kernel_oserror not_attached = { 0x4B0, "RDPServer: the connection has no seat yet" };
+static _kernel_oserror bad_reason = { 0x4B0, "RDPServer: unknown reason code" };
+
+typedef struct {
+  uint32_t addr, mask;
+} rule_t;
+
+/* A connection, from its accept to its process's end. */
+typedef struct {
+  bool          used;
+  unsigned      number;                /* "connection 3" */
+  unsigned      task;                  /* RDPSession, 0 until started */
+  uint64_t      key;                   /* the process's proof that it is this connection's */
+  uint32_t      peer;
+  unsigned      peer_port;
+  unsigned long start;
+  char          from[24];              /* a.b.c.d, as Users counts it */
+  char          user[33];              /* after NLA */
+  uint64_t      proof;                 /* Users_CheckNTLM's, for Attach */
+  unsigned      seat;                  /* 0 until attached */
+  uint64_t      token;
+  uint8_t      *fb;
+  uint32_t      width, height;
+  uint32_t      session;               /* the login session on the seat */
+  int           why;                   /* AttachSession's R1 */
+  int           end;                   /* -1, or the reason the connection must end */
+  bool          detached;
+  unsigned long frames;
+} conn_t;
+
+static void          *private_word;
+static volatile int   held;
+static long           listener = -1, tmpl = -1;
+static unsigned       port = 3389, worker;
+static bool           ticking, admins_only;
+static unsigned       end_hours;           /* EndDisconnected (the page's; Users keeps minutes) */
+static conn_t         conns[CONNS];
+static rule_t         rules[ALLOWS];
+static unsigned       nrules;
+static unsigned       next_number = 1;
+static unsigned long  taken, refused, signins, failures, last_settings;
+static char           last_refusal[120];
+static char           fingerprint[100];     /* SHA-256, as aa:bb:..., or "" */
+
+extern void rdp_tick_entry(void);
+extern void rdp_work_entry(void);
+
+/* --- small things ---------------------------------------------------------- */
+
+static int ci_cmp(const char *a, const char *b)
+{
+  for (;; a++, b++) {
+    int ca = *a >= 'A' && *a <= 'Z' ? *a + 32 : *a;
+    int cb = *b >= 'A' && *b <= 'Z' ? *b + 32 : *b;
+
+    if (ca != cb || ca == 0)
+      return ca - cb;
+  }
+}
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static unsigned long now_cs(void)
+{
+  long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (unsigned long)t;
+}
+
+/* A line on the serial line (boot-shows-everything), as SSHServer's. */
+static void rdp_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[400];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = "rdp: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+static char *dotted(uint32_t a, char *buf)
+{
+  snprintf(buf, 16, "%u.%u.%u.%u", (unsigned)(a >> 24), (unsigned)(a >> 16 & 255),
+           (unsigned)(a >> 8 & 255), (unsigned)(a & 255));
+  return buf;
+}
+
+static bool caller_admin(void)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  if (ids[1] == 0 || ids[4] == GID_WHEEL)
+    return true;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      return true;
+  return false;
+}
+
+/* Called from a task with no task (the * prompt before anyone signs in,
+ * the boot sequence): OS_Process 20 fails there, which is root's. */
+static bool may_change(void)
+{
+  long self = 0;
+
+  if (_swix(OS_Process, _IN(0) | _OUT(0), 5L, &self) != NULL || self <= 0)
+    return true;
+  return caller_admin();
+}
+
+static uint64_t random64(void)
+{
+  uint32_t words[8];
+  long     got = 0;
+  uint64_t v;
+
+  if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), words, 8L, 0L, 135L, &got) != NULL ||
+      got != 8) {
+    v = (uint64_t)now_cs() * 0x9E3779B97F4A7C15ull ^ (uint64_t)(uintptr_t)&got;
+    v ^= v << 13;
+    v ^= v >> 7;
+    v ^= v << 17;
+    return v | 1u;
+  }
+  memcpy(&v, words, sizeof v);
+  return v | 1u;
+}
+
+static bool file_exists(const char *name)
+{
+  long type = 0;
+
+  return _swix(OS_File, _INR(0, 1) | _OUT(0), 17L, name, &type) == NULL && type == 1;
+}
+
+/* A whole file, ended by a zero; NULL if it is not there. */
+static char *load(const char *name, long *size)
+{
+  long  type = 0, length = 0;
+  char *buf;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &length) != NULL ||
+      type != 1 || length <= 0 || length > 65536)
+    return NULL;
+  if ((buf = malloc((size_t)length + 1)) == NULL)
+    return NULL;
+  if (_swix(OS_File, _INR(0, 3), 16L, name, buf, 0L) != NULL) {
+    free(buf);
+    return NULL;
+  }
+  buf[length] = 0;
+  *size = length;
+  return buf;
+}
+
+/* --- the certificate ---------------------------------------------------- */
+
+static int b64(int c)
+{
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+/* The first certificate of a PEM file as DER, and its SHA-256 as the
+ * clients show it (Windows: thumbprint; FreeRDP: "Thumbprint" with
+ * colons). */
+static void read_fingerprint(void)
+{
+  long     size = 0;
+  char    *pem = load(CERT_FILE, &size), *p, *end;
+  uint8_t *der, hash[32];
+  size_t   n = 0;
+  unsigned acc = 0, bits = 0;
+
+  fingerprint[0] = 0;
+  if (pem == NULL)
+    return;
+  p = strstr(pem, "-----BEGIN CERTIFICATE-----");
+  end = p != NULL ? strstr(p, "-----END CERTIFICATE-----") : NULL;
+  if (p == NULL || end == NULL || (der = malloc((size_t)(end - p))) == NULL) {
+    free(pem);
+    return;
+  }
+  for (p += 27; p < end; p++) {
+    int v = b64(*p);
+
+    if (v < 0)
+      continue;
+    acc = acc << 6 | (unsigned)v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      der[n++] = (uint8_t)(acc >> bits);
+    }
+  }
+  sha256(der, n, hash);
+  for (unsigned i = 0; i < 32; i++)
+    snprintf(fingerprint + i * 3, 4, "%02X%s", hash[i], i < 31 ? ":" : "");
+  free(der);
+  free(pem);
+}
+
+/* The machine's name for the certificate: Inet$HostName, else "riscos64". */
+static void host_name(char *out, size_t size)
+{
+  long got = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$HostName", out, (long)size - 1, 0L, 3L,
+            &got) != NULL || got <= 0)
+    snprintf(out, size, "riscos64");
+  else
+    out[got] = 0;
+}
+
+static _kernel_oserror *make_certificate(void)
+{
+  char             name[64];
+  _kernel_oserror *e;
+
+  host_name(name, sizeof name);
+  (void)_swix(OS_File, _INR(0, 1) | _IN(4), 8L, ETC_RDP, 0L);
+  e = _swix(AcornSSL_MakeCertificate, _INR(0, 2), name, CERT_FILE, KEY_FILE);
+  if (e != NULL) {
+    rdp_log("could not make a certificate: %s", e->errmess);
+    return e;
+  }
+  read_fingerprint();
+  rdp_log("certificate made for %s, SHA-256 %s", name, fingerprint);
+  return NULL;
+}
+
+/* The AcornSSL template every connection's TLS is made from (AcornSSL_
+ * CreateSession 2 in RDPSession). */
+static _kernel_oserror *make_template(void)
+{
+  long             csize = 0, ksize = 0, h = -1, r = 0;
+  char            *cert, *key;
+  _kernel_oserror *e;
+
+  if (tmpl >= 0)
+    return NULL;
+  if ((cert = load(CERT_FILE, &csize)) == NULL)
+    return &no_cert;
+  if ((key = load(KEY_FILE, &ksize)) == NULL) {
+    free(cert);
+    return &no_cert;
+  }
+  e = _swix(AcornSSL_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &h);
+  if (e == NULL)
+    e = _swix(AcornSSL_Certificate, _INR(0, 5) | _OUT(0), h, cert, csize, key, ksize, 0L, &r);
+  memset(key, 0, (size_t)ksize);
+  free(key);
+  free(cert);
+  if (e != NULL) {
+    if (h >= 0)
+      (void)_swix(AcornSSL_Close, _IN(0), h);
+    rdp_log("could not give AcornSSL the certificate: %s", e->errmess);
+    return e;
+  }
+  tmpl = h;
+  return NULL;
+}
+
+static void drop_template(void)
+{
+  if (tmpl >= 0)
+    (void)_swix(AcornSSL_Close, _IN(0), tmpl);
+  tmpl = -1;
+}
+
+/* --- the allow list ------------------------------------------------------ */
+
+static bool number(const char **p, unsigned *v, unsigned most)
+{
+  unsigned n = 0;
+  bool     any = false;
+
+  while (**p >= '0' && **p <= '9') {
+    n = n * 10u + (unsigned)(**p - '0');
+    if (n > most)
+      return false;
+    (*p)++;
+    any = true;
+  }
+  *v = n;
+  return any;
+}
+
+static bool parse_addr(const char *s, uint32_t *addr, uint32_t *mask)
+{
+  unsigned v[4], bits = 32;
+
+  for (int i = 0; i < 4; i++) {
+    if (!number(&s, &v[i], 255))
+      return false;
+    if (i < 3 && *s++ != '.')
+      return false;
+  }
+  if (*s == '/') {
+    s++;
+    if (!number(&s, &bits, 32))
+      return false;
+  }
+  if (*s != 0)
+    return false;
+  *addr = v[0] << 24 | v[1] << 16 | v[2] << 8 | v[3];
+  *mask = bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+  *addr &= *mask;
+  return true;
+}
+
+static bool allowed(uint32_t from)
+{
+  if (nrules == 0)
+    return true;
+  for (unsigned i = 0; i < nrules; i++)
+    if ((from & rules[i].mask) == rules[i].addr)
+      return true;
+  return false;
+}
+
+/* --- connections ---------------------------------------------------------- */
+
+static conn_t *conn_of(long number, uint64_t key)
+{
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used && conns[i].number == (unsigned)number && conns[i].key == key)
+      return &conns[i];
+  return NULL;
+}
+
+static unsigned count_conns(void)
+{
+  unsigned n = 0;
+
+  for (unsigned i = 0; i < CONNS; i++)
+    n += conns[i].used ? 1u : 0u;
+  return n;
+}
+
+static void refuse(long s, uint32_t from, unsigned from_port, const char *why)
+{
+  char a[16];
+
+  (void)_swix(Socket_Close, _IN(0), s);
+  refused++;
+  snprintf(last_refusal, sizeof last_refusal, "%s refused: %s", dotted(from, a), why);
+  rdp_log("connection from %s:%u refused: %s", a, from_port, why);
+}
+
+/* RDPSession: this module's own (ResourceFS), else <RDPServer$Session>
+ * (a module built without FreeRDP; a test's copy). */
+static const char *session_program(void)
+{
+  static char path[200];
+  long        got = 0;
+
+  if (file_exists(RDPSESSION))
+    return RDPSESSION;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "RDPServer$Session", path, (long)sizeof path - 1,
+            0L, 3L, &got) == NULL && got > 0) {
+    path[got] = 0;
+    return path;
+  }
+  return RDPSESSION;
+}
+
+static void accept_one(long s, uint32_t from, unsigned from_port)
+{
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, defaults;
+    uint64_t argv0, argv;
+    uint64_t ids, ids_size, vars, spare;
+  } attr;
+  uint32_t         ids[6] = { NOBODY, NOBODY, NOBODY, NOBODY, NOBODY, NOBODY };
+  char             line[300], a[16];
+  long             id = 0, code = 0, zero = 0;
+  conn_t          *c = NULL;
+  _kernel_oserror *e;
+
+  if (!allowed(from)) {
+    refuse(s, from, from_port, "not in the allow list");
+    return;
+  }
+  if (tmpl < 0) {
+    refuse(s, from, from_port, "no certificate");
+    return;
+  }
+  for (unsigned i = 0; i < CONNS && c == NULL; i++)
+    if (!conns[i].used)
+      c = &conns[i];
+  if (c == NULL) {
+    refuse(s, from, from_port, "no room for another connection");
+    return;
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &zero);
+  memset(c, 0, sizeof *c);
+  c->used = true;
+  c->number = next_number++;
+  c->key = random64();
+  c->peer = from;
+  c->peer_port = from_port;
+  c->start = now_cs();
+  c->end = -1;
+  snprintf(c->from, sizeof c->from, "%s", dotted(from, a));
+  taken++;
+  rdp_log("connection %u from %s:%u", c->number, a, from_port);
+  snprintf(line, sizeof line, "%s %u %016llX %ld %ld", session_program(), c->number,
+           (unsigned long long)c->key, s, tmpl);
+  memset(&attr, 0, sizeof attr);
+  attr.flags = PROCESS_ATTR_GROUP | PROCESS_ATTR_DETACHED | PROCESS_ATTR_IDS;
+  attr.ids = (uint64_t)(uintptr_t)ids;
+  attr.ids_size = sizeof ids;
+  e = _swix(OS_Process, _INR(0, 4) | _OUTR(0, 1), PROCESS_START, line, PROCESS_BACKGROUND, 0L,
+            &attr, &code, &id);
+  if (e != NULL || id <= 0) {
+    rdp_log("connection %u: could not start RDPSession%s%s", c->number, e != NULL ? ": " : "",
+            e != NULL ? e->errmess : "");
+    (void)_swix(Socket_Close, _IN(0), s);
+    c->used = false;
+    return;
+  }
+  __atomic_store_n(&c->task, (unsigned)id, __ATOMIC_SEQ_CST);
+  {
+    uint32_t got[6];
+
+    if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, id, got, (long)sizeof got) != NULL) {
+      rdp_log("connection %u ended at once", c->number);
+      c->used = false;
+    }
+  }
+}
+
+static void accept_all(void)
+{
+  for (unsigned n = 0; n < 8 && listener >= 0; n++) {
+    uint8_t sa[16];
+    int     salen = sizeof sa;
+    long    s = -1;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), listener, sa, &salen, &s) != NULL || s < 0)
+      return;
+    accept_one(s, (uint32_t)sa[4] << 24 | (uint32_t)sa[5] << 16 | (uint32_t)sa[6] << 8 | sa[7],
+               (unsigned)sa[2] << 8 | sa[3]);
+  }
+}
+
+/* The seat and its framestore given up; the session, if any, left
+ * Disconnected (or signed out).  Without the lock. */
+static void release(conn_t *c, bool sign_out, const char *why)
+{
+  unsigned seat;
+  uint64_t token;
+  uint8_t *fb;
+  long     session = 0;
+
+  lock();
+  seat = c->seat;
+  token = c->token;
+  fb = c->fb;
+  c->seat = 0;
+  c->token = 0;
+  c->fb = NULL;
+  unlock();
+  if (seat == 0)
+    return;
+  if (_swix(Users_DetachSession, _INR(0, 2) | _OUT(0), sign_out ? 1L : 0L, (long)seat,
+            (long)token, &session) == NULL && session != 0)
+    rdp_log("connection %u: %s's session %ld %s (%s)", c->number, c->user, session,
+            sign_out ? "signed out" : "left disconnected", why);
+  (void)seats_destroy(seat, token);
+  free(fb);
+}
+
+/* --- listening ---------------------------------------------------------- */
+
+static void stop_listening(void)
+{
+  if (listener >= 0) {
+    (void)_swix(Socket_Close, _IN(0), listener);
+    rdp_log("stopped listening on port %u", port);
+  }
+  listener = -1;
+}
+
+static _kernel_oserror *listen_on(unsigned p)
+{
+  long             s = -1, one = 1;
+  uint8_t          sa[16];
+  _kernel_oserror *e;
+
+  stop_listening();
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), AF_INET, SOCK_STREAM, 0L, &s)) != NULL)
+    return e;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(p >> 8);
+  sa[3] = (uint8_t)p;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s, 8L)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one)) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    rdp_log("could not listen on port %u: %s", p, e->errmess);
+    return e;
+  }
+  listener = s;
+  port = p;
+  rdp_log("listening on port %u: TLS (AcornSSL) and Network Level Authentication required", p);
+  return NULL;
+}
+
+static void wake(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static _kernel_oserror *start_threads(void)
+{
+  if (worker == 0 &&
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, rdp_work_entry, private_word, "RDPServer",
+            -1L, &worker) != NULL) {
+    worker = 0;
+    return &no_worker;
+  }
+  if (!ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), 9L, rdp_tick_entry, private_word) != NULL)
+      return &no_tick;
+    ticking = true;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *start(unsigned p)
+{
+  _kernel_oserror *e;
+
+  if (!file_exists(CERT_FILE) || !file_exists(KEY_FILE)) {
+    if ((e = make_certificate()) != NULL)
+      return e;
+  } else if (fingerprint[0] == 0)
+    read_fingerprint();
+  if ((e = make_template()) != NULL)
+    return e;
+  if (!file_exists(RDPSESSION))
+    rdp_log("this module was built without RDPSession: %s will be run",
+            session_program());
+  if ((e = start_threads()) != NULL)
+    return e;
+  lock();
+  e = listen_on(p);
+  unlock();
+  return e;
+}
+
+/* --- the worker and the ticker -------------------------------------------- */
+
+static volatile unsigned ended_ring[16];
+static volatile unsigned ended_next;
+
+_kernel_oserror *rdp_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rdp_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  wake();
+  return NULL;
+}
+
+static void reap(void)
+{
+  for (unsigned k = 0; k < 16; k++) {
+    unsigned id = __atomic_exchange_n(&ended_ring[k], 0u, __ATOMIC_SEQ_CST);
+
+    if (id == 0)
+      continue;
+    for (unsigned i = 0; i < CONNS; i++) {
+      conn_t *c = &conns[i];
+
+      if (!c->used || c->task != id)
+        continue;
+      if (!c->detached)
+        release(c, false, "the connection's process ended");
+      rdp_log("connection %u ended after %lu s%s%s", c->number, (now_cs() - c->start) / 100,
+              c->user[0] != 0 ? ", " : ", not signed in", c->user);
+      lock();
+      c->used = false;
+      unlock();
+    }
+  }
+}
+
+_kernel_oserror *rdp_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rdp_work(_kernel_swi_regs *r, void *pw)
+{
+  unsigned long now = now_cs();
+
+  (void)r;
+  (void)pw;
+  reap();
+  lock();
+  if (listener >= 0)
+    accept_all();
+  unlock();
+  /* Once a minute: Users runs the disconnected limit from RemoteSettings 0
+   * (Doc.Plans.RDPServer 16.3). */
+  if (listener >= 0 && now - last_settings >= 6000) {
+    last_settings = now;
+    (void)_swix(Users_RemoteSettings, _IN(0), 0L);
+  }
+  return NULL;
+}
+
+static void task_ended(unsigned id)
+{
+  bool ours = false;
+
+  for (unsigned i = 0; i < CONNS && !ours; i++)
+    ours = conns[i].used && __atomic_load_n(&conns[i].task, __ATOMIC_SEQ_CST) == id;
+  if (!ours)
+    return;
+  ended_ring[__atomic_fetch_add(&ended_next, 1u, __ATOMIC_RELAXED) % 16] = id;
+  wake();
+}
+
+/* Service_UserSessionSeat: R2 the session, R3 its seat now, R4 its seat
+ * before, R5 why (Doc.Plans.RDPServer 16.1).  A connection whose seat the
+ * session left (4 taken to another seat, 6 taken back to the screen, 7
+ * ended) ends; RDPSession reads it with RDPServer_State. */
+static void session_seat(_kernel_swi_regs *r)
+{
+  unsigned before = (unsigned)r->r[4], why = (unsigned)r->r[5];
+
+  if (before == 0 || (why != 4 && why != 6 && why != 7))
+    return;
+  lock();
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used && conns[i].seat == before && conns[i].session == (uint32_t)r->r[2] &&
+        conns[i].end < 0)
+      conns[i].end = (int)why;
+  unlock();
+}
+
+/* --- the SWIs ---------------------------------------------------------------- */
+
+/* 0 Status -> R0 flags (bit 0 listening, 1 a certificate), R1 the port,
+ * R2 connections, R3 sign-ins since the start, R4 the fingerprint (or 0),
+ * R5 the last refusal (or 0), R6 Access (bit 0 administrators only), R7
+ * EndDisconnected in hours. */
+static _kernel_oserror *swi_status(_kernel_swi_regs *r)
+{
+  if (fingerprint[0] == 0 && file_exists(CERT_FILE))
+    read_fingerprint();
+  r->r[0] = (listener >= 0 ? 1 : 0) | (fingerprint[0] != 0 ? 2 : 0);
+  r->r[1] = (long)port;
+  r->r[2] = (long)count_conns();
+  r->r[3] = (long)signins;
+  r->r[4] = fingerprint[0] != 0 ? (long)(uintptr_t)fingerprint : 0;
+  r->r[5] = last_refusal[0] != 0 ? (long)(uintptr_t)last_refusal : 0;
+  r->r[6] = admins_only ? 1 : 0;
+  r->r[7] = (long)end_hours;
+  return NULL;
+}
+
+/* 1 Sessions: R0 0 first, R1 a block, R2 its size -> R0 next (or -1).
+ * The remote and disconnected sessions as Users_Enumerate has them, with
+ * the connection showing each.  Block (100 bytes): +0 the connection's
+ * number (0 disconnected), +4 login session, +8 seat, +12 state (1
+ * remote, 3 disconnected), +16 when attached or left (cs), +20 the
+ * person (33), +53 from (47). */
+static _kernel_oserror *swi_sessions(_kernel_swi_regs *r)
+{
+  uint8_t  e[116], *out = (uint8_t *)(uintptr_t)r->r[1];
+  long     next = r->r[0] & 0x3FFFFFFF;
+  uint32_t v;
+
+  if (out == NULL || r->r[2] < 100)
+    return &bad_reason;
+  for (;;) {
+    long got = -1;
+
+    memset(e, 0, sizeof e);
+    if (_swix(Users_Enumerate, _INR(0, 2) | _OUT(0), (long)(next | 0x40000000), e, 116L, &got) !=
+            NULL || got < 0) {
+      r->r[0] = -1;
+      return NULL;
+    }
+    next = got & 0x3FFFFFFF;
+    memcpy(&v, e + 60, 4);
+    if (v != 1 && v != 3)
+      continue;
+    memset(out, 0, 100);
+    {
+      uint32_t session, seat, number = 0;
+
+      memcpy(&session, e, 4);
+      memcpy(&seat, e + 56, 4);
+      lock();
+      for (unsigned i = 0; i < CONNS; i++)
+        if (conns[i].used && conns[i].session == session && conns[i].seat != 0)
+          number = conns[i].number;
+      unlock();
+      memcpy(out, &number, 4);
+      memcpy(out + 4, &session, 4);
+      memcpy(out + 8, &seat, 4);
+      memcpy(out + 12, &v, 4);
+      memcpy(out + 16, e + 64, 4);
+      memcpy(out + 20, e + 12, 33);
+      memcpy(out + 53, e + 68, 46);
+    }
+    r->r[0] = next | 0x40000000;
+    return NULL;
+  }
+}
+
+/* 2 Check (RDPSession, NLA): R0 the connection, R1 its key, R2 the user
+ * name (UTF-8), R3 the domain, R4 the server's challenge (8 bytes), R5 the
+ * client's NTLMv2 response, R6 its length, R7 a 16-byte buffer for the
+ * session base key -> R0 0.  Users_CheckNTLM with R8 bit 1 and the
+ * client's address as this module saw it; the proof is kept here for
+ * Attach. */
+static _kernel_oserror *swi_check(_kernel_swi_regs *r)
+{
+  conn_t          *c;
+  char             from[24], name[34];
+  long             uid = 0, gid = 0, admin = 0, proof = 0;
+  _kernel_oserror *e;
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  if (c != NULL)
+    snprintf(from, sizeof from, "%s", c->from);
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  memset(name, 0, sizeof name);
+  e = _swix(Users_CheckNTLM, _INR(0, 9) | _OUTR(0, 3), r->r[2], r->r[3], r->r[4], r->r[5],
+            r->r[6], r->r[7], from, 0L, 2L, name, &uid, &gid, &admin, &proof);
+  if (e != NULL) {
+    failures++;
+    rdp_log("connection %u: sign-in as %.32s refused: %s", c->number,
+            (const char *)(uintptr_t)r->r[2], e->errmess);
+    return e;
+  }
+  lock();
+  c->proof = (uint64_t)proof;
+  snprintf(c->user, sizeof c->user, "%s", name[0] != 0 ? name : (const char *)(uintptr_t)r->r[2]);
+  unlock();
+  rdp_log("connection %u: %s signed in with NLA (uid %ld%s)", c->number, c->user, uid,
+          admin ? ", an administrator" : "");
+  r->r[0] = 0;
+  return NULL;
+}
+
+/* 3 Attach (RDPSession, after NLA): R0 the connection, R1 its key, R2 the
+ * client's width, R3 its height (pixels) -> R0 the seat, R1 the login
+ * session, R2 what happened (Users_AttachSession's R1: 0 new, 1
+ * reconnected, 2 from the background, 3 from the machine's screen, 4 from
+ * another seat), R3 the width, R4 the height given (the cap applied). */
+static _kernel_oserror *swi_attach(_kernel_swi_regs *r)
+{
+  conn_t          *c;
+  uint32_t         w = (uint32_t)r->r[2], h = (uint32_t)r->r[3];
+  unsigned         seat = 0;
+  uint64_t         token = 0, proof;
+  uint8_t         *fb;
+  long             session = 0, why = 0, before = 0, flags = 0;
+  char             client[40];
+  _kernel_oserror *e;
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  proof = c != NULL ? c->proof : 0;
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  if (proof == 0)
+    return &bad_conn;
+  if (w > MAX_W) w = MAX_W;
+  if (h > MAX_H) h = MAX_H;
+  w &= ~1u;
+  if (w < MIN_SIZE || h < MIN_SIZE)
+    return &bad_size;
+  if ((fb = calloc((size_t)w * h, 4u)) == NULL)
+    return &no_memory;
+  if ((e = seats_create(w, h, (uint64_t)(uintptr_t)fb, w * 4u, &seat, &token)) != NULL) {
+    free(fb);
+    rdp_log("connection %u: no seat: %s", c->number, e->errmess);
+    return e;
+  }
+  snprintf(client, sizeof client, "connection %u", c->number);
+  e = _swix(Users_AttachSession, _INR(0, 5) | _OUTR(0, 3), 0L, (long)seat, (long)proof, c->from,
+            client, (long)token, &session, &why, &before, &flags);
+  if (e != NULL) {
+    (void)seats_destroy(seat, token);
+    free(fb);
+    rdp_log("connection %u: %s's session not attached: %s", c->number, c->user, e->errmess);
+    return e;
+  }
+  lock();
+  c->proof = 0;
+  c->seat = seat;
+  c->token = token;
+  c->fb = fb;
+  c->width = w;
+  c->height = h;
+  c->session = (uint32_t)session;
+  c->why = (int)why;
+  unlock();
+  signins++;
+  {
+    static const char *const what[] = { "a new session, started headless",
+                                        "reconnected to the disconnected session",
+                                        "from the background",
+                                        "taken from the machine's screen (now locked)",
+                                        "taken from another seat" };
+
+    rdp_log("connection %u: %s's session %ld on seat %u at %u by %u: %s%s", c->number, c->user,
+            session, seat, w, h, why >= 0 && why <= 4 ? what[why] : "attached",
+            (flags & 1) != 0 ? ", its lock screen first" : "");
+  }
+  r->r[0] = (long)seat;
+  r->r[1] = session;
+  r->r[2] = why;
+  r->r[3] = (long)w;
+  r->r[4] = (long)h;
+  return NULL;
+}
+
+/* 4 Frame (RDPSession): R0 the connection, R1 its key, R2 a buffer, R3
+ * its size, R4 the frames count it last had -> R0 the frames count now,
+ * R1 the width, R2 the height, R3 1 if the buffer was filled (the Wimp
+ * composed since), 0 if not; the seat's screen as it is, 32 bits a pixel
+ * (&BBGGRR00 order as the VDU's: red in the low byte), top row first. */
+static _kernel_oserror *swi_frame(_kernel_swi_regs *r)
+{
+  conn_t  *c;
+  uint8_t *fb, *out = (uint8_t *)(uintptr_t)r->r[2];
+  uint32_t w, h;
+  unsigned seat;
+  long     frames = 0, session = 0, ctx = 0;
+  size_t   bytes, room = (size_t)r->r[3];
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  fb = c != NULL ? c->fb : NULL;
+  w = c != NULL ? c->width : 0;
+  h = c != NULL ? c->height : 0;
+  seat = c != NULL ? c->seat : 0;
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  if (seat == 0 || fb == NULL)
+    return &not_attached;
+  /* The frames count without the Wimp's lock (Wimp_Extend 72 2): with
+   * R1 1 this waited behind whoever held it, and RDPSession read none of
+   * its client's input meanwhile. */
+  (void)ctx;
+  (void)_swix(Wimp_Extend, _INR(0, 2) | _OUTR(0, 1), 72L, 2L, (long)seat, &session, &frames);
+  bytes = (size_t)w * h * 4u;
+  r->r[0] = frames;
+  r->r[1] = (long)w;
+  r->r[2] = (long)h;
+  r->r[3] = 0;
+  if (out != NULL && room >= bytes && frames != r->r[4]) {
+    memcpy(out, fb, bytes);
+    r->r[3] = 1;
+  }
+  return NULL;
+}
+
+/* 5 Input (RDPSession): R0 the connection, R1 its key, R2 the kind, R3 and
+ * R4 (OS_Seat 2's kinds, Doc.Interface.Seats). */
+static _kernel_oserror *swi_input(_kernel_swi_regs *r)
+{
+  conn_t  *c;
+  unsigned seat;
+  uint64_t token;
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  seat = c != NULL ? c->seat : 0;
+  token = c != NULL ? c->token : 0;
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  if (seat == 0)
+    return &not_attached;
+  return seats_input(seat, token, (unsigned)r->r[2], (int32_t)r->r[3], (int32_t)r->r[4]);
+}
+
+/* 6 Detach (RDPSession, the client gone): R0 the connection, R1 its key,
+ * R2 bit 0 sign out as well. */
+static _kernel_oserror *swi_detach(_kernel_swi_regs *r)
+{
+  conn_t *c;
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  release(c, (r->r[2] & 1) != 0, "the client disconnected");
+  lock();
+  c->detached = true;
+  unlock();
+  return NULL;
+}
+
+/* 7 Log (RDPSession): R0 the connection, R1 its key, R2 a line. */
+static _kernel_oserror *swi_log(_kernel_swi_regs *r)
+{
+  conn_t *c;
+  char    line[300];
+  size_t  n = 0;
+  const char *text = (const char *)(uintptr_t)r->r[2];
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  unlock();
+  if (c == NULL)
+    return &bad_conn;
+  if (text != NULL)
+    for (; n + 1 < sizeof line && text[n] != 0; n++)
+      line[n] = text[n] >= ' ' ? text[n] : ' ';
+  line[n] = 0;
+  rdp_log("connection %u: %s", c->number, line);
+  return NULL;
+}
+
+/* 8 State (RDPSession, every pass): R0 the connection, R1 its key -> R0 -1
+ * carry on, or why it must end (Service_UserSessionSeat's 4, 6, 7; 8
+ * *RDPServer Kill, 9 Kill SignOut, 10 the server stopped). */
+static _kernel_oserror *swi_state(_kernel_swi_regs *r)
+{
+  conn_t *c;
+
+  lock();
+  c = conn_of(r->r[0], (uint64_t)r->r[1]);
+  r->r[0] = c != NULL ? c->end : 10;
+  unlock();
+  return c != NULL ? NULL : &bad_conn;
+}
+
+_kernel_oserror *rdpserver_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (swi_offset) {
+  case 0: return swi_status(r);
+  case 1: return swi_sessions(r);
+  case 2: return swi_check(r);
+  case 3: return swi_attach(r);
+  case 4: return swi_frame(r);
+  case 5: return swi_input(r);
+  case 6: return swi_detach(r);
+  case 7: return swi_log(r);
+  case 8: return swi_state(r);
+  }
+  return &bad_reason;
+}
+
+/* --- *RDPServer -------------------------------------------------------------- */
+
+static void say(const char *format, ...)
+{
+  char    line[300];
+  va_list ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void status(void)
+{
+  char a[16];
+
+  if (listener >= 0)
+    say("RDPServer: listening on port %u", port);
+  else
+    say("RDPServer: not listening");
+  if (nrules == 0)
+    say("RDPServer: allowed from 0.0.0.0/0");
+  for (unsigned i = 0; i < nrules; i++) {
+    unsigned bits = 0;
+
+    for (uint32_t m = rules[i].mask; m != 0; m <<= 1)
+      bits++;
+    say("RDPServer: allowed from %s/%u", dotted(rules[i].addr, a), bits);
+  }
+  say("RDPServer: access %s", admins_only ? "Admins" : "Remote");
+  say("RDPServer: disconnected sessions ended after %u hours (0: never)", end_hours);
+  if (fingerprint[0] == 0 && file_exists(CERT_FILE))
+    read_fingerprint();
+  say("RDPServer: certificate SHA-256 %s", fingerprint[0] != 0 ? fingerprint : "none yet");
+  say("RDPServer: %lu connections taken, %lu refused, %lu signed in, %lu wrong passwords", taken,
+      refused, signins, failures);
+  if (last_refusal[0] != 0)
+    say("RDPServer: last refusal: %s", last_refusal);
+  for (unsigned i = 0; i < CONNS; i++) {
+    conn_t *c = &conns[i];
+
+    if (!c->used)
+      continue;
+    if (c->seat != 0)
+      say("RDPServer: connection %u from %s: %s on seat %u (%u by %u), session %u", c->number,
+          c->from, c->user, c->seat, c->width, c->height, (unsigned)c->session);
+    else
+      say("RDPServer: connection %u from %s: %s", c->number, c->from,
+          c->user[0] != 0 ? c->user : "signing in");
+  }
+}
+
+/* Users keeps the setting (RemoteSettings 1): bit 0 administrators only,
+ * and the disconnected limit in minutes. */
+static _kernel_oserror *settings_to_users(void)
+{
+  return _swix(Users_RemoteSettings, _INR(0, 2), 1L, admins_only ? 1L : 0L,
+               (long)end_hours * 60L);
+}
+
+static void settings_from_users(void)
+{
+  long flags = 0, minutes = 0;
+
+  if (_swix(Users_RemoteSettings, _IN(0) | _OUTR(1, 2), 0L, &flags, &minutes) == NULL) {
+    admins_only = (flags & 1) != 0;
+    end_hours = (unsigned)(minutes / 60);
+  }
+}
+
+/* The next word of a command line (control characters end it). */
+static const char *word(const char *p, char *out, size_t size)
+{
+  size_t n = 0;
+
+  while (*p == ' ')
+    p++;
+  while (*p > ' ') {
+    if (n + 1 < size)
+      out[n++] = *p;
+    p++;
+  }
+  out[n] = 0;
+  return p;
+}
+
+static _kernel_oserror *command(const char *args)
+{
+  char             w[24], arg[40], more[24];
+  _kernel_oserror *e = NULL;
+
+  w[0] = arg[0] = more[0] = 0;
+  args = word(args, w, sizeof w);
+  args = word(args, arg, sizeof arg);
+  (void)word(args, more, sizeof more);
+  if (w[0] == 0 || ci_cmp(w, "Status") == 0) {
+    settings_from_users();
+    status();
+    return NULL;
+  }
+  if (!may_change())
+    return &not_admin;
+  if (ci_cmp(w, "Start") == 0) {
+    unsigned p = arg[0] != 0 ? (unsigned)atoi(arg) : port;
+
+    if (p == 0 || p > 65535)
+      return &syntax;
+    return start(p);
+  }
+  if (ci_cmp(w, "Stop") == 0) {
+    lock();
+    stop_listening();
+    for (unsigned i = 0; i < CONNS; i++)
+      if (conns[i].used && conns[i].end < 0)
+        conns[i].end = 10;
+    unlock();
+    return NULL;
+  }
+  if (ci_cmp(w, "Allow") == 0 && arg[0] != 0) {
+    uint32_t a, m;
+
+    if (ci_cmp(arg, "None") == 0) {
+      nrules = 0;
+      return NULL;
+    }
+    if (!parse_addr(arg, &a, &m))
+      return &bad_addr;
+    if (m == 0) {                         /* 0.0.0.0/0: any, as no list */
+      nrules = 0;
+      return NULL;
+    }
+    if (nrules == ALLOWS)
+      return &full;
+    rules[nrules].addr = a;
+    rules[nrules].mask = m;
+    nrules++;
+    return NULL;
+  }
+  if (ci_cmp(w, "Access") == 0 && arg[0] != 0) {
+    if (ci_cmp(arg, "Admins") == 0)
+      admins_only = true;
+    else if (ci_cmp(arg, "Remote") == 0)
+      admins_only = false;
+    else
+      return &syntax;
+    if ((e = settings_to_users()) == NULL)
+      rdp_log("access: %s", admins_only ? "administrators only" : "administrators and remote");
+    return e;
+  }
+  if (ci_cmp(w, "EndDisconnected") == 0 && arg[0] != 0) {
+    end_hours = (unsigned)atoi(arg);
+    if ((e = settings_to_users()) == NULL)
+      rdp_log("disconnected sessions signed out after %u hours (0: never)", end_hours);
+    return e;
+  }
+  if (ci_cmp(w, "Certificate") == 0) {
+    if (ci_cmp(arg, "New") == 0) {
+      lock();
+      drop_template();
+      unlock();
+      if ((e = make_certificate()) != NULL)
+        return e;
+      if (listener >= 0)
+        e = make_template();
+    }
+    if (fingerprint[0] == 0)
+      read_fingerprint();
+    say("RDPServer: certificate SHA-256 %s", fingerprint[0] != 0 ? fingerprint : "none yet");
+    return e;
+  }
+  if (ci_cmp(w, "Kill") == 0 && arg[0] != 0) {
+    unsigned number = (unsigned)atoi(arg);
+    bool     sign_out = ci_cmp(more, "SignOut") == 0, found = false;
+
+    lock();
+    for (unsigned i = 0; i < CONNS; i++)
+      if (conns[i].used && conns[i].number == number) {
+        conns[i].end = sign_out ? 9 : 8;
+        found = true;
+      }
+    unlock();
+    if (!found)
+      return &no_conn;
+    rdp_log("connection %u ended by *RDPServer Kill%s", number, sign_out ? " SignOut" : "");
+    return NULL;
+  }
+  return &syntax;
+}
+
+/* --- the module ------------------------------------------------------------- */
+
+_kernel_oserror *rdpserver_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  resourcefiles_register(Resources());
+  return NULL;
+}
+
+_kernel_oserror *rdpserver_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rdp_tick_entry, private_word);
+  ticking = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  lock();
+  stop_listening();
+  drop_template();
+  unlock();
+  for (unsigned i = 0; i < CONNS; i++)
+    if (conns[i].used) {
+      if (conns[i].task != 0)
+        (void)_swix(OS_Process, _INR(0, 2), PROCESS_KILL, (long)conns[i].task, 1L);
+      release(&conns[i], false, "the RDP server ended");
+      conns[i].used = false;
+    }
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void rdpserver_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_ProcessEnded)
+    task_ended((unsigned)r->r[2]);
+  else if (service_number == Service_UserSessionSeat)
+    session_seat(r);
+  else
+    resourcefiles_service(service_number, r, Resources());
+}
+
+_kernel_oserror *rdpserver_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  return command(args);
+}

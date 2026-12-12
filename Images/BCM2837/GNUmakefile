@@ -257,6 +257,9 @@ NETTIME  := ../../Sources/Networking/NetTime
 VNCSERVER := ../../Sources/Networking/VNCServer
 # The SSH server (Doc.Plans.SSH), idle until *SSHServer Start or Boot.
 SSHSERVER := ../../Sources/Networking/SSHServer
+# The RDP server (Doc.Plans.RDPServer), idle until *RDPServer Start; its
+# RDPSession is in it when the ports' FreeRDP has been built.
+RDPSERVER := ../../Sources/Networking/RDPServer
 # ShareFS (Doc.Plans.FileSharing): the server half off until an
 # administrator turns it on; *ShareFS Boot from !Boot.
 SHAREFS  := ../../Sources/Networking/ShareFS
@@ -311,7 +314,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
-            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
+            $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(RDPSERVER)/$(WORK)/RDPServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
             $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(UFS)/$(WORK)/UFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
@@ -396,6 +399,7 @@ components:
 	@$(MAKE) -s -C $(NETTIME)
 	@$(MAKE) -s -C $(VNCSERVER)
 	@$(MAKE) -s -C $(SSHSERVER)
+	@$(MAKE) -s -C $(RDPSERVER)
 	@$(MAKE) -s -C $(SHAREFS)
 	@$(MAKE) -s -C $(NFS)
 	@$(MAKE) -s -C $(SMB)

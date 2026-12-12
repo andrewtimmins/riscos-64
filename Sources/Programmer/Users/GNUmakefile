@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile fusset
+SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile fusset remote
 OBJECTS  := $(OBJ)/UsersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -158,9 +158,17 @@ all: $(RES_SOURCES)
 
 # The sudoers parser on the host (test/sudoers): gmake test-host.
 HOSTCC ?= cc
-test-host: $(WORK)/host/sudoers $(WORK)/host/sesstable
+test-host: $(WORK)/host/sudoers $(WORK)/host/sesstable $(WORK)/host/remote
 	$(WORK)/host/sudoers
 	$(WORK)/host/sesstable
+	$(WORK)/host/remote
+
+# Signing in from another computer (test/remote; Doc.Plans.RDPServer 7).
+$(WORK)/host/remote: c/remote h/remote test/remote
+	@mkdir -p $(WORK)/host/inc
+	@ln -sf ../../../h/remote $(WORK)/host/inc/remote.h
+	$(HOSTCC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          -x c c/remote -x c test/remote -o $@
 
 # The login sessions' table (test/sesstable; Doc.Plans.FastUserSwitching).
 $(WORK)/host/sesstable: c/sesstable h/sesstable h/account test/sesstable

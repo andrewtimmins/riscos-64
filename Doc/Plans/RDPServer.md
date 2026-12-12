@@ -904,3 +904,354 @@ soak (R7 to R10) are the following days.
   MS-RDPEAI; the Open Specifications Promise; "Remote Desktop Protocol (RDP)
   10 AVC/H.264 improvements in Windows 10 and Windows Server 2016"
   (techcommunity.microsoft.com).
+
+---------------------------------------------------------------------------
+
+## 16  Phase R3 as built (11/12/2026, branch trdpusers)
+
+Users only (Sources/Programmer/Users), on R1's OS_Seat through one small
+header, h.seatcalls (Attach, Info, and SetMode to prove a seat token, the
+one thing R1 does not yet offer as a call of its own).
+
+### 16.1  Interface
+
+| Call | Number | What |
+|---|---|---|
+| Users_AttachSession | &81E17 | R0 0, R1 seat (1 to 7), R2 the proof from CheckNTLM, R3 address, R4 client name, R5 the seat's token -> R0 session, R1 why (Service_UserSessionSeat's), R2 the seat it was on, R3 bit 0 show its lock screen first. Does 3.4's table: new (headless), reconnect, background, from the console (the screen locked, nobody chosen, "<name>'s desktop moved to <address> at HH:MM"), from another seat, same seat. Also runs the disconnected limit |
+| Users_DetachSession | &81E18 | R0 bit 0 sign out as well, R1 seat, R2 its token (root: none) -> R0 the session, now Disconnected (or ended) |
+| Users_RemoteSettings | &81E19 | 0 read: R1 flags (bit 0 administrators only), R2 disconnected limit in minutes (0 never), R3 addresses blocked now, R4 accounts paused now, R5 and R6 totals since start; also runs the disconnected limit. 1 write (administrators). 2 let every block and pause go. 8 and 9: a test seat made and destroyed (root; for Tools.fus.rdpusers before RDPServer exists) |
+| Users_CheckNTLM R8 bit 1 | (&81E0F) | a remote sign-in: R6 the client's address. Address and account lock-outs (5 per address in 10 minutes blocks it 15; 10 per account pauses its remote sign-in 15; the console never), wheel or "remote" (administrators only as an option), root never; on success R3 the proof (one use, 60 s, the account's) |
+| Users_Modify 7 R2 2 | | allow Windows sign-in with the NT hash pending: made the next time the person's password is checked successfully (log-in, unlock, Authenticate) |
+| Users_Enumerate sessions | | 116-byte entries: +56 seat, +60 state (0 console, 1 remote, 2 background, 3 disconnected), +64 attached or left (centiseconds), +68 address (48); flags bit 3 remote, 4 disconnected, 5 lock on return, 6 headless. Accounts: bit 6 hash pending, 7 in "remote", 8 may sign in remotely now |
+| Users_ReadConsole | | bit 4: people are signed in but nobody is at the screen; bit 2 also for a remote or headless caller (its Log off is its own) |
+| Service_UserSessionSeat | &81C4B | R2 session, R3 seat now, R4 seat before, R5 why: 0 new, 1 reconnect, 2 background, 3 from console, 4 from seat, 5 detached, 6 taken back, 7 ended |
+
+The plan's provisional &81E16 was already SessionSettings'; Allocations
+updated. The group "remote" is made (highest free gid in 101 to 999) the
+first time someone joins it. The setting is the line "rdp:" in /etc/users.
+Remote and headless sessions are never the global one (sesstable_heir);
+switching at the console to a remote or disconnected session (SwitchSession,
+*SwitchUser, the lock screen) takes it back with the password and sends
+why 6. When the last remote session ends and no Desktop waits, the log-in
+window comes back. Every attach, detach, refusal, block and pause is a
+"users: remote:" line.
+
+### 16.2  Tests
+
+- Host (gmake test-host): sesstable 56 checks (31 new: states, attach kinds,
+  heir, console side, expiry), remote 35 (permission, address and account
+  counting with wrap-safe times, eviction, proofs), sudoers 45 as before.
+- Users_SelfTest: pending hash (allowed, filled by a typed password, NTLM
+  then works, taken away), the group made, joined and left, and
+  CheckNTLM bit 1 on a lock-out table of its own (refused outside wheel and
+  remote, the proof and key once in remote, administrators only, five
+  wrong from an address blocking it, another address still allowed):
+  77 checks, 0 failed, from *SelfTest at the prompt in QEMU, run twice.
+  The kernel's other failures in QEMU (Filer, Pinboard, DrawFile, timing)
+  are outside Users.
+- QEMU (Tools.fus.rdpusers): FUS unchanged (a second person beside, switch
+  both ways, lock screen, sign out from outside); on a kernel with R1
+  merged: test seat made, address blocked after five refusals and the
+  block logged, cleared by RemoteSettings 2.
+- Not run end to end: a successful attach. The QEMU card keeps /etc on
+  FatFS, where accounts cannot have passwords, so no NT hash exists to sign
+  in with; that waits for an ADFS G card or R5's own run.
+
+### 16.3  What the other phases need from R3
+
+- R1: a reason that only checks a seat's token (h.seatcalls proves it with
+  SetMode at the seat's own mode, which works but is a side door).
+- R2 (Wimp): "the first task of a session takes the screen" becomes "takes
+  its seat" (a headless session's Desktop must start on its seat, not
+  seat 0); a lock screen per seat, shown when AttachSession R3 bit 0 says;
+  ReadConsole bit 4 for the empty console.
+- R5 (RDPServer): CheckNTLM with R8 bit 1 and R6 the address, then
+  AttachSession with the proof and the seat's token; DetachSession when the
+  connection goes; Service_UserSessionSeat why 4, 6 and 7 for its seat end
+  that connection; RemoteSettings 0 once a minute (the disconnected limit
+  runs from it); *RDPServer Access and EndDisconnected map to
+  RemoteSettings 1; the page's Status reads RemoteSettings 0.
+- R6: a remote non-administrator's shut down is still allowed by Users
+  (Task Manager and *Shutdown are not seat-aware yet); the lock screen
+  strings are in, the styling is R6's.
+
+## 15  Phase R1 as built (11/12/2026, branch trdpseat)
+
+- Kernel c.seat (h.seat): OS_Seat &92, eleven reasons (Doc.Interface.Seats;
+  KernelLib h.seats is the header R2, R3 and R5 use). Seat 0 is the
+  console; seats 1-7 are made by a module with a 32 bpp screen of their
+  own and a token. The caller's seat: OS_Seat 8's (a thread told to use
+  one), else its task's login session's seat (OS_Seat 4), else 0; a
+  thread with no task is always 0. Three state words (OS_Seat 10) make
+  it one load while nothing is attached.
+- Per seat in the kernel: the keyboard buffer and escape condition
+  (c.input: every reader resolves the caller's seat; writers, the
+  console and OS_Byte 138/153, stay seat 0's), the mouse, its buffer,
+  box, buttons, wheels and the key-state table (c.mousebuf: readers by
+  seat, KeyV/PointerV by device, always seat 0). OS_Seat 2 is the only
+  input to seats 1-7; it raises no event and calls no vector, keeps a
+  64-event ring for OS_Seat 3 and wakes the Wimp's input word.
+- VDU c.seat: OS_ReadModeVariable -1, OS_ReadVduVariables and
+  OS_ScreenMode 1 answer with the caller's seat's screen (size, 32 bpp,
+  eig 1,1, ScreenStart/DisplayStart the seat's framestore) unless its
+  output is a sprite; a mode change on a remote seat is a no-op at the
+  seat's size and &565 otherwise, the console untouched.
+- Not in R1 (left for R2 and later, as 4.2 and 4.3 allow): the palette
+  stays the machine's; pointer shape and hourglass per seat; drawing on
+  "the screen" from a remote task still goes to the console's desktop
+  state until the command window is per session; OS_Byte 202's modifier
+  and lock states are the machine's. No Users or Wimp source changed.
+- Tests: kernel self-test c.testseat (selftest_seats, 26 checks, with
+  TestProg "seat" started in an attached session), run twice at the
+  desktop in QEMU (*SelfTest by *WimpTask): all pass both times; the
+  remaining failures of both runs (36, 34) are the same families as the
+  3e332672e baseline's 36 on the same base disc (Filer timing, DrawFile,
+  surfaces, Wimp text, the Pinboard *Pin fault of FUS 14.9, load). The
+  test-prompt boot test: the baseline's own run already times out
+  against a stale boot.expected (no OS_Hypervisor lines); new and old
+  give the same failures apart from the seat checks, which pass.
+
+## 16  Phase R2 as built (11/12/2026, branch trdpseat)
+
+What was built, in the Wimp only (no kernel or Users source changed):
+
+- Contexts (c.session). The console is context 0; each login session on
+  a remote seat gets a context of its own, 1 to 7, kept while the session
+  lasts even when its seat lets it go (parked), so a reconnect finds its
+  menus gone but its icon bar, caret and pages as they were. Each file
+  keeps its per-seat state in its own statics as before and moves it in
+  and out of a context's blob (wimp_*_ctx, WIMP_CTX_XFER): c.input
+  (pointer, buttons, pending click, every drag, autoscroll, repeat),
+  c.menu (tree, dialogue, chain, the caret before it), c.keys (key
+  buffers, the keyboard claim, Escape), c.caret, c.window (the icon bar:
+  one window per session, its layout, pages, overflow), c.panel,
+  c.screenlock and c.desks; 26.6 KB a context. The lock loads the calling
+  task's session's context when taken (c.task, lock_taken) and the
+  console's when let go, so code that reads without the lock sees seat 0
+  exactly as before; wimp_ctx_enter/leave choose one explicitly (the
+  seat pump, composition, *WimpSession's switch). With no remote seat
+  every one of these is a single test.
+- Visibility. Context 0 shows the machine's windows and the console's
+  session, unless that session is on a remote seat (then nobody's: the
+  console asked to show a remote session shows its bare backdrop until
+  R3 moves the session); a remote context shows its own session's
+  windows only. wimp_win_live (shown on some seat) keeps window buffers
+  painted and asks tasks to redraw for every live seat. Error boxes go to
+  the seat of the caller's session; a machine's error box stays seat 0's.
+- Input (c.seats, c.wimp). Each attached seat is pumped in its context,
+  the thread made to read that seat by OS_Seat 8 (the enter), through the
+  ordinary readers (OS_Mouse, the key buffer), when input arrives or its
+  last pump left readings or a timed wait (a press becoming a drag). The
+  raw ring (OS_Seat 3) is drained. A remote context has no surfaces,
+  desktop keys, Alt+Tab, motion, overview, hover pointers or keyboard
+  claim of the console.
+- Composition (c.redraw, c.seats). Damage for a remote session's window,
+  or marked from its context, goes to its seat's single bounding box
+  instead of the console. At the end of every composite each seat with
+  damage is composed in its context, back to front from the same window
+  buffers (OP_PUT_USER), over a plain backdrop, with its menu and drag,
+  into a 32 bpp target sprite of the seat's size, the rectangle copied
+  into the seat's framestore (OS_Seat 6 R4, R5 pitch) and, once its owner
+  has named a driver (Wimp_Extend 72, 0), GraphicsV 33 called with it
+  (R3 0: the driver's own framestore). Modern motion effects are not run
+  for a remote session's windows.
+- Command window per session (c.command). A program of a remote session
+  that writes text is always handed to a task window started in its own
+  session (OS_Process 25 around *TaskWindow), so it opens on its seat;
+  its screen codes never take the console, and it never takes the
+  console's keyboard.
+- Interfaces: Wimp_Extend 72 (the seat's driver; a seat's session,
+  frames and context) and *WimpSeat (root), a test seat driver for QEMU
+  until RDPServer exists: -Create, -Attach, -Input, -Click, -Save (PPM),
+  -Destroy; the list gives each seat's frames, input passes, events and
+  pointer as the Wimp reads it there (Doc.Plans.Allocations).
+
+Tests:
+- Host leak test (test/drag leaktest, 109 checks): sessions A (console),
+  B (background), C on seat 1 and D on seat 2, all live at once: each
+  seat shows its own session only and hit-tests only its windows; the
+  console is as before; handles and broadcasts stay per session across
+  seats; one icon bar window per session, the console's untouched; a menu
+  and caret on seat 1 never appear on seats 0 or 2 and seat 0's drag goes
+  on; error boxes by seat; seat damage routed by context and by window;
+  the console switching to a remote session never shows it there; a
+  detached session parked and reattached to another seat with its bar; a
+  parked session's context freed with its last task.
+- QEMU (instance 63, qemu-trdpseat; Backups/rdp-r2): user signed in at
+  the console (session 1), *WimpSeat -Create 1024 768, -Attach 1 2, then
+  *SwitchUser sam: sam's desktop (session 2) starts on seat 1 with its
+  own backdrop and icon bar (seat1-sam.png) while the console shows
+  user's (console-user.png). -Input on seat 1 (pointer, Menu down, up)
+  opened the HardDisc icon's menu on seat 1 (seat1-menu.png) and nothing
+  on the console (console-while-seat1-menu.png); -Click with Select on
+  the HardDisc icon opened sam's Filer viewer on seat 1
+  (seat1-filer-viewer.png), the console unchanged
+  (console-while-seat1-viewer.png). *WimpSeat's list showed the pointer
+  and buttons read through OS_Seat 8 as injected.
+- Final ROM (instance 77): -Click with Menu on sam's HardDisc icon and
+  *WimpSession -Start 2 Echo ...: the menu and a task window holding
+  "hello from sam's session", started in session 2, both on seat 1
+  (final-seat1-menu-and-taskwindow.png); the console showed neither
+  (final-console-text.png, final-console-after.png). Under the host's
+  load the seat lagged tens of seconds behind the input, waiting on sam's
+  Filer and TaskWindow; seat input passes fell from about 13,000 to 91
+  once seats were pumped only when due. A seat with damage left over (a
+  window owing its redraw) now has the waiting thread look again each
+  centisecond (wimp_seats_pending).
+- *SelfTest, fresh boots side by side under the same host load (load
+  average 24 on 8 cores), the merge base 23a840ca0's Wimp (instance 64)
+  and R2's (instance 65): neither run finished. Both stopped making
+  progress in the desktop tests just after the Pinboard checks (the base
+  at 443 s with the SelfTest thread blocked on a futex for the rest of
+  the hour; R2 at 636 s, a little further, after the *Configure Wimp
+  checks), so the second pass never got going either. Failures up to
+  there: base 17, R2 10, and every one of R2's 10 is also in the base's
+  list (Service_CloseFile ZIP, nodes and tasks let go, MessageTrans
+  token timing, SIGSEGV handler, G dates, the four Pinboard *Pin checks).
+  No new failure; a full two-pass comparison still needs a quieter host
+  or the board (Backups/rdp-r2/selftest-base.log, selftest-r2.log).
+
+Limits, for R3 and R5:
+- Icons do not move between bars when a session changes seat (R3 moves
+  sessions); a session's tasks should start after it is attached (R3's
+  headless sign-in does) for its icons to be on its own bar.
+- No lock screen on a remote seat (the screen lock state is per context
+  but nothing locks one); no pointer shape or hourglass per seat (the
+  client draws its own pointer); no Message_ModeChange when a seat is
+  resized (the context's box and icon bar follow, R5 sends it).
+- Composition is target then framestore (two copies), damage a single
+  box, a window that changes size on a remote seat is repainted whole,
+  and no rounded corners, shadows or Modern panel card are drawn there.
+- Wayland surfaces are not served on remote seats (5.4).
+- A session with a remote context is shown on no console until R3 takes
+  it back (OS_Seat 4 with R1 0).
+- Seen in QEMU, not R2's: a DHCP/Internet deadlock at boot on some
+  overlays (a DHCP callback spinning with the RISC OS lock held while the
+  DHCP thread holding the stack's lock waits for it), with the merge base
+  as well (qemu-trdpseat/dhcp-stall-base.log); rd then answers nothing.
+
+## 17  Phase R5 as built (11/12/2026, branch trdpusers)
+
+What was built:
+
+- RDPServer module (Networking/RDPServer, c.module), SWIs &83300 to
+  &83308 (Status, Sessions, Check, Attach, Frame, Input, Detach, Log,
+  State; Doc.Plans.Allocations). Listener on a ticker plus one OS_Worker
+  as SSHServer's; allow list, Access Remote|Admins (kept by Users,
+  RemoteSettings 1), EndDisconnected, Certificate [New], Kill, Status:
+  the *RDPServer commands are the !RDPSetup Choices lines. Once a minute
+  Users_RemoteSettings 0. Service_UserSessionSeat why 4, 6 or 7 on a
+  connection's seat ends it; Service_ProcessEnded detaches the session
+  whatever the process did.
+- Certificate: AcornSSL_MakeCertificate at first start into
+  <UnixFS$/etc>.rdp.cert/.key, P-256 (not RSA 3072: what AcornSSL's
+  maker gives), ten years, CN the machine's name; the SHA-256
+  fingerprint is logged and shown by *RDPServer Status for the page.
+- RDPSession (session/main.c, keys.c): one process per connection, ids
+  65534, on libfreerdp-server 3.34.2 (freerdp recipe 8). TLS is
+  AcornSSL's server role through FreeRDP$TLSServer (patch 5: the key
+  never enters the process); no OpenSSL fallback was needed or built.
+  NLA's NTLMv2 answer goes through a verify hook to RDPServer_Check,
+  which calls Users_CheckNTLM with R8 bit 1 and the address the module
+  saw; Attach makes the seat (OS_Seat 0 with the module's framestore)
+  and calls Users_AttachSession with the proof and the seat token.
+  Display: RDPServer_Frame copies the framestore when Wimp_Extend 72,1's
+  frames count moved; 64-pixel tiles compared with the last sent, sent
+  as Planar bitmaps in updates the client's MultifragMaxRequestSize
+  allows. Input: fast-path scancodes and Unicode to keys (keys.c) and
+  characters, mouse to pointer/buttons/wheel, all through OS_Seat 2.
+  The process peeks the socket each pass (Socket_Recv MSG_PEEK |
+  MSG_DONTWAIT): 0 bytes means the client went, then Detach.
+- Firewall (Internet c.firewall, Configure FireSetup): an "RDP" service,
+  TCP 3389, allowed by default from the local network as SSH is.
+- rdpdrive (test/rdpdrive.c): a host client on host FreeRDP that signs in
+  with NLA and runs steps (wait, shot to PPM, move, click, type, key).
+
+Bugs found and fixed on the way:
+- Users_CheckNTLM from an unprivileged caller passed pointers into the
+  caller's memory to the Users worker, another address space: a data
+  abort in ntlm_v2_check (CPU halted). The answer is now copied to RMA
+  first (Users c.accounts, b545e7044).
+- Users' one worker ran desktop_again_job, whose *Desktop returns only
+  when that desktop ends: after any log-off every later as_root job
+  (every remote NLA check) waited for ever. It now has a worker of its
+  own, "Users desktop" (c.worker, e3eb66212).
+- The firewall had no RDP rule: the client saw a reset (8e811750a).
+- The AcornSSL BIO failed a write that would block (EAGAIN on the first
+  full screen); it now polls for room up to 30 s (recipe 8, 3b8b3b00b).
+- RDPServer_Frame cleared R3 before reading the caller's room: the
+  client saw black. FreeRDP missed the end of stream through AcornSSL
+  (RDPSession span in CLOSE_WAIT): the peek above (14cacc4ab).
+
+Tests (QEMU instance 66, Backups/rdp-r5):
+- Wrong password refused (SEC_E_LOGON_DENIED, wrong-password-client.txt);
+  right one proved by Users ("password proved ... NTLMv2"), "rdptest" a
+  member of "remote" made with rdpusers.
+- New headless session on seat 1; the client's screenshot is the seat's
+  desktop (04); a Menu click on HardDisc opens its icon bar menu (04);
+  a click on Search opens it and typed "hello" appears (06).
+- The console stays at its log-in window throughout (05, 10).
+- Closing the client: "left disconnected", locked until it comes back;
+  reconnect restores it with the Search window and its text, and typing
+  goes on ("hello again", 07, 08). Each step's log in
+  serial-r5-final-rdp-lines.log.
+
+Found, not R5's (for R2 and Users):
+- With the console in a mode whose YEigFactor is 2 (QEMU's default
+  640 by 256), a remote seat is drawn with the console's eig factors:
+  text half height, the backdrop in the bottom half of the seat, menus
+  placed hundreds of pixels low (09). With the console in a 1024 by 768
+  EY1 mode the seat is right; the tests above ran so.
+- "Its lock screen first" on reconnect shows nothing: a remote seat has
+  no lock screen yet (R2's limit), so the reconnected session is used
+  straight away. NLA has proved the password, but the lock the session
+  asked for is not shown.
+
+Not done or not tested:
+- The Configure page is not wired to the module (the Choices lines are
+  the same commands; not run from a saved page). GFX/H.264, client
+  resize (OS_Seat 7 and Message_ModeChange), clipboard, sound, the
+  pointer shape, ErrorInfo reasons to the client, a rate limit on
+  wrong passwords, Kill, Service_UserSessionSeat 4/6/7 ending a
+  connection and EndDisconnected were built but not exercised. No board.
+- The full Ports build was started once by mistake (the image's "all"
+  target ran mkdiscapps: SANE, libjpeg-turbo); it was stopped and its
+  work removed.
+
+## 18  Phase R6 as built (11/12/2026, branches trdpusers and trdpint)
+
+What R5 left open (17, "Found" and "Not done"), in QEMU only; the
+screenshots and logs are in Backups.rdp-r6.
+
+- Seat eig factors.  A remote seat is two by two OS units a pixel
+  whatever the console's mode.  The VDU takes a sprite target's own eig
+  (h.vdu WEIG_X and WEIG_Y; plot, vars, sprite, putscaled, tile) and a
+  seat's screen workspace has its own; a RISC OS 5 mode word's eig is
+  read from bits 4 to 7 (it was taken as the screen's, which also broke
+  the console's own icon bar in 640 by 256).  The Wimp keeps the tools,
+  fonts and the title and menu caption fonts for each seat context,
+  measured for the seat (wimp_ctx_set_eig), makes window buffers and
+  furniture in the window's context, draws the theme's packs again for
+  the seats' shape (wimp_sprites_seat_ready), and keeps the console's
+  mode change (Message_ModeChange and the reopens) from a remote
+  session's tasks.  Proved with the console at 640 by 256 and at 1024
+  by 768.
+- The lock screen on reconnect: Users_AttachSession's lock starts Login
+  -lock in that session, named to the Wimp with Wimp_Extend 64 R1 bit 8
+  (R3 the session); Users_Lock R0 bit 1 locks a remote session.
+  Users_ReadConsole answers a remote caller with its own session's
+  person: bit 5 the caller is remote, bit 6 the person is an
+  administrator.  wimp_open_flush marks what a closed window uncovered
+  on its own seat too.
+- Shut down: Shutdown, Hibernate and Freeze shaded for a remote
+  non-administrator, and refused by shutdown_go and TaskManager_Shutdown
+  (error &81F407); an administrator is always warned that others are
+  signed in.
+- Client resize and reconnection at another size: Message_ModeChange
+  to that session's tasks only.
+- The Configure page reads RDPServer_Status and RDPServer_Sessions and
+  writes its Choices file, which !Boot runs at start-up.
+- Exercised: *RDPServer Kill; Service_UserSessionSeat 4 (a second client
+  as the same person), 6 (Users_SwitchSession at the console) and 7
+  (Users_LogOff bit 3) each ending the connection; EndDisconnected with
+  two minutes (Users_RemoteSettings 1).
