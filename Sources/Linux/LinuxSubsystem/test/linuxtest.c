@@ -67,6 +67,10 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 #define SYS_wait4           260
 #define SYS_exit            93
 #define SYS_futex           98
+#define SYS_nanosleep       101
+#define SYS_sched_setaffinity 122
+#define SYS_sched_getaffinity 123
+#define SYS_sched_yield     124
 #define SYS_set_robust_list 99
 #define SYS_get_robust_list 100
 
@@ -76,6 +80,7 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 #define AT_FDCWD   (-100)
 #define SIGUSR1    10
 #define SIGCHLD    17
+#define ETIMEDOUT  110
 
 static unsigned failed, passed;
 static char expect_leaf[] = "LinuxTest";      /* data from the file, as most programs have */
@@ -201,6 +206,134 @@ static char *put_number(char *at, unsigned n)
   return at;
 }
 
+/* A thread's end, waited for as glibc's pthread_join and musl's
+ * __pthread_join wait for it: the CLONE_CHILD_CLEARTID word read once each
+ * time round, and that value the one FUTEX_WAIT compares with.  Reading
+ * the word twice, once to test it and again for the wait's value, sleeps
+ * for ever if the thread clears it and wakes between the two reads: the
+ * wait then compares 0 with 0, and nothing will wake it again.  That was
+ * the LinuxTest hang of 11/12/2026, seen as a hang after the fork test's
+ * wait4 (which had returned).  Each wait is limited, so a wake the kernel
+ * loses (a wait timed out with the word already clear) is a failed check
+ * rather than a self-test that never ends. */
+static int join(volatile int *word)
+{
+  struct { long sec, nsec; } limit = { 5, 0 };
+  int                        v;
+
+  for (int waits = 0; (v = *word) != 0; waits++) {
+    if (waits >= 50)
+      return 0;
+    if (sys6(SYS_futex, (long)word, 0 /* FUTEX_WAIT */, v, (long)&limit, 0, 0) == -ETIMEDOUT &&
+        *word == 0)
+      return 0;                                  /* never woken: a lost wake */
+  }
+  return 1;
+}
+
+static void pause_ms(long ms)
+{
+  struct { long sec, nsec; } t = { 0, ms * 1000000 };
+
+  (void)sys2(SYS_nanosleep, &t, 0);
+}
+
+/* The calling thread on CPU cpu of the n there are; nothing if there is one. */
+static void pin(unsigned cpu, unsigned n)
+{
+  unsigned long mask = 1ul << (cpu % n);
+
+  if (n > 1)
+    (void)sys3(SYS_sched_setaffinity, 0, sizeof mask, &mask);
+}
+
+/* --- many forks and threads, ended and waited for (11/12/2026) ------------
+ *
+ * Each round ends one way of three: at once, after a pause (its waiter
+ * asleep by then), or before its waiter looks (a zombie, or a word already
+ * clear), with the child or thread moved to the round's CPU, so that the
+ * end and the wait race each other on different CPUs.  The counts are the
+ * same every run, so the self-test can run any number of times. */
+#define FORK_ROUNDS   24
+#define THREAD_ROUNDS 96
+
+static unsigned          cpus = 1;
+static volatile unsigned rounds_ran;
+static long              round_tls;
+
+static int round_main(void *arg)
+{
+  long i = (long)arg;
+
+  pin((unsigned)i, cpus);
+  if (i % 3 == 1)
+    pause_ms(1);
+  else if (i % 3 == 2)
+    for (int k = 0; k < 4; k++)
+      (void)sys0(SYS_sched_yield);
+  __atomic_add_fetch(&rounds_ran, 1, __ATOMIC_RELAXED);
+  return 0;
+}
+
+static void stress(void)
+{
+  unsigned long mask = 0, all;
+  unsigned      bad = 0, lost = 0;
+  long          stack;
+
+  if (sys3(SYS_sched_getaffinity, 0, sizeof mask, &mask) > 0 && mask != 0)
+    cpus = (unsigned)__builtin_popcountl(mask);
+  all = mask;
+
+  /* fork, exit and wait4: the child's status each time, and no wait that
+   * never returns. */
+  for (long i = 0; i < FORK_ROUNDS; i++) {
+    int  st = -1;
+    long c = sys6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (c == 0) {
+      pin((unsigned)i + 1, cpus);
+      if (i % 3 == 1)
+        pause_ms(2);
+      for (;;)
+        (void)sys1(SYS_exit_group, 100 + i);
+    }
+    if (i % 3 == 2)
+      pause_ms(2);                               /* ended before its parent waits */
+    if (c <= 0 || sys4(SYS_wait4, c, &st, 0, 0) != c || (st & 0x7F) != 0 ||
+        ((st >> 8) & 0xFF) != 100 + i)
+      bad++;
+  }
+  check(bad == 0);
+
+  /* clone threads, each joined on its CLONE_CHILD_CLEARTID word. */
+  bad = 0;
+  rounds_ran = 0;
+  stack = sys6(SYS_mmap, 0, 65536, 3, 0x22, -1, 0);
+  if (stack > 0 || stack < -4095) {
+    for (long i = 0; i < THREAD_ROUNDS; i++) {
+      static volatile int ptid, ctid;
+      long                tid = clone_thread(round_main, (void *)(stack + 65536),
+                                             CLONE_THREADS | 0x01000000l, (void *)i,
+                                             (int *)&ptid, &round_tls, (int *)&ctid);
+      if (tid <= 0) {
+        bad++;
+        break;
+      }
+      if (i % 3 == 0)
+        pause_ms(2);                             /* the word clear before the join */
+      if (!join(&ctid)) {
+        lost++;
+        break;                                   /* its stack may still be in use */
+      }
+    }
+    (void)sys2(SYS_munmap, stack, 65536);
+  } else
+    bad++;
+  check(bad == 0 && lost == 0 && rounds_ran == THREAD_ROUNDS);
+  if (all != 0)
+    (void)sys3(SYS_sched_setaffinity, 0, sizeof all, &all);
+}
+
 void linuxtest_main(long *sp);
 void linuxtest_main(long *sp)
 {
@@ -276,22 +409,21 @@ void linuxtest_main(long *sp)
   {
     static volatile int ptid, ctid;
     long stack = sys6(SYS_mmap, 0, 65536, 3, 0x22, -1, 0), tid = -1;
-    int  waits = 0;
     if (stack > 0 || stack < -4095)
       tid = clone_thread(thread_main, (void *)(stack + 65536),
                          CLONE_THREADS | 0x01000000l /* CHILD_SETTID */, (void *)7l,
                          (int *)&ptid, &thread_seen.tls_word, (int *)&ctid);
     check(tid > 0 && tid != sys0(SYS_gettid));
     check(ptid == tid);
-    while (tid > 0 && ctid != 0 && waits++ < 1000)
-      (void)sys6(SYS_futex, (long)&ctid, 0 /* FUTEX_WAIT */, ctid, 0, 0, 0);
-    check(tid > 0 && ctid == 0);
+    check(tid > 0 && join(&ctid));
     check(thread_seen.ran == 7 && thread_seen.tid == tid && thread_seen.tls_ok);
     check(thread_seen.lock == 0x40000000);   /* FUTEX_OWNER_DIED, no owner, as Linux leaves it */
     check(sys0(SYS_getpid) == pid);
     if (stack > 0 || stack < -4095)
       (void)sys2(SYS_munmap, stack, 65536);
   }
+
+  stress();
 
   at = put(line, "LinuxTest: ");
   at = put_number(at, passed);
