@@ -623,7 +623,245 @@ static void recover(uint32_t count)
   write32(SDHCI_INTERRUPT, INT_ALL);
 }
 
+/* --- the controller's DMA (ADMA2) -------------------------------------------
+ *
+ * Where the HAL says the controller's own DMA reaches RAM at its physical
+ * addresses (HAL_STORAGE_FLAG_DMA_PHYSICAL: the BCM2712's sdio1, whose
+ * bus, axi, maps DMA one to one) and the capabilities offer ADMA2, a
+ * transfer is one command and one descriptor table, not a word at a time
+ * through the data register (SD Host Controller Simplified Specification
+ * 3.00, 1.13: ADMA2; descriptor table 1.13.4).  As c.dwmmc's IDMAC: the
+ * data goes through a bounce buffer of the module's own, whose pages'
+ * physical addresses are found once (OS_Memory 64); the buffer is cached,
+ * so what is to be written is cleaned to memory first, a buffer to be
+ * filled is cleaned and invalidated before and invalidated after.
+ *
+ * Descriptors of 8 bytes (32-bit ADMA2) when every page is below 4 GB,
+ * else 12 (64-bit ADMA2, SDHCI 3.00) if the capabilities say the
+ * controller has a 64-bit bus; each describes one page.  A card's error
+ * fails the transfer as it would by PIO; the DMA's own (ADMA error, no
+ * end in time) is logged and the transfer done again by PIO, and after
+ * ADMA_GIVE_UP of those, PIO from then on. */
+#define ADMA_PAGE     4096u
+#define ADMA_PAGES    256u                /* 1 MB at a time */
+#define ADMA_GIVE_UP  4u
+#define ADMA_VALID    (1u << 0)
+#define ADMA_END      (1u << 1)
+#define ADMA_TRAN     (2u << 4)
+
+bool               sdhci_dma_allowed;     /* c.sd: HAL_STORAGE_FLAG_DMA_PHYSICAL */
+static bool        adma_on, adma_64, adma_claimed;
+static unsigned    adma_failures;
+static int         adma_area = -1;
+static uint8_t    *adma_table;            /* the descriptors, one page */
+static uint64_t    adma_table_phys;
+static uint8_t    *adma_bounce;
+static uint64_t    adma_phys[ADMA_PAGES];
+static char        adma_state[200] = "PIO";
+
+static void adma_cache(const void *p, size_t n, int op)
+{
+  uint64_t ctr, line, a, end = (uint64_t)(uintptr_t)p + n;
+
+  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+  line = 4u << ((ctr >> 16) & 0xFu);
+  for (a = (uint64_t)(uintptr_t)p & ~(line - 1); a < end; a += line) {
+    if (op == 0)
+      __asm__ volatile("dc cvac, %0" : : "r"(a) : "memory");
+    else if (op == 1)
+      __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
+    else
+      __asm__ volatile("dc ivac, %0" : : "r"(a) : "memory");
+  }
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void adma_setup(void)
+{
+  static uint64_t entries[ADMA_PAGES + 1u][3];
+  uint32_t         caps = read32(SDHCI_CAPABILITIES);
+  long             number = 0, base = 0, size = (long)((ADMA_PAGES + 1u) * ADMA_PAGE);
+  bool             high = false;
+  _kernel_oserror *e;
+
+  adma_on = false;
+  adma_failures = 0;
+  if (!sdhci_dma_allowed) {
+    snprintf(adma_state, sizeof adma_state, "PIO: the HAL does not say this controller's DMA "
+             "reaches RAM at its physical addresses");
+    return;
+  }
+  if ((caps & CAP_ADMA2) == 0) {
+    snprintf(adma_state, sizeof adma_state, "PIO: no ADMA2 (capabilities &%08X)", (unsigned)caps);
+    return;
+  }
+  if (!adma_claimed) {
+    e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, size, -1L, 0L, size,
+              0L, 0L, "SD card DMA", &number, &base);
+    if (e != NULL) {
+      snprintf(adma_state, sizeof adma_state, "PIO: no dynamic area for DMA (%s)", e->errmess);
+      return;
+    }
+    adma_area = (int)number;
+    for (unsigned i = 0; i <= ADMA_PAGES; i++) {
+      entries[i][0] = 0;
+      entries[i][1] = (uint64_t)base + (uint64_t)i * ADMA_PAGE;
+      entries[i][2] = 0;
+    }
+    e = _swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entries,
+              (long)(ADMA_PAGES + 1u));
+    if (e != NULL) {
+      snprintf(adma_state, sizeof adma_state, "PIO: the kernel would not say where the DMA "
+               "buffer is (%s)", e->errmess);
+      (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, (long)adma_area);
+      adma_area = -1;
+      return;
+    }
+    adma_table = (uint8_t *)(uintptr_t)base;
+    adma_table_phys = entries[0][2];
+    adma_bounce = (uint8_t *)(uintptr_t)(base + (long)ADMA_PAGE);
+    for (unsigned i = 0; i < ADMA_PAGES; i++)
+      adma_phys[i] = entries[i + 1u][2];
+    adma_claimed = true;
+  }
+  high = adma_table_phys > 0xFFFFF000u;
+  for (unsigned i = 0; i < ADMA_PAGES; i++)
+    high = high || adma_phys[i] > 0xFFFFF000u;
+  if (high && (caps & CAP_64BIT) == 0) {
+    snprintf(adma_state, sizeof adma_state, "PIO: the DMA buffer is above 4 GB and the "
+             "controller has no 64-bit bus (capabilities &%08X)", (unsigned)caps);
+    return;
+  }
+  adma_64 = high;
+  adma_on = true;
+  snprintf(adma_state, sizeof adma_state, "DMA by ADMA2 (%s descriptors at &%llX; bounce buffer "
+           "of %u KB, its first page at &%llX)", adma_64 ? "64-bit" : "32-bit",
+           (unsigned long long)adma_table_phys, ADMA_PAGES * ADMA_PAGE / 1024u,
+           (unsigned long long)adma_phys[0]);
+}
+
+bool sdhci_dma(void)
+{
+  return adma_on;
+}
+
+const char *sdhci_dma_state(void)
+{
+  return adma_state;
+}
+
+typedef enum { ADMA_DONE, ADMA_CARD_ERROR, ADMA_FAULT } adma_result_t;
+
+/* One command's worth, count blocks of at most ADMA_PAGES pages, through
+ * the bounce buffer. */
+static adma_result_t adma_transfer(uint64_t sector, uint32_t count, uint8_t *buffer, bool write)
+{
+  size_t   bytes = (size_t)count * 512u;
+  unsigned pages = (unsigned)((bytes + ADMA_PAGE - 1u) / ADMA_PAGE);
+  unsigned desc = adma_64 ? 12u : 8u;
+  uint32_t flags, state;
+  char     line[200];
+
+  for (unsigned i = 0; i < pages; i++) {
+    uint8_t *d = adma_table + i * desc;
+    size_t   n = bytes - (size_t)i * ADMA_PAGE;
+    uint16_t attr = ADMA_VALID | ADMA_TRAN | (i + 1u == pages ? ADMA_END : 0u);
+
+    if (n > ADMA_PAGE)
+      n = ADMA_PAGE;
+    d[0] = (uint8_t)attr;
+    d[1] = (uint8_t)(attr >> 8);
+    d[2] = (uint8_t)n;
+    d[3] = (uint8_t)(n >> 8);
+    for (unsigned b = 0; b < (adma_64 ? 8u : 4u); b++)
+      d[4 + b] = (uint8_t)(adma_phys[i] >> (8 * b));
+  }
+  adma_cache(adma_table, pages * desc, 0);
+  if (write) {
+    memcpy(adma_bounce, buffer, bytes);
+    adma_cache(adma_bounce, bytes, 0);
+  } else {
+    adma_cache(adma_bounce, bytes, 1);
+  }
+
+  write32(SDHCI_CONTROL0, (read32(SDHCI_CONTROL0) & ~CONTROL0_DMA_MASK) |
+                          (adma_64 ? CONTROL0_DMA_ADMA64 : CONTROL0_DMA_ADMA32));
+  write32(SDHCI_ADMA_ADDR_LO, (uint32_t)adma_table_phys);
+  write32(SDHCI_ADMA_ADDR_HI, (uint32_t)(adma_table_phys >> 32));
+  write32(SDHCI_BLKSIZECNT, (count << 16) | 512u);
+  flags = CMDTM_ISDATA | CMDTM_RSPNS_48 | CMDTM_CRCCHK_EN | CMDTM_IXCHK_EN | CMDTM_BLKCNT_EN |
+          CMDTM_DMA_EN;
+  if (!write)
+    flags |= CMDTM_DAT_DIR_READ;
+  if (count > 1)
+    flags |= CMDTM_MULTI_BLOCK | CMDTM_AUTO_CMD12;
+  if (command(write ? (count > 1 ? CMD_WRITE_MULTIPLE : CMD_WRITE_SINGLE)
+                    : (count > 1 ? CMD_READ_MULTIPLE : CMD_READ_SINGLE),
+              address_of(sector), flags, NULL) != NULL) {
+    write32(SDHCI_CONTROL0, read32(SDHCI_CONTROL0) & ~CONTROL0_DMA_MASK);
+    return ADMA_CARD_ERROR;
+  }
+  /* A megabyte at the slowest card's few MB/s, and a write's programming
+   * time on top: a second each way is plenty and still bounded. */
+  state = wait_interrupt_for(INT_DATA_DONE | INT_ERR, write ? WRITE_WAIT_CS : 100u);
+  write32(SDHCI_CONTROL0, read32(SDHCI_CONTROL0) & ~CONTROL0_DMA_MASK);
+  if ((state & INT_DATA_DONE) != 0 && (state & INT_ERROR_MASK) == 0) {
+    write32(SDHCI_INTERRUPT, INT_ALL);
+    if (!write) {
+      adma_cache(adma_bounce, bytes, 2);
+      memcpy(buffer, adma_bounce, bytes);
+    }
+    return ADMA_DONE;
+  }
+  snprintf(line, sizeof line, "SD: DMA %s of %u blocks at sector %llu stopped: INTERRUPT &%08X, "
+           "STATUS &%08X, ADMA error &%02X", write ? "write" : "read", (unsigned)count,
+           (unsigned long long)sector, (unsigned)state, (unsigned)read32(SDHCI_STATUS),
+           (unsigned)(read32(SDHCI_ADMA_ERROR) & 0xFFu));
+  modlog_say(line);
+  recover(count);
+  return (state & INT_ADMA_ERR) != 0 || (state & (INT_DATA_DONE | INT_ERROR_MASK)) == 0
+         ? ADMA_FAULT : ADMA_CARD_ERROR;
+}
+
+static _kernel_oserror *pio_transfer(uint64_t sector, uint32_t count, void *buffer, bool write);
+
 static _kernel_oserror *transfer(uint64_t sector, uint32_t count, void *buffer, bool write)
+{
+  uint8_t *at = buffer;
+
+  if (!card.present)
+    return &no_card;
+  if (!adma_on)
+    return pio_transfer(sector, count, buffer, write);
+  while (count > 0) {
+    uint32_t      n = count > ADMA_PAGES * (ADMA_PAGE / 512u) ? ADMA_PAGES * (ADMA_PAGE / 512u)
+                                                                  : count;
+    adma_result_t r = adma_transfer(sector, n, at, write);
+
+    if (r == ADMA_CARD_ERROR)
+      return write ? &bad_write : &bad_read;
+    if (r == ADMA_FAULT) {
+      _kernel_oserror *e;
+      char line[120];
+
+      if (++adma_failures >= ADMA_GIVE_UP) {
+        adma_on = false;
+        snprintf(adma_state, sizeof adma_state, "PIO: DMA gave up after %u faults",
+                 adma_failures);
+        snprintf(line, sizeof line, "SD: %s", adma_state);
+        modlog_say(line);
+      }
+      if ((e = pio_transfer(sector, n, at, write)) != NULL)
+        return e;
+    }
+    sector += n;
+    count -= n;
+    at += (size_t)n * 512u;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *pio_transfer(uint64_t sector, uint32_t count, void *buffer, bool write)
 {
   uint32_t *words = buffer;
   uint32_t  flags;
@@ -837,10 +1075,13 @@ _kernel_oserror *sdhci_start(uint64_t at, uint32_t clock)
       e = identify();
     if (e != NULL)
       step("SD: bringing the card up stopped: \"%s\"", e->errmess);
-    else
+    else {
       step("SD: the card is up: RCA &%04X, %s, %llu sectors", (unsigned)(card.address >> 16),
            card.high_capacity ? "block addressed" : "byte addressed",
            (unsigned long long)card.sectors);
+      adma_setup();
+      step("SD: %s", adma_state);
+    }
     verbose_left = 0;
     return e;
   }

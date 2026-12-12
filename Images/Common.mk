@@ -41,6 +41,9 @@
 # module here starts on any board, or refuses quietly with one line in the
 # boot log when its hardware is absent.
 
+# A bare gmake is "all" on every board, whatever the including file
+# defines first (tport1212, 12/12/2026).
+.DEFAULT_GOAL := all
 S := $(ROOT)/Sources
 
 # --- the generic modules, in start order -----------------------------------
