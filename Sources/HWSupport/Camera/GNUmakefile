@@ -82,6 +82,11 @@ test:
 	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Wshadow -I$(HOSTINC) -x c c/uvcparse \
 	      test/uvctest.c -o $(WORK)/uvctest
 	$(WORK)/uvctest
+	@ln -sf "$$(pwd)/h/camsensor" $(HOSTINC)/camsensor.h
+	@ln -sf "$$(pwd)/h/debayer" $(HOSTINC)/debayer.h
+	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Wshadow -I$(HOSTINC) -x c c/camsensor \
+	      -x c c/debayer -x none test/camtest.c -lm -o $(WORK)/camtest
+	$(WORK)/camtest
 
 -include $(wildcard $(OBJ)/*.d)
 
