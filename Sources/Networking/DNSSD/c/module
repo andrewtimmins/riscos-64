@@ -1,0 +1,791 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the DNSSD module (Doc.Plans.DNSSD): its SWIs (section 4,
+ * KernelLib h.dnssd), *DNSSD, its log, and the one core (c.core) that the
+ * SWIs and the worker (c.net) share under one lock.
+ *
+ * Registrations belong to an owner: a module's word (DNSSD_Register's R6
+ * with bit 1), freed by DNSSD_DeregisterOwner in its finalisation, or the
+ * calling task, freed when it ends (Service_ProcessEnded).  Browses
+ * belong to the calling task the same way.  Each browse has a pollword in
+ * this module's memory, moved whenever the results may have changed:
+ * Wimp_Poll can watch it, and a module's tick can read it.
+ *
+ * Waiting (Resolve and Query with bit 0): the caller sleeps on the
+ * generation word (OS_Futex, as the Resolver's GetHostByName does),
+ * running the core's clock itself every 20 ms so that a question goes out
+ * at once rather than at the worker's next turn. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "DNSSDHdr.h"
+#include "dnssdmod.h"
+#include "resourcefiles.h"
+#include "services.h"
+
+#define PROCESS_READ_IDS  20L
+#define GID_WHEEL         10u
+#define FUTEX_WAIT_SHARED 0x100
+#define FUTEX_WAKE_SHARED 0x101
+#define TASK_OWNER        (1ull << 63)
+
+extern void *Resources(void);
+
+core_t *dnssd_core;
+
+static mtx_t    core_lock;
+static bool     lock_made;
+static void    *private_word;
+static uint32_t epoch;
+static volatile uint32_t generation;
+
+static struct {
+  bool     used;
+  uint32_t handle;
+  uint32_t task;
+  uint32_t pollword;
+} browses[CORE_BROWSES];
+
+static _kernel_oserror err_bad     = { 0x832C2, "Bad parameters to a DNSSD SWI" };
+static _kernel_oserror err_full    = { 0x832C3, "DNSSD has no room for another registration or browse" };
+static _kernel_oserror err_handle  = { 0x832C4, "No such DNSSD handle" };
+static _kernel_oserror err_admin   = { 0x46D, "Only root or an administrator (group wheel) may change that" };
+static _kernel_oserror err_nomem   = { 0x832C1, "DNSSD has no memory for its buffers" };
+
+void dnssd_lock(void)
+{
+  mtx_lock(&core_lock);
+}
+
+void dnssd_unlock(void)
+{
+  mtx_unlock(&core_lock);
+}
+
+/* The generic timer, in milliseconds (EL1 may read it). */
+uint64_t dnssd_now_ms(void)
+{
+  uint64_t cnt, frq;
+
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cnt));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+  if (frq == 0)
+    frq = 1000;
+  return cnt / (frq / 1000 != 0 ? frq / 1000 : 1);
+}
+
+/* --- the log ----------------------------------------------------------------- */
+
+#define RECENT      64u
+#define RECENT_LINE 200u
+static char         recent[RECENT][RECENT_LINE];
+static unsigned     recent_next;
+static volatile int recent_held;
+
+void dnssd_log(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[RECENT_LINE];
+  va_list     ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  while (__atomic_exchange_n(&recent_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  snprintf(recent[recent_next % RECENT], RECENT_LINE, "%lu %s",
+           (unsigned long)(dnssd_now_ms() / 1000), line);
+  recent_next++;
+  __atomic_store_n(&recent_held, 0, __ATOMIC_RELEASE);
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = "dnssd: "; *c != 0; c++)
+    put((unsigned char)*c);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+bool dnssd_log_line(unsigned i, char *out, size_t size)
+{
+  unsigned n = recent_next < RECENT ? recent_next : RECENT;
+  bool     ok = false;
+
+  if (i >= n)
+    return false;
+  while (__atomic_exchange_n(&recent_held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+  snprintf(out, size, "%s", recent[(recent_next - n + i) % RECENT]);
+  ok = true;
+  __atomic_store_n(&recent_held, 0, __ATOMIC_RELEASE);
+  return ok;
+}
+
+/* --- the core's surroundings ------------------------------------------------------ */
+
+static uint64_t env_now(void *ctx)
+{
+  (void)ctx;
+  return dnssd_now_ms();
+}
+
+static uint32_t env_random(void *ctx)
+{
+  static uint64_t x;
+
+  (void)ctx;
+  if (x == 0)
+    x = dnssd_now_ms() * 0x9E3779B97F4A7C15ull | 1;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  return (uint32_t)(x >> 16);
+}
+
+static void env_log(void *ctx, const char *line)
+{
+  (void)ctx;
+  dnssd_log("%s", line);
+}
+
+static void env_changed(void *ctx)
+{
+  (void)ctx;
+  dnssd_changed();
+}
+
+void dnssd_changed(void)
+{
+  for (unsigned i = 0; i < CORE_BROWSES; i++)
+    if (browses[i].used)
+      __atomic_fetch_add(&browses[i].pollword, 1u, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&generation, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), (long)FUTEX_WAKE_SHARED, &generation, 0x7FFFFFFFL);
+}
+
+static uint32_t current_task(void)
+{
+  long task = 0, thread = 0;
+
+  if (_swix(OS_Process, _IN(0) | _OUTR(0, 1), 5L, &task, &thread) != NULL)
+    return 0;
+  return (uint32_t)task;
+}
+
+static bool caller_admin(void)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  if (_swix(OS_Process, _INR(0, 3), PROCESS_READ_IDS, 0L, ids, (long)sizeof ids) != NULL)
+    return false;
+  if (ids[1] == 0 || ids[4] == GID_WHEEL)
+    return true;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      return true;
+  return false;
+}
+
+static bool mdns_wanted(void)
+{
+  char value[16];
+  long len = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Inet$MDNS", value, (long)sizeof value - 1, 0L, 0L,
+            &len) != NULL || len <= 0)
+    return true;
+  value[len < (long)sizeof value ? len : (long)sizeof value - 1] = 0;
+  return !(strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0 || strcasecmp(value, "no") == 0);
+}
+
+/* Sleeps until the results move or ms pass, running the core's clock. */
+static void wait_a_little(uint32_t seen, uint32_t ms)
+{
+  if (_swix(OS_Futex, _INR(0, 3), (long)FUTEX_WAIT_SHARED, &generation, (long)seen,
+            (long)ms * 1000000L) != NULL) {
+    struct timespec d = { 0, (long)ms * 1000000L };
+    (void)thrd_sleep(&d, NULL);
+  }
+  dnssd_lock();
+  (void)core_tick(dnssd_core);
+  dnssd_unlock();
+}
+
+/* --- initialisation ----------------------------------------------------------------- */
+
+_kernel_oserror *dnssd_init(const char *tail, int podule_base, void *pw)
+{
+  env_t            env = { env_now, env_random, dnssd_net_send, env_log, env_changed, NULL };
+  _kernel_oserror *e;
+
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  if (!lock_made) {
+    mtx_init(&core_lock, mtx_plain);
+    lock_made = true;
+  }
+  dnssd_core = core_new(&env);
+  if (dnssd_core == NULL)
+    return &err_nomem;
+  epoch = (uint32_t)(dnssd_now_ms() ^ (dnssd_now_ms() >> 32)) | 1u;
+  resourcefiles_register(Resources());
+  if (mdns_wanted()) {
+    core_enable(dnssd_core, true);
+    dnssd_log("on: multicast DNS and DNS-SD (RFC 6762, 6763) on UDP 5353; the name follows Inet$HostName");
+  } else
+    dnssd_log("off: Inet$MDNS says so (the Network page's tick)");
+  if ((e = dnssd_net_start(pw)) != NULL) {
+    dnssd_log("not started: %s", e->errmess);
+    resourcefiles_deregister(Resources());
+    core_free(dnssd_core);
+    dnssd_core = NULL;
+    return e;
+  }
+  return NULL;
+}
+
+_kernel_oserror *dnssd_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (dnssd_core != NULL) {
+    dnssd_lock();
+    core_enable(dnssd_core, false);              /* goodbyes (RFC 6762 10.1) */
+    dnssd_unlock();
+  }
+  dnssd_net_stop();
+  core_free(dnssd_core);
+  dnssd_core = NULL;
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void dnssd_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == 0xB0) {             /* Service_InternetStatus: look again now */
+    dnssd_net_refresh();
+    dnssd_net_wake();
+    return;
+  }
+  if (service_number == Service_ProcessEnded && dnssd_core != NULL) {
+    uint32_t task = (uint32_t)r->r[2];
+    unsigned n;
+    dnssd_lock();
+    n = core_deregister_owner(dnssd_core, TASK_OWNER | task);
+    for (unsigned i = 0; i < CORE_BROWSES; i++)
+      if (browses[i].used && browses[i].task != 0 && browses[i].task == task) {
+        core_browse_end(dnssd_core, browses[i].handle);
+        browses[i].used = false;
+      }
+    dnssd_unlock();
+    if (n > 0)
+      dnssd_log("task %u ended: its %u registration%s withdrawn", (unsigned)task, n, n == 1 ? "" : "s");
+    return;
+  }
+  resourcefiles_service(service_number, r, Resources());
+}
+
+/* --- SWIs ---------------------------------------------------------------------------- */
+
+static int find_browse(uint32_t handle)
+{
+  for (unsigned i = 0; i < CORE_BROWSES; i++)
+    if (browses[i].used && browses[i].handle == handle)
+      return (int)i;
+  return -1;
+}
+
+_kernel_oserror *dnssd_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (dnssd_core == NULL)
+    return &err_bad;
+  switch (swi_offset) {
+  case DNSSD_Register - DNSSD_00: {
+    uint32_t flags = (uint32_t)r->r[0], h;
+    uint64_t owner = (flags & DNSSD_REG_OWNER) != 0 ? (uint64_t)r->r[6] : TASK_OWNER | current_task();
+    if (r->r[2] == 0 || r->r[3] < 0 || r->r[3] > 65535 || r->r[5] < 0 || r->r[5] > (long)DNSSD_TXT_MAX ||
+        (r->r[5] > 0 && r->r[4] == 0))
+      return &err_bad;
+    dnssd_lock();
+    h = core_register(dnssd_core, (const char *)r->r[1], (const char *)r->r[2], (uint16_t)r->r[3],
+                      (const uint8_t *)r->r[4], (size_t)r->r[5], flags, owner);
+    if (h != 0)
+      (void)core_tick(dnssd_core);
+    dnssd_unlock();
+    if (h == 0)
+      return &err_bad;
+    r->r[0] = (long)h;
+    return NULL;
+  }
+  case DNSSD_Deregister - DNSSD_00: {
+    bool ok;
+    dnssd_lock();
+    ok = core_deregister(dnssd_core, (uint32_t)r->r[0]);
+    dnssd_unlock();
+    return ok ? NULL : &err_handle;
+  }
+  case DNSSD_Update - DNSSD_00: {
+    bool ok;
+    if (r->r[2] < 0 || r->r[2] > (long)DNSSD_TXT_MAX)
+      return &err_bad;
+    dnssd_lock();
+    ok = core_update(dnssd_core, (uint32_t)r->r[0], (const uint8_t *)r->r[1], (size_t)r->r[2]);
+    if (ok)
+      (void)core_tick(dnssd_core);
+    dnssd_unlock();
+    return ok ? NULL : &err_handle;
+  }
+  case DNSSD_Browse - DNSSD_00: {
+    int      slot = -1;
+    uint32_t h;
+    if (r->r[1] == 0)
+      return &err_bad;
+    dnssd_lock();
+    for (unsigned i = 0; i < CORE_BROWSES && slot < 0; i++)
+      if (!browses[i].used)
+        slot = (int)i;
+    h = slot >= 0 ? core_browse(dnssd_core, (const char *)r->r[1]) : 0;
+    if (h != 0) {
+      browses[slot].used = true;
+      browses[slot].handle = h;
+      browses[slot].task = (r->r[0] & DNSSD_BROWSE_MODULE) != 0 ? 0 : current_task();
+      browses[slot].pollword = 0;
+      core_browse_own(dnssd_core, h, (r->r[0] & 1) != 0);
+      (void)core_tick(dnssd_core);
+    }
+    dnssd_unlock();
+    if (h == 0)
+      return slot < 0 ? &err_full : &err_bad;
+    r->r[0] = (long)h;
+    r->r[1] = (long)(uintptr_t)&browses[slot].pollword;
+    return NULL;
+  }
+  case DNSSD_BrowseRead - DNSSD_00: {
+    dnssd_found_t *out = (dnssd_found_t *)r->r[2];
+    long           next;
+    if (out == NULL || r->r[3] < (long)sizeof *out)
+      return &err_bad;
+    dnssd_lock();
+    next = find_browse((uint32_t)r->r[0]) < 0 ? -2
+                                               : core_browse_read(dnssd_core, (uint32_t)r->r[0], r->r[1], out);
+    r->r[4] = (long)core_generation(dnssd_core);
+    dnssd_unlock();
+    if (next == -2)
+      return &err_handle;
+    r->r[1] = next;
+    return NULL;
+  }
+  case DNSSD_BrowseEnd - DNSSD_00: {
+    int i;
+    dnssd_lock();
+    i = find_browse((uint32_t)r->r[0]);
+    if (i >= 0) {
+      core_browse_end(dnssd_core, browses[i].handle);
+      browses[i].used = false;
+    }
+    dnssd_unlock();
+    return i >= 0 ? NULL : &err_handle;
+  }
+  case DNSSD_Resolve - DNSSD_00: {
+    dnssd_found_t *out = (dnssd_found_t *)r->r[4];
+    uint32_t       cs = r->r[3] > 0 ? (uint32_t)r->r[3] : 300u;
+    uint64_t       until = dnssd_now_ms() + (uint64_t)cs * 10;
+    int            st;
+    bool           first = true;
+    if (out == NULL || r->r[5] < (long)sizeof *out || r->r[1] == 0 || r->r[2] == 0)
+      return &err_bad;
+    for (;;) {
+      uint32_t seen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+      dnssd_lock();
+      st = core_resolve(dnssd_core, (const char *)r->r[1], (const char *)r->r[2], true, cs * 10, out);
+      if (first)
+        (void)core_tick(dnssd_core);
+      dnssd_unlock();
+      first = false;
+      if (st != DNSSD_EINPROGRESS || (r->r[0] & DNSSD_WAIT) == 0)
+        break;
+      if (dnssd_now_ms() >= until) {
+        st = DNSSD_ETIMEDOUT;
+        break;
+      }
+      wait_a_little(seen, 20);
+    }
+    if (st == 22)
+      return &err_bad;
+    r->r[0] = st;
+    return NULL;
+  }
+  case DNSSD_Query - DNSSD_00: {
+    uint32_t cs = r->r[4] > 0 ? (uint32_t)r->r[4] : 300u;
+    uint64_t until = dnssd_now_ms() + (uint64_t)cs * 10;
+    unsigned count = 0;
+    size_t   used = 0;
+    int      st;
+    bool     first = true, cache_only = (r->r[0] & 2) != 0;
+    if (r->r[1] == 0 || (r->r[3] == 0 && r->r[5] != 0) || r->r[5] < 0)
+      return &err_bad;
+    for (;;) {
+      uint32_t seen = __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+      dnssd_lock();
+      st = core_query(dnssd_core, (const char *)r->r[1], (uint16_t)r->r[2], !cache_only, cs * 10,
+                      (uint8_t *)r->r[3], (size_t)r->r[5], &count, &used);
+      if (first)
+        (void)core_tick(dnssd_core);
+      dnssd_unlock();
+      first = false;
+      if (st != DNSSD_EINPROGRESS || (r->r[0] & DNSSD_WAIT) == 0 || cache_only)
+        break;
+      if (dnssd_now_ms() >= until) {
+        st = DNSSD_ETIMEDOUT;
+        break;
+      }
+      wait_a_little(seen, 20);
+    }
+    if (st == 22)
+      return &err_bad;
+    r->r[0] = st;
+    r->r[1] = (long)count;
+    return NULL;
+  }
+  case DNSSD_Status - DNSSD_00: {
+    static char name[64];
+    long        flags = 0;
+    dnssd_lock();
+    if (core_enabled(dnssd_core))
+      flags |= DNSSD_ST_ON;
+    if (core_host_named(dnssd_core))
+      flags |= DNSSD_ST_NAMED;
+    if (core_probing(dnssd_core))
+      flags |= DNSSD_ST_PROBING;
+    if (!dnssd_net_socket_ok())
+      flags |= DNSSD_ST_NOSOCKET;
+    core_hostname(dnssd_core, name, sizeof name);
+    r->r[3] = (long)core_services(dnssd_core);
+    r->r[4] = (long)core_cached(dnssd_core);
+    dnssd_unlock();
+    r->r[0] = flags;
+    r->r[1] = (long)(uintptr_t)name;
+    r->r[2] = (long)epoch;
+    return NULL;
+  }
+  case DNSSD_Enumerate - DNSSD_00: {
+    dnssd_service_t *out = (dnssd_service_t *)r->r[1];
+    bool             ok;
+    if (out == NULL || r->r[2] < (long)sizeof *out || r->r[0] < 0)
+      return &err_bad;
+    dnssd_lock();
+    ok = core_service_at(dnssd_core, (unsigned)r->r[0], out);
+    dnssd_unlock();
+    r->r[0] = ok ? r->r[0] + 1 : -1;
+    return NULL;
+  }
+  case DNSSD_Control - DNSSD_00:
+    switch (r->r[0]) {
+    case DNSSD_CTL_ON:
+    case DNSSD_CTL_OFF:
+      if (!caller_admin())
+        return &err_admin;
+      dnssd_lock();
+      core_enable(dnssd_core, r->r[0] == DNSSD_CTL_ON);
+      dnssd_unlock();
+      dnssd_log("turned %s", r->r[0] == DNSSD_CTL_ON ? "on" : "off");
+      dnssd_net_refresh();
+      return NULL;
+    case DNSSD_CTL_RENAME:
+      dnssd_net_refresh();
+      return NULL;
+    case DNSSD_CTL_FLUSH:
+      dnssd_lock();
+      core_flush_cache(dnssd_core);
+      dnssd_unlock();
+      return NULL;
+    case DNSSD_CTL_ASKNOW:
+      dnssd_lock();
+      core_ask_now(dnssd_core);
+      (void)core_tick(dnssd_core);
+      dnssd_unlock();
+      return NULL;
+    default:
+      return &err_bad;
+    }
+  case DNSSD_DeregisterOwner - DNSSD_00:
+    dnssd_lock();
+    r->r[0] = (long)core_deregister_owner(dnssd_core, (uint64_t)r->r[0]);
+    dnssd_unlock();
+    return NULL;
+  case DNSSD_SelfTest - DNSSD_00:
+    r->r[0] = (long)dnssd_selftest();
+    return NULL;
+  default:
+    return &err_bad;
+  }
+}
+
+/* --- *DNSSD ---------------------------------------------------------------------------- */
+
+static void print_found(const dnssd_found_t *f, bool types)
+{
+  if (types) {
+    printf("  %s\n", f->instance);
+    return;
+  }
+  printf("  \"%s\" (%s) %s:%u", f->instance, f->type, f->host[0] != 0 ? f->host : "?", f->port);
+  if ((f->flags & DNSSD_FOUND_V4) != 0)
+    printf(" %u.%u.%u.%u", (unsigned)(f->addr4 >> 24), (unsigned)(f->addr4 >> 16 & 255),
+           (unsigned)(f->addr4 >> 8 & 255), (unsigned)(f->addr4 & 255));
+  if ((f->flags & DNSSD_FOUND_TXT) != 0 && f->txtlen > 1) {
+    printf(" [");
+    for (size_t at = 0; at < f->txtlen;) {
+      unsigned l = f->txt[at++];
+      printf("%s%.*s", at > 1 ? " " : "", (int)l, (const char *)f->txt + at);
+      at += l;
+    }
+    printf("]");
+  }
+  printf("\n");
+}
+
+static void words(const char *s, char w[3][128])
+{
+  for (int i = 0; i < 3; i++) {
+    size_t n = 0;
+    while (*s == ' ')
+      s++;
+    if (*s == '"') {
+      s++;
+      while (*s != 0 && *s != '"' && *s >= ' ' && n < 127)
+        w[i][n++] = *s++;
+      if (*s == '"')
+        s++;
+    } else
+      while (*s > ' ' && n < 127)
+        w[i][n++] = *s++;
+    w[i][n] = 0;
+  }
+}
+
+static uint16_t type_named(const char *s)
+{
+  static const struct { const char *n; uint16_t t; } t[] = {
+    { "A", T_A }, { "AAAA", T_AAAA }, { "PTR", T_PTR }, { "SRV", T_SRV }, { "TXT", T_TXT }, { "ANY", T_ANY }
+  };
+  for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+    if (strcasecmp(s, t[i].n) == 0)
+      return t[i].t;
+  return s[0] == 0 ? T_A : 0;
+}
+
+_kernel_oserror *dnssd_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char w[3][128];
+
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  if (dnssd_core == NULL)
+    return &err_bad;
+  words(arg_string, w);
+  if (w[0][0] == 0 || strcasecmp(w[0], "Status") == 0) {
+    char     name[64];
+    bool     on, named;
+    unsigned svcs, cached;
+    dnssd_lock();
+    on = core_enabled(dnssd_core);
+    named = core_host_named(dnssd_core);
+    core_hostname(dnssd_core, name, sizeof name);
+    svcs = core_services(dnssd_core);
+    cached = core_cached(dnssd_core);
+    dnssd_unlock();
+    printf("DNSSD: %s; this machine is %s.local%s; %u service%s advertised; %u record%s heard%s\n",
+           on ? "on" : "off", name, on && !named ? " (probing)" : "", svcs, svcs == 1 ? "" : "s", cached,
+           cached == 1 ? "" : "s", dnssd_net_socket_ok() ? "" : "; port 5353 not open yet");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "On") == 0 || strcasecmp(w[0], "Off") == 0) {
+    _kernel_swi_regs r;
+    r.r[0] = strcasecmp(w[0], "On") == 0 ? DNSSD_CTL_ON : DNSSD_CTL_OFF;
+    return dnssd_swi(DNSSD_Control - DNSSD_00, &r, pw);
+  }
+  if (strcasecmp(w[0], "Services") == 0) {
+    dnssd_service_t s;
+    static const char *const states[4] = { "probing", "advertised", "advertised, renamed", "failed: name taken" };
+    unsigned        i = 0;
+    for (;; i++) {
+      bool ok;
+      dnssd_lock();
+      ok = core_service_at(dnssd_core, i, &s);
+      dnssd_unlock();
+      if (!ok)
+        break;
+      printf("  \"%s\" %s port %u: %s\n", s.instance, s.type, s.port, states[s.state & 3]);
+    }
+    if (i == 0)
+      printf("No services advertised\n");
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Browse") == 0) {
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    dnssd_found_t   *f;
+    uint32_t         h;
+    unsigned         n = 0;
+    bool             types;
+    if (w[1][0] == 0)
+      return &err_bad;
+    types = strcasecmp(w[1], "_services._dns-sd._udp") == 0;
+    r.r[0] = 1;
+    r.r[1] = (long)w[1];
+    if ((e = dnssd_swi(DNSSD_Browse - DNSSD_00, &r, pw)) != NULL)
+      return e;
+    h = (uint32_t)r.r[0];
+    if ((f = malloc(sizeof *f)) == NULL) {
+      r.r[0] = (long)h;
+      (void)dnssd_swi(DNSSD_BrowseEnd - DNSSD_00, &r, pw);
+      return &err_nomem;
+    }
+    for (int k = 0; k < 150; k++)
+      wait_a_little(__atomic_load_n(&generation, __ATOMIC_ACQUIRE), 20);
+    for (long i = 0;;) {
+      dnssd_lock();
+      i = core_browse_read(dnssd_core, h, i, f);
+      dnssd_unlock();
+      if (i < 0)
+        break;
+      print_found(f, types);
+      n++;
+    }
+    if (n == 0)
+      printf("None found in three seconds\n");
+    free(f);
+    r.r[0] = (long)h;
+    return dnssd_swi(DNSSD_BrowseEnd - DNSSD_00, &r, pw);
+  }
+  if (strcasecmp(w[0], "Resolve") == 0) {
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    dnssd_found_t   *f = malloc(sizeof *f);
+    if (f == NULL)
+      return &err_nomem;
+    r.r[0] = DNSSD_WAIT;
+    r.r[1] = (long)w[1];
+    r.r[2] = (long)w[2];
+    r.r[3] = 300;
+    r.r[4] = (long)f;
+    r.r[5] = (long)sizeof *f;
+    e = dnssd_swi(DNSSD_Resolve - DNSSD_00, &r, pw);
+    if (e == NULL) {
+      if (r.r[0] == DNSSD_OK)
+        print_found(f, false);
+      else
+        printf("Not found in three seconds\n");
+    }
+    free(f);
+    return e;
+  }
+  if (strcasecmp(w[0], "Query") == 0) {
+    _kernel_swi_regs r;
+    _kernel_oserror *e;
+    uint8_t          out[512];
+    uint16_t         type = type_named(w[2]);
+    if (type == 0)
+      return &err_bad;
+    r.r[0] = DNSSD_WAIT;
+    r.r[1] = (long)w[1];
+    r.r[2] = type;
+    r.r[3] = (long)out;
+    r.r[4] = 300;
+    r.r[5] = (long)sizeof out;
+    if ((e = dnssd_swi(DNSSD_Query - DNSSD_00, &r, pw)) != NULL)
+      return e;
+    if (r.r[0] != DNSSD_OK || r.r[1] == 0) {
+      printf("No answer in three seconds\n");
+      return NULL;
+    }
+    for (size_t at = 0, i = 0; i < (size_t)r.r[1]; i++) {
+      unsigned t = (unsigned)out[at] << 8 | out[at + 1], len = (unsigned)out[at + 6] << 8 | out[at + 7];
+      uint32_t ttl = (uint32_t)out[at + 2] << 24 | (uint32_t)out[at + 3] << 16 | (uint32_t)out[at + 4] << 8 |
+                     out[at + 5];
+      const uint8_t *d = out + at + 8;
+      char           text[160];
+      if (t == T_A && len == 4)
+        snprintf(text, sizeof text, "A %u.%u.%u.%u", d[0], d[1], d[2], d[3]);
+      else if (t == T_AAAA && len == 16) {
+        size_t o = (size_t)snprintf(text, sizeof text, "AAAA ");
+        for (int j = 0; j < 16 && o + 6 < sizeof text; j += 2)
+          o += (size_t)snprintf(text + o, sizeof text - o, "%s%x", j ? ":" : "", (unsigned)(d[j] << 8 | d[j + 1]));
+      } else if (t == T_PTR) {
+        char n[128];
+        dn_to_text(d, n, sizeof n);
+        snprintf(text, sizeof text, "PTR %s", n);
+      } else if (t == T_SRV && len >= 7) {
+        char n[128];
+        dn_to_text(d + 6, n, sizeof n);
+        snprintf(text, sizeof text, "SRV %s:%u", n, (unsigned)(d[4] << 8 | d[5]));
+      } else
+        snprintf(text, sizeof text, "type %u, %u bytes", t, len);
+      printf("  %s (%u s)\n", text, (unsigned)ttl);
+      at += 8 + len;
+    }
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Cache") == 0) {
+    char line[256];
+    for (unsigned i = 0;; i++) {
+      bool ok;
+      dnssd_lock();
+      ok = core_cache_line(dnssd_core, i, line, sizeof line);
+      dnssd_unlock();
+      if (!ok)
+        break;
+      printf("  %s\n", line);
+    }
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Log") == 0) {
+    char line[RECENT_LINE];
+    for (unsigned i = 0; dnssd_log_line(i, line, sizeof line); i++)
+      printf("%s\n", line);
+    return NULL;
+  }
+  if (strcasecmp(w[0], "SelfTest") == 0) {
+    unsigned failed = dnssd_selftest();
+    printf("DNSSD self-test: %u failed (each check is in *DNSSD Log)\n", failed);
+    return NULL;
+  }
+  return &err_bad;
+}

@@ -1,0 +1,510 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* net.c: DNSSD's worker and sockets (Doc.Plans.DNSSD 2, 3.1).  One worker
+ * (OS_Worker, "DNSSD"), a kernel thread of the module's own, owns two UDP
+ * sockets on port 5353: IPv4, in 224.0.0.251 on every interface with an
+ * address, and IPv6, in ff02::fb on every interface with one (RFC 6762 3,
+ * 5).  It waits on both (Socket_Select) for at most as long as the core
+ * says its next deadline is, a quarter of a second at most, hands what
+ * comes to the core, and every two seconds reads the interfaces
+ * (Socket_Sysctl, KernelLib h.inetstat) and Inet$HostName again, so an
+ * address from DHCP or a new name from the Network page is seen without
+ * being told.  Sockets that cannot be had (no Internet module yet, or
+ * 5353 another program's) are tried again on the same two seconds.
+ *
+ * Sending goes out of every interface: a multicast datagram once for each
+ * IPv4 address (IP_MULTICAST_IF) and each IPv6 interface (IPV6_MULTICAST_IF),
+ * with TTL and hop limit 255 (RFC 6762 11). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "machname.h"
+#include "swis.h"
+
+#include "inetstat.h"
+#include "threads.h"
+#include "dnssdmod.h"
+
+#define Socket_Creat      0x41200
+#define Socket_Bind       0x41201
+#define Socket_Recvfrom   0x41206
+#define Socket_Sendto     0x41209
+#define Socket_Setsockopt 0x4120C
+#define Socket_Close      0x41210
+#define Socket_Select     0x41211
+#define Socket_Ioctl      0x41212
+#define Socket_Sysctl     0x4121A
+
+#define AF_INET           2L
+#define AF_INET6          28L
+#define SOCK_DGRAM        2L
+#define SOL_SOCKET        0xFFFFL
+#define SO_REUSEADDR      0x0004L
+#define IPPROTO_IP        0L
+#define IPPROTO_IPV6      41L
+#define IP_TTL            4L
+#define IP_MULTICAST_IF   9L
+#define IP_MULTICAST_TTL  10L
+#define IP_ADD_MEMBERSHIP 12L
+#define IPV6_UNICAST_HOPS   4L
+#define IPV6_MULTICAST_IF   9L
+#define IPV6_MULTICAST_HOPS 10L
+#define IPV6_JOIN_GROUP     12L
+#define IPV6_V6ONLY         27L
+#define FIONBIO           0x8004667EL
+#define IFF_UP            0x1u
+#define IFF_LOOPBACK      0x8u
+
+#define REFRESH_MS        2000u
+#define WAIT_MOST_MS      250u
+
+extern void dnssd_net_entry(void);
+
+static const uint8_t group4[4] = { 224, 0, 0, 251 };
+static const uint8_t group6[16] = { 0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFB };
+
+static long              sock4 = -1, sock6 = -1;
+static long              worker;
+static volatile uint32_t stop;
+static volatile uint32_t refresh_now;
+static bool              running;
+static uint8_t          *dgram;
+
+/* What the interfaces were at the last look, for sending and joining. */
+static uint32_t if4[CORE_ADDRS], mask4[CORE_ADDRS];
+static unsigned n4;
+static uint8_t  if6[CORE_ADDRS][16];
+static uint32_t idx6[CORE_ADDRS];
+static unsigned n6;
+static uint32_t if6_index[CORE_ADDRS];      /* distinct interface indexes with IPv6 */
+static unsigned n6_index;
+static char     host_now[64];
+static uint32_t links_up[CORE_ADDRS];       /* interface indexes whose link was up */
+static unsigned n_links_up;
+static bool     links_seen;
+static uint32_t seen4[CORE_ADDRS];
+static uint8_t  seen6[CORE_ADDRS][16];
+static unsigned n_seen4, n_seen6;
+
+static long open_socket(bool six)
+{
+  uint8_t sa[28];
+  int     one = 1, hops = 255;
+  long    s = -1;
+
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), six ? AF_INET6 : AF_INET, SOCK_DGRAM, 0L, &s) != NULL)
+    return -1;
+  (void)_swix(Socket_Setsockopt, _INR(0, 4), s, SOL_SOCKET, SO_REUSEADDR, &one, 4L);
+  memset(sa, 0, sizeof sa);
+  if (six) {
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_IPV6, IPV6_V6ONLY, &one, 4L);
+    sa[0] = 28;
+    sa[1] = (uint8_t)AF_INET6;
+  } else {
+    sa[0] = 16;
+    sa[1] = (uint8_t)AF_INET;
+  }
+  sa[2] = (uint8_t)(MDNS_PORT >> 8);
+  sa[3] = (uint8_t)MDNS_PORT;
+  if (_swix(Socket_Bind, _INR(0, 2), s, sa, six ? 28L : 16L) != NULL) {
+    (void)_swix(Socket_Close, _IN(0), s);
+    return -1;
+  }
+  if (six) {
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, 4L);
+  } else {
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_IP, IP_TTL, &hops, 4L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, IPPROTO_IP, IP_MULTICAST_TTL, &hops, 4L);
+  }
+  (void)_swix(Socket_Ioctl, _INR(0, 2), s, FIONBIO, &one);
+  return s;
+}
+
+/* The groups joined on every interface (again: a group already joined is
+ * refused and passed over). */
+static void join(void)
+{
+  if (sock4 >= 0)
+    for (unsigned i = 0; i < n4; i++) {
+      uint8_t mreq[8];
+      memcpy(mreq, group4, 4);
+      mreq[4] = (uint8_t)(if4[i] >> 24);
+      mreq[5] = (uint8_t)(if4[i] >> 16);
+      mreq[6] = (uint8_t)(if4[i] >> 8);
+      mreq[7] = (uint8_t)if4[i];
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), sock4, IPPROTO_IP, IP_ADD_MEMBERSHIP, mreq, 8L);
+    }
+  if (sock6 >= 0)
+    for (unsigned i = 0; i < n6_index; i++) {
+      uint8_t mreq[20];
+      memcpy(mreq, group6, 16);
+      mreq[16] = (uint8_t)if6_index[i];
+      mreq[17] = (uint8_t)(if6_index[i] >> 8);
+      mreq[18] = (uint8_t)(if6_index[i] >> 16);
+      mreq[19] = (uint8_t)(if6_index[i] >> 24);
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), sock6, IPPROTO_IPV6, IPV6_JOIN_GROUP, mreq, 20L);
+    }
+}
+
+static void open_sockets(void)
+{
+  if (sock4 < 0 && (sock4 = open_socket(false)) >= 0)
+    dnssd_log("listening on UDP 5353 (IPv4, 224.0.0.251)");
+  if (sock6 < 0 && (sock6 = open_socket(true)) >= 0)
+    dnssd_log("listening on UDP 5353 (IPv6, ff02::fb)");
+}
+
+static void close_sockets(void)
+{
+  if (sock4 >= 0)
+    (void)_swix(Socket_Close, _IN(0), sock4);
+  if (sock6 >= 0)
+    (void)_swix(Socket_Close, _IN(0), sock6);
+  sock4 = sock6 = -1;
+}
+
+bool dnssd_net_socket_ok(void)
+{
+  return sock4 >= 0;
+}
+
+/* Socket_Sysctl's table name into a block of malloc's; its records. */
+static void *table(int name, size_t record, unsigned *count)
+{
+  int    mib[4] = { INETSTAT_CTL_NET, INETSTAT_PF_INET, 0, name };
+  size_t size = 0;
+  void  *buf;
+
+  *count = 0;
+  if (_swix(Socket_Sysctl, _INR(0, 5), mib, 4L, NULL, &size, NULL, 0L) != NULL || size == 0)
+    return NULL;
+  size += 4 * record;
+  if ((buf = malloc(size)) == NULL)
+    return NULL;
+  if (_swix(Socket_Sysctl, _INR(0, 5), mib, 4L, buf, &size, NULL, 0L) != NULL) {
+    free(buf);
+    return NULL;
+  }
+  *count = (unsigned)(size / record);
+  return buf;
+}
+
+/* The interfaces and the name read; the core told what changed. */
+static void look(void)
+{
+  unsigned        n = 0, m = 0;
+  inetstat_if_t  *ifs = table(INETCTL_INTERFACES, sizeof(inetstat_if_t), &n);
+  inetstat_addr6_t *a6 = table(INETCTL_ADDR6, sizeof(inetstat_addr6_t), &m);
+  uint32_t        v4[CORE_ADDRS], k4[CORE_ADDRS];
+  uint8_t         v6[CORE_ADDRS][16];
+  uint32_t        x6[CORE_ADDRS];
+  unsigned        c4 = 0, c6 = 0;
+  char            name[64];
+  long            len = 0;
+  unsigned        nl = 0;
+  inetstat_link_t *links = table(INETCTL_LINKS, sizeof(inetstat_link_t), &nl);
+  uint32_t        up[CORE_ADDRS];
+  unsigned        nup = 0;
+  bool            relinked = false;
+
+  for (unsigned i = 0; ifs != NULL && i < n && c4 < CORE_ADDRS; i++) {
+    const inetstat_if_t *f = &ifs[i];
+    if ((f->flags & IFF_UP) == 0 || (f->flags & IFF_LOOPBACK) != 0 || f->addr == 0 ||
+        f->addr >> 24 == 127)
+      continue;
+    v4[c4] = f->addr;
+    k4[c4] = f->netmask != 0 ? f->netmask : 0xFFFFFF00u;
+    c4++;
+  }
+  /* IPv6: link-local and global, not tentative, duplicate or deprecated. */
+  for (unsigned i = 0; a6 != NULL && i < m && c6 < CORE_ADDRS; i++) {
+    const inetstat_addr6_t *a = &a6[i];
+    if ((a->flags & (ADDR6_TENTATIVE | ADDR6_DUPLICATE | ADDR6_DEPRECATED)) != 0 ||
+        a->scope == ADDR6_SCOPE_HOST)
+      continue;
+    memcpy(v6[c6], a->addr, 16);
+    x6[c6] = a->index;
+    c6++;
+  }
+  /* A link that has come up again (Wi-Fi joined again, a cable back in)
+   * with the same address: the network may be another (RFC 6762 8). */
+  for (unsigned i = 0; links != NULL && i < nl && nup < CORE_ADDRS; i++)
+    if ((links[i].link & 1u) != 0 && (links[i].flags & LINK_UP) != 0) {
+      bool was = false;
+      up[nup++] = links[i].index;
+      for (unsigned k = 0; k < n_links_up && !was; k++)
+        was = links_up[k] == links[i].index;
+      relinked |= !was && links != NULL;
+    }
+  if (links != NULL) {
+    memcpy(links_up, up, nup * sizeof up[0]);
+    if (n_links_up == 0 && nup > 0 && links_seen == false)
+      relinked = false;                     /* the first look: the start probes already */
+    n_links_up = nup;
+    links_seen = true;
+  }
+  free(links);
+  free(ifs);
+  free(a6);
+  /* The name (KernelLib h.machname): Inet$HostName, else the board's,
+   * which goes into Inet$HostName (5.30's Startup sets ARM_NoName) so that
+   * what reads the variable itself agrees. */
+  if (machine_name_settle())
+    dnssd_log("no name set: Inet$HostName is the board's own");
+  machine_name(name, sizeof name);
+  (void)len;
+
+  dnssd_lock();
+  memcpy(if4, v4, c4 * sizeof v4[0]);
+  memcpy(mask4, k4, c4 * sizeof k4[0]);
+  n4 = c4;
+  for (unsigned i = 0; i < c6; i++)
+    memcpy(if6[i], v6[i], 16);
+  memcpy(idx6, x6, c6 * sizeof x6[0]);
+  n6 = c6;
+  n6_index = 0;
+  for (unsigned i = 0; i < c6; i++) {
+    bool seen = false;
+    for (unsigned k = 0; k < n6_index; k++)
+      seen |= if6_index[k] == x6[i];
+    if (!seen && n6_index < CORE_ADDRS)
+      if6_index[n6_index++] = x6[i];
+  }
+  if (strcmp(name, host_now) != 0) {
+    snprintf(host_now, sizeof host_now, "%s", name);
+    core_set_hostname(dnssd_core, name);
+  }
+  /* RFC 6762 8: an address new to this machine, or a link come up again,
+   * means probing and announcing everything again (core_set_addrs does
+   * it for an address). */
+  {
+    bool changed = c4 != n_seen4 || c6 != n_seen6;
+    for (unsigned i = 0; !changed && i < c4; i++)
+      changed = v4[i] != seen4[i];
+    for (unsigned i = 0; !changed && i < c6; i++)
+      changed = memcmp(v6[i], seen6[i], 16) != 0;
+    core_set_addrs(dnssd_core, v4, k4, c4, (const uint8_t(*)[16])v6, c6);
+    if (relinked && !changed && c4 + c6 > 0 && core_enabled(dnssd_core))
+      core_reprobe(dnssd_core);
+    if ((changed || relinked) && core_enabled(dnssd_core)) {
+      char a[24] = "";
+      if (c4 > 0)
+        snprintf(a, sizeof a, " (%u.%u.%u.%u)", (unsigned)(v4[0] >> 24), (unsigned)(v4[0] >> 16 & 255),
+                 (unsigned)(v4[0] >> 8 & 255), (unsigned)(v4[0] & 255));
+      dnssd_log("%s: %u IPv4 address%s%s and %u IPv6; %s",
+                relinked && !changed ? "a link came up again" : "the addresses changed", c4, c4 == 1 ? "" : "es",
+                a, c6, c4 + c6 == 0 ? "off the network" : "announcing again (probing first if one is new)");
+    }
+    memcpy(seen4, v4, c4 * sizeof v4[0]);
+    n_seen4 = c4;
+    for (unsigned i = 0; i < c6; i++)
+      memcpy(seen6[i], v6[i], 16);
+    n_seen6 = c6;
+  }
+  dnssd_unlock();
+  join();
+}
+
+static void put_sa4(uint8_t *sa, const uint8_t *addr, uint16_t port)
+{
+  memset(sa, 0, 16);
+  sa[0] = 16;
+  sa[1] = (uint8_t)AF_INET;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  memcpy(sa + 4, addr, 4);
+}
+
+static void put_sa6(uint8_t *sa, const uint8_t *addr, uint16_t port, uint32_t scope)
+{
+  memset(sa, 0, 28);
+  sa[0] = 28;
+  sa[1] = (uint8_t)AF_INET6;
+  sa[2] = (uint8_t)(port >> 8);
+  sa[3] = (uint8_t)port;
+  memcpy(sa + 8, addr, 16);
+  memcpy(sa + 24, &scope, 4);
+}
+
+/* The core's sending (its env_t send), under the lock. */
+void dnssd_net_send(void *ctx, const uint8_t *buf, size_t len, const maddr_t *to)
+{
+  uint8_t sa[28];
+
+  (void)ctx;
+  if (to->family == 4 && sock4 >= 0) {
+    put_sa4(sa, to->addr, to->port);
+    (void)_swix(Socket_Sendto, _INR(0, 5), sock4, buf, (long)len, 0L, sa, 16L);
+    return;
+  }
+  if (to->family == 6 && sock6 >= 0) {
+    put_sa6(sa, to->addr, to->port, 0);
+    (void)_swix(Socket_Sendto, _INR(0, 5), sock6, buf, (long)len, 0L, sa, 28L);
+    return;
+  }
+  if (to->family != 0)
+    return;
+  /* The groups, out of every interface. */
+  if (sock4 >= 0) {
+    put_sa4(sa, group4, MDNS_PORT);
+    for (unsigned i = 0; i < n4; i++) {
+      uint8_t a[4] = { (uint8_t)(if4[i] >> 24), (uint8_t)(if4[i] >> 16), (uint8_t)(if4[i] >> 8),
+                       (uint8_t)if4[i] };
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), sock4, IPPROTO_IP, IP_MULTICAST_IF, a, 4L);
+      (void)_swix(Socket_Sendto, _INR(0, 5), sock4, buf, (long)len, 0L, sa, 16L);
+    }
+  }
+  if (sock6 >= 0)
+    for (unsigned i = 0; i < n6_index; i++) {
+      int ix = (int)if6_index[i];
+      put_sa6(sa, group6, MDNS_PORT, if6_index[i]);
+      (void)_swix(Socket_Setsockopt, _INR(0, 4), sock6, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ix, 4L);
+      (void)_swix(Socket_Sendto, _INR(0, 5), sock6, buf, (long)len, 0L, sa, 28L);
+    }
+}
+
+static void drain(long s, bool six)
+{
+  for (int n = 0; n < 32; n++) {
+    uint8_t sa[28];
+    int     salen = (int)sizeof sa;
+    long    got = 0;
+    maddr_t from;
+
+    memset(sa, 0, sizeof sa);
+    if (_swix(Socket_Recvfrom, _INR(0, 5) | _OUT(0), s, dgram, (long)MSG_MAX, 0L, sa, &salen, &got) !=
+            NULL ||
+        got <= 0)
+      return;
+    memset(&from, 0, sizeof from);
+    from.port = (uint16_t)(sa[2] << 8 | sa[3]);
+    if (six) {
+      from.family = 6;
+      memcpy(from.addr, sa + 8, 16);
+    } else {
+      from.family = 4;
+      memcpy(from.addr, sa + 4, 4);
+    }
+    dnssd_lock();
+    core_input(dnssd_core, dgram, (size_t)got, &from);
+    dnssd_unlock();
+  }
+}
+
+_kernel_oserror *dnssd_net(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *dnssd_net(_kernel_swi_regs *r, void *pw)
+{
+  uint64_t last_look = 0;
+
+  (void)r;
+  (void)pw;
+  while (__atomic_load_n(&stop, __ATOMIC_ACQUIRE) == 0) {
+    uint8_t  rset[32];
+    int64_t  tv[2];
+    long     found = 0, most = 0;
+    uint32_t wait;
+    uint64_t t = dnssd_now_ms();
+
+    if (t - last_look >= REFRESH_MS || __atomic_exchange_n(&refresh_now, 0u, __ATOMIC_ACQ_REL) != 0) {
+      if (sock4 < 0 || sock6 < 0)
+        open_sockets();
+      look();
+      last_look = t;
+    }
+    dnssd_lock();
+    wait = core_tick(dnssd_core);
+    dnssd_unlock();
+    if (wait > WAIT_MOST_MS)
+      wait = WAIT_MOST_MS;
+    memset(rset, 0, sizeof rset);
+    if (sock4 >= 0 && sock4 < 256) {
+      rset[sock4 >> 3] |= (uint8_t)(1u << (sock4 & 7));
+      most = sock4 + 1;
+    }
+    if (sock6 >= 0 && sock6 < 256) {
+      rset[sock6 >> 3] |= (uint8_t)(1u << (sock6 & 7));
+      if (sock6 + 1 > most)
+        most = sock6 + 1;
+    }
+    tv[0] = 0;
+    tv[1] = (int64_t)wait * 1000;
+    if (most == 0) {
+      /* No socket yet: wait all the same. */
+      struct timespec d = { 0, (long)wait * 1000000L };
+      (void)thrd_sleep(&d, NULL);
+      continue;
+    }
+    if (_swix(Socket_Select, _INR(0, 4) | _OUT(0), most, rset, NULL, NULL, tv, &found) == NULL &&
+        found > 0) {
+      if (sock4 >= 0 && (rset[sock4 >> 3] >> (sock4 & 7) & 1) != 0)
+        drain(sock4, false);
+      if (sock6 >= 0 && (rset[sock6 >> 3] >> (sock6 & 7) & 1) != 0)
+        drain(sock6, true);
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *dnssd_net_start(void *pw)
+{
+  static _kernel_oserror no_worker = { 0x832C0, "DNSSD could not start its worker thread" };
+  static _kernel_oserror no_memory = { 0x832C1, "DNSSD has no memory for its buffers" };
+
+  if (running)
+    return NULL;
+  if (dgram == NULL && (dgram = malloc(MSG_MAX + 8)) == NULL)
+    return &no_memory;
+  __atomic_store_n(&stop, 0u, __ATOMIC_RELEASE);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, dnssd_net_entry, pw, "DNSSD", -1L, &worker) != NULL) {
+    worker = 0;
+    return &no_worker;
+  }
+  running = true;
+  (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+  return NULL;
+}
+
+void dnssd_net_stop(void)
+{
+  if (running) {
+    __atomic_store_n(&stop, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+    worker = 0;
+    running = false;
+  }
+  close_sockets();
+  free(dgram);
+  dgram = NULL;
+}
+
+void dnssd_net_wake(void)
+{
+  if (running)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+void dnssd_net_refresh(void)
+{
+  __atomic_store_n(&refresh_now, 1u, __ATOMIC_RELEASE);
+}

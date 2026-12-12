@@ -93,7 +93,7 @@ work/inc/netfiles.h: ../h/netfiles
 	@mkdir -p work/inc
 	cp $< $@
 
-work/nettest: nettest.c ../c/netfiles work/inc/netfiles.h
+work/nettest: nettest.c ../c/netfiles work/inc/netfiles.h work/inc/machname.h
 	$(CC) $(CFLAGS) -o $@ nettest.c -x c ../c/netfiles
 
 # The page's sections (c.netlayout) laid out here and drawn to
@@ -261,3 +261,8 @@ work/inc/themefiles.h: ../h/themefiles
 
 work/themetest: themetest.c ../c/themefiles work/inc/themefiles.h
 	$(CC) $(CFLAGS) -o $@ themetest.c -x c ../c/themefiles
+
+# KernelLib h.machname: what counts as no name (inline, no SWIs).
+work/inc/machname.h: ../../../../Lib/KernelLib/h/machname
+	@mkdir -p work/inc
+	cp $< $@

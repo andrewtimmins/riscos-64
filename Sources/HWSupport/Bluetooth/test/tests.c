@@ -43,6 +43,7 @@
 #include "sbc.h"
 #include "avdtp.h"
 #include "avrcp.h"
+#include "rfcomm.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -564,7 +565,7 @@ static void test_inquiry(void)
 static void test_sdp_server(void)
 {
   uint16_t ours;
-  static const uint8_t ssa[] = { 0x06, 0x12, 0x34, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x11, 0x01,
+  static const uint8_t ssa[] = { 0x06, 0x12, 0x34, 0x00, 0x0F, 0x35, 0x03, 0x19, 0x11, 0x24,
                                  0xFF, 0xFF, 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0x00 };
   const uint8_t *f;
 
@@ -1516,6 +1517,156 @@ static void test_sdp_a2dp_record(void)
   CHECK(sent_count == 1 && f[4] == 0x03 && f[5] == 0 && f[6] == 8 && f[9] == 0 && f[10] == 1 &&
         f[11] == 0 && f[12] == 1 && f[13] == 0 && f[14] == 1 && f[15] == 0 && f[16] == 0 && f[17] == 0,
         "SDP: ServiceSearch for AudioSource answers the one handle &10000");
+  {
+    /* the voice and serial records (Doc.Plans.BluetoothVoice 2.2): each
+     * class found, with its RFCOMM channel (a UUID anywhere in a record
+     * matches: Core Vol 3 Part B 2.5.2) */
+    static const struct { uint16_t uuid; uint8_t channel; uint32_t handle; } want[] = {
+      { 0x111F, 13, 0x10004 }, { 0x111E, 14, 0x10004 } /* the AG's record names Handsfree too (its profile): both, AG's first */, { 0x1112, 12, 0x10003 }, { 0x1101, 1, 0x10002 } };
+    for (unsigned w = 0; w < 4; w++) {
+      uint8_t q[] = { 0x06, 0x00, 0x09, 0x00, 0x0F, 0x35, 0x03, 0x19, (uint8_t)(want[w].uuid >> 8), (uint8_t)want[w].uuid,
+                      0xFF, 0xFF, 0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF, 0x00 };
+      bool found_channel = false;
+      size_t len;
+      sent_count = 0;
+      data_in(ours, q, sizeof q);
+      f = sent[0] + 2;
+      len = get16(f);
+      for (size_t k = 4; k + 6 < len + 4; k++)
+        if (f[k] == 0x19 && f[k + 1] == 0x00 && f[k + 2] == 0x03 && f[k + 3] == 0x08 && f[k + 4] == want[w].channel)
+          found_channel = true;
+      CHECK(sent_count == 1 && f[4] == 0x07 && found_channel && f[23] == (uint8_t)(want[w].handle >> 8) &&
+            f[24] == (uint8_t)want[w].handle, "SDP: a voice or serial record found, with its RFCOMM channel");
+    }
+  }
+  l2cap_reset();
+}
+
+
+/* --- RFCOMM ---------------------------------------------------------------- */
+
+/* TS 07.10 over L2CAP PSM 3, as a phone opens it to us: the session on
+ * DLCI 0, PN with credit flow control, our channel 5 (DLCI 10, D 0: the
+ * responder's), MSC, data both ways with the credits counted, RPN, a bad
+ * FCS, a two-byte length, DISC. */
+static int      rf_opened = -1, rf_closed = -1;
+static uint8_t  rf_got[400];
+static size_t   rf_got_n;
+static void rf_o(int dlc, conn_t *c, unsigned ch) { (void)c; (void)ch; rf_opened = dlc; }
+static void rf_c(int dlc, conn_t *c, unsigned ch, bool failed) { (void)c; (void)ch; (void)failed; rf_closed = dlc; }
+static void rf_d(int dlc, const uint8_t *p, size_t n) { (void)dlc; if (rf_got_n + n <= sizeof rf_got) { memcpy(rf_got + rf_got_n, p, n); rf_got_n += n; } }
+static bool rf_a(conn_t *c, unsigned ch) { (void)c; return ch == 5; }
+static const rfcomm_owner_t rf_owner = { rf_o, rf_c, rf_d, rf_a, NULL };
+
+static void rf_in(uint16_t cid, uint8_t addr, uint8_t ctrl, const uint8_t *d, size_t n, bool good)
+{
+  uint8_t f[300];
+  size_t  k = 0;
+  f[k++] = addr;
+  f[k++] = ctrl;
+  if (n <= 127) f[k++] = (uint8_t)(n << 1 | 1);
+  else { f[k++] = (uint8_t)((n & 0x7F) << 1); f[k++] = (uint8_t)(n >> 7); }
+  memcpy(f + k, d, n);
+  k += n;
+  f[k] = rfcomm_fcs(f, (ctrl & ~0x10) == 0xEF ? 2 : 3);
+  if (!good) f[k] ^= 0x55;
+  data_in(cid, f, k + 1);
+}
+
+/* Our frame i: its RFCOMM bytes (after the L2CAP header). */
+static const uint8_t *rf_out(unsigned i, size_t *n)
+{
+  *n = get16(sent[i] + 2) ;
+  return sent[i] + 2 + 4;
+}
+
+static int rf_find(unsigned from, uint8_t addr, uint8_t ctrl)
+{
+  for (unsigned i = from; i < sent_count; i++) {
+    size_t n;
+    const uint8_t *f = rf_out(i, &n);
+    if (f[0] == addr && f[1] == ctrl)
+      return (int)i;
+  }
+  return -1;
+}
+
+static void test_rfcomm(void)
+{
+  static const uint8_t sabm0[] = { 0x03, 0x3F, 0x01 }, ua0[] = { 0x03, 0x73, 0x01 };
+  uint16_t ours;
+  int      i;
+  size_t   n;
+  const uint8_t *f;
+  uint8_t  pn[10] = { 0x83, 0x11, 10, 0xF0, 7, 0, 0x2C, 0x01, 0, 7 };   /* PN: DLCI 10, credits, MTU 300, 7 credits */
+
+  CHECK(rfcomm_fcs(sabm0, 3) == 0x1C && rfcomm_fcs(ua0, 3) == 0xD7, "RFCOMM: TS 07.10's FCS: SABM 0 &1C, UA 0 &D7");
+  CHECK(rfcomm_fcs_ok(sabm0, 3, 0x1C) && !rfcomm_fcs_ok(sabm0, 3, 0x1D), "RFCOMM: the receiver's check (&CF)");
+  l2cap_reset();
+  conn_present = 1;
+  the_conn.encrypted = true;
+  rfcomm_reset();
+  rfcomm_start();
+  rfcomm_listen(5, &rf_owner);
+  ours = incoming(0x0003, 0x0060);
+  CHECK(ours != 0, "RFCOMM: L2CAP PSM 3 taken");
+  sent_count = 0;
+  rf_in(ours, 0x03, 0x3F, NULL, 0, true);
+  i = rf_find(0, 0x03, 0x73);
+  CHECK(i >= 0 && rf_out((unsigned)i, &n)[3] == 0xD7, "RFCOMM: their SABM on 0 answered UA (03 73 01 D7)");
+  sent_count = 0;
+  rf_in(ours, 0x03, 0xEF, pn, sizeof pn, true);
+  f = sent_count > 0 ? rf_out(sent_count - 1, &n) : NULL;
+  CHECK(f != NULL && f[0] == 0x01 && f[1] == 0xEF && f[3] == 0x81 && f[5] == 10 && f[6] == 0xE0 && f[12] == 7,
+        "RFCOMM: PN answered on 0 (response, &E0: credit flow control, 7 credits)");
+  sent_count = 0;
+  rf_opened = -1;
+  rf_in(ours, 0x2B, 0x3F, NULL, 0, true);
+  CHECK(rf_find(0, 0x2B, 0x73) >= 0 && rf_opened >= 0, "RFCOMM: SABM on DLCI 10: UA, and the owner told");
+  CHECK(rf_find(0, 0x01, 0xEF) >= 0, "RFCOMM: our MSC on 0");
+  i = rf_find(0, 0x29, 0xFF);
+  CHECK(i >= 0 && rf_out((unsigned)i, &n)[3] == 33, "RFCOMM: credits given back to 40 (33) in an empty UIH, P/F");
+  CHECK(rfcomm_credits(rf_opened) == 7 && rfcomm_mtu(rf_opened) == 300, "RFCOMM: 7 credits and MTU 300 from their PN");
+  rf_got_n = 0;
+  rf_in(ours, 0x2B, 0xEF, (const uint8_t *)"hello", 5, true);
+  CHECK(rf_got_n == 5 && memcmp(rf_got, "hello", 5) == 0, "RFCOMM: their data to the owner");
+  rf_got_n = 0;
+  rf_in(ours, 0x2B, 0xEF, (const uint8_t *)"lost", 4, false);
+  CHECK(rf_got_n == 0, "RFCOMM: a bad FCS dropped");
+  {
+    uint8_t big[200];
+    memset(big, 'x', sizeof big);
+    rf_in(ours, 0x2B, 0xEF, big, sizeof big, true);
+    CHECK(rf_got_n == 200, "RFCOMM: a two-byte length (200)");
+  }
+  {
+    uint8_t cr[] = { 3, 'a', 'b' };         /* P/F: a credit byte first */
+    rf_got_n = 0;
+    rf_in(ours, 0x2B, 0xFF, cr, sizeof cr, true);
+    CHECK(rf_got_n == 2 && rfcomm_credits(rf_opened) == 10, "RFCOMM: their credits (3) taken, the rest is data");
+  }
+  sent_count = 0;
+  CHECK(rfcomm_write(rf_opened, (const uint8_t *)"hi", 2), "RFCOMM: our write");
+  f = rf_out(0, &n);
+  CHECK(sent_count == 1 && f[0] == 0x29 && f[1] == 0xEF && f[2] == 0x05 && f[3] == 'h' && f[5] == rfcomm_fcs(f, 2) &&
+        rfcomm_credits(rf_opened) == 9, "RFCOMM: UIH on DLCI 10 (address &29: the responder's), one credit used");
+  for (unsigned k = 0; k < 9; k++)
+    (void)rfcomm_write(rf_opened, (const uint8_t *)"z", 1);
+  CHECK(rfcomm_credits(rf_opened) == 0 && !rfcomm_write(rf_opened, (const uint8_t *)"z", 1),
+        "RFCOMM: no credits, no write");
+  {
+    uint8_t rpn[3] = { 0x93, 0x03, 0x2B };   /* RPN command, one byte: a query for DLCI 10 */
+    sent_count = 0;
+    rf_in(ours, 0x03, 0xEF, rpn, sizeof rpn, true);
+    f = sent_count > 0 ? rf_out(sent_count - 1, &n) : NULL;
+    CHECK(f != NULL && f[3] == 0x91 && f[5] == 0x2B && f[6] == 3 && f[7] == 3,
+          "RFCOMM: an RPN query answered 9600 8N1 (rate 3, line 3)");
+  }
+  rf_closed = -1;
+  sent_count = 0;
+  rf_in(ours, 0x2B, 0x53, NULL, 0, true);
+  CHECK(rf_find(0, 0x2B, 0x73) >= 0 && rf_closed == rf_opened, "RFCOMM: DISC on DLCI 10: UA, the owner told");
+  rfcomm_listen(5, NULL);
   l2cap_reset();
 }
 
@@ -2090,6 +2241,7 @@ int main(void)
   test_att_server();
   test_hog_report_mode();
   test_store_places();
+  test_rfcomm();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

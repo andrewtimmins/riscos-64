@@ -216,6 +216,8 @@ NTFS     := ../../Sources/FileSys/NTFS
 EXTFS    := ../../Sources/FileSys/ExtFS
 # UFS, UFS1 and UFS2 (Doc.Plans.UFS), beside ExtFS.
 UFS    := ../../Sources/FileSys/UFS
+# Btrfs, read only (Doc.Plans.Btrfs), beside UFS.
+BTRFS    := ../../Sources/FileSys/Btrfs
 # ArchiveFS: archives opened as folders (Doc.Plans.Archives), after FileSwitch
 # and MimeMap, which it uses.
 ARCHIVEFS := ../../Sources/FileSys/ArchiveFS
@@ -235,6 +237,9 @@ WIFI     := ../../Sources/Networking/WiFi
 INTERNET := ../../Sources/Networking/Internet
 DHCP     := ../../Sources/Networking/DHCP
 RESOLVER := ../../Sources/Networking/Resolver
+# DNSSD (Doc.Plans.DNSSD): the one Multicast DNS responder and querier,
+# DNS-SD for the servers and the browsers, .local names for the Resolver.
+DNSSD    := ../../Sources/Networking/DNSSD
 # DrawFile, before the network as in 32-bit RISC OS's ROM (BuildSys
 # Components.ROOL.BCM2835:139, after ColourPicker and before BootCommands
 # and Internet): it needs the Draw module, the Font Manager and
@@ -313,10 +318,10 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug $(USB)/$(WORK)/USB $(DISPLAYLINK)/$(WORK)/DisplayLink $(CAMERA)/$(WORK)/Camera \
             $(WIFI)/$(WORK)/WiFi $(BLUETOOTH)/$(WORK)/Bluetooth \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
-            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(MIMEMAP)/$(WORK)/MimeMap \
+            $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(DNSSD)/$(WORK)/DNSSD $(MIMEMAP)/$(WORK)/MimeMap \
             $(VNCSERVER)/$(WORK)/VNCServer $(VNCSERVER)/$(WORK)/VNCDisplay $(SSHSERVER)/$(WORK)/SSHServer $(RDPSERVER)/$(WORK)/RDPServer $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
             $(ACORNSSL)/$(WORK)/AcornSSL $(WEBDAV)/$(WORK)/WebDAV $(SFTPFS)/$(WORK)/SFTPFS $(MTPFS)/$(WORK)/MTPFS $(PHONELINK)/$(WORK)/PhoneLink $(ADB)/$(WORK)/ADB $(JOYSTICK)/$(WORK)/Joystick $(CLOUDFS)/$(WORK)/CloudFS $(WIREGUARD)/$(WORK)/WireGuard \
-            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(UFS)/$(WORK)/UFS $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
+            $(SDCARD)/$(WORK)/SDCard $(FatFS)/$(WORK)/FatFS $(NTFS)/$(WORK)/NTFS $(EXTFS)/$(WORK)/ExtFS $(UFS)/$(WORK)/UFS $(BTRFS)/$(WORK)/Btrfs $(ADFS)/$(WORK)/ADFS $(ARCHIVEFS)/$(WORK)/ArchiveFS $(RAID)/$(WORK)/RAID \
             $(KERNEL)/test/$(WORK)/TestLegacy $(KERNEL)/test/$(WORK)/TestSMP
 
 components:
@@ -395,6 +400,7 @@ components:
 	@$(MAKE) -s -C $(INTERNET)
 	@$(MAKE) -s -C $(DHCP)
 	@$(MAKE) -s -C $(RESOLVER)
+	@$(MAKE) -s -C $(DNSSD)
 	@$(MAKE) -s -C $(MIMEMAP)
 	@$(MAKE) -s -C $(NETTIME)
 	@$(MAKE) -s -C $(VNCSERVER)
@@ -419,6 +425,7 @@ components:
 	@$(MAKE) -s -C $(NTFS)
 	@$(MAKE) -s -C $(EXTFS)
 	@$(MAKE) -s -C $(UFS)
+	@$(MAKE) -s -C $(BTRFS)
 	@$(MAKE) -s -C $(ARCHIVEFS)
 	@$(MAKE) -s -C $(ADFS)
 	@$(MAKE) -s -C $(RAID)
@@ -556,6 +563,17 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
 	  -drive file=$(WORK)/card.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	  test/fatfs.pattern test/fatfs.input
+	# A Btrfs card made and filled by Linux (test.mkbtrfscard: mkfs.btrfs,
+	# a loop mount, zlib, LZO and zstd, a subvolume and a snapshot), read
+	# and written by Btrfs, its tools run and its second partition
+	# formatted (Doc.Plans.Btrfs), then read back by Linux
+	# (test.checkbtrfscard); the card is deleted afterwards.
+	@python3 test/mkbtrfscard $(WORK)/btrfscard.img > /dev/null
+	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	  -drive file=$(WORK)/btrfscard.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
+	  test/btrfs.pattern test/btrfs.input
+	@python3 test/checkbtrfscard $(WORK)/btrfscard.img
+	@rm -f $(WORK)/btrfscard.img
 	# The card the OS has just written to, read back by something that is
 	# not the OS: our reader agreeing with our writer proves only that they
 	# agree with each other.

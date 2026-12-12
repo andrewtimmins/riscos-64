@@ -1,0 +1,937 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Bluetooth serial ports (h.spp; Doc.Plans.BluetoothVoice 2.6).
+ *
+ * Eight slots, each one RFCOMM data link at most: 1 to 4 are the serial
+ * ports BTSerial1 to BTSerial4, bound to a device and a channel (0: its
+ * Serial Port record's, by SDP) and kept in Choices:Bluetooth.Serial; 5
+ * to 8 are Bluetooth_RFCOMM's handles for programs that open channels
+ * themselves.  Each slot has a receive ring; while it is more than half
+ * full the other side is held back (rfcomm_throttle: no credits given),
+ * so nothing is dropped.
+ *
+ * Waiting (opening, reading, writing for credits) is done by the caller,
+ * pumping the controller and sleeping 2 ms at a time, as hci_cmd_sync
+ * does, so any thread may call; Escape ends a wait.
+ *
+ * OS_SerialOp (PRM 2-473 onwards: reasons 0 to 6 and 8; the status bits
+ * and rate codes as listed there) on the port SerialOp is given to,
+ * through SerialV, claimed only when a port is chosen. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bt.h"
+#include "conn.h"
+#include "hci.h"
+#include "hid.h"
+#include "kernel.h"
+#include "rfcomm.h"
+#include "spp.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "vfs.h"
+
+#define RXRING   4096u
+#define WAIT_US  10000000u
+
+enum { P_CLOSED, P_OPENING, P_OPEN, P_CLOSING };
+
+typedef struct {
+  bool      bound;                          /* ports: a device to connect to */
+  bdaddr_t  addr;
+  unsigned  channel;                        /* 0: by SDP */
+  unsigned  found;                          /* SDP's answer, 0 none yet, -1u none at all */
+  int       dlc;
+  int       state;
+  bool      incoming;                       /* the device opened it */
+  unsigned  listen;                         /* RFCOMM handles: listening on this channel */
+  uint8_t   rx[RXRING];
+  unsigned  head, tail;
+  unsigned  opens;                          /* the filing system's handles */
+  uint32_t  soft;                           /* OS_SerialOp 0's bits 0-7 */
+  unsigned  format;                         /* OS_SerialOp 1 */
+  int       rx_code, tx_code;               /* OS_SerialOp 5, 6 */
+  unsigned  threshold;                      /* OS_SerialOp 8 */
+  uint64_t  bytes_in, bytes_out;
+} slot_t;
+
+static slot_t    slots[SPP_HANDLES];
+static bt_lock_t lock;
+static unsigned  serialop_port;
+static uint64_t  mount_handle;
+static bool      mounted;
+
+static _kernel_oserror e_not_connected = { 0x81DC8, "The Bluetooth device is not connected" };
+static _kernel_oserror e_no_channel    = { 0x81DC9, "No such Bluetooth channel or port" };
+static _kernel_oserror e_escape        = { 0x11, "Escape" };
+static _kernel_oserror e_bad_op        = { VFS_ERROR_NUMBER(BTSERIAL_FS, 0xF8), "Bad operation on BTSerial:" };
+
+/* --- slots ------------------------------------------------------------------- */
+
+static unsigned level(const slot_t *s)
+{
+  return (s->head - s->tail) & (RXRING - 1u);
+}
+
+static int slot_of_dlc(int dlc)
+{
+  for (unsigned i = 0; i < SPP_HANDLES; i++)
+    if (slots[i].dlc == dlc && slots[i].state != P_CLOSED)
+      return (int)i;
+  return -1;
+}
+
+static bool escape(void)
+{
+  uint64_t flags = 0;
+
+  (void)_swix(OS_ReadEscapeState, _OUT(_FLAGS), &flags);
+  if (flags & _C) {
+    (void)_swix(OS_Byte, _IN(0), 126);
+    return true;
+  }
+  return false;
+}
+
+static void pause_a_moment(void)
+{
+  hci_pump();
+  bt_sleep_us(2000);
+}
+
+/* The RFCOMM owner. */
+static void s_opened(int dlc, conn_t *c, unsigned channel)
+{
+  int i = slot_of_dlc(dlc);
+
+  (void)c;
+  if (i < 0) {                              /* an incoming one: given its slot in accept */
+    for (unsigned k = 0; k < SPP_HANDLES; k++)
+      if (slots[k].state == P_OPENING && slots[k].incoming && slots[k].dlc < 0 &&
+          bt_addr_equal(&slots[k].addr, &c->addr)) {
+        slots[k].dlc = dlc;
+        i = (int)k;
+        break;
+      }
+    if (i < 0)
+      return;
+  }
+  slots[i].state = P_OPEN;
+  bt_log("BTSerial: %s %u on channel %u open", i < (int)SPP_PORTS ? "port" : "handle", i + 1, channel);
+  if (i < (int)SPP_PORTS)
+    rfcomm_send_rpn(dlc, spp_rpn_rate(slots[i].tx_code), spp_rpn_line(slots[i].format), 0);
+}
+
+static void s_closed(int dlc, conn_t *c, unsigned channel, bool failed)
+{
+  int i = slot_of_dlc(dlc);
+
+  (void)c;
+  if (i < 0) {
+    for (unsigned k = 0; k < SPP_HANDLES; k++)
+      if (slots[k].state == P_OPENING && slots[k].incoming && slots[k].dlc < 0) {
+        i = (int)k;
+        break;
+      }
+    if (i < 0)
+      return;
+  }
+  bt_log("BTSerial: %s %u on channel %u %s", i < (int)SPP_PORTS ? "port" : "handle", i + 1, channel,
+         failed ? "could not be opened" : "closed");
+  slots[i].state = P_CLOSED;
+  slots[i].dlc = -1;
+  slots[i].incoming = false;
+}
+
+static void s_data(int dlc, const uint8_t *p, size_t n)
+{
+  int     i = slot_of_dlc(dlc);
+  slot_t *s;
+
+  if (i < 0)
+    return;
+  s = &slots[i];
+  bt_lock(&lock);
+  for (size_t k = 0; k < n && level(s) < RXRING - 1u; k++) {
+    s->rx[s->head] = p[k];
+    s->head = (s->head + 1u) & (RXRING - 1u);
+  }
+  s->bytes_in += n;
+  bt_unlock(&lock);
+  if (level(s) > RXRING / 2u)
+    rfcomm_throttle(dlc, true);
+}
+
+/* A device opening our Serial Port channel (or a listened one): its bound
+ * port, or the first port with no binding; a Bluetooth_RFCOMM listener
+ * for other channels. */
+static bool s_accept(conn_t *c, unsigned channel)
+{
+  int pick = -1;
+
+  for (unsigned i = 0; i < SPP_HANDLES && pick < 0; i++)
+    if (slots[i].state == P_CLOSED && ((i >= SPP_PORTS && slots[i].listen == channel) ||
+        (i < SPP_PORTS && channel == SPP_CH_SERIAL && slots[i].bound && bt_addr_equal(&slots[i].addr, &c->addr))))
+      pick = (int)i;
+  for (unsigned i = 0; i < SPP_PORTS && pick < 0 && channel == SPP_CH_SERIAL; i++)
+    if (slots[i].state == P_CLOSED && !slots[i].bound)
+      pick = (int)i;
+  if (pick < 0)
+    return false;
+  slots[pick].addr = c->addr;
+  slots[pick].state = P_OPENING;
+  slots[pick].incoming = true;
+  slots[pick].dlc = -1;
+  slots[pick].head = slots[pick].tail = 0;
+  return true;
+}
+
+static const rfcomm_owner_t owner = { s_opened, s_closed, s_data, s_accept, NULL };
+
+static void found_channel(conn_t *c, uint16_t uuid, unsigned channel, unsigned version)
+{
+  (void)uuid;
+  (void)version;
+  for (unsigned i = 0; i < SPP_HANDLES; i++)
+    if (slots[i].state == P_OPENING && !slots[i].incoming && slots[i].found == 0 &&
+        bt_addr_equal(&slots[i].addr, &c->addr))
+      slots[i].found = channel != 0 ? channel : ~0u;
+}
+
+/* Connect a slot to its device and channel, waiting up to 10 s. */
+static _kernel_oserror *open_slot(unsigned i)
+{
+  slot_t  *s = &slots[i];
+  conn_t  *c;
+  uint64_t until = bt_now_us() + WAIT_US;
+  unsigned ch;
+
+  if (s->state == P_OPEN)
+    return NULL;
+  if (s->state == P_OPENING && s->incoming)
+    goto wait_open;
+  s->state = P_OPENING;
+  s->incoming = false;
+  s->dlc = -1;
+  s->found = 0;
+  s->head = s->tail = 0;
+  if ((c = conn_by_addr(&s->addr)) == NULL || c->state != CONN_UP) {
+    if (c == NULL && !conn_connect(&s->addr))
+      goto fail;
+    while ((c = conn_by_addr(&s->addr)) == NULL || c->state != CONN_UP) {
+      if (bt_now_us() > until || escape())
+        goto fail;
+      pause_a_moment();
+    }
+  }
+  ch = s->channel;
+  if (ch == 0) {
+    while (!sdp_find_channel(c, 0x1101u, found_channel)) {   /* busy with another query */
+      if (bt_now_us() > until || escape())
+        goto fail;
+      pause_a_moment();
+    }
+    while (s->found == 0) {
+      if (bt_now_us() > until || escape())
+        goto fail;
+      pause_a_moment();
+    }
+    if (s->found == ~0u) {
+      s->state = P_CLOSED;
+      return &e_no_channel;
+    }
+    ch = s->found;
+  }
+  if ((s->dlc = rfcomm_open(c, ch, &owner)) < 0)
+    goto fail;
+wait_open:
+  while (s->state == P_OPENING) {
+    if (bt_now_us() > until || escape()) {
+      if (s->dlc >= 0)
+        rfcomm_close(s->dlc);
+      goto fail;
+    }
+    pause_a_moment();
+  }
+  if (s->state == P_OPEN)
+    return NULL;
+fail:
+  s->state = P_CLOSED;
+  return &e_not_connected;
+}
+
+static void close_slot(unsigned i)
+{
+  if (slots[i].dlc >= 0 && slots[i].state != P_CLOSED)
+    rfcomm_close(slots[i].dlc);
+}
+
+static size_t read_slot(unsigned i, uint8_t *to, size_t n)
+{
+  slot_t *s = &slots[i];
+  size_t  k = 0;
+
+  bt_lock(&lock);
+  while (k < n && level(s) > 0) {
+    to[k++] = s->rx[s->tail];
+    s->tail = (s->tail + 1u) & (RXRING - 1u);
+  }
+  bt_unlock(&lock);
+  if (s->state == P_OPEN && level(s) <= RXRING / 4u)
+    rfcomm_throttle(s->dlc, false);
+  return k;
+}
+
+/* As much as credits allow now (wait false), or all of it (up to 10 s). */
+static size_t write_slot(unsigned i, const uint8_t *p, size_t n, bool wait)
+{
+  slot_t  *s = &slots[i];
+  size_t   done = 0;
+  uint64_t until = bt_now_us() + WAIT_US;
+
+  while (done < n && s->state == P_OPEN) {
+    size_t mtu = rfcomm_mtu(s->dlc), c = n - done < mtu ? n - done : mtu;
+    if (mtu == 0)
+      break;
+    if (rfcomm_credits(s->dlc) > 0 && rfcomm_write(s->dlc, p + done, c)) {
+      done += c;
+      s->bytes_out += c;
+      continue;
+    }
+    if (!wait || bt_now_us() > until || escape())
+      break;
+    pause_a_moment();
+  }
+  return done;
+}
+
+/* --- the filing system ----------------------------------------------------------- */
+
+#define ROOT_INO 1u
+#define PORT_INO(i) (2u + (i))
+
+static _kernel_oserror *fs_lookup(void *disc, uint64_t dir, const char *name, uint64_t *ino)
+{
+  (void)disc;
+  *ino = 0;
+  if (dir == ROOT_INO && name[0] >= '1' && name[0] <= '0' + (int)SPP_PORTS && name[1] == '\0')
+    *ino = PORT_INO((unsigned)(name[0] - '1'));
+  return NULL;
+}
+
+static void port_attr(unsigned i, vfs_attr_t *a)
+{
+  memset(a, 0, sizeof *a);
+  a->kind = VFS_FILE;
+  a->access = VFS_ACCESS_READ | VFS_ACCESS_WRITE | VFS_ACCESS_PUBLIC_READ | VFS_ACCESS_PUBLIC_WRITE;
+  a->load = 0xFFFFFD00u;                    /* type &FFD, Data */
+  a->size = slots[i].bytes_in;
+  a->have = VFS_ATTR_STREAM | VFS_ATTR_MORE;
+}
+
+static _kernel_oserror *fs_get_attr(void *disc, uint64_t ino, vfs_attr_t *attr)
+{
+  (void)disc;
+  if (ino == ROOT_INO) {
+    memset(attr, 0, sizeof *attr);
+    attr->kind = VFS_DIRECTORY;
+    attr->have = VFS_ATTR_MODE;
+    attr->mode = 0555u;
+    return NULL;
+  }
+  port_attr((unsigned)(ino - 2u), attr);
+  return NULL;
+}
+
+static _kernel_oserror *fs_set_attr(void *disc, uint64_t ino, const vfs_attr_t *attr)
+{
+  (void)disc; (void)ino; (void)attr;
+  return NULL;
+}
+
+static _kernel_oserror *fs_create(void *disc, uint64_t dir, const char *name, const vfs_attr_t *attr,
+                                  uint64_t *ino)
+{
+  (void)disc; (void)attr;
+  fs_lookup(disc, dir, name, ino);
+  return *ino != 0 ? NULL : &e_bad_op;
+}
+
+static _kernel_oserror *fs_remove(void *disc, uint64_t dir, const char *name, uint64_t ino)
+{
+  (void)disc; (void)dir; (void)name; (void)ino;
+  return &e_bad_op;
+}
+
+static _kernel_oserror *fs_rename(void *disc, uint64_t ino, uint64_t fd, const char *f, uint64_t td,
+                                  const char *t)
+{
+  (void)disc; (void)ino; (void)fd; (void)f; (void)td; (void)t;
+  return &e_bad_op;
+}
+
+static _kernel_oserror *fs_read_dir(void *disc, uint64_t dir, uint64_t *index, vfs_entry_t *entry, bool *end)
+{
+  (void)disc;
+  *end = true;
+  if (dir != ROOT_INO || *index >= SPP_PORTS)
+    return NULL;
+  port_attr((unsigned)*index, &entry->attr);
+  entry->name[0] = (char)('1' + *index);
+  entry->name[1] = '\0';
+  (*index)++;
+  *end = false;
+  return NULL;
+}
+
+/* A read waits for at least one byte, then takes what is there; nothing
+ * read is the end of the stream (the link gone). */
+static _kernel_oserror *fs_read(void *disc, uint64_t ino, void *data, uint64_t offset, void *buffer,
+                                uint64_t length, uint64_t *done)
+{
+  unsigned i = (unsigned)(ino - 2u);
+
+  (void)disc; (void)data; (void)offset;
+  *done = 0;
+  while (length > 0) {
+    *done = read_slot(i, buffer, (size_t)length);
+    if (*done != 0 || slots[i].state != P_OPEN)
+      return NULL;
+    if (escape())
+      return &e_escape;
+    pause_a_moment();
+  }
+  return NULL;
+}
+
+static _kernel_oserror *fs_write(void *disc, uint64_t ino, void *data, uint64_t offset, const void *buffer,
+                                 uint64_t length)
+{
+  unsigned i = (unsigned)(ino - 2u);
+
+  (void)disc; (void)data; (void)offset;
+  if (slots[i].state != P_OPEN)
+    return &e_not_connected;
+  return write_slot(i, buffer, (size_t)length, true) == length ? NULL : &e_not_connected;
+}
+
+static _kernel_oserror *fs_truncate(void *disc, uint64_t ino, uint64_t size)
+{
+  (void)disc; (void)ino; (void)size;
+  return NULL;
+}
+
+static _kernel_oserror *fs_space(void *disc, uint64_t *free_bytes, uint64_t *size)
+{
+  (void)disc;
+  *free_bytes = 0;
+  *size = 0;
+  return NULL;
+}
+
+static void fs_forget(void *disc, uint64_t ino)
+{
+  (void)disc; (void)ino;
+}
+
+/* Opening a port connects it (a bound one), or waits for its device to
+ * connect (one taken by an incoming connection). */
+static _kernel_oserror *fs_open(void *disc, uint64_t ino, unsigned flags, const char *special, void **data)
+{
+  unsigned         i;
+  _kernel_oserror *e;
+
+  (void)disc; (void)flags; (void)special;
+  if (ino == ROOT_INO)
+    return &e_bad_op;
+  i = (unsigned)(ino - 2u);
+  *data = NULL;
+  if (!slots[i].bound && slots[i].state != P_OPEN && !(slots[i].state == P_OPENING && slots[i].incoming))
+    return &e_not_connected;
+  if ((e = open_slot(i)) != NULL)
+    return e;
+  slots[i].opens++;
+  return NULL;
+}
+
+static void fs_close(void *disc, uint64_t ino, void *data)
+{
+  unsigned i = (unsigned)(ino - 2u);
+
+  (void)disc; (void)data;
+  if (slots[i].opens > 0 && --slots[i].opens == 0 && !slots[i].incoming)
+    close_slot(i);
+}
+
+static const vfs_driver_t driver = {
+  .version   = VFS_DRIVER_VERSION,
+  .flags     = VFS_DRIVER_STREAMS,
+  .name      = "Bluetooth",
+  .fs        = "BTSerial",
+  .fs_number = BTSERIAL_FS,
+  .lookup    = fs_lookup,
+  .get_attr  = fs_get_attr,
+  .set_attr  = fs_set_attr,
+  .create    = fs_create,
+  .remove    = fs_remove,
+  .rename    = fs_rename,
+  .read_dir  = fs_read_dir,
+  .read      = fs_read,
+  .write     = fs_write,
+  .truncate  = fs_truncate,
+  .space     = fs_space,
+  .forget    = fs_forget,
+  .open      = fs_open,
+  .close     = fs_close,
+};
+
+static int disc_word;
+
+_kernel_oserror *spp_mount(void)
+{
+  _kernel_oserror *e;
+
+  if (mounted)
+    return NULL;
+  if ((e = _swix(OS_VFS, _INR(0, 1), (long)VFS_AddDriver, &driver)) != NULL)
+    return e;
+  e = _swix(OS_VFS, _INR(0, 7) | _OUT(0), (long)VFS_Mount, &driver, &disc_word, "BTSerial", (long)BTSERIAL_FS,
+            "BTSerial", (uint64_t)ROOT_INO, (long)(VFS_MOUNT_NO_DISC_NAME | VFS_MOUNT_OWN_OPENS), &mount_handle);
+  if (e != NULL) {
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver);
+    return e;
+  }
+  mounted = true;
+  /* BTSerial1: to BTSerial4:, as DeviceFS gives each device "<name>$Path" */
+  for (unsigned i = 0; i < SPP_PORTS; i++) {
+    char name[24], value[16];
+    snprintf(name, sizeof name, "BTSerial%u$Path", i + 1);
+    snprintf(value, sizeof value, "BTSerial:$.%u", i + 1);
+    (void)_swix(OS_SetVarVal, _INR(0, 4), name, value, (long)strlen(value), 0L, 0L);
+  }
+  bt_log("BTSerial: filing system %u mounted, BTSerial1: to BTSerial%u:", BTSERIAL_FS, SPP_PORTS);
+  return NULL;
+}
+
+void spp_dismount(void)
+{
+  if (!mounted)
+    return;
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_Dismount, mount_handle);
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveDriver, &driver);
+  mounted = false;
+}
+
+/* --- choices ------------------------------------------------------------------ */
+
+/* Choices:Bluetooth.Serial: "<port> <address> <channel>" lines, and
+ * "serialop <port>". */
+static void save_choices(void)
+{
+  char dir[200], file[220], line[64];
+  long length = 0, h = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Choices$Write", dir, (long)sizeof dir - 12, 0L, 3L,
+            &length) != NULL || length <= 0)
+    return;
+  dir[length] = '\0';
+  strcat(dir, ".Bluetooth");
+  snprintf(file, sizeof file, "%s.Serial", dir);
+  if (_swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L) != NULL ||
+      _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, file, &h) != NULL || h == 0)
+    return;
+  for (unsigned i = 0; i < SPP_PORTS; i++)
+    if (slots[i].bound) {
+      char t[BDADDR_TEXT];
+      bt_addr_text(&slots[i].addr, t);
+      snprintf(line, sizeof line, "%u %s %u\n", i + 1, t, slots[i].channel);
+      (void)_swix(OS_GBPB, _INR(0, 3), 2L, h, line, (long)strlen(line));
+    }
+  snprintf(line, sizeof line, "serialop %u\n", serialop_port);
+  (void)_swix(OS_GBPB, _INR(0, 3), 2L, h, line, (long)strlen(line));
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+}
+
+void spp_load_choices(void)
+{
+  char buf[512];
+  long h = 0, unread = 0;
+
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, "Choices:Bluetooth.Serial", &h) != NULL || h == 0)
+    return;
+  memset(buf, 0, sizeof buf);
+  (void)_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, h, buf, (long)sizeof buf - 1, &unread);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+  for (char *p = buf; *p; ) {
+    char *e = strchr(p, '\n');
+    if (e != NULL)
+      *e = '\0';
+    if (strncmp(p, "serialop ", 9) == 0) {
+      spp_set_serialop_port((unsigned)atoi(p + 9), false);
+    } else if (*p >= '1' && *p <= '4' && p[1] == ' ') {
+      unsigned i = (unsigned)(*p - '1');
+      char    *q = strchr(p + 2, ' ');
+      if (q != NULL) {
+        *q = '\0';
+        slots[i].channel = (unsigned)atoi(q + 1);
+      }
+      slots[i].bound = bt_addr_parse(p + 2, &slots[i].addr);
+    }
+    if (e == NULL)
+      break;
+    p = e + 1;
+  }
+}
+
+/* --- OS_SerialOp ---------------------------------------------------------------- */
+
+unsigned spp_serialop_port(void)
+{
+  return serialop_port;
+}
+
+extern void serialv_entry(void);
+extern void *bt_pw;
+
+void spp_set_serialop_port(unsigned port, bool keep)
+{
+  bool had = serialop_port != 0;
+
+  if (port > SPP_PORTS)
+    return;
+  serialop_port = port;
+  if (port != 0 && !had)
+    (void)_swix(OS_Claim, _INR(0, 2), 0x24L, serialv_entry, bt_pw);
+  else if (port == 0 && had)
+    (void)_swix(OS_Release, _INR(0, 2), 0x24L, serialv_entry, bt_pw);
+  if (keep)
+    save_choices();
+}
+
+/* OS_SerialOp's reasons on a port; R0-R9 in r, the flags in nzcv (C bit
+ * 29).  -1 for a reason not ours (passed on). */
+static int serial_op(unsigned port, uint64_t *r, uint32_t *nzcv)
+{
+  slot_t  *s = &slots[port - 1];
+  bool     open = s->state == P_OPEN;
+  uint8_t  v24 = open ? rfcomm_remote_signals(s->dlc) : 0;
+
+  *nzcv &= ~(1u << 29);
+  switch (r[0]) {
+  case 0: {                                 /* status: new = (old AND R2) EOR R1 */
+    uint32_t old = spp_status(s->soft, v24, open, level(s) > RXRING - s->threshold);
+    s->soft = (uint32_t)(((s->soft & (uint32_t)r[2]) ^ (uint32_t)r[1]) & 0xFFu);
+    r[1] = old;
+    r[2] = spp_status(s->soft, v24, open, level(s) > RXRING - s->threshold);
+    if (open)                               /* DTR off (bit 3): RTC clear */
+      rfcomm_set_signals(s->dlc, (uint8_t)((s->soft & 8u) ? (RFCOMM_V24_RTR | RFCOMM_V24_DV) :
+                                                            (RFCOMM_V24_RTC | RFCOMM_V24_RTR | RFCOMM_V24_DV)));
+    return 0;
+  }
+  case 1: {
+    unsigned old = s->format;
+    if ((int64_t)r[1] != -1) {
+      s->format = (unsigned)r[1] & 0x3Fu;
+      if (open)
+        rfcomm_send_rpn(s->dlc, spp_rpn_rate(s->tx_code), spp_rpn_line(s->format), 0);
+    }
+    r[1] = old;
+    return 0;
+  }
+  case 2:                                   /* break: MSC's break octet is not sent; ignored */
+    return 0;
+  case 3: {
+    uint8_t b = (uint8_t)r[1];
+    if (write_slot(port - 1, &b, 1, false) != 1)
+      *nzcv |= 1u << 29;
+    return 0;
+  }
+  case 4: {
+    uint8_t b;
+    if (read_slot(port - 1, &b, 1) == 1)
+      r[1] = b;
+    else
+      *nzcv |= 1u << 29;
+    return 0;
+  }
+  case 5:
+  case 6: {
+    int *code = r[0] == 5 ? &s->rx_code : &s->tx_code, old = *code;
+    if ((int64_t)r[1] != -1 && spp_rate_bps((int)r[1]) > 0) {
+      *code = (int)r[1];
+      if (open && r[0] == 6)
+        rfcomm_send_rpn(s->dlc, spp_rpn_rate(s->tx_code), spp_rpn_line(s->format), 0);
+    }
+    r[1] = (uint64_t)old;
+    return 0;
+  }
+  case 8: {
+    unsigned old = s->threshold;
+    if ((int64_t)r[1] != -1 && r[1] < RXRING)
+      s->threshold = (unsigned)r[1];
+    r[1] = old;
+    return 0;
+  }
+  default:
+    return -1;
+  }
+}
+
+int spp_serialv(_kernel_swi_regs *r, uint32_t *nzcv)
+{
+  uint64_t regs[10];
+
+  if (serialop_port == 0)
+    return -1;
+  for (unsigned i = 0; i < 10; i++)
+    regs[i] = (uint64_t)r->r[i];
+  if (serial_op(serialop_port, regs, nzcv) < 0)
+    return -1;
+  for (unsigned i = 0; i < 10; i++)
+    r->r[i] = (long)regs[i];
+  return 0;
+}
+
+/* --- SWIs ------------------------------------------------------------------------ */
+
+static int handle_of(long h)
+{
+  return h >= 1 && h <= (long)SPP_HANDLES ? (int)h - 1 : -1;
+}
+
+_kernel_oserror *spp_rfcomm_swi(_kernel_swi_regs *r)
+{
+  int i;
+
+  switch (r->r[0]) {
+  case 0: {                                 /* Open: R1 address, R2 channel (0 by SDP) */
+    _kernel_oserror *e;
+    for (i = SPP_PORTS; i < (int)SPP_HANDLES && (slots[i].state != P_CLOSED || slots[i].listen != 0); i++)
+      ;
+    if (i == (int)SPP_HANDLES)
+      return &e_no_channel;
+    memcpy(slots[i].addr.b, (const void *)(uintptr_t)r->r[1], 6);
+    slots[i].channel = (unsigned)r->r[2];
+    if ((e = open_slot((unsigned)i)) != NULL)
+      return e;
+    r->r[0] = i + 1;
+    return NULL;
+  }
+  case 1: {                                 /* Listen: R1 channel (0 the first free of 2 to 10) */
+    unsigned ch = (unsigned)r->r[1];
+    if (ch == 0)
+      for (ch = 2; ch <= 10 && rfcomm_listener(ch) != NULL; ch++)
+        ;
+    if (ch < 2 || ch > 10 || (rfcomm_listener(ch) != NULL && rfcomm_listener(ch) != &owner))
+      return &e_no_channel;
+    for (i = SPP_PORTS; i < (int)SPP_HANDLES && (slots[i].state != P_CLOSED || slots[i].listen != 0); i++)
+      ;
+    if (i == (int)SPP_HANDLES)
+      return &e_no_channel;
+    slots[i].listen = ch;
+    rfcomm_listen(ch, &owner);
+    r->r[0] = (long)ch;
+    return NULL;
+  }
+  case 2:                                   /* Write: R1 handle, R2 buffer, R3 bytes -> R3 taken */
+    if ((i = handle_of(r->r[1])) < 0)
+      return &e_no_channel;
+    r->r[3] = (long)write_slot((unsigned)i, (const uint8_t *)(uintptr_t)r->r[2], (size_t)r->r[3], false);
+    return NULL;
+  case 3:                                   /* Read: R1 handle, R2 buffer, R3 size -> R3 read */
+    if ((i = handle_of(r->r[1])) < 0)
+      return &e_no_channel;
+    r->r[3] = (long)read_slot((unsigned)i, (uint8_t *)(uintptr_t)r->r[2], (size_t)r->r[3]);
+    return NULL;
+  case 4:                                   /* Close: R1 handle, or channel | &10000 */
+    if (r->r[1] & 0x10000) {
+      unsigned ch = (unsigned)r->r[1] & 0xFFu;
+      for (i = SPP_PORTS; i < (int)SPP_HANDLES; i++)
+        if (slots[i].listen == ch) {
+          slots[i].listen = 0;
+          if (rfcomm_listener(ch) == &owner)
+            rfcomm_listen(ch, NULL);
+        }
+      return NULL;
+    }
+    if ((i = handle_of(r->r[1])) < 0)
+      return &e_no_channel;
+    close_slot((unsigned)i);
+    return NULL;
+  case 5: {                                 /* Status */
+    static uint8_t addr[6];
+    if ((i = handle_of(r->r[1])) < 0)
+      return &e_no_channel;
+    memcpy(addr, slots[i].addr.b, 6);
+    r->r[0] = slots[i].state == P_OPEN ? 2 : slots[i].state == P_OPENING ? 1 : slots[i].state == P_CLOSING ? 3 : 0;
+    r->r[1] = (long)level(&slots[i]);
+    r->r[2] = slots[i].state == P_OPEN ? (long)(rfcomm_credits(slots[i].dlc) * rfcomm_mtu(slots[i].dlc)) : 0;
+    r->r[3] = slots[i].state == P_OPEN ? rfcomm_remote_signals(slots[i].dlc) : 0;
+    r->r[4] = (long)(uintptr_t)addr;
+    return NULL;
+  }
+  case 6:                                   /* Accept: R1 channel -> R0 handle, 0 none yet */
+    r->r[0] = 0;
+    for (i = SPP_PORTS; i < (int)SPP_HANDLES; i++)
+      if (slots[i].listen == (unsigned)r->r[1] && slots[i].state == P_OPEN) {
+        r->r[0] = i + 1;
+        break;
+      }
+    return NULL;
+  default:
+    return &e_no_channel;
+  }
+}
+
+_kernel_oserror *spp_serial_swi(_kernel_swi_regs *r)
+{
+  unsigned port = (unsigned)r->r[1];
+
+  switch (r->r[0]) {
+  case 0: {                                 /* Read binding: R1 port, R2 -> 6 bytes */
+    if (port < 1 || port > SPP_PORTS)
+      return &e_no_channel;
+    if (r->r[2] != 0)
+      memcpy((void *)(uintptr_t)r->r[2], slots[port - 1].addr.b, 6);
+    r->r[3] = slots[port - 1].bound ? (long)slots[port - 1].channel : -1;
+    r->r[0] = slots[port - 1].state == P_OPEN ? 2 : slots[port - 1].state == P_OPENING ? 1 : 0;
+    return NULL;
+  }
+  case 1:                                   /* Bind: R1 port, R2 -> address (0 unbind), R3 channel */
+    if (port < 1 || port > SPP_PORTS)
+      return &e_no_channel;
+    close_slot(port - 1);
+    slots[port - 1].bound = r->r[2] != 0;
+    if (r->r[2] != 0)
+      memcpy(slots[port - 1].addr.b, (const void *)(uintptr_t)r->r[2], 6);
+    slots[port - 1].channel = (unsigned)r->r[3];
+    save_choices();
+    return NULL;
+  case 2:                                   /* SerialOp port: R1 0-4, -1 read */
+    if ((int)r->r[1] != -1)
+      spp_set_serialop_port(port, true);
+    r->r[1] = (long)serialop_port;
+    return NULL;
+  case 3: {                                 /* SerialOp on a port: R2.. as OS_SerialOp's R0.. */
+    uint64_t regs[10] = { 0 };
+    uint32_t nzcv = 0;
+    if (port < 1 || port > SPP_PORTS)
+      return &e_no_channel;
+    for (unsigned k = 0; k < 8; k++)
+      regs[k] = (uint64_t)r->r[k + 2];
+    if (serial_op(port, regs, &nzcv) < 0)
+      return &e_bad_op;
+    for (unsigned k = 0; k < 8; k++)
+      r->r[k + 2] = (long)regs[k];
+    r->r[0] = (nzcv >> 29) & 1u;            /* C, as a register */
+    return NULL;
+  }
+  default:
+    return &e_no_channel;
+  }
+}
+
+/* *BTSerial [<port> [<address> [<channel>] | off]] */
+_kernel_oserror *spp_command(const char *tail)
+{
+  unsigned port;
+  char     a[32];
+  int      n;
+
+  while (*tail == ' ')
+    tail++;
+  if (*tail < ' ') {
+    for (unsigned i = 0; i < SPP_PORTS; i++) {
+      char t[BDADDR_TEXT] = "not bound";
+      if (slots[i].bound)
+        bt_addr_text(&slots[i].addr, t);
+      printf("BTSerial%u: %s, channel %u%s, %s; %llu bytes in, %llu out\n", i + 1, t, slots[i].channel,
+             slots[i].channel == 0 ? " (by SDP)" : "", slots[i].state == P_OPEN ? "connected" :
+             slots[i].state == P_OPENING ? "connecting" : "closed",
+             (unsigned long long)slots[i].bytes_in, (unsigned long long)slots[i].bytes_out);
+    }
+    printf("OS_SerialOp: %s\n", serialop_port ? "a Bluetooth port" : "not Bluetooth's");
+    if (serialop_port)
+      printf("  BTSerial%u:\n", serialop_port);
+    return NULL;
+  }
+  port = (unsigned)atoi(tail);
+  if (port < 1 || port > SPP_PORTS)
+    return &e_no_channel;
+  while (*tail > ' ')
+    tail++;
+  while (*tail == ' ')
+    tail++;
+  {
+    size_t k = 0;
+    while (k < sizeof a - 1 && tail[k] > ' ') {
+      a[k] = tail[k];
+      k++;
+    }
+    a[k] = '\0';
+    tail += k;
+    while (*tail == ' ')
+      tail++;
+    n = atoi(tail);
+  }
+  if ((strcmp(a, "off") == 0 || strcmp(a, "Off") == 0 || strcmp(a, "OFF") == 0) || a[0] == '\0') {
+    close_slot(port - 1);
+    slots[port - 1].bound = false;
+  } else {
+    bdaddr_t b;
+    if (!bt_addr_parse(a, &b))
+      return &e_no_channel;
+    close_slot(port - 1);
+    slots[port - 1].addr = b;
+    slots[port - 1].bound = true;
+    slots[port - 1].channel = n > 0 && n < 31 ? (unsigned)n : 0;
+  }
+  save_choices();
+  return NULL;
+}
+
+void spp_info(void (*out)(const char *format, ...))
+{
+  for (unsigned i = 0; i < SPP_HANDLES; i++)
+    if (slots[i].state != P_CLOSED || slots[i].bound || slots[i].listen)
+      out("  %s %u: state %d, DLC %d, listen %u, rx %u bytes waiting, in %llu out %llu", i < SPP_PORTS ? "BTSerial" :
+          "RFCOMM handle", i + 1, slots[i].state, slots[i].dlc, slots[i].listen, level(&slots[i]),
+          (unsigned long long)slots[i].bytes_in, (unsigned long long)slots[i].bytes_out);
+}
+
+void spp_start(void)
+{
+  for (unsigned i = 0; i < SPP_HANDLES; i++) {
+    slots[i].dlc = -1;
+    slots[i].format = 0;                    /* 8 bits, one stop bit, no parity */
+    slots[i].rx_code = slots[i].tx_code = 7; /* 9600 */
+    slots[i].threshold = 17;
+  }
+  rfcomm_listen(SPP_CH_SERIAL, &owner);
+}
+
+void spp_stop(void)
+{
+  if (serialop_port != 0)
+    (void)_swix(OS_Release, _INR(0, 2), 0x24L, serialv_entry, bt_pw);
+  serialop_port = 0;
+  spp_dismount();
+}

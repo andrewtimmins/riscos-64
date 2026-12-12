@@ -6,9 +6,10 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
-SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp
-all: work/bttest work/kbdtest work/uartdwtest work/hcitest
+SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm
+all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest
 	./work/bttest
+	./work/voicetest
 	./work/hcitest
 	./work/kbdtest
 	./work/uartdwtest
@@ -19,6 +20,10 @@ work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc
 	$(CC) $(CFLAGS) -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
 # c.keyboard with the OS's calls recorded (kbdtest.c, kbdinc) and the USB
 # driver's key map it shares: every key along KeyV.
+VOICE   := at sbc msbc sco hfp sppmap
+work/voicetest: voicetest.c hfptest.c $(addprefix ../c/,$(VOICE)) | work/inc
+	$(CC) $(CFLAGS) -Ikbdinc -D_kernel_swi_regs=void -o $@ voicetest.c hfptest.c $(foreach s,$(VOICE),-x c ../c/$(s)) -x none -ldl -lm
+
 work/usbinc:
 	@mkdir -p work/usbinc
 	@for h in ../../USB/h/*; do ln -sf "$$(cd ../../USB && pwd)/h/$$(basename $$h)" work/usbinc/$$(basename $$h).h; done
@@ -26,7 +31,7 @@ work/kbdtest: kbdtest.c ../c/keyboard ../../USB/c/keymap kbdinc/swis.h | work/in
 	$(CC) $(CFLAGS) -Ikbdinc -Iwork/usbinc -o $@ kbdtest.c -x c ../c/keyboard ../../USB/c/keymap -x none
 # c.uartdw (the HAL-described 16550/DesignWare UART) against a register model.
 work/hcitest: hcitest.c ../c/hci | work/inc
-	$(CC) $(CFLAGS) -Ikbdinc -D_kernel_swi_regs=void -o $@ hcitest.c -x c ../c/hci -x none
+	$(CC) $(CFLAGS) -Ikbdinc -D_kernel_swi_regs=void -DHCI_TEST -o $@ hcitest.c -x c ../c/hci -x none
 
 work/uartdwtest: uartdwtest.c ../c/uartdw | work/inc
 	$(CC) $(CFLAGS) -Ikbdinc -DUARTDW_TEST -o $@ uartdwtest.c -x c ../c/uartdw -x none

@@ -44,6 +44,9 @@
 #define Bluetooth_Devices 0x81DC2
 #define Bluetooth_Forget  0x81DC4
 #define Bluetooth_Power   0x81DC8
+#define Bluetooth_Serial  0x81DCB
+#define Bluetooth_Voice   0x81DCC
+#define Bluetooth_Roles   0x81DCD
 
 #define Open_Window_Request  2
 #define Close_Window_Request 3
@@ -54,7 +57,10 @@
 #define Message_HelpRequest  0x502u
 #define Message_HelpReply    0x503u
 
-enum { I_ON = 0, I_HEAD, I_ROW0, I_FORGET = 8, I_DEFAULT, I_CANCEL, I_SET, I_ON_LABEL };
+enum { I_ON = 0, I_HEAD, I_ROW0, I_FORGET = 8, I_DEFAULT, I_CANCEL, I_SET, I_ON_LABEL,
+       I_VOICE_GROUP, I_OFFERS, I_HEADSET, I_PHONE, I_PORT_LABEL, I_PORT, I_PORT_DOWN, I_PORT_UP,
+       I_WIDE, I_SOP_LABEL, I_SOP, I_SOP_DOWN, I_SOP_UP, I_OFFERS_LABEL };
+#define PORTS 4
 #define ROWS  6
 #define ENTRY 64
 
@@ -64,6 +70,12 @@ static int32_t    block[64];
 static uint8_t    addrs[ROWS][6];
 static bool       used[ROWS], forget[ROWS];
 static int        chosen = -1;
+/* Voice and serial, per device as this window has them (Set makes them):
+ * the headset for calls, the phone for calls, the serial port (0 none). */
+static bool       headset[ROWS], phone[ROWS], was_headset[ROWS], was_phone[ROWS];
+static int        port[ROWS], was_port[ROWS];
+static int        serialop, was_serialop;
+static bool       wide, was_wide;
 
 static char *text(const char *token_default, char *buf, size_t size)
 {
@@ -104,6 +116,143 @@ static void set_text(int icon, const char *s)
   set_state(icon, 0, 0);
 }
 
+static void port_text(int icon, int n)
+{
+  char b[16];
+  if (n == 0)
+    text("PortNone:None", b, sizeof b);
+  else
+    snprintf(b, sizeof b, "BTSerial%d", n);
+  set_text(icon, b);
+}
+
+/* The Voice and serial group for the chosen device (greyed with none). */
+static void show_voice(void)
+{
+  char     line[100], w[40];
+  uint32_t grey = chosen < 0 ? 1u << 22 : 0;
+  long     offers = 0;
+
+  if (chosen >= 0 && _swix(Bluetooth_Roles, _IN(0) | _OUT(0), addrs[chosen], &offers) != NULL)
+    offers = 0;
+  line[0] = '\0';
+  if (chosen < 0) {
+    text("Choose:Choose a device above", line, sizeof line);
+  } else {
+    static const char *const tokens[] = { "OHead:Headset (hands-free)", "OHsp:Headset", "OPhone:Phone",
+                                          "OHspAg:Phone (headset profile)", "OSerial:Serial port",
+                                          "OSink:Audio sink", "OSource:Audio source" };
+    size_t u = 0;
+    for (unsigned b = 0; b < 7; b++)
+      if (offers & (1L << b))
+        u += (size_t)snprintf(line + u, sizeof line - u, "%s%s", u ? ", " : "", text(tokens[b], w, sizeof w));
+    if (u == 0)
+      text("ONothing:Nothing for voice or serial yet", line, sizeof line);
+  }
+  set_text(I_OFFERS, line);
+  set_state(I_HEADSET, (chosen >= 0 && headset[chosen] ? 1u << 21 : 0) | grey, (1u << 21) | (1u << 22));
+  set_state(I_PHONE, (chosen >= 0 && phone[chosen] ? 1u << 21 : 0) | grey, (1u << 21) | (1u << 22));
+  port_text(I_PORT, chosen >= 0 ? port[chosen] : 0);
+  for (int i = I_PORT_LABEL; i <= I_PORT_UP; i++)
+    set_state(i, grey, 1u << 22);
+}
+
+/* The chosen device's ticks back into its row's settings; one headset
+ * and one phone at a time. */
+static void take_voice(void)
+{
+  if (chosen < 0)
+    return;
+  headset[chosen] = selected(I_HEADSET);
+  phone[chosen] = selected(I_PHONE);
+  for (int i = 0; i < ROWS; i++)
+    if (i != chosen) {
+      if (headset[chosen]) headset[i] = false;
+      if (phone[chosen]) phone[i] = false;
+    }
+}
+
+static void read_voice(bool defaults)
+{
+  uint8_t a[6];
+  long    have = 0, v = 1;
+
+  memset(headset, 0, sizeof headset);
+  memset(phone, 0, sizeof phone);
+  memset(port, 0, sizeof port);
+  for (int which = 0; which < 2; which++)
+    if (_swix(Bluetooth_Voice, _INR(0, 2) | _OUT(0), 11L, (long)which, a, &have) == NULL && have)
+      for (int i = 0; i < ROWS; i++)
+        if (used[i] && memcmp(a, addrs[i], 6) == 0)
+          (which == 0 ? headset : phone)[i] = true;
+  for (long p = 1; p <= PORTS; p++) {
+    long ch = -1;
+    if (_swix(Bluetooth_Serial, _INR(0, 2) | _OUT(3), 0L, p, a, &ch) == NULL && ch != -1)
+      for (int i = 0; i < ROWS; i++)
+        if (used[i] && memcmp(a, addrs[i], 6) == 0)
+          port[i] = (int)p;
+  }
+  memcpy(was_headset, headset, sizeof headset);
+  memcpy(was_phone, phone, sizeof phone);
+  memcpy(was_port, port, sizeof port);
+  if (_swix(Bluetooth_Voice, _INR(0, 1) | _OUT(1), 10L, -1L, &v) != NULL)
+    v = 1;
+  was_wide = v != 0;
+  v = 0;
+  if (_swix(Bluetooth_Serial, _INR(0, 1) | _OUT(1), 2L, -1L, &v) != NULL)
+    v = 0;
+  was_serialop = (int)v;
+  wide = defaults ? true : was_wide;
+  serialop = defaults ? 0 : was_serialop;
+  set_state(I_WIDE, wide ? 1u << 21 : 0, 1u << 21);
+  port_text(I_SOP, serialop);
+  show_voice();
+}
+
+static void apply_voice(void)
+{
+  bool any_headset = false, any_phone = false;
+
+  take_voice();
+  for (int i = 0; i < ROWS; i++) {
+    if (!used[i] || forget[i])
+      continue;
+    if (headset[i] && !was_headset[i])
+      (void)_swix(Bluetooth_Voice, _INR(0, 3), 9L, 0L, addrs[i], 1L);
+    if (phone[i] && !was_phone[i])
+      (void)_swix(Bluetooth_Voice, _INR(0, 3), 9L, 1L, addrs[i], 1L);
+    any_headset |= headset[i];
+    any_phone |= phone[i];
+    if (port[i] != was_port[i]) {
+      if (was_port[i] != 0)
+        (void)_swix(Bluetooth_Serial, _INR(0, 3), 1L, (long)was_port[i], 0L, 0L);
+      if (port[i] != 0)
+        (void)_swix(Bluetooth_Serial, _INR(0, 3), 1L, (long)port[i], addrs[i], 0L);
+    }
+  }
+  for (int i = 0; i < ROWS; i++) {
+    if (was_headset[i] && !any_headset)
+      (void)_swix(Bluetooth_Voice, _INR(0, 3), 9L, 0L, 0L, 1L);
+    if (was_phone[i] && !any_phone)
+      (void)_swix(Bluetooth_Voice, _INR(0, 3), 9L, 1L, 0L, 1L);
+  }
+  wide = selected(I_WIDE);
+  if (wide != was_wide)
+    (void)_swix(Bluetooth_Voice, _INR(0, 1), 10L, wide ? 1L : 0L);
+  if (serialop != was_serialop)
+    (void)_swix(Bluetooth_Serial, _INR(0, 1), 2L, (long)serialop);
+}
+
+/* A port chosen for the device: taken from any other that had it. */
+static void step_port(int *n, int by, bool device)
+{
+  *n = (*n + by + PORTS + 1) % (PORTS + 1);
+  if (device && *n != 0)
+    for (int i = 0; i < ROWS; i++)
+      if (i != chosen && port[i] == *n)
+        port[i] = 0;
+}
+
 /* The settings as they are now (and what Default goes back to: on, and
  * nothing to forget). */
 static void read_settings(bool defaults)
@@ -139,6 +288,7 @@ static void read_settings(bool defaults)
   }
   chosen = -1;
   set_state(I_FORGET, 1u << 22, 1u << 22);
+  read_voice(defaults);
 }
 
 static void apply(void)
@@ -147,6 +297,7 @@ static void apply(void)
   for (int i = 0; i < ROWS; i++)
     if (used[i] && forget[i])
       (void)_swix(Bluetooth_Forget, _IN(0), addrs[i]);
+  apply_voice();
 }
 
 static void click(void)
@@ -158,11 +309,22 @@ static void click(void)
   if (icon == I_ON || icon == I_ON_LABEL)
     set_state(I_ON, 1u << 21, 0);           /* toggle */
   else if (icon >= I_ROW0 && icon < I_ROW0 + ROWS && used[icon - I_ROW0]) {
+    take_voice();
     if (chosen >= 0)
       set_state(I_ROW0 + chosen, 0, 1u << 21);
     chosen = icon - I_ROW0;
     set_state(icon, 1u << 21, 1u << 21);
     set_state(I_FORGET, 0, 1u << 22);
+    show_voice();
+  } else if ((icon == I_HEADSET || icon == I_PHONE) && chosen >= 0) {
+    take_voice();                            /* the Wimp toggled it (option, type 11) */
+  } else if ((icon == I_PORT_DOWN || icon == I_PORT_UP) && chosen >= 0) {
+    /* Adjust goes the other way, as 5.30's adjuster arrows do */
+    step_port(&port[chosen], (icon == I_PORT_UP) == !(buttons & 1) ? 1 : -1, true);
+    port_text(I_PORT, port[chosen]);
+  } else if (icon == I_SOP_DOWN || icon == I_SOP_UP) {
+    step_port(&serialop, (icon == I_SOP_UP) == !(buttons & 1) ? 1 : -1, false);
+    port_text(I_SOP, serialop);
   } else if (icon == I_FORGET && chosen >= 0) {
     forget[chosen] = !forget[chosen];
     set_state(I_ROW0 + chosen, forget[chosen] ? 1u << 22 : 0, 1u << 22);   /* greyed: to go */
@@ -197,9 +359,15 @@ static void help_request(void)
   token = icon == I_ON || icon == I_ON_LABEL ? "HOn:Bluetooth is on when this is ticked.|M\\Sturn it on or off." :
           icon >= I_ROW0 && icon < I_ROW0 + ROWS ? "HRow:A device this machine is paired with.|M\\Schoose it." :
           icon == I_FORGET ? "HForget:\\Smark the chosen device to be forgotten when you choose Set." :
-          icon == I_DEFAULT ? "HDefault:\\Sput the settings back to Bluetooth on, nothing forgotten." :
+          icon == I_DEFAULT ? "HDefault:\\Sput the settings back to Bluetooth on, nothing forgotten, wideband on, OS_SerialOp not Bluetooth's." :
           icon == I_CANCEL ? "HCancel:\\Sclose this window without changing anything." :
           icon == I_SET ? "HSet:\\Smake these settings and close this window." :
+          icon == I_OFFERS || icon == I_OFFERS_LABEL ? "HOffers:What the chosen device offers for voice and serial ports, as it last said." :
+          icon == I_HEADSET ? "HHeadset:When this is ticked, the chosen headset is used for calls and as the microphone while it is connected.|M\\Stick or untick it." :
+          icon == I_PHONE ? "HPhone:When this is ticked, the chosen phone's calls can be answered and heard on this computer.|M\\Stick or untick it." :
+          icon >= I_PORT_LABEL && icon <= I_PORT_UP ? "HPort:The serial port (BTSerial1: to BTSerial4:) the chosen device's serial port appears as.|M\\Schoose it with the arrows." :
+          icon == I_WIDE ? "HWide:When this is ticked, calls use wideband speech (mSBC) where both ends can.|M\\Stick or untick it." :
+          icon >= I_SOP_LABEL && icon <= I_SOP_UP ? "HSop:The Bluetooth serial port OS_SerialOp uses, or none.|M\\Schoose it with the arrows." :
           "HWindow:This window sets up Bluetooth.";
   text(token, line, sizeof line);
   memset(&reply, 0, sizeof reply);

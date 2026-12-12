@@ -30,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "machname.h"
 #include "netfiles.h"
 
 static int failed, checks;
@@ -216,7 +217,7 @@ static void ro800_template(void)
   SAME(w->name, "Wi-Fi");
   SAME(w->module, "WiFi");
   CHECK(w->dhcp && w->enabled);
-  SAME(s.hostname, "ARM_NoName");
+  SAME(s.hostname, "");                    /* ARM_NoName: none set, the board's own used */
   SAME(s.etherdevice, "USB");
   SAME(s.servers, "");
   CHECK(!s.servers_fixed && s.resolver);
@@ -433,6 +434,13 @@ static void plan_example(void)
     SAME(r.search, "home lan");
     nf_startup_write(&r, wireless, out2, sizeof out2);
     SAME(out2, out);
+    /* Multicast DNS (Doc.Plans.DNSSD 9): on unless the file says Off. */
+    CHECK(!r.mdns_off && strstr(out, "If Boot$OSVersion >= 800 Then Unset Inet$MDNS\n") != NULL);
+    r.mdns_off = true;
+    nf_startup_write(&r, wireless, out2, sizeof out2);
+    CHECK(strstr(out2, "If Boot$OSVersion >= 800 Then Set Inet$MDNS Off\n") != NULL);
+    nf_startup_read(out2, &r);
+    CHECK(r.mdns_off && r.nother == 0);
   }
   /* Wi-Fi by DHCP never makes the boot wait; disabled writes nothing. */
   w->dhcp = true;
@@ -500,6 +508,10 @@ static void checks_(void)
   CHECK(nf_parse_mask("255.255.240.0", &a) && a == 0xFFFFF000u);
   CHECK(!nf_parse_mask("255.0.255.0", NULL));
   CHECK(nf_valid_hostname("riscos64"));
+  CHECK(machine_name_is_default("riscos") && machine_name_is_default("RISCOS") &&
+        machine_name_is_default("ARM_NoName") && machine_name_is_default(""));
+  CHECK(!machine_name_is_default("riscos64") && !machine_name_is_default("risco") &&
+        !machine_name_is_default("Pinebook-Pro-8e84"));
   CHECK(nf_valid_hostname("my-pi.home"));
   CHECK(!nf_valid_hostname("-pi"));
   CHECK(!nf_valid_hostname("pi-"));
@@ -619,10 +631,14 @@ static void board(void)
 
   nf_startup_read(t, &s);
   CHECK(s.nifs == 2 && s.nother == 0);
-  SAME(s.hostname, "riscos");
+  /* "riscos", the page's old default, is none set (h.machname), and goes
+   * back as 5.30's ARM_NoName. */
+  SAME(s.hostname, "");
   CHECK(nf_startup_write(&s, wireless, out, sizeof out) > 0);
+  CHECK(strstr(out, "Set Inet$HostName ARM_NoName\n") != NULL);
   load530(t, &a, names, units, 2);
   load530(out, &b, names, units, 2);
+  snprintf(a.hostname, sizeof a.hostname, "%s", b.hostname);   /* the one difference */
   SAME530(&a, &b);
   SAME(b.ifs[0].type, "dhcp");
   SAME(b.ifs[1].type, "dhcp");
