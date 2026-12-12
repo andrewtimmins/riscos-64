@@ -35,8 +35,8 @@ work/inc:
 work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
 	$(CC) $(CFLAGS) -o $@ dwmmctest.c -x c ../c/dwmmc -x none
 
-work/emmctest: emmctest.c ../c/emmc ../h/sdhci ../h/sd ../h/sdcard | work/inc
-	$(CC) $(CFLAGS) -DEMMC_HOST_TEST -o $@ emmctest.c -x c ../c/emmc -x none
+work/emmctest: emmctest.c ../c/emmc ../h/sdhci ../h/sd ../h/sdcard | work/inc work/sdhciinc
+	$(CC) $(CFLAGS) -DEMMC_HOST_TEST -Iwork/sdhciinc -o $@ emmctest.c -x c ../c/emmc -x none
 
 work/sdhciinc:
 	@mkdir -p work/sdhciinc
