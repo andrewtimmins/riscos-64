@@ -14,7 +14,8 @@
 #
 #
 # HAL_BCM2712's host tests: c.fdt against the firmware's own Pi 5 device
-# trees (Tools.pi5.firmware), on the build machine.
+# trees (Tools.pi5.firmware), and c.rp1irq against a model of RP1's
+# interrupt controller, on the build machine.
 #
 #   gmake          build and run
 #   gmake clean
@@ -24,17 +25,23 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 FW      := $(abspath ../../../../Tools/pi5/firmware)
 
-TESTS   := fdttest
+TESTS   := fdttest rp1irqtest
 
 all: $(addprefix work/,$(TESTS))
 	@./work/fdttest $(FW)/bcm2712-rpi-5-b.dtb 121 && ./work/fdttest $(FW)/bcm2712d0-rpi-5-b.dtb 120
+	@./work/rp1irqtest
 
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf $(HALINC)/bcm2712 work/inc/bcm2712.h
+	@ln -sf $(HALINC)/rp1irq work/inc/rp1irq.h
 
 work/fdttest: fdttest.c ../c/fdt ../h/bcm2712 | work/inc
 	$(CC) $(CFLAGS) -o $@ fdttest.c -x c ../c/fdt -x none
+
+work/rp1irqtest: rp1irqtest.c ../c/rp1irq ../h/rp1irq | work/inc
+	@ln -sf $(HALINC)/rp1irq work/inc/rp1irq.h
+	$(CC) $(CFLAGS) -o $@ rp1irqtest.c -x c ../c/rp1irq -x none
 
 clean:
 	rm -rf work
