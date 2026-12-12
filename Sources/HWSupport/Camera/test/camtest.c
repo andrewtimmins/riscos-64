@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "camsensor.h"
 #include "debayer.h"
@@ -298,6 +299,37 @@ static void test_sensors(void)
   free(m);
 }
 
+/* Not a check: how long a frame takes on this host, for both sensors. */
+static void time_frames(void)
+{
+  const cs_sensor_t *s[2] = { &cs_imx219, &cs_imx708 };
+  static db_params_t p;
+
+  db_gamma(&p);
+  p.black = 64;
+  p.gain_r = p.gain_b = 300;
+  for (unsigned k = 0; k < 2; k++) {
+    unsigned        w = s[k]->width, h = s[k]->height, st = db_raw10_stride(w);
+    uint8_t        *raw = malloc((size_t)st * h), *out = malloc((size_t)w * h / 2);
+    db_stats_t      stats;
+    struct timespec t0, t1;
+
+    srand(1);
+    for (size_t i = 0; i < (size_t)st * h; i++)
+      raw[i] = (uint8_t)rand();
+    db_half_yuyv(raw, st, w, h, s[k]->order, &p, out, w, &stats);   /* tables, pages */
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (unsigned i = 0; i < 10; i++)
+      db_half_yuyv(raw, st, w, h, s[k]->order, &p, out, w, &stats);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    printf("camtest: %s RAW10 %ux%u to YUYV %ux%u: %.2f ms a frame on this host\n", s[k]->name,
+           w, h, w / 2, h / 2,
+           ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6) / 10);
+    free(raw);
+    free(out);
+  }
+}
+
 int main(void)
 {
   test_raw10();
@@ -305,6 +337,7 @@ int main(void)
   test_colours();
   test_balance();
   test_sensors();
+  time_frames();
   printf("camtest: %u checks, %u failed\n", checks, failed);
   return failed != 0;
 }

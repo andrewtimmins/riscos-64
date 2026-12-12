@@ -47,6 +47,7 @@
 #include "stdlib.h"
 #include "string.h"
 #include "swis.h"
+#include "simd.h"
 #include "threads.h"
 #include "time.h"
 
@@ -136,6 +137,8 @@ typedef struct {
   volatile uint32_t  *csi2, *dphy, *cfg;
   /* The raw frames: one block from PCI_RAMAlloc. */
   uint8_t            *raw_block;
+  uint8_t            *copy;             /* a cached copy of the frame being made, */
+  void               *copy_block;       /* 64-byte aligned within this */
   uint64_t            raw_phys;
   uint32_t            raw_size, raw_stride;
   /* Which raw buffer is where (-1 none): the receiver's two changed only
@@ -152,8 +155,9 @@ typedef struct {
   unsigned            exposure, gain;
   uint32_t            frames_seen;
   /* Counts, for *CameraInfo */
-  unsigned long       irqs, polls, frames, dropped, overflows, made;
-  uint64_t            make_ns;
+  unsigned long       irqs, polls, frames, dropped, overflows, made, simd_copies;
+  uint64_t            make_ns, copy_ns;
+  bool                speed_said;
 } port_t;
 
 static port_t    port[PORTS];
@@ -560,13 +564,34 @@ static void auto_exposure(port_t *p, const db_stats_t *st)
   }
 }
 
+void raw_copy_simd(void *dst, const void *src, size_t n);
+
+/* The frame out of uncached memory in one pass of wide loads (c.rawcopy
+ * in an OS_SIMD claim, else two 64-bit loads at a time), rather than the
+ * debayer's byte reads each going to the bus. */
+static void raw_copy(port_t *p, uint8_t *dst, const uint8_t *src, size_t n)
+{
+  if (_kernel_simd_begin() == 0) {
+    raw_copy_simd(dst, src, n);
+    _kernel_simd_end();
+    p->simd_copies++;
+    return;
+  }
+  for (size_t i = 0; i < n; i += 64u) {
+    const volatile uint64_t *s = (const volatile uint64_t *)(const void *)(src + i);
+    uint64_t                *d = (uint64_t *)(void *)(dst + i);
+    uint64_t a = s[0], b = s[1], c2 = s[2], e = s[3], f = s[4], g = s[5], h = s[6], k = s[7];
+    d[0] = a; d[1] = b; d[2] = c2; d[3] = e; d[4] = f; d[5] = g; d[6] = h; d[7] = k;
+  }
+}
+
 static void make_frame(port_t *p, int i)
 {
   cam_t         *c = p->cam;
   const uint8_t *raw = p->raw_block + (size_t)i * p->raw_size;
   unsigned       w = p->s->width, h = p->s->height;
   db_stats_t     st;
-  uint64_t       t0 = cam_now_ns();
+  uint64_t       t0 = cam_now_ns(), t1;
 
   if (!p->landed_said) {
     bool landed = false;
@@ -577,11 +602,23 @@ static void make_frame(port_t *p, int i)
             "IOMMU bypassed: %s)", p->port, landed ? "landed" : "did not land",
             (unsigned long long)raw_phys(p, i), landed ? "held" : "did NOT hold");
   }
-  if (c->slot[c->w] == NULL)
+  if (c->slot[c->w] == NULL || p->copy == NULL)
     return;
-  db_half_yuyv(raw, p->raw_stride, w, h, p->s->order, &p->prm, c->slot[c->w], w, &st);
-  p->make_ns += cam_now_ns() - t0;
+  raw_copy(p, p->copy, raw, ((size_t)p->raw_stride * h + 63u) & ~(size_t)63u);
+  t1 = cam_now_ns();
+  db_half_yuyv(p->copy, p->raw_stride, w, h, p->s->order, &p->prm, c->slot[c->w], w, &st);
+  p->copy_ns += t1 - t0;
+  p->make_ns += cam_now_ns() - t1;
   p->made++;
+  if (!p->speed_said && p->made == 30u) {
+    p->speed_said = true;
+    cam_log("Camera: CSI-2 port %u: a frame takes %lu us to copy out of uncached memory "
+            "(%s) and %lu us to make into YUYV (%u fps wanted: %lu us a frame)", p->port,
+            (unsigned long)(p->copy_ns / p->made / 1000u),
+            p->simd_copies != 0 ? "128-bit loads" : "64-bit loads, no SIMD claim",
+            (unsigned long)(p->make_ns / p->made / 1000u), p->s->fps,
+            (unsigned long)(1000000u / p->s->fps));
+  }
   (void)cam_frame_done(c, (w / 2u) * (h / 2u) * 2u);
   if (p->awb)
     db_balance(&p->prm, &st);
@@ -647,6 +684,9 @@ static void power(port_t *p, bool on)
 
 static void raw_free(port_t *p)
 {
+  free(p->copy_block);
+  p->copy_block = NULL;
+  p->copy = NULL;
   if (p->raw_block != NULL)
     (void)_swix(PCI_RAMFree, _IN(0), p->raw_block);
   p->raw_block = NULL;
@@ -680,13 +720,16 @@ _kernel_oserror *csi_open(cam_t *c, const uvc_mode_t *m)
           (unsigned)p->raw_size, (unsigned long long)phys);
   for (unsigned i = 0; i < RAW_BUFFERS; i++)
     memset(p->raw_block + (size_t)i * p->raw_size, LANDED_MARK, 64);
+  p->copy_block = malloc(p->raw_size + 64u);
+  p->copy = p->copy_block == NULL ? NULL
+          : (uint8_t *)(((uintptr_t)p->copy_block + 63u) & ~(uintptr_t)63u);
   c->slot_size = bytes;
   for (unsigned i = 0; i < 3; i++) {
     c->slot[i] = malloc(bytes);
     c->slot_bytes[i] = 0;
     c->slot_seq[i] = 0;
   }
-  if (c->slot[0] == NULL || c->slot[1] == NULL || c->slot[2] == NULL) {
+  if (c->slot[0] == NULL || c->slot[1] == NULL || c->slot[2] == NULL || p->copy == NULL) {
     for (unsigned i = 0; i < 3; i++) {
       free(c->slot[i]);
       c->slot[i] = NULL;
@@ -709,8 +752,9 @@ _kernel_oserror *csi_open(cam_t *c, const uvc_mode_t *m)
   p->rw = RW(-1, -1);
   p->in_frame = false;
   p->landed_said = false;
-  p->frames = p->dropped = p->overflows = p->made = 0;
-  p->make_ns = 0;
+  p->frames = p->dropped = p->overflows = p->made = p->simd_copies = 0;
+  p->make_ns = p->copy_ns = 0;
+  p->speed_said = false;
   p->frames_seen = 0;
   p->exposure = p->s->exposure_def;
   p->gain = p->s->gain_def;
@@ -901,9 +945,10 @@ void csi_describe(cam_t *c)
   if (p->streaming) {
     uint64_t secs = (cam_now_ns() - c->started_ns) / 1000000000ull;
     printf("  streaming (%u open): %lu frames in %lu s, %lu made, %lu dropped, %lu overflows; "
-           "%lu interrupts, %lu polls; %lu us a frame made; exposure %u lines, gain code %u, "
+           "%lu interrupts, %lu polls; %lu us a frame copied, %lu us made; exposure %u lines, gain code %u, "
            "white balance %u/%u\n", c->refs, p->frames, (unsigned long)secs, p->made,
            p->dropped, p->overflows, p->irqs, p->polls,
+           p->made != 0 ? (unsigned long)(p->copy_ns / p->made / 1000u) : 0ul,
            p->made != 0 ? (unsigned long)(p->make_ns / p->made / 1000u) : 0ul, p->exposure,
            p->gain, p->prm.gain_r, p->prm.gain_b);
   }

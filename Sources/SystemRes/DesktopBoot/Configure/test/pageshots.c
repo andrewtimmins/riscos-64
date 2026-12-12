@@ -915,7 +915,7 @@ static void bin(void)
   CHECK(showed("Use the Bin: deleted items go to it, and its icon is on the icon bar") && showed("5 items, 14.1 MB") && showed("Empty now"));
   m.section = BP_SEC_DISCS;
   shot("bin-discs", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
-  CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty this disc's Bin"));
+  CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty what came from this disc"));
 }
 
 /* --- Phone ----------------------------------------------------------------------- */
