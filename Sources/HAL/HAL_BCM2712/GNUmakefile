@@ -59,6 +59,7 @@ all: $(BUILD)/hal.elf
 
 headers:
 	$(call link_headers,$(INC))
+	@ln -sf $(abspath $(BCM)/h/ceamodes) $(INC)/ceamodes.h
 	@$(MAKE) -s -C $(KERNEL) headers
 
 LIBRARIES := $(AARCH64)/work/libaarch64.a $(KERNELLIB)/work/libkernellib.a
