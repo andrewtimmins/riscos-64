@@ -39,7 +39,7 @@ OS_ALLOWED := main
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands userdb shares ntlm drives machname
+            bands userdb shares ntlm drives machname fsx
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
             $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o
 
@@ -126,8 +126,17 @@ $(HOST)/t_clib.o: test/c/t_clib
 $(HOST)/t_clib: $(HOST)/t_clib.o $(addprefix $(HOST)/,$(addsuffix .o,$(PORTABLE)))
 	$(HOSTCC) $(HCFLAGS) -o $@ $^
 
-test: all $(HOST)/t_clib
+# The property lists (c.fsx, Doc.Interface.FSExtensions): portable C on
+# the host's own headers.
+$(HOST)/t_fsx: c/fsx h/fsx test/c/t_fsx
+	@mkdir -p $(HOST)/fsxinc
+	@ln -sf ../../../h/fsx $(HOST)/fsxinc/fsx.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -I$(HOST)/fsxinc -x c c/fsx -x c test/c/t_fsx -o $@
+
+test: all $(HOST)/t_clib $(HOST)/t_fsx
 	$(HOST)/t_clib
+	$(HOST)/t_fsx
 
 -include $(DEPENDENCIES)
 
