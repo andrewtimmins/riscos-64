@@ -81,6 +81,8 @@ int main(int argc, char **argv)
   CHECK("uart10's interrupt", b.uart_intid == 32u + spi);
   CHECK("RP1's six PL011s are not CPU addresses", b.pl011s == 1);
   CHECK("RP1 is described", b.rp1_seen);
+  CHECK("pcie1 max-link-speed is 2 (c.pcie's target)", b.pcie_gen[1] == 2);
+  CHECK("pcie2 max-link-speed is 2", b.pcie_gen[2] == 2);
   CHECK("memory: the placeholder bank", b.banks == 1 && b.bank[0].start == 0 &&
                                         b.bank[0].end == 0x28000000ull);
   CHECK("reserved-memory atf@0, 512 KB", b.reserved >= 1 && b.reserve[0].start == 0 &&
