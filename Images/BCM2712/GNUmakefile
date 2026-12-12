@@ -68,10 +68,16 @@ MODS_M1 := \
 # USB, the SD card, the RTC (Portable), GPIO, the CPU clock and the fan
 # (CPUPerf, HAL c.cpuperf), and networking: Ethernet (EtherGEM), and Wi-Fi
 # then Bluetooth, the two halves of the CYW43455, in Linux's order as on the
-# Pi 3 (Images.BCM2837), all before the stack.  First, BCMVideo built for the
-# Pi 5 (Video.HWSupport.BCM2712Video, Doc.Plans.Pi5Display 5.2), which drives
-# the display only when the HAL does ("display=hvs" in cmdline5.txt) and
-# otherwise stays out of the way.
+# Pi 3 (Images.BCM2837), all before the stack; and the sound system as the
+# Pi 3's (Images.BCM2837 SOUNDMODS) less BCMSound (the Pi 5 has no jack):
+# HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), RP1Sound
+# on the header's I2S where an overlay or a boot word names a codec (HAL
+# c.audio; without one it refuses to start, a line in the log), SoundDMA
+# to SoundStream, which PulseAudio and SDL programs play through.  SoundDMA
+# tries the device enumerated last first, so RP1Sound before HDMIAudio.
+# First, BCMVideo built for the Pi 5 (Video.HWSupport.BCM2712Video,
+# Doc.Plans.Pi5Display 5.2), which drives the display only when the HAL does
+# ("display=hvs" in cmdline5.txt) and otherwise stays out of the way.
 MODS_DESKTOP := \
   Video/HWSupport/BCM2712Video:BCMVideo \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
@@ -83,6 +89,12 @@ MODS_DESKTOP := \
   HWSupport/PCI:PCI HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
   Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
+  HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound \
+  HWSupport/Sound/SoundDMA:SoundDMA \
+  HWSupport/Sound/SoundControl:SoundControl HWSupport/Sound/SoundChannels:SoundChannels \
+  HWSupport/Sound/SoundScheduler:SoundScheduler HWSupport/Sound/WaveSynth:WaveSynth \
+  HWSupport/Sound/StringLib:StringLib HWSupport/Sound/Percussion:Percussion \
+  HWSupport/Sound/SharedSound:SharedSound HWSupport/Sound/SoundStream:SoundStream \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
   Programmer/RemoteDebug:RemoteDebug Desktop/Desktop:Desktop
 MODS_TEST := Kernel/test:TestLegacy Kernel/test:TestSMP

@@ -14,7 +14,8 @@
 #
 #
 # HAL_BCM2712's host tests: c.fdt against the firmware's own Pi 5 device
-# trees (Tools.pi5.firmware), and the display driver (c.dispcalc, c.disp6)
+# trees (Tools.pi5.firmware), c.rp1irq against a model of RP1's
+# interrupt controller, and the display driver (c.dispcalc, c.disp6)
 # against a register model (Doc.Plans.Pi5Display 10.1), on the build
 # machine.
 #
@@ -26,20 +27,26 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 FW      := $(abspath ../../../../Tools/pi5/firmware)
 
-TESTS   := fdttest disptest
+TESTS   := fdttest rp1irqtest disptest
 
 all: $(addprefix work/,$(TESTS))
 	@./work/fdttest $(FW)/bcm2712-rpi-5-b.dtb 121 && ./work/fdttest $(FW)/bcm2712d0-rpi-5-b.dtb 120
+	@./work/rp1irqtest
 	@./work/disptest
 
 work/inc:
 	@mkdir -p work/inc
 	@ln -sf $(HALINC)/bcm2712 work/inc/bcm2712.h
+	@ln -sf $(HALINC)/rp1irq work/inc/rp1irq.h
 	@ln -sf $(HALINC)/disp6 work/inc/disp6.h
 	@ln -sf $(abspath ../../HAL_BCM2837/h/ceamodes) work/inc/ceamodes.h
 
 work/fdttest: fdttest.c ../c/fdt ../h/bcm2712 | work/inc
 	$(CC) $(CFLAGS) -o $@ fdttest.c -x c ../c/fdt -x none
+
+work/rp1irqtest: rp1irqtest.c ../c/rp1irq ../h/rp1irq | work/inc
+	@ln -sf $(HALINC)/rp1irq work/inc/rp1irq.h
+	$(CC) $(CFLAGS) -o $@ rp1irqtest.c -x c ../c/rp1irq -x none
 
 work/disptest: disptest.c ../c/dispcalc ../c/disp6 ../h/disp6 | work/inc
 	$(CC) $(CFLAGS) -o $@ disptest.c -x c ../c/dispcalc ../c/disp6 -x none
