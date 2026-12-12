@@ -68,7 +68,15 @@ MODS_M1 := \
 # USB, the SD card, the RTC (Portable), GPIO, the CPU clock and the fan
 # (CPUPerf, HAL c.cpuperf), and networking: Ethernet (EtherGEM), and Wi-Fi
 # then Bluetooth, the two halves of the CYW43455, in Linux's order as on the
-# Pi 3 (Images.BCM2837), all before the stack.
+# Pi 3 (Images.BCM2837), all before the stack; and the sound system as the
+# Pi 3's (Images.BCM2837 SOUNDMODS) less BCMSound (the Pi 5 has no jack):
+# HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), RP1Sound
+# on the header's I2S where an overlay or a boot word names a codec (HAL
+# c.audio; without one it refuses to start, a line in the log), SoundDMA
+# to SoundStream, which PulseAudio and SDL programs play through.  SoundDMA
+# tries the device enumerated last first, so RP1Sound before HDMIAudio.
+# PCI and NVMe: an NVMe SSD on an M.2 HAT, on pcie1 through the HAL's own
+# driver (Doc.Plans.Pi5PCIe).
 MODS_DESKTOP := \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
@@ -76,9 +84,16 @@ MODS_DESKTOP := \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
   Desktop/Notify:Notify Video/Render/DrawFile:DrawFile Networking/MimeMap:MimeMap \
-  HWSupport/PCI:PCI Video/HWSupport/V3D:V3D HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/Portable:Portable \
+  HWSupport/PCI:PCI Video/HWSupport/V3D:V3D HWSupport/USB:USB HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe \
+  HWSupport/Portable:Portable \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf \
   Networking/EtherGEM:EtherGEM Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
+  HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound \
+  HWSupport/Sound/SoundDMA:SoundDMA \
+  HWSupport/Sound/SoundControl:SoundControl HWSupport/Sound/SoundChannels:SoundChannels \
+  HWSupport/Sound/SoundScheduler:SoundScheduler HWSupport/Sound/WaveSynth:WaveSynth \
+  HWSupport/Sound/StringLib:StringLib HWSupport/Sound/Percussion:Percussion \
+  HWSupport/Sound/SharedSound:SharedSound HWSupport/Sound/SoundStream:SoundStream \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
   Programmer/RemoteDebug:RemoteDebug Desktop/Desktop:Desktop
 MODS_TEST := Kernel/test:TestLegacy Kernel/test:TestSMP

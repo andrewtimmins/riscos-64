@@ -118,7 +118,7 @@ static void setup(void)
 int main(void)
 {
   static pci_bus_t b;
-  pci_host_t h = { sim_read, sim_write, NULL, 0xFA000000u, 0x1E00000u, 0xFBE00000u, 0x100000u, 82 };
+  pci_host_t h = { sim_read, sim_write, NULL, 0xFA000000u, 0x1E00000u, 0xFBE00000u, 0x100000u, 82, 0, 0, false };
   uint32_t v;
 
   /* 1. Root port and one NVMe drive. */
@@ -181,6 +181,38 @@ int main(void)
   CHECK(pci_scan(&b, &h) == 3);
   CHECK(b.fn[2].devfn == 3);
   CHECK(refused_reads == 0);
+
+  /* 6. The Pi 5's pcie1 (Doc.Plans.Pi5PCIe 4.4): window PCI &8000_0000
+   * at CPU &1B_8000_0000, BARs largest first.  BAR 0 4 KB, BAR 1 1 MB
+   * prefetchable, BAR 2 64 KB: BAR 1 first, then BAR 2, then BAR 0. */
+  {
+    pci_host_t pi5 = { sim_read, sim_write, NULL, 0x80000000u, 0x80000000u, 0, 0, 251,
+                       0x1B80000000ull, 0x1000000000ull, true };
+    setup();
+    dev[0].bar_mask[0] = 0xFFFFF000u;
+    dev[0].bar_mask[1] = 0xFFF00008u;
+    dev[0].bar_mask[2] = 0xFFFF0000u;
+    put32(&dev[0], 0x10, 0);
+    put32(&dev[0], 0x14, 8);
+    put32(&dev[0], 0x18, 0);
+    CHECK(pci_scan(&b, &pi5) == 2);
+    CHECK(b.fn[1].bar[1].address == 0x80000000u && (b.fn[1].bar[1].flags & PCI_BAR_PLACED));
+    CHECK(b.fn[1].bar[2].address == 0x80100000u && (b.fn[1].bar[2].flags & PCI_BAR_PLACED));
+    CHECK(b.fn[1].bar[0].address == 0x80110000u && (b.fn[1].bar[0].flags & PCI_BAR_PLACED));
+    CHECK(get32(&dev[0], 0x14) == (0x80000000u | 8u));
+    CHECK(pci_cpu_address(&pi5, b.fn[1].bar[1].address) == 0x1B80000000ull);
+    CHECK(pci_cpu_address(&h, 0xFA000000u) == 0xFA000000u);   /* the Pinebook: the same */
+    CHECK((dev[0].space[4] & 2u) != 0);
+  }
+
+  /* 7. Placed is a flag, not a non-zero address. */
+  setup();
+  CHECK(pci_scan(&b, &h) == 2);
+  CHECK((b.fn[1].bar[0].flags & PCI_BAR_PLACED) != 0);
+  dev[0].bar_mask[0] = 0xF0000000u;
+  dev[0].bar_mask[1] = 0;
+  put32(&dev[0], 0x10, 0);
+  CHECK(pci_scan(&b, &h) == 2 && (b.fn[1].bar[0].flags & PCI_BAR_PLACED) == 0);
 
   if (failures == 0)
     printf("bustest: all passed\n");
