@@ -28,7 +28,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 FW      := $(abspath ../../../../Tools/pi5/firmware)
 
-TESTS   := fdttest rp1irqtest pcietest dwiictest disptest
+TESTS   := fdttest rp1irqtest pcietest dwiictest disptest hdmiaudiotest
 
 all: $(addprefix work/,$(TESTS))
 	@./work/fdttest $(FW)/bcm2712-rpi-5-b.dtb 121 && ./work/fdttest $(FW)/bcm2712d0-rpi-5-b.dtb 120
@@ -36,6 +36,7 @@ all: $(addprefix work/,$(TESTS))
 	@./work/pcietest
 	@./work/dwiictest
 	@./work/disptest
+	@./work/hdmiaudiotest
 
 work/inc:
 	@mkdir -p work/inc
@@ -61,6 +62,11 @@ work/dwiictest: dwiictest.c ../c/dwiic ../h/dwiic | work/inc
 	$(CC) $(CFLAGS) -o $@ dwiictest.c -x c ../c/dwiic -x none
 work/disptest: disptest.c ../c/dispcalc ../c/disp6 ../h/disp6 | work/inc
 	$(CC) $(CFLAGS) -o $@ disptest.c -x c ../c/dispcalc ../c/disp6 -x none
+
+work/hdmiaudiotest: hdmiaudiotest.c ../c/hdmiaudio ../h/hdmiaudio | work/inc
+	@for h in hdmiaudio display video log bcm2712; do ln -sf $(HALINC)/$$h work/inc/$$h.h; done
+	@ln -sf $(abspath ../../../Kernel/h/halapi) work/inc/halapi.h
+	$(CC) $(CFLAGS) -o $@ hdmiaudiotest.c
 
 clean:
 	rm -rf work
