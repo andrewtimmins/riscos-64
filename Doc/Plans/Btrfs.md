@@ -195,84 +195,246 @@ says so; Linux replays it at its next mount.
   says "Btrfs (single)", "Btrfs (DUP)" and so on from
   `Disc$Variant$Btrfs$<disc>`, with its own colour in the key.
 
+## Writing (P2)
+
+Andy, 12/12/2026: "Btrfs must be READ/WRITE, on by default" (decision 1
+below reversed: no switch to turn writing on; *Configure BtrfsReadOnly On
+turns it off).  A volume is mounted to be written unless something in it
+cannot be kept consistent, when it is mounted read only and the log says
+why (btrfs_writable, c.tree):
+
+* a log tree (log_root not 0): it would have to be replayed first;
+* more than one device (RAID1 with a device missing, or any multi-device
+  volume): every copy would have to be written;
+* an incompat feature outside MIXED_BACKREF, DEFAULT_SUBVOL, COMPRESS_LZO,
+  COMPRESS_ZSTD, BIG_METADATA, EXTENDED_IREF, SKINNY_METADATA, NO_HOLES and
+  METADATA_UUID, or a compat-ro one outside FREE_SPACE_TREE,
+  FREE_SPACE_TREE_VALID and BLOCK_GROUP_TREE;
+* a free space tree without its VALID bit;
+* a sector size other than 4096;
+* quotas (a quota tree): qgroups are not maintained;
+* any chunk that is not single or DUP.
+
+How it is written (c.tree, the engine; c.write, files and directories;
+c.compress):
+
+* **Copy on write.**  Every tree block a change touches is copied to a new
+  place, up to a new root; nothing a committed superblock names is ever
+  overwritten.  A block a snapshot may share (its generation not after
+  the tree's last_snapshot) has its references counted first and is
+  copied the way the kernel's update_ref_for_cow does: its children given
+  references from the copy, or from the old block by address
+  (FULL_BACKREF), as the count says.
+* **References** are queued (the kernel's delayed refs) and run at the
+  commit: extent items (skinny METADATA_ITEMs where the volume has them),
+  inline and keyed TREE_BLOCK_REF, SHARED_BLOCK_REF, EXTENT_DATA_REF
+  (hashed as the kernel's hash_extent_data_ref) and SHARED_DATA_REF;
+  block groups' used bytes and the superblock's bytes_used follow.
+* **Space**: each block group's free space is worked out from the extent
+  tree and checked against the free space tree (or, without one, the v1
+  cache is invalidated by setting cache_generation to all ones, so that
+  Linux rebuilds it; the two are never left disagreeing).  The free space
+  tree is kept as extents or bitmaps, as each block group already is, its
+  counts with it.  When a profile is full a new chunk is made (single or
+  DUP, data up to 1 GB, metadata up to 256 MB, never more than a tenth of
+  the device) in the largest hole the device extents leave, with its
+  CHUNK_ITEM, DEV_EXTENTs, BLOCK_GROUP_ITEM, free space info and the
+  device item's bytes_used.
+* **Data**: written in new extents (up to 128 MB, or 128 KB compressed
+  pieces), never over old ones; CRC-32C or the volume's own checksum for
+  every sector (except NODATASUM files); the old extents' references
+  dropped as the kernel's four overlap cases do; holes as explicit extents
+  unless the volume has NO_HOLES.  Small files are kept inline as Linux
+  does.  Compression follows the inode's flags, then the btrfs.compression
+  property (inherited by new files and directories, as Linux does), and is
+  kept only where it saves a sector: zlib (level 3), zstd (level 3) and
+  our own LZO1X encoder in Btrfs's framing; writing LZO or zstd sets the
+  volume's incompat bit.
+* **Commit**: the references, the free space tree, the block groups and
+  the root items are run until nothing more changes; the root tree's root
+  is always made new (the kernel takes a root tree root older than the
+  superblock as damage); the new blocks are written, the device flushed,
+  every superblock copy the device holds written (generation, roots,
+  bytes_used, chunk_root_generation when the chunk tree moved, compat_ro,
+  incompat, uuid_tree_generation, backup root slot), and flushed again.
+  A failure part way leaves the old superblock's trees untouched: the
+  transaction is dropped and the volume read only until mounted again.
+* **When**: a namespace change (create, delete, rename, link, attributes,
+  xattrs, the disc's name) commits at once, after anything waiting;
+  writes and truncations wait in the open transaction until the file is
+  closed or flushed (VFS_FLUSH), the next namespace change, a transaction
+  grown past its limit, or dismount.  A power cut therefore loses at most
+  the writes not yet closed, and never leaves a mix.
+* **SMP**: every operation holds the volume's lock (a fair ticket lock
+  that sleeps), so one transaction is open at a time per volume.
+
+## Subvolumes, snapshots, compression (P3)
+
+Made as Linux makes them (ioctl.c create_subvol, transaction.c
+create_pending_snapshot, inode.c btrfs_delete_subvolume, read from the
+result of the real thing): a subvolume's ROOT_ITEM (offset 0; a
+snapshot's offset is its transid), ROOT_REF and ROOT_BACKREF, a directory
+entry whose location is the ROOT_ITEM (offset 0, or all ones for a
+snapshot), its UUID in the UUID tree, and in the root item's embedded
+inode BTRFS_INODE_ROOT_ITEM_INIT, without which the kernel clears the
+root's flags (and so its read-only bit) when it loads it.  A snapshot is
+a copy of the source's root block with every child given a reference, the
+source's root made this transaction's first and both last_snapshots set,
+so that either side copies what it changes.  Deleting one is what the
+kernel does before its cleaner runs: the name and references go, the
+root item's refs become 0 and an orphan item is added; Linux frees the
+dead tree's blocks the next time it mounts the volume.  The default
+subvolume and one with subvolumes in it are refused.  Read only is the
+root item's flag.  A directory's compression is its btrfs.compression
+property, which new files and directories under it inherit.
+
+## Checking and scrubbing (P3)
+
+c.check holds a volume to what btrfs check (its original mode) holds it
+to: every superblock copy; every tree block reachable from the superblock
+and the root tree (dead roots included), its checksum, key order, first
+key and generation against its parent; every extent item's reference
+count against the references found and its backrefs; nothing used without
+an extent item, nothing in the extent tree unused; each block group's
+used bytes, the superblock's, the device's; the free space tree against
+the extent tree, block group by block group, with its counts; chunks
+against device extents and block groups; in every file tree each name's
+DIR_ITEM, its object and the object's INODE_REF back, link counts,
+directory sizes and nbytes; checksum items only for data that is there.
+Repair mends only what needs no guessing: the superblock copies, block
+groups' and the superblock's and device's used bytes, a block group's
+free space tree (rebuilt from the extent tree), a directory's size and a
+file's nbytes, in one transaction; anything else is reported for Linux's
+btrfs check --repair, or a backup.  Scrub reads every copy of every
+extent in use, checks it against its checksum (a tree block's own, data's
+in the checksum tree) and writes a good copy over a bad one where there
+is one.
+
+## Formatting (P3)
+
+c.mkfs is our own (mkfs.btrfs is GPL): what mkfs.btrfs 6.6 makes on one
+device, read from its output: the nine trees at generation 1 (root,
+extent, chunk, device, FS, checksum, UUID, free space, data relocation),
+the ROOT_TREE_DIR and its "default" entry, a SYSTEM chunk of 8 MB, a
+metadata chunk of a tenth of the device (32 MB to 256 MB, 1 GB above 50
+GB) and a data chunk the same way (8 MB to 1 GB), each halved until they
+fit, DUP or single as asked, tree blocks clear of the superblock copies,
+the free space tree with VALID, every superblock copy the device holds,
+version 4 UUIDs from SHA-256 of the clock, the device and a count.
+Options are the variant byte (Doc.Interface.Discs).
+
+## The tools
+
+Each is a * command and in Configure, Discs (the disc manager):
+
+* **Format**: *BtrfsFormat <device> [<name>] [-Data single|DUP] [-Metadata
+  single|DUP] [-Checksum crc32c|xxhash|sha256|blake2] [-Compress
+  none|zlib|lzo|zstd] [-NodeSize 4K|16K|32K|64K] [-Boot]; Discs: Format...,
+  "Btrfs" with its own group of options (data and metadata profiles,
+  checksum, compression and node size pop-ups).
+* **Check**: *BtrfsCheck [<disc>] [-Repair]; Discs: Check... (check only,
+  or check and repair, an administrator's).
+* **Scrub**, **properties**, **subvolumes and snapshots**, **default
+  compression**: *BtrfsScrub, *BtrfsInfo, *BtrfsSubvolume Create |
+  Snapshot [-ReadOnly] | Delete | ReadOnly On|Off | List,
+  *BtrfsCompression <directory> [none|zlib|lzo|zstd|Default]; Discs:
+  the disc's menu, Btrfs..., a window with the profiles, checksum, usage
+  and mode, the compression of new files (a pop-up), the subvolumes (a
+  pop-up), each made read only or writable or deleted, new subvolumes and
+  snapshots (read only if ticked), and Scrub.
+* **Name disc**: the disc manager's Name..., which every filing system has
+  (OS_VFS 53; the label in the superblock).
+* **Read only**: *Configure BtrfsReadOnly On|Off, kept in
+  Choices:Btrfs.ReadOnly, applied at once to the volumes mounted.
+
+The page and the prompt do the same thing: the page runs the commands,
+with their output redirected to a scrap file it reads back.  A command is
+the module's own work (OS_VFS 61, VFS_OwnWork, as FileSwitch's calls into
+a filing system are): run by a program, as the page runs them, its stack
+buffers would otherwise be checked as the program's memory and refused,
+"No writable memory at this address", though the same command at the *
+prompt works.
+Subvolume changes and compression need the directory to be writable by
+whoever asks (FileSwitch's W, as the kernel derives it for them).
+
 ## Phases
 
-1. **P1, read only** (this branch): mount from any block device the
-   kernel gives (GPT and MBR partitions, whole devices, `*Loop` image
-   files), the superblock mirrors, the chunk tree with single, DUP and
-   RAID1 (one device of it), every tree, subvolumes and snapshots,
-   directories, inline, regular, prealloc and hole extents, zlib, LZO and
-   zstd, all four checksum types verified, symbolic links, xattrs; the
-   module, the Free entry, the Discs page key; host tests against images
-   made by mkfs.btrfs and filled by Linux.
-2. **P2, write**, only after P1 is proven on the boards.  Btrfs is never
-   written in place: every change copies the tree blocks it touches to
-   new places (copy on write) up to new roots, and the superblock that
-   points at the new roots is written last, after a flush, so that a
-   power cut leaves the old or the new tree, never a mix.  What that
-   needs: an allocator for metadata and data space (from the extent tree
-   and the free space tree, which must both be kept right), B-tree insert,
-   delete, split and merge with key fix-up in the parents, the extent
-   tree's reference counts (skinny METADATA_ITEMs, EXTENT_DATA_REFs,
-   shared blocks of snapshots), checksum items for every data sector
-   written, block group items' used bytes, root items' new bytenr and
-   generation, the superblock's bytes_used, generation and backup roots,
-   and all three superblock copies.  A transaction is one VFS operation
-   (as ExtFS's), committed as above.  Snapshots stay read only; writes
-   into a subvolume that shares blocks with a snapshot must take the
-   shared path (FULL_BACKREF), which is the hardest part and is why P2 is
-   its own phase.  Tests: `btrfs check --readonly` clean after every run,
-   Linux mounting the image and reading back every file byte for byte,
-   and the power-failure test ExtFS has (stop after each write; the
-   volume must mount and check clean at every point).
-3. **P3**, Format as Btrfs in the disc manager (an own mkfs: single
-   data, DUP metadata on one device, CRC-32C, the free space tree, a
-   label) and a checker (`check` operation: the trees' structure and
-   checksums, read only; repairs are for Linux's `btrfs check`).
+1. **P1, read only**: done 11/12/2026 (fba889c7a, 61df57f05).
+2. **P2, read and write**: done 12/12/2026 (above).
+3. **P3, the tools**: done 12/12/2026 (above).
 
 ## Decisions for Andy
 
-1. **Write support (P2) off by default** when it comes: mounts read only
-   unless *Configure BtrfsWrite (and a switch on the Discs page) is on,
-   until it has run on both boards for a while.  Recommended: yes.
+1. ~~Write support off by default~~: reversed by Andy, 12/12/2026: read
+   and write by default; *Configure BtrfsReadOnly On to turn it off.
 2. **The root is the top level (5), not the default subvolume.**  Linux
    mounts the default subvolume; showing the top level instead makes every
    subvolume visible, which suits a disc manager.  Recommended: top level.
 3. **A volume with an unreplayed log** mounts read only without replaying
-   it (above).  Replaying the log is P2 work.  Recommended: as is.
+   it (above).  Recommended: as is; Linux replays it.
 4. **Multi-device volumes** are out of scope until asked for.
 5. **Number 165 and the name Btrfs** (Doc.Plans.Allocations 8).
-6. **P3 mkfs is our own** (btrfs-progs is GPL and stays on the host).
+6. **mkfs and the checker are our own** (btrfs-progs is GPL and stays on
+   the host, as the tests' oracle).
+7. **A deleted subvolume's space comes back when Linux next mounts the
+   volume** (its cleaner drops the tree), as after `btrfs subvolume
+   delete` on Linux without waiting.  Dropping the tree here is the next
+   step if wanted.
 
 ## Not done
 
-Write (P2), mkfs and the checker (P3), multi-device and RAID0/10/5/6,
-log tree replay, encryption, verity checking, zoned devices, the extent
-tree v2 and raid stripe tree formats, quotas.
+Multi-device and RAID0/1/10/5/6 writing (RAID1 is read), log tree replay,
+quota maintenance (volumes with quotas are read only), dropping deleted
+subvolumes' trees, reflink copies, encryption, verity, zoned devices,
+extent tree v2 and the raid stripe tree, sector sizes other than 4096 for
+writing.
 
 ## Testing
 
-* **Host** (Sources.FileSys.Btrfs test, `gmake test`): the driver's own
-  sources built for Linux with AddressSanitizer, against images made by
-  mkfs.btrfs and filled by Linux through a loop mount: every scenario's
-  tree walked by our driver and by Linux (test.linuxwalk) and compared
-  object by object (name, type, size, mode, owner, links, times, CRC of
-  the contents, link target, xattrs), then `btrfs check --readonly`.
-  Scenarios: compress-force zstd with per-directory zlib, LZO and zstd;
-  4 KiB nodes; XXH64, SHA-256 and BLAKE2b checksums; DUP (one copy
-  flipped, read from the other); single; mixed block groups; RAID1, each
-  device alone; `--rootdir` images with 512 and 4096 byte sectors and the
-  first superblock destroyed; damage (a data byte flipped must give a
-  checksum error, never wrong data; 120 damaged metadata copies must give
-  an error or the right data, never a fault or a hang); a zeroed image
-  refused.
-* **QEMU** (Images.BCM2837 test.btrfs): a card made by
-  test.mkbtrfscard, auto-mounted, catalogued, small and large files of
-  each compression typed, dumped at their ends and copied whole (three
-  compressed extents each), a subvolume and a snapshot read, and a Save
-  refused as read only.
+* **Host, reading** (Sources.FileSys.Btrfs test, `gmake test`,
+  test.btrfstest): the driver's sources built for Linux with
+  AddressSanitizer, against images made by mkfs.btrfs and filled by Linux,
+  walked by our driver and by Linux and compared object by object, then
+  `btrfs check --readonly`: compression, 4 KiB nodes, every checksum,
+  DUP with a copy flipped, single, mixed block groups, RAID1 each device
+  alone, `--rootdir` images, damage, a zeroed image.
+* **Host, writing** (test.writetest, a model of what the volume should
+  hold): scenarios on volumes made by mkfs.btrfs (the defaults, DUP data,
+  4 KiB nodes, xxHash64, SHA-256 and BLAKE2b, no free space tree, the
+  block group tree, holes without NO_HOLES, and a Linux-filled volume
+  with a snapshot sharing every block): every kind of change, every
+  compression, files across leaf splits and extent boundaries, then
+  btrfs check, our read and Linux's against the model, btrfs scrub;
+  Linux changes it and we read Linux's changes; we write again and
+  everything is checked again (the reverse round trip).  Power cuts: the
+  writes stopped after the nth block write, sixty-odd points across a
+  run, every one checking clean and holding the state before or after a
+  transaction (or the last commit, for writes still open).  A fuzz of
+  random operations against the model (40 rounds of 60 by default,
+  BTRFS_FUZZ for more, btrfs check every tenth round).  Subvolumes and
+  snapshots made, written on both sides, made read only and deleted, with
+  Linux agreeing both ways.  Our mkfs: twelve variants pass btrfs check,
+  mount and work in Linux, and are scrubbed clean, at 100 MB to 300 GB.
+  The checker: both it and btrfs check say a good volume is good and both
+  find each of nine kinds of damage (counts, sizes, links, a reference
+  count, the free space tree, a dangling name, a flipped tree block); its
+  repair leaves both saying good.  Scrub mends a damaged DUP data copy
+  and Linux's scrub agrees.  A volume with quotas is refused writing.
+* **QEMU** (Images.BCM2837 test.btrfs): a card from test.mkbtrfscard,
+  read as before, then written at the prompt: files copied in (into a zstd
+  directory, and into one given zstd by *BtrfsCompression), renamed,
+  retyped, re-accessed, deleted; a directory made; a subvolume made and
+  written, a read-only snapshot of it (writing into it refused), a
+  snapshot of Linux's subvolume made and deleted; *BtrfsInfo, *BtrfsCheck
+  (and -Repair), *BtrfsScrub; the card's second partition formatted by
+  *BtrfsFormat (DUP data, zstd) and written.  Then test.checkbtrfscard
+  reads both partitions back in Linux: btrfs check, every file byte for
+  byte, the types, subvolumes, read-only flags and properties, btrfs
+  scrub.
 
 ### On the board (a USB stick)
+
+The read test below, then the write test after it.
 
 On Linux, with the stick as /dev/sdX (check with `lsblk`; this destroys it):
 
@@ -307,3 +469,22 @@ Then on the board, with the new Image running:
 6. Remove the stick: the icon goes and the log says it was dismounted.
 7. Optionally a two-stick RAID1 (`mkfs.btrfs -m raid1 -d raid1 /dev/sdX1
    /dev/sdY1`): each stick alone must mount and read the same files.
+
+Then writing, with the same stick (keep a copy of anything on it):
+
+8. Plug it in: the log must say "as Btrfs::STICK, read/write", and
+   Configure, Discs must show its state as "Mounted, read/write".
+9. Copy a directory of files onto it with the Filer, rename one, retype
+   one, delete one, make a directory; then *BtrfsCheck STICK must say "No
+   problems found".
+10. Configure, Discs, the stick's menu, Btrfs...: the profiles and usage
+    are shown; set New files to zstd; make a subvolume "work", copy files
+    into it, snapshot it read only as "work1"; saving into work1 must be
+    refused; Scrub must find no errors.
+11. Take the stick out (dismount first), on Linux: `sudo btrfs check
+    --readonly /dev/sdX1` must find no error, `btrfs subvolume list`
+    shows work and work1 (work1 read only), and every file copied matches
+    by md5sum.
+12. Format: Configure, Discs, select the stick, Format..., Btrfs, DUP data,
+    zstd: it must mount again as Btrfs::<name>, read/write; on Linux
+    `btrfs check` must find no error and `btrfs filesystem df` show DUP.
