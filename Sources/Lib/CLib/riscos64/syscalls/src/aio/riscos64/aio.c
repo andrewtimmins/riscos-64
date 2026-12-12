@@ -1,326 +1,242 @@
-/* musl's src/aio/aio.c for RiscOS-64, with changes marked RiscOS-64:
- * aio_cancel takes a request that is waiting its turn off its queue
- * and leaves one in progress to complete (AIO_NOTCANCELED), and waits
- * with the queue unlocked; musl's deadlocked on any queued request
- * (see cancel()).  close still cancels requests in progress.  A read
- * or write on a descriptor that is not open fails as the request's own
- * error (__aio_fail, which lio_listio uses too); an aio_reqprio other
- * than 0 is EINVAL. */
+/* musl's src/aio/aio.c for RiscOS-64, rewritten (12/12/2026, tfsfeat,
+ * Doc.Plans.FSFeatures 1.4) on the kernel's rings (OS_Descriptor &28 and
+ * &29): one ring for the task, made at its first request, and one
+ * completion thread that reads the ring's completions and finishes each
+ * aiocb, rather than a thread for every request.  The requests run on the
+ * kernel's ring workers, as many at once as were asked for, so many reads
+ * are inside the block layer together.
+ *
+ * Kept from the threaded version (and from musl): the aiocb's __err and
+ * __ret, __aio_fut and aio_suspend (musl's own), sigevent notification
+ * (SIGEV_SIGNAL by rt_sigqueueinfo, SIGEV_THREAD on a thread of its own),
+ * __aio_fail for lio_listio, and the errors POSIX asks for: a bad
+ * descriptor is the request's error (the kernel completes it with
+ * BadDescriptor, EBADF), an aio_reqprio other than 0 is EINVAL.
+ * Ordering: a write to a descriptor that is not seekable or is O_APPEND,
+ * and every fsync, is IOSQE_IO_DRAIN, so it starts after everything
+ * before it and before everything after, which is at least the order
+ * POSIX asks for; everything else is unordered.
+ *
+ * aio_cancel: ASYNC_CANCEL for each request asked about; one not started
+ * ends ECANCELED (AIO_CANCELED), one started runs to its end
+ * (AIO_NOTCANCELED), none outstanding is AIO_ALLDONE.  close waits for
+ * the descriptor's requests, cancelling those not started. */
 
 #include <aio.h>
 #include <pthread.h>
-#include <semaphore.h>
 #include <limits.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
-#include <stdlib.h>
-#include <sys/auxv.h>
 #include "syscall.h"
 #include "atomic.h"
 #include "pthread_impl.h"
 #include "aio_impl.h"
+#include "../../riscos/riscos.h"
 
 #define malloc __libc_malloc
 #define calloc __libc_calloc
-#define realloc __libc_realloc
 #define free __libc_free
 
-/* The following is a threads-based implementation of AIO with minimal
- * dependence on implementation details. Most synchronization is
- * performed with pthread primitives, but atomics and futex operations
- * are used for notification in a couple places where the pthread
- * primitives would be inefficient or impractical.
- *
- * For each fd with outstanding aio operations, an aio_queue structure
- * is maintained. These are reference-counted and destroyed by the last
- * aio worker thread to exit. Accessing any member of the aio_queue
- * structure requires a lock on the aio_queue. Adding and removing aio
- * queues themselves requires a write lock on the global map object,
- * a 4-level table mapping file descriptor numbers to aio queues. A
- * read lock on the map is used to obtain locks on existing queues by
- * excluding destruction of the queue by a different thread while it is
- * being locked.
- *
- * Each aio queue has a list of active threads/operations. Presently there
- * is a one to one relationship between threads and operations. The only
- * members of the aio_thread structure which are accessed by other threads
- * are the linked list pointers, op (which is immutable), running (which
- * is updated atomically), and err (which is synchronized via running),
- * so no locking is necessary. Most of the other other members are used
- * for sharing data between the main flow of execution and cancellation
- * cleanup handler.
- *
- * Taking any aio locks requires having all signals blocked. This is
- * necessary because aio_cancel is needed by close, and close is required
- * to be async-signal safe. All aio worker threads run with all signals
- * blocked permanently.
- */
+#define OS_DESCRIPTOR 0x87ul
+#define RING_ENTRIES  256u
+#define OP_READ  22
+#define OP_WRITE 23
+#define OP_FSYNC 3
+#define OP_CANCEL 14
+#define DRAIN 2u
+#define ERR_CANCELLED 0x56A
+#define ERR_RUNNING   0x56B
 
-struct aio_thread {
-	pthread_t td;
-	struct aiocb *cb;
-	struct aio_thread *next, *prev;
-	struct aio_queue *q;
-	volatile int running;
-	int err, op;
-	ssize_t ret;
-	int state;	/* RiscOS-64: QUEUED, STARTED or CANCELLED, under q->lock */
+struct sqe {
+	uint8_t opcode, flags;
+	uint16_t ioprio;
+	int32_t fd;
+	uint64_t off, addr;
+	uint32_t len, op_flags;
+	uint64_t user_data, pad[3];
 };
 
-/* RiscOS-64: where a request is.  QUEUED: waiting its turn behind an
- * earlier write (a socket's, a pipe's or an O_APPEND file's queue is
- * sequenced); STARTED: its read, write or sync has begun; CANCELLED:
- * aio_cancel took it off while it was queued, and it ends with ECANCELED
- * without starting. */
-enum { QUEUED, STARTED, CANCELLED };
-
-struct aio_queue {
-	int fd, seekable, append, ref, init;
-	pthread_mutex_t lock;
-	pthread_cond_t cond;
-	struct aio_thread *head;
+struct cqe {
+	uint64_t user_data;
+	int32_t res;
+	uint32_t flags;
 };
 
-struct aio_args {
-	struct aiocb *cb;
-	struct aio_queue *q;
-	int op;
-	sem_t sem;
+/* A cancel's own completion, waited for by aio_cancel: user_data is its
+ * address with bit 0 set. */
+struct cancel_wait {
+	volatile int done;
+	int res;
 };
 
-static pthread_rwlock_t maplock = PTHREAD_RWLOCK_INITIALIZER;
-static struct aio_queue *****map;
-static volatile int aio_fd_cnt;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int ring_fd = -1, ring_failed;
+static unsigned char *block;
+static volatile uint32_t *sq_head, *sq_tail, *cq_head, *cq_tail;
+static uint32_t sq_mask, sq_entries, cq_mask;
+static struct sqe *sqes;
+static struct cqe *cqes;
+static struct aiocb *outstanding;     /* every aiocb in the ring, by __next/__prev */
 volatile int __aio_fut;
 
-static size_t io_thread_stack_size;
-
-#define MAX(a,b) ((a)>(b) ? (a) : (b))
-
-static struct aio_queue *__aio_get_queue(int fd, int need)
+static uint32_t ld32(volatile uint32_t *p)
 {
-	sigset_t allmask, origmask;
-	int masked = 0;
-	if (fd < 0) {
-		errno = EBADF;
-		return 0;
-	}
-	int a=fd>>24;
-	unsigned char b=fd>>16, c=fd>>8, d=fd;
-	struct aio_queue *q = 0;
-	pthread_rwlock_rdlock(&maplock);
-	if ((!map || !map[a] || !map[a][b] || !map[a][b][c] || !(q=map[a][b][c][d])) && need) {
-		pthread_rwlock_unlock(&maplock);
-		if (fcntl(fd, F_GETFD) < 0) return 0;
-		sigfillset(&allmask);
-		masked = 1;
-		pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
-		pthread_rwlock_wrlock(&maplock);
-		if (!io_thread_stack_size) {
-			unsigned long val = __getauxval(AT_MINSIGSTKSZ);
-			io_thread_stack_size = MAX(MINSIGSTKSZ+2048, val+512);
-		}
-		if (!map) map = calloc(sizeof *map, (-1U/2+1)>>24);
-		if (!map) goto out;
-		if (!map[a]) map[a] = calloc(sizeof **map, 256);
-		if (!map[a]) goto out;
-		if (!map[a][b]) map[a][b] = calloc(sizeof ***map, 256);
-		if (!map[a][b]) goto out;
-		if (!map[a][b][c]) map[a][b][c] = calloc(sizeof ****map, 256);
-		if (!map[a][b][c]) goto out;
-		if (!(q = map[a][b][c][d])) {
-			map[a][b][c][d] = q = calloc(sizeof *****map, 1);
-			if (q) {
-				q->fd = fd;
-				pthread_mutex_init(&q->lock, 0);
-				pthread_cond_init(&q->cond, 0);
-				a_inc(&aio_fd_cnt);
-			}
-		}
-	}
-	if (q) pthread_mutex_lock(&q->lock);
-out:
-	pthread_rwlock_unlock(&maplock);
-	if (masked) pthread_sigmask(SIG_SETMASK, &origmask, 0);
-	return q;
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 
-static void __aio_unref_queue(struct aio_queue *q)
+static long ring_call(long r0, long r1, long r2, long r3, long r4, long r5, long *out0)
 {
-	if (q->ref > 1) {
-		q->ref--;
-		pthread_mutex_unlock(&q->lock);
-		return;
-	}
-
-	/* This is potentially the last reference, but a new reference
-	 * may arrive since we cannot free the queue object without first
-	 * taking the maplock, which requires releasing the queue lock. */
-	pthread_mutex_unlock(&q->lock);
-	pthread_rwlock_wrlock(&maplock);
-	pthread_mutex_lock(&q->lock);
-	if (q->ref == 1) {
-		int fd=q->fd;
-		int a=fd>>24;
-		unsigned char b=fd>>16, c=fd>>8, d=fd;
-		map[a][b][c][d] = 0;
-		a_dec(&aio_fd_cnt);
-		pthread_rwlock_unlock(&maplock);
-		pthread_mutex_unlock(&q->lock);
-		free(q);
-	} else {
-		q->ref--;
-		pthread_rwlock_unlock(&maplock);
-		pthread_mutex_unlock(&q->lock);
-	}
-}
-
-static void cleanup(void *ctx)
-{
-	struct aio_thread *at = ctx;
-	struct aio_queue *q = at->q;
-	struct aiocb *cb = at->cb;
-	struct sigevent sev = cb->aio_sigevent;
-
-	/* There are four potential types of waiters we could need to wake:
-	 *   1. Callers of aio_cancel/close.
-	 *   2. Callers of aio_suspend with a single aiocb.
-	 *   3. Callers of aio_suspend with a list.
-	 *   4. AIO worker threads waiting for sequenced operations.
-	 * Types 1-3 are notified via atomics/futexes, mainly for AS-safety
-	 * considerations. Type 4 is notified later via a cond var. */
-
-	cb->__ret = at->ret;
-	if (a_swap(&at->running, 0) < 0)
-		__wake(&at->running, -1, 1);
-	if (a_swap(&cb->__err, at->err) != EINPROGRESS)
-		__wake(&cb->__err, -1, 1);
-	if (a_swap(&__aio_fut, 0))
-		__wake(&__aio_fut, -1, 1);
-
-	pthread_mutex_lock(&q->lock);
-
-	if (at->next) at->next->prev = at->prev;
-	if (at->prev) at->prev->next = at->next;
-	else q->head = at->next;
-
-	/* Signal aio worker threads waiting for sequenced operations. */
-	pthread_cond_broadcast(&q->cond);
-
-	__aio_unref_queue(q);
-
-	if (sev.sigev_notify == SIGEV_SIGNAL) {
-		siginfo_t si = {
-			.si_signo = sev.sigev_signo,
-			.si_value = sev.sigev_value,
-			.si_code = SI_ASYNCIO,
-			.si_pid = getpid(),
-			.si_uid = getuid()
-		};
-		__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
-	}
-	if (sev.sigev_notify == SIGEV_THREAD) {
-		a_store(&__pthread_self()->cancel, 0);
-		sev.sigev_notify_function(sev.sigev_value);
-	}
-}
-
-static void *io_thread_func(void *ctx)
-{
-	struct aio_thread at, *p;
-
-	struct aio_args *args = ctx;
-	struct aiocb *cb = args->cb;
-	int fd = cb->aio_fildes;
-	int op = args->op;
-	void *buf = (void *)cb->aio_buf;
-	size_t len = cb->aio_nbytes;
-	off_t off = cb->aio_offset;
-
-	struct aio_queue *q = args->q;
-	ssize_t ret;
-
-	pthread_mutex_lock(&q->lock);
-	sem_post(&args->sem);
-
-	at.op = op;
-	at.running = 1;
-	at.ret = -1;
-	at.err = ECANCELED;
-	at.q = q;
-	at.td = __pthread_self();
-	at.cb = cb;
-	at.prev = 0;
-	at.state = QUEUED;	/* RiscOS-64 */
-	if ((at.next = q->head)) at.next->prev = &at;
-	q->head = &at;
-
-	if (!q->init) {
-		int seekable = lseek(fd, 0, SEEK_CUR) >= 0;
-		q->seekable = seekable;
-		q->append = !seekable || (fcntl(fd, F_GETFL) & O_APPEND);
-		q->init = 1;
-	}
-
-	pthread_cleanup_push(cleanup, &at);
-
-	/* Wait for sequenced operations. */
-	if (op!=LIO_READ && (op!=LIO_WRITE || q->append)) {
-		/* RiscOS-64: until aio_cancel takes it off. */
-		while (at.state != CANCELLED) {
-			for (p=at.next; p && p->op!=LIO_WRITE; p=p->next);
-			if (!p) break;
-			pthread_cond_wait(&q->cond, &q->lock);
-		}
-	}
-
-	/* RiscOS-64: cancelled while queued, it ends here with the -1 and
-	 * ECANCELED it started with; cleanup() takes q->lock again, so it is
-	 * let go first, as for a request that ran. */
-	if (at.state == CANCELLED) {
-		pthread_mutex_unlock(&q->lock);
-		goto end;
-	}
-	at.state = STARTED;
-
-	pthread_mutex_unlock(&q->lock);
-
-	switch (op) {
-	case LIO_WRITE:
-		ret = q->append ? write(fd, buf, len) : pwrite(fd, buf, len, off);
-		break;
-	case LIO_READ:
-		ret = !q->seekable ? read(fd, buf, len) : pread(fd, buf, len, off);
-		break;
-	case O_SYNC:
-		ret = fsync(fd);
-		break;
-	case O_DSYNC:
-		ret = fdatasync(fd);
-		break;
-	}
-	at.ret = ret;
-	at.err = ret<0 ? errno : 0;
-end:
-	pthread_cleanup_pop(1);
-
+	long r[10] = { r0, r1, r2, r3, r4, r5 };
+	long e = __riscos_call(OS_DESCRIPTOR, r);
+	if (e < 0) return e;
+	if (out0) *out0 = r[0];
 	return 0;
 }
 
-/* RiscOS-64: a read or write whose descriptor is found not open as it is
- * submitted, or an
- * lio_listio entry with no such operation: POSIX lets these be "detected
- * asynchronously", so the request completes at once with return -1 and
- * that error, notified as any other (sigevent; aio_suspend), and the
- * submission succeeds, which is what Linux programs and the Open POSIX
- * tests (aio_read 10-1, lio_listio 14-1) expect.  -1 and EAGAIN if a
- * SIGEV_THREAD notification cannot be started. */
+static int errno_of(int32_t res)
+{
+	unsigned number = (unsigned)(-res);
+	long e = __riscos_error(&number);
+	return e < 0 ? (int)-e : EIO;
+}
+
+static void notify(struct aiocb *cb);
+
+static void finish(struct aiocb *cb, int32_t res)
+{
+	pthread_mutex_lock(&lock);
+	if (cb->__next) ((struct aiocb *)cb->__next)->__prev = cb->__prev;
+	if (cb->__prev) ((struct aiocb *)cb->__prev)->__next = cb->__next;
+	else if (outstanding == cb) outstanding = cb->__next;
+	cb->__next = cb->__prev = 0;
+	pthread_mutex_unlock(&lock);
+
+	cb->__ret = res >= 0 ? res : -1;
+	if (a_swap(&cb->__err, res >= 0 ? 0 : errno_of(res)) != EINPROGRESS)
+		__wake(&cb->__err, -1, 1);
+	if (a_swap(&__aio_fut, 0))
+		__wake(&__aio_fut, -1, 1);
+	notify(cb);
+}
+
+static void *completer(void *unused)
+{
+	(void)unused;
+	for (;;) {
+		uint32_t head = *cq_head, tail = ld32(cq_tail);
+		if (head == tail) {
+			__wait((volatile int *)cq_tail, 0, (int)tail, 1);
+			continue;
+		}
+		struct cqe c = cqes[head & cq_mask];
+		a_store((volatile int *)cq_head, (int)(head + 1));
+		if (c.user_data & 1) {
+			struct cancel_wait *w = (void *)(uintptr_t)(c.user_data & ~(uint64_t)1);
+			w->res = c.res;
+			a_store(&w->done, 1);
+			__wake(&w->done, -1, 1);
+		} else if (c.user_data) {
+			finish((void *)(uintptr_t)c.user_data, c.res);
+		}
+	}
+	return 0;
+}
+
+/* The task's ring and its completion thread, made once; under lock. */
+static int ring_ready(void)
+{
+	long size = 0, fd = -1;
+	pthread_attr_t a;
+	pthread_t td;
+	sigset_t all, was;
+
+	if (ring_fd >= 0) return 0;
+	if (ring_failed) return -1;
+	{
+		long r[10] = { 40, 0, RING_ENTRIES, 0, -1 };
+		if (__riscos_call(OS_DESCRIPTOR, r) < 0) goto fail;
+		size = r[1];
+	}
+	if (!(block = calloc(1, size))) goto fail;
+	if (ring_call(40, (long)block, RING_ENTRIES, 0, -1, 0, &fd) < 0) {
+		free(block);
+		block = 0;
+		goto fail;
+	}
+	sq_head = (void *)(block + 0);
+	sq_tail = (void *)(block + 4);
+	sq_mask = *(uint32_t *)(block + 8);
+	sq_entries = *(uint32_t *)(block + 12);
+	cq_head = (void *)(block + 24);
+	cq_tail = (void *)(block + 28);
+	cq_mask = *(uint32_t *)(block + 32);
+	sqes = (void *)(block + 64);
+	cqes = (void *)(block + 64 + sq_entries * sizeof(struct sqe));
+	ring_fd = (int)fd;
+
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&a, 16384);
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, &was);
+	int err = pthread_create(&td, &a, completer, 0);
+	pthread_sigmask(SIG_SETMASK, &was, 0);
+	if (err) {
+		__syscall(SYS_close, ring_fd);
+		ring_fd = -1;
+		free(block);
+		block = 0;
+		goto fail;
+	}
+	return 0;
+fail:
+	errno = EAGAIN;
+	return -1;
+}
+
+/* One entry queued and handed in, under lock: 0, or -1 with errno
+ * (EAGAIN when the ring is full). */
+static int queue(int op, int fd, uint64_t addr, uint32_t len, uint64_t off, unsigned flags,
+                 uint32_t op_flags, uint64_t data)
+{
+	uint32_t tail = *sq_tail;
+	struct sqe *s;
+	long taken = 0;
+
+	if (tail - ld32(sq_head) >= sq_entries) {
+		errno = EAGAIN;
+		return -1;
+	}
+	s = &sqes[tail & sq_mask];
+	memset(s, 0, sizeof *s);
+	s->opcode = (uint8_t)op;
+	s->flags = (uint8_t)flags;
+	s->fd = fd;
+	s->addr = addr;
+	s->len = len;
+	s->off = off;
+	s->op_flags = op_flags;
+	s->user_data = data;
+	a_store((volatile int *)sq_tail, (int)(tail + 1));
+	if (ring_call(41, ring_fd, 1, 0, 0, -1, &taken) < 0 || taken != 1) {
+		/* Not taken: the kernel has not read it, so it is withdrawn. */
+		a_store((volatile int *)sq_tail, (int)tail);
+		errno = EAGAIN;
+		return -1;
+	}
+	return 0;
+}
+
 struct fail_note {
 	void (*fn)(union sigval);
 	union sigval val;
 };
 
-static void *fail_thread(void *p)
+static void *note_thread(void *p)
 {
 	struct fail_note n = *(struct fail_note *)p;
 	free(p);
@@ -328,14 +244,31 @@ static void *fail_thread(void *p)
 	return 0;
 }
 
-hidden int __aio_fail(struct aiocb *cb, int err)
+static int notify_thread(struct aiocb *cb)
 {
 	struct sigevent sev = cb->aio_sigevent;
+	pthread_attr_t a;
+	pthread_t td;
+	struct fail_note *n = malloc(sizeof *n);
 
-	cb->__ret = -1;
-	a_store(&cb->__err, err);
-	if (a_swap(&__aio_fut, 0))
-		__wake(&__aio_fut, -1, 1);
+	if (sev.sigev_notify_attributes)
+		a = *sev.sigev_notify_attributes;
+	else
+		pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	if (!n) return -1;
+	n->fn = sev.sigev_notify_function;
+	n->val = sev.sigev_value;
+	if (pthread_create(&td, &a, note_thread, n)) {
+		free(n);
+		return -1;
+	}
+	return 0;
+}
+
+static void notify(struct aiocb *cb)
+{
+	struct sigevent sev = cb->aio_sigevent;
 
 	if (sev.sigev_notify == SIGEV_SIGNAL) {
 		siginfo_t si = {
@@ -347,85 +280,82 @@ hidden int __aio_fail(struct aiocb *cb, int err)
 		};
 		__syscall(SYS_rt_sigqueueinfo, si.si_pid, si.si_signo, &si);
 	}
-	if (sev.sigev_notify == SIGEV_THREAD) {
-		pthread_attr_t a;
-		pthread_t td;
-		struct fail_note *n = malloc(sizeof *n);
-		if (sev.sigev_notify_attributes)
-			a = *sev.sigev_notify_attributes;
-		else
-			pthread_attr_init(&a);
-		pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-		if (!n || (n->fn = sev.sigev_notify_function, n->val = sev.sigev_value,
-		           pthread_create(&td, &a, fail_thread, n))) {
-			free(n);
+	if (sev.sigev_notify == SIGEV_THREAD)
+		(void)notify_thread(cb);
+}
+
+hidden int __aio_fail(struct aiocb *cb, int err)
+{
+	cb->__ret = -1;
+	a_store(&cb->__err, err);
+	if (a_swap(&__aio_fut, 0))
+		__wake(&__aio_fut, -1, 1);
+	if (cb->aio_sigevent.sigev_notify == SIGEV_THREAD) {
+		if (notify_thread(cb)) {
 			cb->__err = errno = EAGAIN;
 			return -1;
 		}
-	}
+	} else
+		notify(cb);
 	return 0;
 }
 
 static int submit(struct aiocb *cb, int op)
 {
-	/* RiscOS-64: a read or write's aiocb checked.  A bad descriptor
-	 * is the request's error (__aio_fail); an aio_reqprio out of range
-	 * is the call's, at once, as Linux's (both are allowed).
-	 * sysconf(_SC_AIO_PRIO_DELTA_MAX) is 0 (src/conf/sysconf.c), so 0
-	 * is the only aio_reqprio. */
+	int fd = cb->aio_fildes, kind, flags = 0, ret;
+	uint64_t off = (uint64_t)cb->aio_offset;
+	sigset_t all, was;
+
 	if (op == LIO_READ || op == LIO_WRITE) {
-		if (cb->aio_fildes < 0 || fcntl(cb->aio_fildes, F_GETFD) < 0)
+		if (fd < 0 || fcntl(fd, F_GETFD) < 0)
 			return __aio_fail(cb, EBADF);
 		if (cb->aio_reqprio != 0) {
 			cb->__ret = -1;
 			cb->__err = errno = EINVAL;
 			return -1;
 		}
-	}
-
-	int ret = 0;
-	pthread_attr_t a;
-	sigset_t allmask, origmask;
-	pthread_t td;
-	struct aio_queue *q = __aio_get_queue(cb->aio_fildes, 1);
-	struct aio_args args = { .cb = cb, .op = op, .q = q };
-	sem_init(&args.sem, 0, 0);
-
-	if (!q) {
-		if (errno != EBADF) errno = EAGAIN;
-		cb->__ret = -1;
-		cb->__err = errno;
-		return -1;
-	}
-	q->ref++;
-	pthread_mutex_unlock(&q->lock);
-
-	if (cb->aio_sigevent.sigev_notify == SIGEV_THREAD) {
-		if (cb->aio_sigevent.sigev_notify_attributes)
-			a = *cb->aio_sigevent.sigev_notify_attributes;
-		else
-			pthread_attr_init(&a);
+		/* Not seekable (a pipe, a socket): at its position, in order;
+		 * O_APPEND: at the end, in order. */
+		if (lseek(fd, 0, SEEK_CUR) < 0) {
+			off = (uint64_t)-1;
+			flags = DRAIN;
+		} else if (op == LIO_WRITE && (fcntl(fd, F_GETFL) & O_APPEND)) {
+			flags = DRAIN;
+		}
+		kind = op == LIO_READ ? OP_READ : OP_WRITE;
 	} else {
-		pthread_attr_init(&a);
-		pthread_attr_setstacksize(&a, io_thread_stack_size);
-		pthread_attr_setguardsize(&a, 0);
-	}
-	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-	sigfillset(&allmask);
-	pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
-	cb->__err = EINPROGRESS;
-	if (pthread_create(&td, &a, io_thread_func, &args)) {
-		pthread_mutex_lock(&q->lock);
-		__aio_unref_queue(q);
-		cb->__err = errno = EAGAIN;
-		cb->__ret = ret = -1;
-	}
-	pthread_sigmask(SIG_SETMASK, &origmask, 0);
-
-	if (!ret) {
-		while (sem_wait(&args.sem));
+		if (fd < 0 || fcntl(fd, F_GETFD) < 0) {
+			errno = EBADF;
+			return -1;
+		}
+		kind = OP_FSYNC;
+		flags = DRAIN;                  /* after the writes before it */
 	}
 
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, &was);
+	pthread_mutex_lock(&lock);
+	if ((ret = ring_ready()) == 0) {
+		cb->__err = EINPROGRESS;
+		cb->__ret = 0;
+		cb->__prev = 0;
+		cb->__next = outstanding;
+		if (outstanding) outstanding->__prev = cb;
+		outstanding = cb;
+		ret = queue(kind, fd, (uint64_t)(uintptr_t)cb->aio_buf,
+		            kind == OP_FSYNC ? 0 : (uint32_t)(cb->aio_nbytes > UINT32_MAX ? UINT32_MAX : cb->aio_nbytes),
+		            kind == OP_FSYNC ? 0 : off, flags,
+		            kind == OP_FSYNC && op == O_DSYNC ? 1u : 0u, (uint64_t)(uintptr_t)cb);
+		if (ret) {
+			outstanding = cb->__next;
+			if (outstanding) outstanding->__prev = 0;
+			cb->__next = 0;
+			cb->__ret = -1;
+			cb->__err = EAGAIN;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	pthread_sigmask(SIG_SETMASK, &was, 0);
 	return ret;
 }
 
@@ -459,75 +389,71 @@ int aio_error(const struct aiocb *cb)
 	return cb->__err & 0x7fffffff;
 }
 
-/* RiscOS-64: aio_cancel and close.  musl cancelled every request on the
- * fd with pthread_cancel, waiting for each with q->lock held.  A request
- * queued in pthread_cond_wait takes q->lock again before it can act on a
- * cancellation, and its cleanup() locks it once more: the caller and the
- * request each waited for the other, and the request for itself.  Here a
- * queued request is taken off (CANCELLED, woken from its wait); one that
- * has started is left to complete (AIO_NOTCANCELED, as POSIX allows for
- * a request in progress) unless the fd is being closed, when it is
- * cancelled as musl did so that it ends before the fd goes.  Each is
- * waited for on its aiocb, the caller's, with q->lock let go, as
- * aio_suspend waits; cleanup() wakes a waiter that has marked __err. */
-static int cancel(int fd, struct aiocb *cb, int closing)
+/* Waits for cb's completion, its __err no longer EINPROGRESS. */
+static void wait_done(struct aiocb *cb)
 {
-	sigset_t allmask, origmask;
-	int ret = AIO_ALLDONE, e, any = 0, left = 0;
-	struct aio_thread *p;
-	struct aio_queue *q;
-	struct aiocb *wcb;
+	int e;
+	a_cas(&cb->__err, EINPROGRESS, EINPROGRESS|0x80000000);
+	while ((e = cb->__err) == (EINPROGRESS|0x80000000))
+		__wait(&cb->__err, 0, e, 1);
+}
 
-	/* Unspecified behavior case. Report an error. */
-	if (cb && fd != cb->aio_fildes) {
+static int cancel(int fd, struct aiocb *only, int closing)
+{
+	sigset_t all, was;
+	int ret = AIO_ALLDONE;
+
+	if (only && fd != only->aio_fildes) {
 		errno = EINVAL;
 		return -1;
 	}
-
-	sigfillset(&allmask);
-	pthread_sigmask(SIG_BLOCK, &allmask, &origmask);
-
-	errno = ENOENT;
-	if (!(q = __aio_get_queue(fd, 0))) {
-		if (errno == EBADF) ret = -1;
-		goto done;
+	if (fd < 0 || fcntl(fd, F_GETFD) < 0) {
+		errno = EBADF;
+		return -1;
 	}
-
-	for (p = q->head; p; p = p->next) {
-		if (cb && cb != p->cb) continue;
-		if (p->state == QUEUED) {
-			p->state = CANCELLED;
-			any = 1;
-		} else if (p->state == STARTED && closing) {
-			/* Transition target from running to running-with-waiters */
-			if (a_cas(&p->running, 1, -1))
-				pthread_cancel(p->td);
-		} else if (p->state == STARTED && p->running) {
-			left = 1;
-		}
-	}
-	if (any) pthread_cond_broadcast(&q->cond);
-
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, &was);
 	for (;;) {
-		for (p = q->head; p; p = p->next) {
-			if (cb && cb != p->cb) continue;
-			if (p->state == STARTED && p->running && !closing) continue;
-			if ((p->cb->__err & 0x7fffffff) == EINPROGRESS) break;
-		}
-		if (!p) break;
-		wcb = p->cb;
-		pthread_mutex_unlock(&q->lock);
-		a_cas(&wcb->__err, EINPROGRESS, EINPROGRESS|0x80000000);
-		while ((e = wcb->__err) == (EINPROGRESS|0x80000000))
-			__wait(&wcb->__err, 0, e, 1);
-		if (e == ECANCELED) ret = AIO_CANCELED;
-		pthread_mutex_lock(&q->lock);
-	}
-	if (left) ret = AIO_NOTCANCELED;
+		struct aiocb *cb = 0;
+		struct cancel_wait w = { 0, 0 };
+		int queued;
 
-	pthread_mutex_unlock(&q->lock);
-done:
-	pthread_sigmask(SIG_SETMASK, &origmask, 0);
+		/* The next of fd's requests not yet asked about. */
+		pthread_mutex_lock(&lock);
+		for (struct aiocb *p = outstanding; p; p = p->__next)
+			if (p->aio_fildes == fd && (!only || p == only) && p->__td == 0) {
+				cb = p;
+				break;
+			}
+		if (!cb) {
+			pthread_mutex_unlock(&lock);
+			break;
+		}
+		cb->__td = cb;                  /* asked about */
+		queued = queue(OP_CANCEL, -1, 0, 0, (uint64_t)(uintptr_t)cb, 0, 0,
+		               (uint64_t)(uintptr_t)&w | 1u) == 0;
+		pthread_mutex_unlock(&lock);
+		if (queued)
+			while (!ld32((volatile uint32_t *)&w.done))
+				__wait(&w.done, 0, 0, 1);
+		if (queued && w.res == 0) {
+			wait_done(cb);          /* it ends ECANCELED */
+			if (ret == AIO_ALLDONE) ret = AIO_CANCELED;
+		} else if (queued && w.res == -ERR_RUNNING) {
+			if (closing) wait_done(cb);
+			ret = AIO_NOTCANCELED;
+		} else if (!queued) {
+			wait_done(cb);
+			ret = AIO_NOTCANCELED;
+		}
+		/* Not found: it completed meanwhile. */
+	}
+	/* Those asked about and still running carry on; the mark goes. */
+	pthread_mutex_lock(&lock);
+	for (struct aiocb *p = outstanding; p; p = p->__next)
+		if (p->aio_fildes == fd) p->__td = 0;
+	pthread_mutex_unlock(&lock);
+	pthread_sigmask(SIG_SETMASK, &was, 0);
 	return ret;
 }
 
@@ -539,35 +465,32 @@ int aio_cancel(int fd, struct aiocb *cb)
 int __aio_close(int fd)
 {
 	a_barrier();
-	if (aio_fd_cnt) cancel(fd, 0, 1);	/* RiscOS-64 */
+	if (ring_fd >= 0 && fd != ring_fd) {
+		int any = 0;
+		pthread_mutex_lock(&lock);
+		for (struct aiocb *p = outstanding; p; p = p->__next)
+			if (p->aio_fildes == fd) any = 1;
+		pthread_mutex_unlock(&lock);
+		if (any) (void)cancel(fd, 0, 1);
+	}
 	return fd;
 }
 
 void __aio_atfork(int who)
 {
-	if (who<0) {
-		pthread_rwlock_rdlock(&maplock);
-		return;
-	} else if (!who) {
-		pthread_rwlock_unlock(&maplock);
+	if (who < 0) {
+		pthread_mutex_lock(&lock);
 		return;
 	}
-	aio_fd_cnt = 0;
-	if (pthread_rwlock_tryrdlock(&maplock)) {
-		/* Obtaining lock may fail if _Fork was called nor via
-		 * fork. In this case, no further aio is possible from
-		 * child and we can just null out map so __aio_close
-		 * does not attempt to do anything. */
-		map = 0;
+	if (who == 0) {
+		pthread_mutex_unlock(&lock);
 		return;
 	}
-	if (map) for (int a=0; a<(-1U/2+1)>>24; a++)
-		if (map[a]) for (int b=0; b<256; b++)
-			if (map[a][b]) for (int c=0; c<256; c++)
-				if (map[a][b][c]) for (int d=0; d<256; d++)
-					map[a][b][c][d] = 0;
-	/* Re-initialize the rwlock rather than unlocking since there
-	 * may have been more than one reference on it in the parent.
-	 * We are not a lock holder anyway; the thread in the parent was. */
-	pthread_rwlock_init(&maplock, 0);
+	/* The child: the kernel gave it no ring (it is its parent's), and no
+	 * requests; it makes its own at its first. */
+	ring_fd = -1;
+	ring_failed = 0;
+	block = 0;
+	outstanding = 0;
+	pthread_mutex_init(&lock, 0);
 }

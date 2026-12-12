@@ -34,6 +34,7 @@
 #include "signal.h"
 #include "timers.h"
 #include "inotify.h"
+#include "ioring.h"
 #include "input.h"
 #include "kmessages.h"
 #include "memcheck.h"
@@ -157,6 +158,8 @@ static void let_go(open_file_t *open)
     return;
   if (open->kind == DESCRIPTOR_SOURCE)
     source_let_go(open);                  /* the module closes the handle */
+  if (open->ring != NULL)
+    ioring_closed(open->ring);            /* cancels and waits for its requests */
   if (open->file != NULL) {
     if (open->flocked)
       filelock_flock_release(open);       /* its flock goes with its last descriptor */
@@ -790,6 +793,13 @@ uint32_t descriptor_ready_within(process_t *p, unsigned fd, unsigned depth)
     return EPOLLIN | EPOLLOUT;            /* a file is always both */
   case DESCRIPTOR_DEVICE:
     return EPOLLIN | EPOLLOUT;            /* so is a device of /dev's */
+  case DESCRIPTOR_BLOCK:
+    return EPOLLIN | EPOLLOUT;            /* and a block device */
+  case DESCRIPTOR_RING:                   /* completions to read (only the task's own) */
+    return open->ring != NULL && ioring_owner(open->ring) == p && process_self() == p &&
+                   ioring_readable(open->ring)
+               ? EPOLLIN
+               : 0u;
   case DESCRIPTOR_TERMINAL: {
     const terminal_driver_t *t = terminal_now();
     return (t->ready(terminal_handle(open->terminal)) ? EPOLLIN : 0u) | EPOLLOUT;
@@ -896,7 +906,14 @@ int descriptor_wait_keys(process_t *p, unsigned fd, const void **keys, unsigned 
   switch (open->kind) {
   case DESCRIPTOR_FILE:
   case DESCRIPTOR_DEVICE:
+  case DESCRIPTOR_BLOCK:
     n = 0;                                /* always ready */
+    break;
+  case DESCRIPTOR_RING:
+    if (most >= 1 && open->ring != NULL) {
+      keys[0] = open->ring;               /* c.ioring, post */
+      n = 1;
+    }
     break;
   case DESCRIPTOR_PIPE:
     if (most >= 1 && open->pipe != NULL) {
@@ -962,6 +979,267 @@ struct mqueue *descriptor_mqueue(process_t *p, unsigned fd, unsigned *flags,
   }
   spinlock_release(&p->lock, state);
   return q;
+}
+
+/* --- Block devices and the rings' transfers (h.ioring) ----------------- */
+
+/* A block device's descriptor: whole sectors at a byte position, read and
+ * written through the block layer (and its cache), straight into the
+ * program's memory.  The device is found by name each time, so one that
+ * has gone gives "Disc not present" rather than reaching freed memory. */
+#define BLOCK_PIECE 256u                  /* sectors a call: 128 KB of 512 */
+
+static const os_error_t *block_transfer(open_file_t *open, bool write, uint64_t at,
+                                        uint64_t buffer, uint64_t length, uint64_t *done)
+{
+  block_device_t   *d = open->dir_name != NULL ? block_find(open->dir_name) : NULL;
+  block_info_t      info;
+  uint32_t          ss;
+  uint64_t          first, count;
+  const os_error_t *e = NULL;
+
+  *done = 0;
+  if (d == NULL)
+    return kernel_error(0x4D5, "DiscNotPresent:Disc not present");
+  if (write && (open->flags & O_ACCMODE) == O_RDONLY)
+    return kernel_error(0x493, "DescNotWritable:That descriptor is not open for writing");
+  if (!write && (open->flags & O_ACCMODE) == O_WRONLY)
+    return kernel_error(0x413, "NotOpenForReading:Not open for reading");
+  block_info(d, &info);
+  ss = info.sector_size != 0 ? info.sector_size : 512u;
+  if (at % ss != 0 || length % ss != 0)
+    return kernel_error(0x56E, "BlockAlign:A block device is read and written in whole sectors");
+  if (!memcheck_caller(buffer, length, !write))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  first = at / ss;
+  if (first >= info.sectors)
+    return write ? kernel_error(0x100C6, "DiscFull:Disc full") : NULL;
+  count = length / ss;
+  if (count > info.sectors - first)
+    count = info.sectors - first;         /* a read stops at the end, as a file's does */
+  while (count > 0 && e == NULL) {
+    uint32_t n = count > BLOCK_PIECE ? BLOCK_PIECE : (uint32_t)count;
+    e = write ? block_write(d, first, n, (const void *)(uintptr_t)buffer)
+              : block_read(d, first, n, (void *)(uintptr_t)buffer);
+    if (e == NULL) {
+      first += n;
+      count -= n;
+      buffer += (uint64_t)n * ss;
+      *done += (uint64_t)n * ss;
+    }
+  }
+  return *done > 0 ? NULL : e;
+}
+
+const os_error_t *descriptor_transfer(process_t *p, open_file_t *open, bool write, int64_t at,
+                                      uint64_t buffer, uint64_t length, uint64_t *done)
+{
+  const os_error_t *e;
+  uint64_t          where;
+  uint64_t          state;
+  bool              moves = at < 0;
+
+  *done = 0;
+  state = spinlock_acquire(&p->lock);
+  where = moves ? open->offset : (uint64_t)at;
+  spinlock_release(&p->lock, state);
+  if ((open->flags & O_PATH) != 0 || (open->flags & O_DIRECTORY) != 0)
+    return kernel_error(0x413, "NotOpenForReading:Not open for reading");
+  switch (open->kind) {
+  case DESCRIPTOR_FILE:
+    if (open->file == NULL)
+      return bad_descriptor(0);
+    if (write && (open->flags & O_ACCMODE) == O_RDONLY)
+      return kernel_error(0x493, "DescNotWritable:That descriptor is not open for writing");
+    if (write) {
+      if (where > (uint64_t)INT64_MAX || length > (uint64_t)INT64_MAX - where)
+        return too_large();
+      if ((open->flags & O_APPEND) != 0)
+        (void)vfs_extent(open->file, &where);
+      e = vfs_write(open->file, where, buffer, length);
+      *done = e == NULL ? length : 0;
+    } else
+      e = vfs_read(open->file, where, buffer, length, done);
+    break;
+  case DESCRIPTOR_BLOCK:
+    e = block_transfer(open, write, where, buffer, length, done);
+    break;
+  case DESCRIPTOR_PIPE:
+    if (!memcheck_caller(buffer, length, !write))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    e = write ? pipe_write(open->pipe, buffer, length, false, done)
+              : pipe_read(open->pipe, buffer, length, false, done);
+    moves = false;
+    break;
+  case DESCRIPTOR_SOURCE: {
+    descriptor_rw_fn rw;
+    void            *workspace;
+    if (__atomic_load_n(&open->detached, __ATOMIC_ACQUIRE))
+      return source_closed();
+    if ((rw = source_rw(open, &workspace)) == NULL)
+      return kernel_error(0x4ED, "DescIsSource:That descriptor is a module's handle");
+    if (!memcheck_caller(buffer, length, !write))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    e = rw(open->handle, write, (void *)(uintptr_t)buffer, length, done, workspace);
+    moves = false;
+    break;
+  }
+  default:
+    return kernel_error(0x567, "RingBadRequest:Bad ring request");
+  }
+  if (e == NULL && moves) {
+    state = spinlock_acquire(&p->lock);
+    open->offset = where + *done;
+    spinlock_release(&p->lock, state);
+  }
+  if (write)
+    process_io_write(e == NULL ? *done : 0);
+  else
+    process_io_read(e == NULL ? *done : 0);
+  return e;
+}
+
+const os_error_t *descriptor_sync_open(open_file_t *open)
+{
+  const os_error_t *e;
+
+  if (open->kind == DESCRIPTOR_BLOCK) {
+    block_device_t *d = open->dir_name != NULL ? block_find(open->dir_name) : NULL;
+    return d != NULL ? block_sync(d) : kernel_error(0x4D5, "DiscNotPresent:Disc not present");
+  }
+  if (open->kind != DESCRIPTOR_FILE || open->file == NULL)
+    return kernel_error(0x494, "DescNoSync:That descriptor has nothing to write back");
+  e = pagecache_sync(open->file->node);
+  if (e == NULL) {
+    vfs_stamp(open->file);
+    e = vfs_sync(open->file);
+  }
+  return e;
+}
+
+void descriptor_event_count(process_t *p, open_file_t *open, uint64_t n)
+{
+  uint64_t state = spinlock_acquire(&p->lock);
+  if (open->count <= EVENT_MOST - n)
+    open->count += n;
+  spinlock_release(&p->lock, state);
+  epoll_changed_key(open);
+}
+
+/* BlockOpen (reason &2A): an administrator's descriptor on a block
+ * device.  Writing is refused while anything is mounted on the device or
+ * a partition of it: the filing system's own idea of the disc would be
+ * wrong under it. */
+static const os_error_t *block_open(swi_t *s, process_t *me)
+{
+  char              name[16];
+  block_device_t   *d, *whole;
+  open_file_t      *open;
+  unsigned          how = (unsigned)s->r[2], fd = 0;
+  const os_error_t *e;
+  size_t            n;
+
+  if (!cred_admin(me))
+    return kernel_error(0x46F, "NotAdministrator:Only an administrator can do that");
+  if (!memcheck(s, s->r[1], 1, false))
+    return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+  for (n = 0; n < sizeof name - 1; n++) {
+    if (!memcheck(s, s->r[1] + n, 1, false))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    name[n] = ((const char *)(uintptr_t)s->r[1])[n];
+    if (name[n] == '\0')
+      break;
+  }
+  name[n] = '\0';
+  if ((d = block_find(name)) == NULL)
+    return kernel_error(0x4D5, "DiscNotPresent:Disc not present");
+  if ((how & O_ACCMODE) != O_RDONLY) {
+    whole = block_whole(d);
+    for (vfs_mount_t *m = vfs_next_mount(NULL); m != NULL; m = vfs_next_mount(m))
+      if (m->device != NULL && block_whole(m->device) == whole)
+        return kernel_error(0x56F, "BlockMounted:Something is mounted on that device");
+  }
+  if ((open = descriptor_open_file(NULL, (how & (O_ACCMODE | O_CLOEXEC)), 0)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+  open->kind = DESCRIPTOR_BLOCK;
+  if ((open->dir_name = system_heap_claim(strlen(name) + 1)) == NULL) {
+    let_go(open);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+  }
+  strcpy(open->dir_name, name);
+  if ((e = descriptor_give(me, open, (how & O_CLOEXEC) != 0, &fd)) != NULL) {
+    let_go(open);
+    return e;
+  }
+  s->r[0] = fd;
+  return NULL;
+}
+
+/* RingCreate (reason &28). */
+static const os_error_t *ring_create(swi_t *s, process_t *me)
+{
+  struct ioring    *r = NULL;
+  open_file_t      *open, *event = NULL;
+  unsigned          entries = (unsigned)s->r[2], n = 1, fd = 0;
+  const os_error_t *e;
+
+  if (entries == 0 || entries > IORING_MOST)
+    return kernel_error(0x567, "RingBadRequest:Bad ring request");
+  while (n < entries)
+    n <<= 1;
+  if (s->r[1] == 0) {
+    s->r[0] = 0;
+    s->r[1] = ioring_size(n);
+    return NULL;
+  }
+  if ((int64_t)s->r[4] >= 0) {
+    if ((event = descriptor_get(me, (unsigned)s->r[4])) == NULL)
+      return bad_descriptor((unsigned)s->r[4]);
+    if (event->kind != DESCRIPTOR_EVENT) {
+      descriptor_drop(event);
+      return kernel_error(0x567, "RingBadRequest:Bad ring request");
+    }
+  }
+  if ((open = descriptor_open_file(NULL, O_RDWR | ((unsigned)s->r[3] & O_NONBLOCK), 0)) == NULL) {
+    if (event != NULL)
+      descriptor_drop(event);
+    return kernel_error(0x184, "NoSpace:Not enough memory for a descriptor");
+  }
+  open->kind = DESCRIPTOR_RING;
+  if ((e = ioring_create(me, s->r[1], n, (unsigned)s->r[3] & O_NONBLOCK, event, &r)) != NULL) {
+    if (event != NULL)
+      descriptor_drop(event);
+    let_go(open);
+    return e;
+  }
+  open->ring = r;
+  /* Always closed by exec: the memory it names goes with the program. */
+  if ((e = descriptor_give(me, open, true, &fd)) != NULL) {
+    let_go(open);
+    return e;
+  }
+  s->r[0] = fd;
+  return NULL;
+}
+
+/* RingEnter (reason &29). */
+static const os_error_t *ring_enter(swi_t *s, process_t *me, unsigned fd)
+{
+  open_file_t      *open = descriptor_get(me, fd);
+  unsigned          taken = 0;
+  const os_error_t *e;
+
+  if (open == NULL)
+    return bad_descriptor(fd);
+  if (open->kind != DESCRIPTOR_RING || open->ring == NULL) {
+    descriptor_drop(open);
+    return kernel_error(0x569, "RingBad:That is not a ring");
+  }
+  e = ioring_enter(s, open->ring, (unsigned)s->r[2], (unsigned)s->r[3], (unsigned)s->r[4],
+                   (int64_t)s->r[5], s->r[6], &taken);
+  descriptor_drop(open);
+  s->r[0] = taken;
+  return e;
 }
 
 void descriptor_drop(open_file_t *open)
@@ -1199,7 +1477,10 @@ bool descriptors_fork(process_t *child, process_t *parent)
   }
   if (parent->descriptors != NULL)
     for (unsigned i = 0; i < parent->descriptors->size; i++)
-      if (entry_open(parent->descriptors, i) != NULL) {
+      if (entry_open(parent->descriptors, i) != NULL &&
+          entry_open(parent->descriptors, i)->kind != DESCRIPTOR_RING) {
+        /* A ring is its task's: it names the parent's memory, and its
+         * requests run in the parent's address space (h.ioring). */
         d->entry[i] = parent->descriptors->entry[i];
         hold(d->entry[i].open);
       }
@@ -1222,7 +1503,8 @@ void descriptors_exec(process_t *p, process_t *from)
   if (p->descriptors == NULL)
     return;
   for (unsigned i = 0; i < d->size; i++)
-    if (entry_open(d, i) != NULL && !d->entry[i].close_on_exec) {
+    if (entry_open(d, i) != NULL && !d->entry[i].close_on_exec &&
+        entry_open(d, i)->kind != DESCRIPTOR_RING) {
       p->descriptors->entry[i] = d->entry[i];
       hold(d->entry[i].open);
     }
@@ -2533,6 +2815,7 @@ const os_error_t *descriptor_stat_block(process_t *p, unsigned fd, uint8_t *bloc
     case DESCRIPTOR_UNIXSOCK: mode = 0140777u; break;   /* S_IFSOCK */
     case DESCRIPTOR_SOURCE:   mode = 0140777u; break;   /* a socket, as the Internet's are */
     case DESCRIPTOR_FILE:     mode = 0100644u; break;   /* S_IFREG */
+    case DESCRIPTOR_BLOCK:    mode = 0060600u; break;   /* S_IFBLK, root's */
     default:                  mode = 0010600u; break;   /* the rest read alike */
     }
     if (open->kind == DESCRIPTOR_FILE && open->file != NULL)
@@ -2650,7 +2933,8 @@ const os_error_t *swi_descriptor(swi_t *s)
     }
     kind = open->kind;
     at = positioned ? s->r[4] : open->offset;
-    if (positioned && kind != DESCRIPTOR_FILE && kind != DESCRIPTOR_DEVICE) {
+    if (positioned && kind != DESCRIPTOR_FILE && kind != DESCRIPTOR_DEVICE &&
+        kind != DESCRIPTOR_BLOCK) {
       spinlock_release(&me->lock, state);
       return kernel_error(0x4C4, "DescNoSeek:Only a file can be seeked");
     }
@@ -2738,6 +3022,10 @@ const os_error_t *swi_descriptor(swi_t *s)
           done = 128;
         }
       }
+    } else if (kind == DESCRIPTOR_BLOCK) {
+      e = block_transfer(open, write, at, buffer, length, &done);
+    } else if (kind == DESCRIPTOR_RING) {
+      e = kernel_error(0x567, "RingBadRequest:Bad ring request");
     } else if (kind == DESCRIPTOR_DEVICE) {
       /* /dev/null, zero, random and urandom: everything written is taken
        * and gone; null reads as the end of a file, zero as zeros. */
@@ -2808,7 +3096,7 @@ const os_error_t *swi_descriptor(swi_t *s)
       e = vfs_read(open->file, at, buffer, length, &done);
     }
     state = spinlock_acquire(&me->lock);
-    if (kind == DESCRIPTOR_FILE && e == NULL && !positioned)
+    if ((kind == DESCRIPTOR_FILE || kind == DESCRIPTOR_BLOCK) && e == NULL && !positioned)
       open->offset = at + done;
     spinlock_release(&me->lock, state);
     let_go(open);
@@ -2890,17 +3178,14 @@ const os_error_t *swi_descriptor(swi_t *s)
       spinlock_release(&me->lock, state);
       return bad_descriptor(fd);
     }
-    if (open->kind != DESCRIPTOR_FILE || open->file == NULL) {
+    if ((open->kind != DESCRIPTOR_FILE || open->file == NULL) &&
+        open->kind != DESCRIPTOR_BLOCK) {
       spinlock_release(&me->lock, state);
       return kernel_error(0x494, "DescNoSync:That descriptor has nothing to write back");
     }
     hold(open);
     spinlock_release(&me->lock, state);
-    e = pagecache_sync(open->file->node);
-    if (e == NULL) {
-      vfs_stamp(open->file);
-      e = vfs_sync(open->file);
-    }
+    e = descriptor_sync_open(open);
     let_go(open);
     return e;
   }
@@ -3581,6 +3866,12 @@ const os_error_t *swi_descriptor(swi_t *s)
     return open != NULL ? NULL : bad_descriptor(fd);
   case 19:                                 /* ReadDirectory */
     return read_directory(s, me, fd);
+  case 40:                                 /* RingCreate */
+    return ring_create(s, me);
+  case 41:                                 /* RingEnter */
+    return ring_enter(s, me, fd);
+  case 42:                                 /* BlockOpen */
+    return block_open(s, me);
   case 28:                                 /* Poll: poll and select, no descriptor taken */
     return poll_once(s, me);
   case 29:                                 /* ClaimTerminal: a handed terminal's far end */
@@ -3697,6 +3988,10 @@ unsigned descriptor_describe(process_t *p, procdesc_fd_t *out, unsigned most)
       }
       snprintf(r->name, sizeof r->name, "%s", open->dir_name != NULL ? open->dir_name : "/");
       break;
+    case DESCRIPTOR_BLOCK:
+      r->kind = PROCDESC_FD_DEVICE;
+      snprintf(r->name, sizeof r->name, "/dev/%s", open->dir_name != NULL ? open->dir_name : "?");
+      break;
     case DESCRIPTOR_TERMINAL:
       r->kind = PROCDESC_FD_TERMINAL;
       if (open->terminal == 0)
@@ -3749,6 +4044,7 @@ unsigned descriptor_describe(process_t *p, procdesc_fd_t *out, unsigned most)
                          : open->kind == DESCRIPTOR_EVENT  ? "[eventfd]"
                          : open->kind == DESCRIPTOR_MQUEUE ? "[mqueue]"
                          : open->kind == DESCRIPTOR_INOTIFY ? "inotify"
+                         : open->kind == DESCRIPTOR_RING    ? "[io_uring]"
                                                            : "[unknown]";
       r->kind = PROCDESC_FD_ANON;
       snprintf(r->name, sizeof r->name, "anon_inode:%s", what);

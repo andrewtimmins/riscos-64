@@ -1,0 +1,834 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Asynchronous I/O for programs: rings of requests (h.ioring;
+ * Doc.Plans.FSFeatures 1).
+ *
+ * A ring is a block of the program's memory (the queues) and this
+ * kernel record.  RingEnter, on the program's thread, copies the entries
+ * it takes into requests; a request goes on the pool's queue unless its
+ * ring's order holds it back (a drain, or a link waiting for the one
+ * before it).  A pool of kernel threads takes requests from the queue,
+ * each entering the task's address space as its own thread would
+ * (sched_adopt, for_program), does the work through the same calls
+ * OS_Descriptor's reads and writes use, and posts the completion into the
+ * ring.  So as many requests are inside the VFS and the block layer at
+ * once as there are workers busy, and the block layer's per-device
+ * queues (Doc.Plans.BlockLayer 2.1) take as many as each driver can.
+ *
+ * Locks: the pool's spinlock (the queue and the idle count); each ring's
+ * spinlock (its counts, its held list, its requests' states), never held
+ * across anything that may fault or sleep; each ring's mutex, held while
+ * a completion is written into the program's memory, which may fault.
+ * The mutex is taken before the spinlock, never inside it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "descriptor.h"
+#include "epoll.h"
+#include "futex.h"
+#include "ioring.h"
+#include "kmessages.h"
+#include "log.h"
+#include "memcheck.h"
+#include "mutex.h"
+#include "osthread.h"
+#include "process.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "string.h"
+#include "swi.h"
+#include "thread.h"
+#include "waitq.h"
+
+#define WORKERS_MOST 64u
+#define POLL_SLICE_NS 20000000          /* a waiting poll looks for a cancel this often */
+#define VECTORS_MOST 1024u              /* IOV_MAX */
+
+typedef struct request {
+  struct request *next;                 /* the pool's queue, or the ring's held list */
+  struct request *link;                 /* the next of its chain (IOSQE_IO_LINK) */
+  struct request *all_next;             /* the ring's list of every request it has */
+  struct ioring  *ring;
+  open_file_t    *open;                 /* counted while it runs; NULL for NOP, cancel */
+  uint64_t        off, addr, user_data;
+  uint32_t        len, op_flags;
+  int32_t         fd;
+  uint8_t         opcode, flags;
+  uint8_t         state;
+  volatile bool   cancel;               /* a waiting poll: stop */
+} request_t;
+
+#define REQ_HELD    0u                  /* behind a drain, or a link not yet reached */
+#define REQ_QUEUED  1u                  /* on the pool's queue */
+#define REQ_RUNNING 2u                  /* a worker has it */
+
+struct ioring {
+  spinlock_t    lock;
+  mutex_t       cq_mutex;
+  process_t    *owner;                  /* pinned for the ring's life */
+  uint64_t      block;                  /* the program's ring block */
+  unsigned      sq_entries, cq_entries;
+  uint32_t      sq_head;                /* the kernel's copies of its own words */
+  uint32_t      cq_tail;
+  unsigned      flags;
+  open_file_t  *event;                  /* an eventfd counted at each completion */
+  unsigned      outstanding;            /* taken, not yet completed (held included) */
+  unsigned      dispatched;             /* queued or running */
+  bool          draining;               /* a drain is dispatched */
+  bool          closing;
+  request_t    *held, *held_tail;       /* in submission order */
+  request_t    *all;                    /* every request not yet completed */
+  request_t    *last_linker;            /* the last taken had IO_LINK and is live */
+  bool          prev_link;              /* the last taken had IO_LINK */
+  bool          prev_link_failed;       /* and has already failed */
+  uint32_t      done;                   /* bumped at each completion; the closer waits */
+  os_error_t    last_error;
+};
+
+static spinlock_t pool_lock = SPINLOCK_INIT;
+static request_t *queue_head, *queue_tail;
+static unsigned   workers, idle, running, most_running;
+static uint64_t   requests_run;
+static volatile uint64_t pool_gen;
+static waitq_t    pool_wait = WAITQ_INIT;
+
+/* --- Errors ---------------------------------------------------------- */
+
+static const os_error_t *bad_request(void)
+{
+  return kernel_error(0x567, "RingBadRequest:Bad ring request");
+}
+
+static const os_error_t *ring_busy(void)
+{
+  return kernel_error(0x568, "RingBusy:That ring has as many requests as it can complete");
+}
+
+static const os_error_t *bad_ring(void)
+{
+  return kernel_error(0x569, "RingBad:The ring's memory cannot be read and written");
+}
+
+#define ERR_CANCELLED   0x56Au
+#define ERR_RUNNING     0x56Bu
+#define ERR_NOT_FOUND   0x56Cu
+
+static int32_t neg(uint32_t number)
+{
+  return -(int32_t)(number & 0x7FFFFFFFu);
+}
+
+/* --- The ring block ---------------------------------------------------- */
+
+uint64_t ioring_size(unsigned entries)
+{
+  return IORING_SQES + (uint64_t)entries * IORING_SQE_SIZE +
+         (uint64_t)entries * 2u * IORING_CQE_SIZE;
+}
+
+static volatile uint32_t *word(const struct ioring *r, unsigned at)
+{
+  return (volatile uint32_t *)(uintptr_t)(r->block + at);
+}
+
+static uint64_t cqes(const struct ioring *r)
+{
+  return r->block + IORING_SQES + (uint64_t)r->sq_entries * IORING_SQE_SIZE;
+}
+
+struct process *ioring_owner(const struct ioring *r)
+{
+  return r->owner;
+}
+
+/* --- The pool ---------------------------------------------------------- */
+
+static void worker(void *unused);
+
+static void dispatch(request_t *q)
+{
+  uint64_t state;
+  bool     more = false;
+
+  q->state = REQ_QUEUED;
+  q->next = NULL;
+  state = spinlock_acquire(&pool_lock);
+  if (queue_tail != NULL)
+    queue_tail->next = q;
+  else
+    queue_head = q;
+  queue_tail = q;
+  pool_gen++;
+  if (idle == 0 && workers < WORKERS_MOST) {
+    workers++;
+    more = true;
+  }
+  spinlock_release(&pool_lock, state);
+  if (more && thread_create("ring worker", worker, NULL, 1, THREAD_ANY_CPU) == NULL) {
+    state = spinlock_acquire(&pool_lock);
+    workers--;
+    spinlock_release(&pool_lock, state);
+  }
+  waitq_wake_all(&pool_wait);
+}
+
+/* Under r->lock: what the held list lets go now, taken off it and put
+ * on the list given, to be dispatched with the lock let go. */
+static request_t *release_held(struct ioring *r)
+{
+  request_t *go = NULL, **tail = &go;
+
+  while (r->held != NULL && !r->draining) {
+    request_t *q = r->held;
+    if ((q->flags & IOSQE_IO_DRAIN) != 0 && r->dispatched != 0)
+      break;                            /* everything before it first */
+    r->held = q->next;
+    if (r->held == NULL)
+      r->held_tail = NULL;
+    if ((q->flags & IOSQE_IO_DRAIN) != 0)
+      r->draining = true;
+    r->dispatched++;
+    q->next = NULL;
+    *tail = q;
+    tail = &q->next;
+  }
+  return go;
+}
+
+static void dispatch_list(request_t *go)
+{
+  while (go != NULL) {
+    request_t *next = go->next;
+    dispatch(go);
+    go = next;
+  }
+}
+
+/* --- Completing ---------------------------------------------------------- */
+
+/* The completion written into the program's memory, as its thread: by a
+ * worker in the task's space, or by RingEnter on the task's thread.
+ * Nothing is written once the ring is closing (its program has let it
+ * go). */
+static void post(struct ioring *r, uint64_t user_data, int32_t res)
+{
+  process_t *p = r->owner;
+  bool       posted = false;
+
+  mutex_lock(&r->cq_mutex);
+  if (!r->closing) {
+    uint64_t at = cqes(r) + (uint64_t)(r->cq_tail & (r->cq_entries - 1u)) * IORING_CQE_SIZE;
+    if (memcheck_program(p, at, IORING_CQE_SIZE, true) &&
+        memcheck_program(p, r->block, IORING_SQES, true)) {
+      uint32_t zero = 0;
+      memcpy((void *)(uintptr_t)at, &user_data, 8);
+      memcpy((void *)(uintptr_t)(at + 8), &res, 4);
+      memcpy((void *)(uintptr_t)(at + 12), &zero, 4);
+      r->cq_tail++;
+      __atomic_store_n(word(r, IORING_CQ_TAIL), r->cq_tail, __ATOMIC_RELEASE);
+      posted = true;
+    } else {
+      klog("ioring: task %u's ring at &%lX cannot be written: a completion lost",
+           p->id, (unsigned long)r->block);
+    }
+  }
+  mutex_unlock(&r->cq_mutex);
+  if (posted) {
+    (void)futex_wake_program(p, r->block + IORING_CQ_TAIL, 0x7FFFFFFFu);
+    if (r->event != NULL)
+      descriptor_event_count(p, r->event, 1);
+    epoll_changed_key(r);
+  }
+}
+
+static void forget(struct ioring *r, request_t *q)
+{
+  for (request_t **at = &r->all; *at != NULL; at = &(*at)->all_next)
+    if (*at == q) {
+      *at = q->all_next;
+      break;
+    }
+}
+
+static void finish(request_t *q, int32_t res, bool was_dispatched);
+
+/* A chain's rest, cancelled because the one before failed. */
+static void cancel_chain(request_t *q)
+{
+  while (q != NULL) {
+    request_t *next = q->link;
+    q->link = NULL;
+    finish(q, neg(ERR_CANCELLED), false);
+    q = next;
+  }
+}
+
+/* q is done: its completion posted, its order let go, it freed. */
+static void finish(request_t *q, int32_t res, bool was_dispatched)
+{
+  struct ioring *r = q->ring;
+  request_t     *go, *link = q->link;
+  uint64_t       state;
+
+  post(r, q->user_data, res);
+  if (q->open != NULL)
+    descriptor_drop(q->open);
+  state = spinlock_acquire(&r->lock);
+  forget(r, q);
+  if (r->last_linker == q) {            /* the next taken is not its chain's now */
+    r->last_linker = NULL;
+    r->prev_link_failed = res < 0;
+  }
+  r->outstanding--;
+  if (was_dispatched) {
+    r->dispatched--;
+    if ((q->flags & IOSQE_IO_DRAIN) != 0)
+      r->draining = false;
+  }
+  if (link != NULL && res >= 0 && !r->closing) {
+    r->dispatched++;                    /* the next of the chain goes now */
+    q->link = NULL;
+  } else if (link != NULL) {
+    q->link = NULL;
+  }
+  go = release_held(r);
+  r->done++;
+  spinlock_release(&r->lock, state);
+  if (link != NULL) {
+    if (res >= 0 && !r->closing)
+      dispatch(link);
+    else
+      cancel_chain(link);
+  }
+  dispatch_list(go);
+  (void)futex_wake_kernel(&r->done, 0x7FFFFFFFu);
+  system_heap_free(q);
+}
+
+/* --- Running a request --------------------------------------------------- */
+
+static int32_t result_of(struct ioring *r, const os_error_t *e, uint64_t value)
+{
+  if (e == NULL)
+    return value > 0x7FFFFFFFu ? 0x7FFFFFFF : (int32_t)value;
+  mutex_lock(&r->cq_mutex);
+  memcpy(&r->last_error, e, sizeof r->last_error);
+  r->last_error.errmess[sizeof r->last_error.errmess - 1] = '\0';
+  mutex_unlock(&r->cq_mutex);
+  return neg(e->errnum);
+}
+
+static int32_t run_vectors(process_t *p, request_t *q, bool write)
+{
+  uint64_t          total = 0;
+  int64_t           at = (int64_t)q->off;
+  const os_error_t *e = NULL;
+
+  if (q->len > VECTORS_MOST || !memcheck_caller(q->addr, (uint64_t)q->len * 16u, false))
+    return result_of(q->ring, bad_request(), 0);
+  for (uint32_t i = 0; i < q->len && e == NULL; i++) {
+    uint64_t base, length, done = 0;
+    memcpy(&base, (const void *)(uintptr_t)(q->addr + i * 16u), 8);
+    memcpy(&length, (const void *)(uintptr_t)(q->addr + i * 16u + 8), 8);
+    if (length == 0)
+      continue;
+    e = descriptor_transfer(p, q->open, write, at, base, length, &done);
+    if (e == NULL) {
+      total += done;
+      if (at >= 0)
+        at += (int64_t)done;
+      if (done < length)
+        break;                          /* the end of the file */
+    }
+  }
+  if (e != NULL && total > 0)
+    e = NULL;                           /* what was done, as readv says */
+  return result_of(q->ring, e, total);
+}
+
+static int32_t run_poll(process_t *p, request_t *q)
+{
+  epoll_t          *e = epoll_new(1);
+  const os_error_t *err;
+  int32_t           res = 0;
+
+  if (e == NULL)
+    return result_of(q->ring, kernel_error(0x184, "NoSpace:Not enough memory"), 0);
+  e->own = true;
+  err = epoll_control(e, EPOLL_ADD, (unsigned)q->fd, q->op_flags | EPOLLERR | EPOLLHUP, 0);
+  while (err == NULL) {
+    epoll_event_t ev;
+    unsigned      count = 0;
+    if (q->cancel || q->ring->closing) {
+      res = neg(ERR_CANCELLED);
+      break;
+    }
+    err = epoll_wait(p, e, &ev, 1, POLL_SLICE_NS, &count);
+    if (err == NULL && count > 0) {
+      res = (int32_t)(ev.events & 0xFFFFu);
+      break;
+    }
+  }
+  epoll_free(e);
+  return err != NULL ? result_of(q->ring, err, 0) : res;
+}
+
+static void run(request_t *q)
+{
+  struct ioring    *r = q->ring;
+  process_t        *p = r->owner, *was;
+  thread_t         *t = thread_self();
+  bool              was_for_program;
+  const os_error_t *e = NULL;
+  uint64_t          done = 0;
+  int32_t           res;
+
+  /* The task's own thread, for this request: its memory, its faults and
+   * its credentials (c.testimages, as_program). */
+  was = sched_adopt(p);
+  was_for_program = t->for_program;
+  t->for_program = true;
+
+  switch (q->opcode) {
+  case IORING_OP_READ:
+  case IORING_OP_WRITE:
+    e = descriptor_transfer(p, q->open, q->opcode == IORING_OP_WRITE, (int64_t)q->off,
+                            q->addr, q->len, &done);
+    res = result_of(r, e, done);
+    break;
+  case IORING_OP_READV:
+  case IORING_OP_WRITEV:
+    res = run_vectors(p, q, q->opcode == IORING_OP_WRITEV);
+    break;
+  case IORING_OP_FSYNC:
+    res = result_of(r, descriptor_sync_open(q->open), 0);
+    break;
+  case IORING_OP_POLL_ADD:
+    res = run_poll(p, q);
+    break;
+  default:
+    res = 0;                            /* NOP */
+    break;
+  }
+  finish(q, res, true);
+
+  t->for_program = was_for_program;
+  (void)sched_adopt(was);
+}
+
+static void worker(void *unused)
+{
+  (void)unused;
+  for (;;) {
+    request_t *q;
+    uint64_t   state = spinlock_acquire(&pool_lock);
+
+    while (queue_head == NULL) {
+      uint64_t gen = pool_gen;
+      idle++;
+      spinlock_release(&pool_lock, state);
+      waitq_wait_while(&pool_wait, &pool_gen, gen, "ring worker");
+      state = spinlock_acquire(&pool_lock);
+      idle--;
+    }
+    q = queue_head;
+    queue_head = q->next;
+    if (queue_head == NULL)
+      queue_tail = NULL;
+    running++;
+    if (running > most_running)
+      most_running = running;
+    requests_run++;
+    spinlock_release(&pool_lock, state);
+
+    {
+      uint64_t rs = spinlock_acquire(&q->ring->lock);
+      q->state = REQ_RUNNING;
+      spinlock_release(&q->ring->lock, rs);
+    }
+    run(q);
+
+    state = spinlock_acquire(&pool_lock);
+    running--;
+    spinlock_release(&pool_lock, state);
+  }
+}
+
+void ioring_stats(unsigned *w, uint64_t *requests, unsigned *most)
+{
+  uint64_t state = spinlock_acquire(&pool_lock);
+  *w = workers;
+  *requests = requests_run;
+  *most = most_running;
+  spinlock_release(&pool_lock, state);
+}
+
+/* --- Making and closing -------------------------------------------------- */
+
+const os_error_t *ioring_create(process_t *p, uint64_t block, unsigned entries, unsigned flags,
+                                open_file_t *event, struct ioring **out)
+{
+  struct ioring *r;
+  unsigned       n = 1;
+
+  if (entries == 0 || entries > IORING_MOST)
+    return bad_request();
+  while (n < entries)
+    n <<= 1;
+  if ((block & 7) != 0 || !memcheck_program(p, block, ioring_size(n), true))
+    return bad_ring();
+  if ((r = system_heap_claim(sizeof *r)) == NULL)
+    return kernel_error(0x184, "NoSpace:Not enough memory for a ring");
+  memset(r, 0, sizeof *r);
+  r->lock = (spinlock_t)SPINLOCK_INIT;
+  r->cq_mutex = (mutex_t)MUTEX_INIT;
+  r->owner = process_pin(p->id);
+  if (r->owner == NULL) {
+    system_heap_free(r);
+    return bad_ring();
+  }
+  r->block = block;
+  r->sq_entries = n;
+  r->cq_entries = n * 2u;
+  r->flags = flags;
+  r->event = event;
+  memset((void *)(uintptr_t)block, 0, IORING_SQES);
+  *word(r, IORING_SQ_MASK) = n - 1u;
+  *word(r, IORING_SQ_ENTRIES) = n;
+  *word(r, IORING_CQ_MASK) = n * 2u - 1u;
+  *word(r, IORING_CQ_ENTRIES) = n * 2u;
+  *out = r;
+  return NULL;
+}
+
+/* Under r->lock: q taken off whatever list holds it, if it has not
+ * started.  True if it was; *dispatched says whether it was counted as
+ * dispatched (on the pool's queue). */
+static bool unhook(struct ioring *r, request_t *q, bool *dispatched)
+{
+  *dispatched = false;
+  if (q->state == REQ_HELD) {
+    request_t **at = &r->held, *prev = NULL;
+    for (; *at != NULL; prev = *at, at = &(*at)->next)
+      if (*at == q) {
+        *at = q->next;
+        if (r->held_tail == q)
+          r->held_tail = prev;
+        break;
+      }
+    /* A chain's next is on no list: its predecessor lets go of it. */
+    for (request_t *u = r->all; u != NULL; u = u->all_next)
+      if (u->link == q)
+        u->link = NULL;
+    return true;
+  }
+  if (q->state == REQ_QUEUED) {
+    uint64_t    ps = spinlock_acquire(&pool_lock);
+    request_t **at = &queue_head, *prev = NULL;
+    bool        found = false;
+    for (; *at != NULL; prev = *at, at = &(*at)->next)
+      if (*at == q) {
+        *at = q->next;
+        if (queue_tail == q)
+          queue_tail = prev;
+        found = true;
+        break;
+      }
+    spinlock_release(&pool_lock, ps);
+    *dispatched = found;
+    return found;
+  }
+  return false;                         /* running */
+}
+
+/* Cancel by user_data what has not started (ASYNC_CANCEL, POLL_REMOVE),
+ * and end a waiting poll: 0 if done, else minus the error number. */
+static int32_t cancel_one(struct ioring *r, uint64_t user_data, bool polls_only)
+{
+  request_t *found = NULL, *chain = NULL;
+  uint64_t   state = spinlock_acquire(&r->lock);
+  int32_t    res = neg(ERR_NOT_FOUND);
+  bool       dispatched = false;
+
+  for (request_t *q = r->all; q != NULL; q = q->all_next) {
+    if (q->user_data != user_data || q->opcode == IORING_OP_ASYNC_CANCEL ||
+        q->opcode == IORING_OP_POLL_REMOVE)
+      continue;
+    if (polls_only && q->opcode != IORING_OP_POLL_ADD)
+      continue;
+    if (unhook(r, q, &dispatched)) {
+      found = q;
+      chain = q->link;
+      q->link = NULL;
+      res = 0;
+    } else if (q->opcode == IORING_OP_POLL_ADD) {
+      q->cancel = true;                 /* it ends within a slice */
+      res = 0;
+    } else
+      res = neg(ERR_RUNNING);
+    break;
+  }
+  spinlock_release(&r->lock, state);
+  if (found != NULL) {
+    finish(found, neg(ERR_CANCELLED), dispatched);
+    cancel_chain(chain);
+  }
+  return res;
+}
+
+void ioring_closed(struct ioring *r)
+{
+  mutex_lock(&r->cq_mutex);
+  r->closing = true;                    /* nothing more is written into the program */
+  mutex_unlock(&r->cq_mutex);
+  /* Whatever has not started is cancelled; what has is waited for (a
+   * waiting poll sees closing within a slice). */
+  for (;;) {
+    request_t *found = NULL, *chain = NULL;
+    bool       dispatched = false, any;
+    uint32_t   done;
+    uint64_t   state = spinlock_acquire(&r->lock);
+
+    done = r->done;
+    any = r->all != NULL;
+    for (request_t *u = r->all; u != NULL && found == NULL; u = u->all_next)
+      if (unhook(r, u, &dispatched)) {
+        found = u;
+        chain = u->link;
+        u->link = NULL;
+      }
+    spinlock_release(&r->lock, state);
+    if (found != NULL) {
+      finish(found, neg(ERR_CANCELLED), dispatched);
+      cancel_chain(chain);
+      continue;
+    }
+    if (!any)
+      break;
+    (void)futex_wait_kernel(&r->done, done);
+  }
+  if (r->event != NULL)
+    descriptor_drop(r->event);
+  process_unpin(r->owner);
+  system_heap_free(r);
+}
+
+/* --- RingEnter ----------------------------------------------------------- */
+
+static uint32_t pending_completions(struct ioring *r)
+{
+  uint32_t head = __atomic_load_n(word(r, IORING_CQ_HEAD), __ATOMIC_ACQUIRE);
+  return r->cq_tail - head;
+}
+
+bool ioring_readable(struct ioring *r)
+{
+  if (!memcheck_program(r->owner, r->block, IORING_SQES, false))
+    return false;
+  return pending_completions(r) != 0;
+}
+
+/* One entry taken: a request, or completed at once (a cancel, a bad
+ * entry, the rest of a chain that failed). */
+static void take(struct ioring *r, const uint8_t *sqe)
+{
+  request_t *q;
+  uint64_t   state;
+  bool       now = false, broken;
+  request_t *pred;
+
+  q = system_heap_claim(sizeof *q);
+  if (q == NULL) {
+    uint64_t ud;
+    memcpy(&ud, sqe + 32, 8);
+    post(r, ud, neg(0x184));
+    return;
+  }
+  memset(q, 0, sizeof *q);
+  q->ring = r;
+  q->opcode = sqe[0];
+  q->flags = sqe[1];
+  memcpy(&q->fd, sqe + 4, 4);
+  memcpy(&q->off, sqe + 8, 8);
+  memcpy(&q->addr, sqe + 16, 8);
+  memcpy(&q->len, sqe + 24, 4);
+  memcpy(&q->op_flags, sqe + 28, 4);
+  memcpy(&q->user_data, sqe + 32, 8);
+
+  /* What it is on. */
+  switch (q->opcode) {
+  case IORING_OP_READ:
+  case IORING_OP_WRITE:
+  case IORING_OP_READV:
+  case IORING_OP_WRITEV:
+  case IORING_OP_FSYNC:
+  case IORING_OP_POLL_ADD:
+    if (q->fd < 0 || (q->open = descriptor_get(r->owner, (unsigned)q->fd)) == NULL) {
+      q->opcode = 0xFF;                 /* completes at once with the error */
+      q->off = 0x4C0;                   /* BadDescriptor */
+    }
+    break;
+  case IORING_OP_NOP:
+  case IORING_OP_ASYNC_CANCEL:
+  case IORING_OP_POLL_REMOVE:
+    break;
+  default:
+    q->opcode = 0xFF;
+    q->off = 0x567;
+    break;
+  }
+  if ((q->flags & ~(IOSQE_IO_DRAIN | IOSQE_IO_LINK)) != 0 && q->opcode != 0xFF) {
+    q->opcode = 0xFF;
+    q->off = 0x567;
+  }
+
+  state = spinlock_acquire(&r->lock);
+  r->outstanding++;
+  q->all_next = r->all;
+  r->all = q;
+  pred = r->prev_link ? r->last_linker : NULL;
+  broken = r->prev_link && pred == NULL && r->prev_link_failed;
+  r->prev_link = (q->flags & IOSQE_IO_LINK) != 0;
+  r->last_linker = r->prev_link ? q : NULL;
+  r->prev_link_failed = false;
+  if (pred != NULL) {
+    /* The next of a chain: started by the one before it. */
+    pred->link = q;
+    q->state = REQ_HELD;
+
+  } else if (broken) {
+    r->dispatched++;                    /* the chain failed already: cancelled now */
+    q->opcode = 0xFF;
+    q->off = ERR_CANCELLED;
+    now = true;
+  } else {
+    if (r->held != NULL || r->draining ||
+        ((q->flags & IOSQE_IO_DRAIN) != 0 && r->dispatched != 0)) {
+      q->state = REQ_HELD;
+      q->next = NULL;
+      if (r->held_tail != NULL)
+        r->held_tail->next = q;
+      else
+        r->held = q;
+      r->held_tail = q;
+    } else {
+      r->dispatched++;
+      if ((q->flags & IOSQE_IO_DRAIN) != 0)
+        r->draining = true;
+      now = true;
+    }
+  }
+  spinlock_release(&r->lock, state);
+  if (!now)
+    return;
+
+  /* What completes on the caller's thread. */
+  if (q->opcode == 0xFF) {
+    finish(q, neg((uint32_t)q->off), true);
+    return;
+  }
+  if (q->opcode == IORING_OP_ASYNC_CANCEL || q->opcode == IORING_OP_POLL_REMOVE) {
+    int32_t res = cancel_one(r, q->off, q->opcode == IORING_OP_POLL_REMOVE);
+    finish(q, res, true);
+    return;
+  }
+  dispatch(q);
+}
+
+const os_error_t *ioring_enter(swi_t *s, struct ioring *r, unsigned to_submit, unsigned min_complete,
+                               unsigned flags, int64_t timeout_ns, uint64_t error_buffer,
+                               unsigned *taken)
+{
+  process_t *p = r->owner;
+  unsigned   n = 0;
+
+  *taken = 0;
+  if (process_self() != p)
+    return kernel_error(0x569, "RingBad:That ring is another task's");
+  if (!memcheck_program(p, r->block, ioring_size(r->sq_entries), true))
+    return bad_ring();
+  if ((flags & IORING_ENTER_ERROR) != 0) {
+    if (!memcheck_program(p, error_buffer, sizeof(os_error_t), true))
+      return kernel_error(0x1E4, "BuffOverflow:Buffer overflow");
+    mutex_lock(&r->cq_mutex);
+    memcpy((void *)(uintptr_t)error_buffer, &r->last_error, sizeof(os_error_t));
+    mutex_unlock(&r->cq_mutex);
+  }
+
+  while (n < to_submit) {
+    uint32_t tail = __atomic_load_n(word(r, IORING_SQ_TAIL), __ATOMIC_ACQUIRE);
+    uint8_t  sqe[IORING_SQE_SIZE];
+    uint64_t state;
+    bool     room;
+
+    if (tail == r->sq_head)
+      break;                            /* nothing more queued */
+    state = spinlock_acquire(&r->lock);
+    room = r->outstanding + pending_completions(r) < r->cq_entries;
+    spinlock_release(&r->lock, state);
+    if (!room)
+      break;
+    memcpy(sqe,
+           (const void *)(uintptr_t)(r->block + IORING_SQES +
+                                     (uint64_t)(r->sq_head & (r->sq_entries - 1u)) *
+                                         IORING_SQE_SIZE),
+           sizeof sqe);
+    r->sq_head++;
+    __atomic_store_n(word(r, IORING_SQ_HEAD), r->sq_head, __ATOMIC_RELEASE);
+    take(r, sqe);
+    n++;
+  }
+  *taken = n;
+  if (n == 0 && to_submit != 0 &&
+      __atomic_load_n(word(r, IORING_SQ_TAIL), __ATOMIC_ACQUIRE) != r->sq_head)
+    return ring_busy();
+
+  if ((flags & IORING_ENTER_GETEVENTS) != 0 && min_complete > 0) {
+    uint64_t start = 0;
+    if (timeout_ns >= 0)
+      __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(start));
+    for (;;) {
+      uint32_t          seen = __atomic_load_n(word(r, IORING_CQ_TAIL), __ATOMIC_ACQUIRE);
+      unsigned          result = 0;
+      int64_t           left = -1;
+      const os_error_t *e;
+
+      if (pending_completions(r) >= min_complete)
+        break;
+      if (__atomic_load_n(&r->outstanding, __ATOMIC_ACQUIRE) == 0)
+        break;                          /* nothing more will come */
+      if ((r->flags & O_NONBLOCK) != 0)
+        break;
+      if (timeout_ns >= 0) {
+        uint64_t now, freq;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now));
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        uint64_t gone = (now - start) * 1000u / (freq / 1000000u);
+        if ((int64_t)gone >= timeout_ns)
+          return kernel_error(0x56D, "RingTimedOut:Timed out");
+        left = timeout_ns - (int64_t)gone;
+      }
+      e = futex_wait(s, r->block + IORING_CQ_TAIL, seen, left, false, &result);
+      if (e != NULL)
+        return e;
+    }
+  }
+  return NULL;
+}
