@@ -1,0 +1,1230 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Files and directories changed (Doc.Plans.Btrfs, "P2"), on c.tree's
+ * transactions: inodes, the three items a name is (DIR_ITEM by its hash,
+ * DIR_INDEX by its order, INODE_REF back from the inode), file data in new
+ * extents (compressed as the file's property or the volume's default
+ * says), extents cut where a write or a truncation falls inside them (the
+ * kernel's btrfs_drop_extents), extended attributes, symbolic links.
+ *
+ * The rules a checker holds a volume to, which this keeps: a directory's
+ * size is twice the length of its names; an inode's nbytes is the bytes
+ * its extents use (holes not counted); every data sector of a file with
+ * checksums has one; a directory's nlink is 1; the bytes past a file's
+ * end in its last sector are zero.  Each caller (c.riscos) opens the
+ * transaction and commits it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "btrfs.h"
+#include "bwrite.h"
+#include "bwfs.h"
+
+#define S_IFMT  0170000u
+#define S_IFDIR 0040000u
+#define S_IFREG 0100000u
+#define S_IFLNK 0120000u
+
+static uint64_t round_up(uint64_t x, uint64_t a) { return (x + a - 1) / a * a; }
+static uint64_t round_down(uint64_t x, uint64_t a) { return x / a * a; }
+
+/* --- the tree and objectid an ino is ------------------------------------------------------ */
+
+_kernel_oserror *btrfs_w_root(btrfs_volume_t *v, uint64_t ino, btrfs_root_t **r, uint64_t *obj)
+{
+  unsigned idx = (unsigned)(ino >> BTRFS_INO_SHIFT);
+
+  if (idx >= v->subvol_count || v->subvols[idx].missing)
+    return &btrfs_err_not_found;
+  if (v->subvols[idx].read_only)
+    return &btrfs_err_read_only;               /* a read-only snapshot */
+  *obj = ino & BTRFS_INO_MASK;
+  return btrfs_root_get(v, v->subvols[idx].id, r);
+}
+
+/* An item read (a copy), exactly that key. */
+static _kernel_oserror *read_item(btrfs_volume_t *v, btrfs_root_t *r, const btrfs_key_t *key,
+                                  uint8_t *buf, uint32_t room, uint32_t *size, bool *found)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  *found = false;
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search(&p, r->bytenr, r->level, key);
+  if (e == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (btrfs_key_cmp(&k, key) == 0) {
+      *found = true;
+      if (buf != NULL)
+        memcpy(buf, d, s < room ? s : room);
+      if (size != NULL)
+        *size = s;
+    }
+  }
+  btrfs_path_free(&p);
+  return e;
+}
+
+/* --- inodes -------------------------------------------------------------------------------- */
+
+_kernel_oserror *btrfs_w_inode_read(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint8_t item[160])
+{
+  btrfs_key_t      k = { obj, BTRFS_INODE_ITEM, 0 };
+  bool             found;
+  uint32_t         size = 0;
+  _kernel_oserror *e = read_item(v, r, &k, item, 160, &size, &found);
+
+  if (e != NULL)
+    return e;
+  if (!found)
+    return &btrfs_err_not_found;
+  return size < 160 ? &btrfs_err_corrupt : NULL;
+}
+
+/* The inode item written back, marked as changed in this transaction. */
+_kernel_oserror *btrfs_w_inode_write(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint8_t item[160])
+{
+  btrfs_wpath_t    p;
+  btrfs_key_t      k = { obj, BTRFS_INODE_ITEM, 0 }, kk;
+  bool             found;
+  uint8_t         *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  btrfs_put64(item + 8, ((btrfs_write_t *)v->w)->transid);
+  btrfs_put64(item + 72, btrfs_le64(item + 72) + 1);     /* sequence */
+  if ((e = btrfs_wsearch(r, v, &k, 0, &p, &found)) != NULL)
+    return e;
+  if (!found)
+    return &btrfs_err_not_found;
+  btrfs_witem(&p, &kk, &d, &s);
+  memcpy(d, item, 160);
+  r->changed = r->fs_changed = true;
+  return NULL;
+}
+
+static int64_t now(btrfs_volume_t *v) { return (int64_t)((btrfs_write_t *)v->w)->now_ns; }
+
+static void touch(btrfs_volume_t *v, uint8_t *item, bool m, bool c)
+{
+  if (m)
+    btrfs_put_time(item + 136, now(v));
+  if (c)
+    btrfs_put_time(item + 124, now(v));
+}
+
+/* The next free objectid in the tree. */
+static _kernel_oserror *next_objectid(btrfs_volume_t *v, btrfs_root_t *r, uint64_t *obj)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      key = { BTRFS_LAST_FREE, 255, UINT64_MAX }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  *obj = BTRFS_FIRST_FREE + 1;
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search_le(&p, r->bytenr, r->level, &key);
+  if (e == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid >= BTRFS_FIRST_FREE && k.objectid < BTRFS_LAST_FREE)
+      *obj = k.objectid + 1;
+  }
+  btrfs_path_free(&p);
+  if (e == NULL && *obj >= BTRFS_LAST_FREE)
+    e = &btrfs_err_full;
+  return e;
+}
+
+/* --- names ----------------------------------------------------------------------------------- */
+
+static uint8_t ftype_of(uint32_t mode)
+{
+  switch (mode & S_IFMT) {
+  case S_IFDIR:  return BTRFS_FT_DIR;
+  case S_IFREG:  return BTRFS_FT_REG;
+  case S_IFLNK:  return BTRFS_FT_SYMLINK;
+  case 0010000u: return BTRFS_FT_FIFO;
+  case 0140000u: return BTRFS_FT_SOCK;
+  case 0020000u: return BTRFS_FT_CHR;
+  case 0060000u: return BTRFS_FT_BLK;
+  }
+  return BTRFS_FT_UNKNOWN;
+}
+
+static _kernel_oserror *next_index(btrfs_volume_t *v, btrfs_root_t *r, uint64_t dir, uint64_t *index)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      key = { dir, BTRFS_DIR_INDEX, UINT64_MAX }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  *index = 2;
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search_le(&p, r->bytenr, r->level, &key);
+  if (e == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid == dir && k.type == BTRFS_DIR_INDEX && k.offset + 1 > *index)
+      *index = k.offset + 1;
+  }
+  btrfs_path_free(&p);
+  return e;
+}
+
+/* An entry added to an item holding entries (a DIR_ITEM with others of
+ * the same hash, an INODE_REF with other names): made, or grown. */
+static _kernel_oserror *append(btrfs_volume_t *v, btrfs_root_t *r, const btrfs_key_t *key,
+                               const uint8_t *entry, uint32_t len)
+{
+  btrfs_wpath_t    p;
+  bool             found;
+  uint8_t         *d;
+  uint32_t         s;
+  btrfs_key_t      k;
+  _kernel_oserror *e;
+
+  if ((e = btrfs_wsearch(r, v, key, (int)(len + BTRFS_ITEM_SIZE), &p, &found)) != NULL)
+    return e;
+  if (!found)
+    return btrfs_insert_copy(v, r, key, entry, len);
+  btrfs_witem(&p, &k, &d, &s);
+  if (s + len > BTRFS_LEAF_DATA(v) - BTRFS_ITEM_SIZE)
+    return &btrfs_err_full;                       /* too many names of one hash or one inode */
+  if ((e = btrfs_resize(v, &p, s + len, &d)) != NULL)
+    return e;
+  memcpy(d + s, entry, len);
+  return NULL;
+}
+
+/* An entry taken out of such an item: len bytes at at; the item goes if
+ * that was all of it. */
+static _kernel_oserror *cut(btrfs_volume_t *v, btrfs_root_t *r, const btrfs_key_t *key,
+                            uint32_t at, uint32_t len)
+{
+  btrfs_wpath_t    p;
+  bool             found;
+  uint8_t         *d;
+  uint32_t         s;
+  btrfs_key_t      k;
+  _kernel_oserror *e;
+
+  if ((e = btrfs_wsearch(r, v, key, 0, &p, &found)) != NULL)
+    return e;
+  if (!found)
+    return &btrfs_err_corrupt;
+  btrfs_witem(&p, &k, &d, &s);
+  if (at + len > s)
+    return &btrfs_err_corrupt;
+  if (len == s)
+    return btrfs_delete(v, &p);
+  memmove(d + at, d + at + len, s - at - len);
+  return btrfs_resize(v, &p, s - len, &d);
+}
+
+/* Where a name is in a DIR_ITEM's (or XATTR_ITEM's) entries. */
+static bool find_in_dir_item(const uint8_t *d, uint32_t s, const char *name, size_t len,
+                             uint32_t *at, uint32_t *elen)
+{
+  for (uint32_t o = 0; o + 30 <= s;) {
+    uint32_t dl = btrfs_le16(d + o + 25), nl = btrfs_le16(d + o + 27);
+
+    if (o + 30 + nl + dl > s)
+      return false;
+    if (nl == len && memcmp(d + o + 30, name, len) == 0) {
+      *at = o;
+      *elen = 30 + nl + dl;
+      return true;
+    }
+    o += 30 + nl + dl;
+  }
+  return false;
+}
+
+/* A name made: DIR_ITEM, DIR_INDEX and the inode's INODE_REF; the
+ * directory's size and times. */
+static _kernel_oserror *name_add(btrfs_volume_t *v, btrfs_root_t *r, uint64_t dir, uint8_t *dir_item,
+                                 const char *name, size_t len, const btrfs_key_t *location,
+                                 uint8_t ftype, bool ref, uint64_t *index_out)
+{
+  uint8_t          entry[30 + BTRFS_NAME_MAX];
+  uint8_t          iref[10 + BTRFS_NAME_MAX];
+  btrfs_key_t      k;
+  uint64_t         index;
+  _kernel_oserror *e;
+
+  if (len == 0 || len > BTRFS_NAME_MAX)
+    return &btrfs_err_name;
+  if ((e = next_index(v, r, dir, &index)) != NULL)
+    return e;
+  btrfs_key_put(entry, location);
+  btrfs_put64(entry + 17, ((btrfs_write_t *)v->w)->transid);
+  btrfs_put16(entry + 25, 0);
+  btrfs_put16(entry + 27, (uint16_t)len);
+  entry[29] = ftype;
+  memcpy(entry + 30, name, len);
+  k.objectid = dir;
+  k.type = BTRFS_DIR_ITEM;
+  k.offset = btrfs_name_hash(name, len);
+  if ((e = append(v, r, &k, entry, (uint32_t)(30 + len))) != NULL)
+    return e;
+  k.type = BTRFS_DIR_INDEX;
+  k.offset = index;
+  if ((e = btrfs_insert_copy(v, r, &k, entry, (uint32_t)(30 + len))) != NULL)
+    return e;
+  if (ref) {
+    btrfs_put64(iref, index);
+    btrfs_put16(iref + 8, (uint16_t)len);
+    memcpy(iref + 10, name, len);
+    k.objectid = location->objectid;
+    k.type = BTRFS_INODE_REF;
+    k.offset = dir;
+    if ((e = append(v, r, &k, iref, (uint32_t)(10 + len))) != NULL)
+      return e;
+  }
+  btrfs_put64(dir_item + 16, btrfs_le64(dir_item + 16) + 2 * len);
+  touch(v, dir_item, true, true);
+  if (index_out != NULL)
+    *index_out = index;
+  return NULL;
+}
+
+/* The index of name in dir, from the inode's INODE_REF (or INODE_EXTREF). */
+static _kernel_oserror *ref_find(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint64_t dir,
+                                 const char *name, size_t len, uint64_t *index, btrfs_key_t *rk,
+                                 uint32_t *at, uint32_t *elen)
+{
+  uint8_t         *buf = malloc(65536);
+  btrfs_key_t      k = { obj, BTRFS_INODE_REF, dir };
+  uint32_t         s = 0;
+  bool             found;
+  _kernel_oserror *e;
+
+  if (buf == NULL)
+    return &btrfs_err_memory;
+  e = read_item(v, r, &k, buf, 65536, &s, &found);
+  if (e == NULL && found)
+    for (uint32_t o = 0; o + 10 <= s;) {
+      uint32_t nl = btrfs_le16(buf + o + 8);
+
+      if (o + 10 + nl > s)
+        break;
+      if (nl == len && memcmp(buf + o + 10, name, len) == 0) {
+        *index = btrfs_le64(buf + o);
+        *rk = k;
+        *at = o;
+        *elen = 10 + nl;
+        free(buf);
+        return NULL;
+      }
+      o += 10 + nl;
+    }
+  if (e == NULL && (v->incompat & BTRFS_INCOMPAT_EXTENDED_IREF) != 0) {
+    /* An extended reference: keyed by a hash of the directory and the name. */
+    uint8_t seed[8];
+
+    btrfs_put64(seed, dir);
+    (void)seed;
+    k.type = BTRFS_INODE_EXTREF;
+    k.offset = btrfs_crc32c((uint32_t)dir, name, len);
+    e = read_item(v, r, &k, buf, 65536, &s, &found);
+    if (e == NULL && found)
+      for (uint32_t o = 0; o + 18 <= s;) {
+        uint32_t nl = btrfs_le16(buf + o + 16);
+
+        if (o + 18 + nl > s)
+          break;
+        if (btrfs_le64(buf + o) == dir && nl == len && memcmp(buf + o + 18, name, len) == 0) {
+          *index = btrfs_le64(buf + o + 8);
+          *rk = k;
+          *at = o;
+          *elen = 18 + nl;
+          free(buf);
+          return NULL;
+        }
+        o += 18 + nl;
+      }
+  }
+  free(buf);
+  return e != NULL ? e : &btrfs_err_not_found;
+}
+
+/* A name taken away: its three items, and the directory's size and times. */
+static _kernel_oserror *name_del(btrfs_volume_t *v, btrfs_root_t *r, uint64_t dir, uint8_t *dir_item,
+                                 const char *name, size_t len, uint64_t obj, bool ref)
+{
+  uint8_t         *buf = malloc(65536);
+  btrfs_key_t      k = { dir, BTRFS_DIR_ITEM, btrfs_name_hash(name, len) }, rk;
+  uint32_t         s = 0, at, elen;
+  uint64_t         index = 0;
+  bool             found;
+  _kernel_oserror *e;
+
+  if (buf == NULL)
+    return &btrfs_err_memory;
+  e = read_item(v, r, &k, buf, 65536, &s, &found);
+  if (e == NULL && (!found || !find_in_dir_item(buf, s, name, len, &at, &elen)))
+    e = &btrfs_err_not_found;
+  if (e == NULL)
+    e = cut(v, r, &k, at, elen);
+  free(buf);
+  if (e != NULL)
+    return e;
+  if (ref) {
+    if ((e = ref_find(v, r, obj, dir, name, len, &index, &rk, &at, &elen)) != NULL)
+      return e;
+    if ((e = cut(v, r, &rk, at, elen)) != NULL)
+      return e;
+  } else {
+    /* A subvolume's name: its index found by walking the directory's. */
+    btrfs_path_t   p;
+    btrfs_key_t    key = { dir, BTRFS_DIR_INDEX, 0 }, kk;
+    const uint8_t *d;
+    uint32_t       ds;
+
+    if ((e = btrfs_path_init(v, &p)) != NULL)
+      return e;
+    for (e = btrfs_search(&p, r->bytenr, r->level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+      btrfs_item(&p, &kk, &d, &ds);
+      if (kk.objectid != dir || kk.type != BTRFS_DIR_INDEX)
+        break;
+      if (ds >= 30 && btrfs_le16(d + 27) == len && memcmp(d + 30, name, len) == 0) {
+        index = kk.offset;
+        break;
+      }
+    }
+    btrfs_path_free(&p);
+    if (e != NULL)
+      return e;
+  }
+  k.type = BTRFS_DIR_INDEX;
+  k.offset = index;
+  if ((e = btrfs_delete_key(v, r, &k)) != NULL)
+    return e;
+  btrfs_put64(dir_item + 16, btrfs_le64(dir_item + 16) - 2 * len);
+  touch(v, dir_item, true, true);
+  return NULL;
+}
+
+/* --- file data ---------------------------------------------------------------------------------- */
+
+/* Extents of obj in [start, end) taken out: those inside dropped, those
+ * across the edges cut (their data kept by the part outside). */
+static _kernel_oserror *drop_extents(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj,
+                                     uint64_t start, uint64_t end, uint8_t *item)
+{
+  _kernel_oserror *e;
+
+  for (;;) {
+    btrfs_path_t   p;
+    btrfs_key_t    key = { obj, BTRFS_EXTENT_DATA, start }, k;
+    const uint8_t *d;
+    uint32_t       s;
+    bool           hit = false;
+    uint64_t       ks = 0, ke = 0;
+    uint8_t        fe[53];
+
+    if ((e = btrfs_path_init(v, &p)) != NULL)
+      return e;
+    e = btrfs_search_le(&p, r->bytenr, r->level, &key);
+    if (e == NULL && p.end) {
+      p.end = false;
+      e = btrfs_search(&p, r->bytenr, r->level, &key);
+    }
+    while (e == NULL && !p.end) {
+      btrfs_item(&p, &k, &d, &s);
+      if (k.objectid > obj || (k.objectid == obj && k.type > BTRFS_EXTENT_DATA))
+        break;
+      if (k.objectid == obj && k.type == BTRFS_EXTENT_DATA && s >= 21) {
+        ks = k.offset;
+        if (d[20] == BTRFS_EXTENT_INLINE)
+          ke = ks + round_up(btrfs_le64(d + 8) == 0 ? 1 : btrfs_le64(d + 8), v->sectorsize);
+        else if (s >= 53)
+          ke = ks + btrfs_le64(d + 45);
+        else {
+          e = &btrfs_err_corrupt;
+          break;
+        }
+        if (ks >= end)
+          break;
+        if (ke > start) {
+          hit = true;
+          memcpy(fe, d, s < 53 ? s : 53);
+          break;
+        }
+      }
+      e = btrfs_next(&p);
+    }
+    btrfs_path_free(&p);
+    if (e != NULL)
+      return e;
+    if (!hit)
+      return NULL;
+    {
+      btrfs_key_t   ek = { obj, BTRFS_EXTENT_DATA, ks };
+      bool          inl = fe[20] == BTRFS_EXTENT_INLINE;
+      uint64_t      disk = inl ? 0 : btrfs_le64(fe + 21), disk_len = inl ? 0 : btrfs_le64(fe + 29);
+      uint64_t      eoff = inl ? 0 : btrfs_le64(fe + 37);
+      uint64_t      backref = ks - eoff;
+      int64_t       nbytes = (int64_t)btrfs_le64(item + 24);
+      btrfs_wpath_t wp;
+      bool          found;
+      uint8_t      *wd;
+      uint32_t      ws;
+
+      if (inl || (ks >= start && ke <= end)) {
+        /* wholly inside: gone */
+        if ((e = btrfs_delete_key(v, r, &ek)) != NULL)
+          return e;
+        if (inl)
+          nbytes -= (int64_t)btrfs_le64(fe + 8);
+        else if (disk != 0)
+          nbytes -= (int64_t)(ke - ks);
+        if (disk != 0 && (e = btrfs_ref_data(v, disk, disk_len, r->id, obj, backref, -1, false)) != NULL)
+          return e;
+      } else if (ks < start && ke > end) {
+        /* across both edges: the head kept, a tail made */
+        uint8_t     tail[53];
+        btrfs_key_t tk = { obj, BTRFS_EXTENT_DATA, end };
+
+        memcpy(tail, fe, 53);
+        btrfs_put64(tail + 37, eoff + (end - ks));
+        btrfs_put64(tail + 45, ke - end);
+        if ((e = btrfs_wsearch(r, v, &ek, 0, &wp, &found)) != NULL)
+          return e;
+        if (!found)
+          return &btrfs_err_corrupt;
+        btrfs_witem(&wp, &k, &wd, &ws);
+        btrfs_put64(wd + 45, start - ks);
+        if ((e = btrfs_insert_copy(v, r, &tk, tail, 53)) != NULL)
+          return e;
+        if (disk != 0) {
+          nbytes -= (int64_t)(end - start);
+          if ((e = btrfs_ref_data(v, disk, disk_len, r->id, obj, backref, 1, false)) != NULL)
+            return e;
+        }
+      } else if (ks < start) {
+        /* its tail inside: shortened */
+        if ((e = btrfs_wsearch(r, v, &ek, 0, &wp, &found)) != NULL)
+          return e;
+        if (!found)
+          return &btrfs_err_corrupt;
+        btrfs_witem(&wp, &k, &wd, &ws);
+        btrfs_put64(wd + 45, start - ks);
+        if (disk != 0)
+          nbytes -= (int64_t)(ke - start);
+      } else {
+        /* its head inside: what is left starts at end */
+        btrfs_key_t nk = { obj, BTRFS_EXTENT_DATA, end };
+
+        if ((e = btrfs_wsearch(r, v, &ek, 0, &wp, &found)) != NULL)
+          return e;
+        if (!found)
+          return &btrfs_err_corrupt;
+        btrfs_witem(&wp, &k, &wd, &ws);
+        btrfs_put64(wd + 37, eoff + (end - ks));
+        btrfs_put64(wd + 45, ke - end);
+        btrfs_set_key(&wp, &nk);
+        if (disk != 0)
+          nbytes -= (int64_t)(end - ks);
+      }
+      btrfs_put64(item + 24, (uint64_t)nbytes);
+    }
+  }
+}
+
+/* An explicit hole, for a volume without NO_HOLES. */
+static _kernel_oserror *add_hole(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint64_t at, uint64_t len)
+{
+  uint8_t     fe[53];
+  btrfs_key_t k = { obj, BTRFS_EXTENT_DATA, at };
+
+  if (len == 0 || ((btrfs_write_t *)v->w)->no_holes)
+    return NULL;
+  memset(fe, 0, sizeof fe);
+  btrfs_put64(fe, ((btrfs_write_t *)v->w)->transid);
+  btrfs_put64(fe + 8, len);
+  fe[20] = BTRFS_EXTENT_REG;
+  btrfs_put64(fe + 45, len);
+  return btrfs_insert_copy(v, r, &k, fe, 53);
+}
+
+/* How a file's data is to be compressed: its property, its flags, the volume's default. */
+static unsigned compression_of(btrfs_volume_t *v, uint64_t ino, const uint8_t *item, unsigned vol_default)
+{
+  uint64_t flags = btrfs_le64(item + 64);
+  char     val[16];
+  uint64_t len = 0;
+  bool     found = false;
+
+  if ((flags & (BTRFS_INODE_NOCOMPRESS | BTRFS_INODE_NODATACOW)) != 0)
+    return BTRFS_COMPRESS_NONE;
+  if (btrfs_xattr_get(v, ino, "btrfs.compression", val, sizeof val - 1, &len, &found) == NULL &&
+      found && len > 0) {
+    val[len < sizeof val - 1 ? len : sizeof val - 1] = 0;
+    if (strncmp(val, "zlib", 4) == 0)
+      return BTRFS_COMPRESS_ZLIB;
+    if (strncmp(val, "lzo", 3) == 0)
+      return BTRFS_COMPRESS_LZO;
+    if (strncmp(val, "zstd", 4) == 0)
+      return BTRFS_COMPRESS_ZSTD;
+    if (strcmp(val, "no") == 0 || strcmp(val, "none") == 0)
+      return BTRFS_COMPRESS_NONE;
+  }
+  if ((flags & BTRFS_INODE_COMPRESS) != 0)
+    return vol_default != BTRFS_COMPRESS_NONE ? vol_default : BTRFS_COMPRESS_ZLIB;
+  return vol_default;
+}
+
+/* Sector-aligned data at file offset start put in new extents. */
+static _kernel_oserror *put_extents(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint8_t *item,
+                                    uint64_t start, const uint8_t *data, uint64_t len, unsigned comp)
+{
+  btrfs_write_t   *w = v->w;
+  bool             sums = (btrfs_le64(item + 64) & BTRFS_INODE_NODATASUM) == 0;
+  uint8_t         *cbuf = NULL;
+  _kernel_oserror *e = NULL;
+
+  if (comp != BTRFS_COMPRESS_NONE && (cbuf = malloc(BTRFS_COMPRESSED_CHUNK + 65536)) == NULL)
+    return &btrfs_err_memory;
+  for (uint64_t done = 0; done < len && e == NULL;) {
+    uint64_t    want = len - done, disk, got, ram;
+    size_t      clen = 0;
+    bool        compressed = false;
+    uint8_t     fe[53];
+    btrfs_key_t k = { obj, BTRFS_EXTENT_DATA, start + done };
+
+    if (comp != BTRFS_COMPRESS_NONE) {
+      if (want > BTRFS_COMPRESSED_CHUNK)
+        want = BTRFS_COMPRESSED_CHUNK;
+      compressed = want > v->sectorsize &&
+                   btrfs_compress(comp, data + done, (size_t)want, cbuf, BTRFS_COMPRESSED_CHUNK + 65536,
+                                  &clen, v->sectorsize) &&
+                   round_up(clen, v->sectorsize) < want;
+    } else if (want > BTRFS_MAX_EXTENT) {
+      want = BTRFS_MAX_EXTENT;
+    }
+    if (compressed) {
+      uint64_t dl = round_up(clen, v->sectorsize);
+
+      if (comp == BTRFS_COMPRESS_LZO)
+        v->incompat |= BTRFS_INCOMPAT_COMPRESS_LZO;
+      else if (comp == BTRFS_COMPRESS_ZSTD)
+        v->incompat |= BTRFS_INCOMPAT_COMPRESS_ZSTD;
+
+      if ((e = btrfs_alloc(v, BTRFS_BG_DATA, dl, dl, &disk, &got)) != NULL)
+        break;
+      memset(cbuf + clen, 0, (size_t)(dl - clen));
+      if ((e = btrfs_write_logical(v, disk, (uint32_t)dl, cbuf)) != NULL)
+        break;
+      if (sums && (e = btrfs_csum_add(v, disk, cbuf, dl)) != NULL)
+        break;
+      ram = want;
+    } else {
+      if ((e = btrfs_alloc(v, BTRFS_BG_DATA, want, v->sectorsize, &disk, &got)) != NULL)
+        break;
+      want = got;
+      for (uint64_t o = 0; o < got && e == NULL;) {
+        uint32_t n = got - o > (1u << 24) ? (1u << 24) : (uint32_t)(got - o);
+
+        e = btrfs_write_logical(v, disk + o, n, data + done + o);
+        o += n;
+      }
+      if (e != NULL)
+        break;
+      if (sums && (e = btrfs_csum_add(v, disk, data + done, got)) != NULL)
+        break;
+      ram = got;
+    }
+    memset(fe, 0, sizeof fe);
+    btrfs_put64(fe, w->transid);
+    btrfs_put64(fe + 8, ram);
+    fe[16] = compressed ? (uint8_t)comp : 0;
+    fe[20] = BTRFS_EXTENT_REG;
+    btrfs_put64(fe + 21, disk);
+    btrfs_put64(fe + 29, got);
+    btrfs_put64(fe + 37, 0);
+    btrfs_put64(fe + 45, want);
+    if ((e = btrfs_insert_copy(v, r, &k, fe, 53)) != NULL)
+      break;
+    if ((e = btrfs_ref_data(v, disk, got, r->id, obj, start + done, 1, true)) != NULL)
+      break;
+    btrfs_put64(item + 24, btrfs_le64(item + 24) + want);
+    w->data_written += got;
+    done += want;
+  }
+  free(cbuf);
+  return e;
+}
+
+/* Whether the file's data is in an inline extent (only ever at 0). */
+static _kernel_oserror *has_inline(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, bool *inl)
+{
+  uint8_t          fe[64];
+  btrfs_key_t      k = { obj, BTRFS_EXTENT_DATA, 0 };
+  bool             found;
+  uint32_t         s = 0;
+  _kernel_oserror *e = read_item(v, r, &k, fe, sizeof fe, &s, &found);
+
+  *inl = e == NULL && found && s >= 21 && fe[20] == BTRFS_EXTENT_INLINE;
+  return e;
+}
+
+static _kernel_oserror *read_file(btrfs_volume_t *v, uint64_t ino, const uint8_t *item, uint64_t at,
+                                  uint8_t *to, uint64_t len)
+{
+  btrfs_inode_t    in;
+  uint64_t         size = btrfs_le64(item + 16), done = 0;
+  _kernel_oserror *e;
+
+  memset(to, 0, (size_t)len);
+  if (at >= size)
+    return NULL;
+  if (len > size - at)
+    len = size - at;
+  memset(&in, 0, sizeof in);
+  in.ino = ino;
+  in.size = size;
+  in.mode = btrfs_le32(item + 52);
+  in.flags = btrfs_le64(item + 64);
+  e = btrfs_file_read(v, &in, at, to, len, &done);
+  return e;
+}
+
+/* The inline extent made a regular one, so that the file can be written anywhere. */
+static _kernel_oserror *uninline(btrfs_volume_t *v, btrfs_root_t *r, uint64_t ino, uint64_t obj,
+                                 uint8_t *item, unsigned comp)
+{
+  uint64_t         size = btrfs_le64(item + 16), len = round_up(size == 0 ? 1 : size, v->sectorsize);
+  uint8_t         *buf = calloc(1, (size_t)len);
+  _kernel_oserror *e;
+
+  if (buf == NULL)
+    return &btrfs_err_memory;
+  e = read_file(v, ino, item, 0, buf, size);
+  if (e == NULL)
+    e = drop_extents(v, r, obj, 0, UINT64_MAX, item);
+  if (e == NULL && size > 0)
+    e = put_extents(v, r, obj, item, 0, buf, len, comp);
+  free(buf);
+  return e;
+}
+
+_kernel_oserror *btrfs_w_write(btrfs_volume_t *v, uint64_t ino, uint64_t offset, const void *buffer,
+                               uint64_t length, unsigned vol_comp)
+{
+  btrfs_root_t    *r;
+  uint64_t         obj, size, ss = v->sectorsize;
+  uint8_t          item[160];
+  unsigned         comp;
+  bool             inl;
+  _kernel_oserror *e;
+  const uint8_t   *src = buffer;
+
+  if (length == 0)
+    return NULL;
+  if ((e = btrfs_w_root(v, ino, &r, &obj)) != NULL || (e = btrfs_w_inode_read(v, r, obj, item)) != NULL)
+    return e;
+  if ((btrfs_le32(item + 52) & S_IFMT) == S_IFDIR)
+    return &btrfs_err_corrupt;
+  if (offset + length < offset || offset + length > (1ull << 62))
+    return &btrfs_err_full;
+  if ((e = btrfs_reserve(v, length + 2 * ss)) != NULL)
+    return e;
+  comp = compression_of(v, ino, item, vol_comp);
+  if ((e = has_inline(v, r, obj, &inl)) != NULL)
+    return e;
+  if (inl && (e = uninline(v, r, ino, obj, item, comp)) != NULL)
+    return e;
+  size = btrfs_le64(item + 16);
+
+  /* In pieces of at most 4 MiB (or one compressed chunk's worth, aligned). */
+  for (uint64_t done = 0; done < length;) {
+    uint64_t off = offset + done, piece = length - done, start, end;
+    uint8_t *buf;
+
+    if (piece > (4u << 20))
+      piece = (4u << 20) - (off % ss);
+    start = round_down(off, ss);
+    end = round_up(off + piece, ss);
+    if ((buf = malloc((size_t)(end - start))) == NULL)
+      return &btrfs_err_memory;
+    /* the partial sectors at either end keep what the file has there */
+    e = NULL;
+    if (start < off)
+      e = read_file(v, ino, item, start, buf, off - start);
+    if (e == NULL && end > off + piece)
+      e = read_file(v, ino, item, off + piece, buf + (off + piece - start), end - off - piece);
+    if (e == NULL) {
+      memcpy(buf + (off - start), src + done, (size_t)piece);
+      e = drop_extents(v, r, obj, start, end, item);
+    }
+    if (e == NULL && start > round_up(size, ss))
+      e = add_hole(v, r, obj, round_up(size, ss), start - round_up(size, ss));
+    if (e == NULL)
+      e = put_extents(v, r, obj, item, start, buf, end - start, comp);
+    free(buf);
+    if (e != NULL)
+      return e;
+    if (off + piece > size) {
+      size = off + piece;
+      btrfs_put64(item + 16, size);
+    }
+    done += piece;
+  }
+  touch(v, item, true, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+_kernel_oserror *btrfs_w_truncate(btrfs_volume_t *v, uint64_t ino, uint64_t size, unsigned vol_comp)
+{
+  btrfs_root_t    *r;
+  uint64_t         obj, old, ss = v->sectorsize;
+  uint8_t          item[160];
+  bool             inl;
+  _kernel_oserror *e;
+
+  if ((e = btrfs_w_root(v, ino, &r, &obj)) != NULL || (e = btrfs_w_inode_read(v, r, obj, item)) != NULL)
+    return e;
+  if ((btrfs_le32(item + 52) & S_IFMT) == S_IFDIR)
+    return &btrfs_err_corrupt;
+  old = btrfs_le64(item + 16);
+  if ((e = btrfs_reserve(v, 2 * ss)) != NULL)
+    return e;
+  if ((e = has_inline(v, r, obj, &inl)) != NULL)
+    return e;
+  if (inl && (e = uninline(v, r, ino, obj, item, compression_of(v, ino, item, vol_comp))) != NULL)
+    return e;
+  if (size < old) {
+    uint64_t keep = round_down(size, ss);
+    uint8_t *tail = NULL;
+
+    if (size % ss != 0) {
+      /* the last sector kept, with zeros after the new end */
+      if ((tail = calloc(1, (size_t)ss)) == NULL)
+        return &btrfs_err_memory;
+      e = read_file(v, ino, item, keep, tail, size - keep);
+    }
+    if (e == NULL)
+      e = drop_extents(v, r, obj, size % ss != 0 ? keep : round_up(size, ss), UINT64_MAX, item);
+    btrfs_put64(item + 16, size);
+    if (e == NULL && tail != NULL)
+      e = put_extents(v, r, obj, item, keep, tail, ss, compression_of(v, ino, item, vol_comp));
+    free(tail);
+    if (e != NULL)
+      return e;
+  } else if (size > old) {
+    if ((e = add_hole(v, r, obj, round_up(old, ss), round_up(size, ss) - round_up(old, ss))) != NULL)
+      return e;
+    btrfs_put64(item + 16, size);
+  } else {
+    return NULL;
+  }
+  touch(v, item, true, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+/* --- making and removing ---------------------------------------------------------------------------- */
+
+/* What a new inode takes from its directory: the compression property,
+ * and the flags the kernel passes on (btrfs_inherit_iflags). */
+static _kernel_oserror *inherit(btrfs_volume_t *v, btrfs_root_t *r, uint64_t dir_ino, const uint8_t *dir_item,
+                                uint64_t obj, uint8_t *item, bool is_dir_or_file)
+{
+  uint64_t         df = btrfs_le64(dir_item + 64), f = 0;
+  char             val[32];
+  uint64_t         len = 0;
+  bool             found = false;
+  _kernel_oserror *e;
+
+  if (!is_dir_or_file)
+    return NULL;
+  if ((df & BTRFS_INODE_NOCOMPRESS) != 0)
+    f |= BTRFS_INODE_NOCOMPRESS;
+  else if ((df & BTRFS_INODE_COMPRESS) != 0)
+    f |= BTRFS_INODE_COMPRESS;
+  if ((df & BTRFS_INODE_NODATACOW) != 0)
+    f |= BTRFS_INODE_NODATACOW | BTRFS_INODE_NODATASUM;
+  btrfs_put64(item + 64, btrfs_le64(item + 64) | f);
+  if ((e = btrfs_xattr_get(v, dir_ino, "btrfs.compression", val, sizeof val, &len, &found)) != NULL)
+    return e;
+  if (found && len > 0 && len <= sizeof val)
+    return btrfs_w_xattr_set_obj(v, r, obj, "btrfs.compression", val, len);
+  return NULL;
+}
+
+_kernel_oserror *btrfs_w_create(btrfs_volume_t *v, uint64_t dir_ino, const char *name, size_t len,
+                                uint32_t mode, uint32_t uid, uint32_t gid, int64_t mtime,
+                                const char *target, size_t target_len, uint64_t *ino_out)
+{
+  btrfs_root_t    *r;
+  uint64_t         dir, obj;
+  uint8_t          ditem[160], item[160];
+  btrfs_key_t      loc;
+  _kernel_oserror *e;
+  bool             is_dir = (mode & S_IFMT) == S_IFDIR;
+
+  if ((e = btrfs_w_root(v, dir_ino, &r, &dir)) != NULL || (e = btrfs_w_inode_read(v, r, dir, ditem)) != NULL)
+    return e;
+  if ((btrfs_le32(ditem + 52) & S_IFMT) != S_IFDIR)
+    return &btrfs_err_corrupt;
+  if ((e = btrfs_reserve(v, 0)) != NULL || (e = next_objectid(v, r, &obj)) != NULL)
+    return e;
+  memset(item, 0, sizeof item);
+  btrfs_put64(item, ((btrfs_write_t *)v->w)->transid);
+  btrfs_put32(item + 40, 1);
+  btrfs_put32(item + 44, uid);
+  btrfs_put32(item + 48, gid);
+  btrfs_put32(item + 52, mode);
+  btrfs_put_time(item + 112, now(v));
+  btrfs_put_time(item + 124, now(v));
+  btrfs_put_time(item + 136, mtime != INT64_MIN ? mtime : now(v));
+  btrfs_put_time(item + 148, now(v));
+  loc.objectid = obj;
+  loc.type = BTRFS_INODE_ITEM;
+  loc.offset = 0;
+  if ((e = btrfs_insert_copy(v, r, &loc, item, 160)) != NULL)
+    return e;
+  if ((e = inherit(v, r, dir_ino, ditem, obj, item, is_dir || (mode & S_IFMT) == S_IFREG)) != NULL)
+    return e;
+  if (target != NULL) {
+    /* a symbolic link's target, inline, as the kernel keeps them */
+    uint8_t    *d;
+    btrfs_key_t k = { obj, BTRFS_EXTENT_DATA, 0 };
+
+    if (target_len == 0 || target_len >= v->sectorsize || target_len > BTRFS_LEAF_DATA(v) - 200)
+      return &btrfs_err_name;
+    if ((e = btrfs_insert(v, r, &k, (uint32_t)(21 + target_len), &d)) != NULL)
+      return e;
+    btrfs_put64(d, ((btrfs_write_t *)v->w)->transid);
+    btrfs_put64(d + 8, target_len);
+    d[20] = BTRFS_EXTENT_INLINE;
+    memcpy(d + 21, target, target_len);
+    btrfs_put64(item + 16, target_len);
+    btrfs_put64(item + 24, target_len);
+  }
+  if (is_dir) {
+    /* a directory's own INODE_REF is made by name_add; nothing else */
+  }
+  if ((e = name_add(v, r, dir, ditem, name, len, &loc, ftype_of(mode), true, NULL)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_write(v, r, obj, item)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_write(v, r, dir, ditem)) != NULL)
+    return e;
+  *ino_out = (dir_ino & ~BTRFS_INO_MASK) | obj;
+  return NULL;
+}
+
+_kernel_oserror *btrfs_w_link(btrfs_volume_t *v, uint64_t dir_ino, const char *name, size_t len,
+                              uint64_t ino)
+{
+  btrfs_root_t    *r;
+  uint64_t         dir, obj;
+  uint8_t          ditem[160], item[160];
+  btrfs_key_t      loc;
+  _kernel_oserror *e;
+
+  if ((dir_ino >> BTRFS_INO_SHIFT) != (ino >> BTRFS_INO_SHIFT))
+    return &btrfs_err_devices;
+  if ((e = btrfs_w_root(v, dir_ino, &r, &dir)) != NULL || (e = btrfs_w_inode_read(v, r, dir, ditem)) != NULL)
+    return e;
+  obj = ino & BTRFS_INO_MASK;
+  if ((e = btrfs_w_inode_read(v, r, obj, item)) != NULL || (e = btrfs_reserve(v, 0)) != NULL)
+    return e;
+  loc.objectid = obj;
+  loc.type = BTRFS_INODE_ITEM;
+  loc.offset = 0;
+  if ((e = name_add(v, r, dir, ditem, name, len, &loc, ftype_of(btrfs_le32(item + 52)), true, NULL)) != NULL)
+    return e;
+  btrfs_put32(item + 40, btrfs_le32(item + 40) + 1);
+  touch(v, item, false, true);
+  if ((e = btrfs_w_inode_write(v, r, obj, item)) != NULL)
+    return e;
+  return btrfs_w_inode_write(v, r, dir, ditem);
+}
+
+/* Every item an inode has, gone, and its data let go of. */
+static _kernel_oserror *evict(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, uint8_t *item)
+{
+  _kernel_oserror *e;
+
+  if ((e = drop_extents(v, r, obj, 0, UINT64_MAX, item)) != NULL)
+    return e;
+  for (;;) {
+    btrfs_path_t   p;
+    btrfs_key_t    key = { obj, 0, 0 }, k;
+    const uint8_t *d;
+    uint32_t       s;
+    bool           any = false;
+
+    if ((e = btrfs_path_init(v, &p)) != NULL)
+      return e;
+    e = btrfs_search(&p, r->bytenr, r->level, &key);
+    if (e == NULL && !p.end) {
+      btrfs_item(&p, &k, &d, &s);
+      any = k.objectid == obj;
+    }
+    btrfs_path_free(&p);
+    if (e != NULL)
+      return e;
+    if (!any)
+      return NULL;
+    if ((e = btrfs_delete_key(v, r, &k)) != NULL)
+      return e;
+  }
+}
+
+/* Whether a directory has any names in it. */
+static _kernel_oserror *dir_empty(btrfs_volume_t *v, btrfs_root_t *r, uint64_t dir, bool *empty)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      key = { dir, BTRFS_DIR_INDEX, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  *empty = true;
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search(&p, r->bytenr, r->level, &key);
+  if (e == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid == dir && (k.type == BTRFS_DIR_INDEX || k.type == BTRFS_DIR_ITEM))
+      *empty = false;
+  }
+  btrfs_path_free(&p);
+  return e;
+}
+
+_kernel_oserror *btrfs_w_unlink(btrfs_volume_t *v, uint64_t dir_ino, const char *name, size_t len,
+                                uint64_t ino, bool *gone)
+{
+  btrfs_root_t    *r;
+  uint64_t         dir, obj;
+  uint8_t          ditem[160], item[160];
+  uint32_t         nlink;
+  _kernel_oserror *e;
+
+  *gone = false;
+  if ((dir_ino >> BTRFS_INO_SHIFT) != (ino >> BTRFS_INO_SHIFT))
+    return &btrfs_err_unsupported;               /* a subvolume's name: c.subvol deletes those */
+  if ((e = btrfs_w_root(v, dir_ino, &r, &dir)) != NULL || (e = btrfs_w_inode_read(v, r, dir, ditem)) != NULL)
+    return e;
+  obj = ino & BTRFS_INO_MASK;
+  if ((e = btrfs_w_inode_read(v, r, obj, item)) != NULL || (e = btrfs_reserve(v, 0)) != NULL)
+    return e;
+  if ((btrfs_le32(item + 52) & S_IFMT) == S_IFDIR) {
+    bool empty;
+
+    if ((e = dir_empty(v, r, obj, &empty)) != NULL)
+      return e;
+    if (!empty)
+      return &btrfs_err_exists;
+  }
+  if ((e = name_del(v, r, dir, ditem, name, len, obj, true)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_write(v, r, dir, ditem)) != NULL)
+    return e;
+  nlink = btrfs_le32(item + 40);
+  if ((btrfs_le32(item + 52) & S_IFMT) == S_IFDIR || nlink <= 1) {
+    *gone = true;
+    return evict(v, r, obj, item);
+  }
+  btrfs_put32(item + 40, nlink - 1);
+  touch(v, item, false, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+_kernel_oserror *btrfs_w_rename(btrfs_volume_t *v, uint64_t ino, uint64_t from_ino, const char *from,
+                                size_t from_len, uint64_t to_ino, const char *to, size_t to_len)
+{
+  btrfs_root_t    *r;
+  uint64_t         fdir, tdir, obj;
+  uint8_t          fitem[160], titem[160], item[160];
+  btrfs_key_t      loc;
+  _kernel_oserror *e;
+
+  if ((from_ino >> BTRFS_INO_SHIFT) != (to_ino >> BTRFS_INO_SHIFT) ||
+      (from_ino >> BTRFS_INO_SHIFT) != (ino >> BTRFS_INO_SHIFT))
+    return &btrfs_err_devices;
+  if ((e = btrfs_w_root(v, from_ino, &r, &fdir)) != NULL)
+    return e;
+  tdir = to_ino & BTRFS_INO_MASK;
+  obj = ino & BTRFS_INO_MASK;
+  if ((e = btrfs_w_inode_read(v, r, fdir, fitem)) != NULL || (e = btrfs_w_inode_read(v, r, obj, item)) != NULL ||
+      (e = btrfs_reserve(v, 0)) != NULL)
+    return e;
+  if ((e = name_del(v, r, fdir, fitem, from, from_len, obj, true)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_write(v, r, fdir, fitem)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_read(v, r, tdir, titem)) != NULL)
+    return e;
+  loc.objectid = obj;
+  loc.type = BTRFS_INODE_ITEM;
+  loc.offset = 0;
+  if ((e = name_add(v, r, tdir, titem, to, to_len, &loc, ftype_of(btrfs_le32(item + 52)), true, NULL)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_write(v, r, tdir, titem)) != NULL)
+    return e;
+  if ((e = btrfs_w_inode_read(v, r, obj, item)) != NULL)
+    return e;
+  touch(v, item, false, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+_kernel_oserror *btrfs_w_setattr(btrfs_volume_t *v, uint64_t ino, unsigned what, uint32_t mode,
+                                 uint32_t uid, uint32_t gid, int64_t atime, int64_t mtime)
+{
+  btrfs_root_t    *r;
+  uint64_t         obj;
+  uint8_t          item[160];
+  _kernel_oserror *e;
+
+  if ((e = btrfs_w_root(v, ino, &r, &obj)) != NULL || (e = btrfs_w_inode_read(v, r, obj, item)) != NULL ||
+      (e = btrfs_reserve(v, 0)) != NULL)
+    return e;
+  if ((what & BTRFS_SET_MODE) != 0)
+    btrfs_put32(item + 52, (btrfs_le32(item + 52) & S_IFMT) | (mode & 07777u));
+  if ((what & BTRFS_SET_OWNER) != 0) {
+    btrfs_put32(item + 44, uid);
+    btrfs_put32(item + 48, gid);
+  }
+  if ((what & BTRFS_SET_ATIME) != 0)
+    btrfs_put_time(item + 112, atime);
+  if ((what & BTRFS_SET_MTIME) != 0)
+    btrfs_put_time(item + 136, mtime);
+  touch(v, item, false, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+/* The (first) name an inode has, and its directory, from its INODE_REF. */
+_kernel_oserror *btrfs_w_name_of(btrfs_volume_t *v, uint64_t ino, uint64_t *dir_ino, char *name,
+                                 size_t *len)
+{
+  const btrfs_subvol_t *s;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { ino & BTRFS_INO_MASK, BTRFS_INODE_REF, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         size;
+  unsigned         idx = (unsigned)(ino >> BTRFS_INO_SHIFT);
+  _kernel_oserror *e;
+
+  if (idx >= v->subvol_count)
+    return &btrfs_err_not_found;
+  s = &v->subvols[idx];
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search(&p, s->bytenr, s->level, &key);
+  if (e == NULL) {
+    e = &btrfs_err_not_found;
+    if (!p.end) {
+      btrfs_item(&p, &k, &d, &size);
+      if (k.objectid == key.objectid && k.type == BTRFS_INODE_REF && size >= 10 &&
+          10u + btrfs_le16(d + 8) <= size) {
+        *len = btrfs_le16(d + 8);
+        memcpy(name, d + 10, *len);
+        name[*len] = 0;
+        *dir_ino = (ino & ~BTRFS_INO_MASK) | k.offset;
+        e = NULL;
+      }
+    }
+  }
+  btrfs_path_free(&p);
+  return e;
+}
+
+/* --- extended attributes -------------------------------------------------------------------------- */
+
+_kernel_oserror *btrfs_w_xattr_set_obj(btrfs_volume_t *v, btrfs_root_t *r, uint64_t obj, const char *name,
+                                       const void *value, uint64_t vlen)
+{
+  size_t           nl = strlen(name);
+  btrfs_key_t      k = { obj, BTRFS_XATTR_ITEM, btrfs_name_hash(name, nl) };
+  uint8_t         *buf = malloc(65536), *entry;
+  uint32_t         s = 0, at, elen;
+  bool             found;
+  _kernel_oserror *e;
+
+  if (buf == NULL)
+    return &btrfs_err_memory;
+  if (30 + nl + vlen > BTRFS_LEAF_DATA(v) - 2 * BTRFS_ITEM_SIZE - 64) {
+    free(buf);
+    return &btrfs_err_full;
+  }
+  e = read_item(v, r, &k, buf, 65536, &s, &found);
+  if (e == NULL && found && find_in_dir_item(buf, s, name, nl, &at, &elen))
+    e = cut(v, r, &k, at, elen);
+  free(buf);
+  if (e != NULL)
+    return e;
+  if (value == NULL)
+    return NULL;                                  /* removed */
+  if ((entry = calloc(1, 30 + nl + vlen)) == NULL)
+    return &btrfs_err_memory;
+  btrfs_put64(entry + 17, ((btrfs_write_t *)v->w)->transid);
+  btrfs_put16(entry + 25, (uint16_t)vlen);
+  btrfs_put16(entry + 27, (uint16_t)nl);
+  entry[29] = BTRFS_FT_XATTR;
+  memcpy(entry + 30, name, nl);
+  memcpy(entry + 30 + nl, value, (size_t)vlen);
+  e = append(v, r, &k, entry, (uint32_t)(30 + nl + vlen));
+  free(entry);
+  return e;
+}
+
+_kernel_oserror *btrfs_w_xattr_set(btrfs_volume_t *v, uint64_t ino, const char *name, const void *value,
+                                   uint64_t vlen)
+{
+  btrfs_root_t    *r;
+  uint64_t         obj;
+  uint8_t          item[160];
+  _kernel_oserror *e;
+
+  if ((e = btrfs_w_root(v, ino, &r, &obj)) != NULL || (e = btrfs_w_inode_read(v, r, obj, item)) != NULL ||
+      (e = btrfs_reserve(v, 0)) != NULL)
+    return e;
+  if ((e = btrfs_w_xattr_set_obj(v, r, obj, name, value, vlen)) != NULL)
+    return e;
+  touch(v, item, false, true);
+  return btrfs_w_inode_write(v, r, obj, item);
+}
+
+_kernel_oserror *btrfs_w_label(btrfs_volume_t *v, const char *label)
+{
+  size_t n = strlen(label);
+
+  if (n > 255)
+    return &btrfs_err_name;
+  memset(v->sb + 0x12B, 0, 256);
+  memcpy(v->sb + 0x12B, label, n);
+  memcpy(v->label, label, n);
+  v->label[n] = 0;
+  return NULL;
+}

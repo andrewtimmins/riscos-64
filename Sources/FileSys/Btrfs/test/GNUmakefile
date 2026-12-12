@@ -26,7 +26,7 @@ HOSTCC   ?= cc
 WORK     := work
 INC      := $(WORK)/inc
 include ../upstream.mk
-OURS     := $(addprefix ../c/,csum volume file decomp riscos) c/host
+OURS     := $(addprefix ../c/,csum volume file decomp riscos tree write compress mkfs check) c/host
 CFLAGS   := -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=all -I$(INC) $(addprefix -isystem ,$(UINC))
 UCFLAGS  := -std=gnu11 -O1 -g -w -DZSTD_DISABLE_ASM $(addprefix -isystem ,$(UINC))
@@ -36,9 +36,11 @@ UOBJECTS := $(addprefix $(WORK)/u/,$(subst /,_,$(UPSTREAM:.c=.o)))
 
 all: $(WORK)/btrfs
 
-$(INC)/.made: ../h/btrfs ../h/riscos h/kernel ../../../Lib/KernelLib/h/vfs
+$(INC)/.made: ../h/btrfs ../h/riscos ../h/bwrite ../h/bwfs h/kernel ../../../Lib/KernelLib/h/vfs
 	@mkdir -p $(INC)
 	ln -sf ../../../h/btrfs $(INC)/btrfs.h
+	ln -sf ../../../h/bwrite $(INC)/bwrite.h
+	ln -sf ../../../h/bwfs $(INC)/bwfs.h
 	ln -sf ../../../h/riscos $(INC)/riscos.h
 	ln -sf ../../h/kernel $(INC)/kernel.h
 	ln -sf ../../../../../Lib/KernelLib/h/vfs $(INC)/vfs.h
@@ -51,7 +53,7 @@ $(WORK)/u/$(subst /,_,$(1:.c=.o)): $(U)/$(1)
 endef
 $(foreach f,$(UPSTREAM),$(eval $(call upstream_rule,$(f))))
 
-$(WORK)/btrfs: $(OURS) ../h/btrfs ../h/riscos $(INC)/.made $(UOBJECTS)
+$(WORK)/btrfs: $(OURS) ../h/btrfs ../h/riscos ../h/bwrite ../h/bwfs $(INC)/.made $(UOBJECTS)
 	$(HOSTCC) $(CFLAGS) -x c $(OURS) -x none $(UOBJECTS) -o $@
 
 test: $(WORK)/btrfs

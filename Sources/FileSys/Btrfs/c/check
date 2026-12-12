@@ -1,0 +1,1177 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Checking a Btrfs volume, and scrubbing it (Doc.Plans.Btrfs, "P3:
+ * checking").  Our own, from the format, holding a volume to the rules
+ * btrfs check (btrfs-progs, check/main.c, its original mode) holds it to:
+ *
+ *   1. every superblock copy the device reaches is good and the same
+ *      volume;
+ *   2. every tree block reachable from the superblock and the root tree
+ *      reads with a good checksum, in key order, its first key the one
+ *      its parent has for it and its generation the one its parent says;
+ *   3. every tree block and data extent has an extent item whose count
+ *      of references is the number found (a parent block or a root item
+ *      for a tree block, an EXTENT_DATA item in a distinct leaf for
+ *      data), and the backrefs it carries add up to that count; no
+ *      extent item is left that nothing uses;
+ *   4. each block group's used bytes are its extents', and the
+ *      superblock's the volume's;
+ *   5. with a free space tree, each block group's free space there is
+ *      exactly the block group less its extents, its count of extents
+ *      right;
+ *   6. every chunk's stripes have device extents, every block group a
+ *      chunk, and the device's bytes used are its extents';
+ *   7. in every file tree: each name (DIR_INDEX) has its DIR_ITEM and
+ *      its object, which names it back (INODE_REF); a file's link count
+ *      is its names, a directory's is 1 and its size twice its names'
+ *      lengths; a file's nbytes are its extents' (holes not counted);
+ *   8. every checksum item is for data an extent holds.
+ *
+ * Repair (VFS_CHECK_REPAIR) mends only what can be mended without
+ * guessing: the superblock copies (from the good primary), block group
+ * used bytes, the superblock's and the device's bytes used, a block
+ * group's free space tree (rebuilt from the extent tree), a directory's
+ * size and a file's nbytes, in one transaction, committed as any other.
+ * Everything else is reported for Linux's btrfs check --repair, or a
+ * backup, to deal with.
+ *
+ * Scrub reads every extent in use, every copy, checks it against its
+ * checksum (a tree block's own, data's in the checksum tree) and writes
+ * a good copy over a bad one where there is a good one: the same bytes
+ * the committed trees already name, so it is safe at any moment. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+
+#include "btrfs.h"
+#include "bwfs.h"
+
+/* --- a map of extents found -------------------------------------------------------------- */
+
+typedef struct {
+  uint64_t bytenr;                     /* 0: empty */
+  uint32_t found;                      /* references found */
+  uint8_t  meta;                       /* 1 a tree block, 2 data */
+  uint8_t  visited;
+  uint8_t  in_tree;                    /* its extent item was seen */
+} cent_t;
+
+typedef struct {
+  btrfs_volume_t *v;
+  cent_t         *map;
+  size_t          room, used;
+  char           *report;
+  size_t          rsize, rused;
+  unsigned        problems, shown, fixed;
+  bool            repair, memory;
+  uint64_t        blocks, data_extents, trees, inodes;
+  /* every extent item's range, in order, for checksum items and the free space tree */
+  btrfs_range_t  *ext;
+  size_t          next, ext_room;
+  uint64_t        used_bytes;
+  /* what repair would set */
+  uint64_t       *bg_fix;              /* pairs: block group start, used */
+  unsigned        nbg_fix;
+  uint64_t       *fst_fix;             /* block group starts */
+  unsigned        nfst_fix;
+  uint64_t       *ino_fix;             /* triples: tree, objectid, (size | nbytes<<1 flag) value */
+  unsigned        nino_fix;
+  bool            super_used_fix, dev_used_fix, mirror_fix;
+  uint64_t        super_used, dev_used;
+} chk_t;
+
+static void say(chk_t *c, const char *fmt, ...)
+{
+  va_list ap;
+  int     n;
+
+  if (c->rused + 2 >= c->rsize)
+    return;
+  va_start(ap, fmt);
+  n = vsnprintf(c->report + c->rused, c->rsize - c->rused, fmt, ap);
+  va_end(ap);
+  if (n > 0) {
+    c->rused += (size_t)n < c->rsize - c->rused ? (size_t)n : c->rsize - c->rused - 1;
+    if (c->rused + 1 < c->rsize) {
+      c->report[c->rused++] = '\n';
+      c->report[c->rused] = 0;
+    }
+  }
+}
+
+static void problem(chk_t *c, const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  c->problems++;
+  if (c->shown >= 40)
+    return;
+  c->shown++;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  say(c, "%s", line);
+}
+
+static cent_t *find(chk_t *c, uint64_t bytenr, bool make)
+{
+  size_t i;
+
+  if (c->used * 2 >= c->room) {
+    size_t  room = c->room == 0 ? 4096 : c->room * 2;
+    cent_t *n = calloc(room, sizeof *n);
+
+    if (n == NULL) {
+      c->memory = true;
+      return NULL;
+    }
+    for (size_t k = 0; k < c->room; k++)
+      if (c->map[k].bytenr != 0) {
+        size_t j = (size_t)((c->map[k].bytenr / 4096) * 0x9E3779B97F4A7C15ull) & (room - 1);
+
+        while (n[j].bytenr != 0)
+          j = (j + 1) & (room - 1);
+        n[j] = c->map[k];
+      }
+    free(c->map);
+    c->map = n;
+    c->room = room;
+  }
+  i = (size_t)((bytenr / 4096) * 0x9E3779B97F4A7C15ull) & (c->room - 1);
+  while (c->map[i].bytenr != 0 && c->map[i].bytenr != bytenr)
+    i = (i + 1) & (c->room - 1);
+  if (c->map[i].bytenr == 0) {
+    if (!make)
+      return NULL;
+    c->map[i].bytenr = bytenr;
+    c->used++;
+  }
+  return &c->map[i];
+}
+
+/* --- 2: the trees, top down -------------------------------------------------------------------- */
+
+static bool is_fs_tree(uint64_t id)
+{
+  return id == BTRFS_FS_TREE || id == BTRFS_DATA_RELOC_TREE || (id >= BTRFS_FIRST_FREE && id < BTRFS_LAST_FREE);
+}
+
+static void walk(chk_t *c, uint64_t tree, uint64_t bytenr, int level, uint64_t gen,
+                 const btrfs_key_t *first, unsigned depth)
+{
+  btrfs_volume_t  *v = c->v;
+  const uint8_t   *b;
+  uint8_t         *copy;
+  cent_t          *x = find(c, bytenr, true);
+  uint32_t         n;
+  _kernel_oserror *e;
+
+  if (x == NULL)
+    return;
+  x->found++;
+  x->meta = 1;
+  if (x->visited)
+    return;
+  x->visited = 1;
+  if (depth > BTRFS_MAX_LEVEL) {
+    problem(c, "Tree %lld: a loop at block %llu", (long long)tree, (unsigned long long)bytenr);
+    return;
+  }
+  if ((e = btrfs_read_block(v, bytenr, level, &b)) != NULL) {
+    problem(c, "Tree %lld: block %llu cannot be read (%s)", (long long)tree, (unsigned long long)bytenr,
+            e->errmess);
+    return;
+  }
+  if ((copy = malloc(v->nodesize)) == NULL) {
+    c->memory = true;
+    return;
+  }
+  memcpy(copy, b, v->nodesize);
+  c->blocks++;
+  if (gen != 0 && btrfs_le64(copy + 80) != gen)
+    problem(c, "Tree %lld: block %llu is generation %llu, its parent says %llu", (long long)tree,
+            (unsigned long long)bytenr, (unsigned long long)btrfs_le64(copy + 80), (unsigned long long)gen);
+  if (btrfs_le64(copy + 80) > v->generation)
+    problem(c, "Tree %lld: block %llu is newer than the volume", (long long)tree, (unsigned long long)bytenr);
+  n = btrfs_le32(copy + 96);
+  {
+    btrfs_key_t prev = { 0, 0, 0 }, k;
+
+    for (uint32_t i = 0; i < n; i++) {
+      const uint8_t *p = copy[100] == 0 ? copy + BTRFS_HEADER_SIZE + BTRFS_ITEM_SIZE * i
+                                        : copy + BTRFS_HEADER_SIZE + BTRFS_KEY_PTR_SIZE * i;
+
+      btrfs_key_get(p, &k);
+      if (i == 0 && first != NULL && btrfs_key_cmp(&k, first) != 0)
+        problem(c, "Tree %lld: block %llu's first key is not its parent's for it", (long long)tree,
+                (unsigned long long)bytenr);
+      if (i > 0 && btrfs_key_cmp(&prev, &k) >= 0) {
+        problem(c, "Tree %lld: block %llu's keys are out of order", (long long)tree, (unsigned long long)bytenr);
+        break;
+      }
+      prev = k;
+    }
+  }
+  if (copy[100] > 0) {
+    for (uint32_t i = 0; i < n; i++) {
+      const uint8_t *p = copy + BTRFS_HEADER_SIZE + BTRFS_KEY_PTR_SIZE * i;
+      btrfs_key_t    k;
+
+      btrfs_key_get(p, &k);
+      walk(c, tree, btrfs_le64(p + 17), copy[100] - 1, btrfs_le64(p + 25), &k, depth + 1);
+    }
+  } else if (is_fs_tree(tree)) {
+    for (uint32_t i = 0; i < n; i++) {
+      const uint8_t *it = copy + BTRFS_HEADER_SIZE + BTRFS_ITEM_SIZE * i;
+      const uint8_t *d = copy + BTRFS_HEADER_SIZE + btrfs_le32(it + 17);
+      uint32_t       s = btrfs_le32(it + 21);
+      cent_t        *dx;
+
+      if (it[8] != BTRFS_EXTENT_DATA || s < 53 || d[20] == BTRFS_EXTENT_INLINE || btrfs_le64(d + 21) == 0)
+        continue;
+      if ((dx = find(c, btrfs_le64(d + 21), true)) != NULL) {
+        dx->found++;
+        dx->meta = 2;
+      }
+    }
+  }
+  free(copy);
+}
+
+/* --- 3 and 4: the extent tree -------------------------------------------------------------------- */
+
+static bool add_ext(chk_t *c, uint64_t start, uint64_t len)
+{
+  if (c->next == c->ext_room) {
+    size_t         room = c->ext_room == 0 ? 1024 : c->ext_room * 2;
+    btrfs_range_t *n = realloc(c->ext, room * sizeof *n);
+
+    if (n == NULL) {
+      c->memory = true;
+      return false;
+    }
+    c->ext = n;
+    c->ext_room = room;
+  }
+  c->ext[c->next].start = start;
+  c->ext[c->next].len = len;
+  c->next++;
+  return true;
+}
+
+static uint64_t inline_count(uint8_t type, const uint8_t *p, uint32_t *size)
+{
+  switch (type) {
+  case BTRFS_TREE_BLOCK_REF:   *size = 9;  return 1;
+  case BTRFS_SHARED_BLOCK_REF: *size = 9;  return 1;
+  case BTRFS_EXTENT_DATA_REF:  *size = 29; return btrfs_le32(p + 1 + 24);
+  case BTRFS_SHARED_DATA_REF:  *size = 13; return btrfs_le32(p + 1 + 8);
+  }
+  *size = 0;
+  return 0;
+}
+
+static void extent_tree(chk_t *c)
+{
+  btrfs_volume_t  *v = c->v;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { 0, 0, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  uint64_t         cur = 0, declared = 0, backrefs = 0, ext_root = 0;
+  uint8_t          ext_level = 0;
+  bool             have = false;
+  _kernel_oserror *e;
+
+  {
+    btrfs_key_t rk = { BTRFS_EXTENT_TREE, BTRFS_ROOT_ITEM, 0 };
+
+    if (btrfs_path_init(v, &p) != NULL)
+      return;
+    if (btrfs_search(&p, v->root, v->root_level, &rk) == NULL && !p.end) {
+      btrfs_item(&p, &k, &d, &s);
+      if (k.objectid == BTRFS_EXTENT_TREE && k.type == BTRFS_ROOT_ITEM) {
+        ext_root = btrfs_le64(d + 176);
+        ext_level = d[238];
+      }
+    }
+    btrfs_path_free(&p);
+  }
+  if (ext_root == 0) {
+    problem(c, "The extent tree is missing");
+    return;
+  }
+  if (btrfs_path_init(v, &p) != NULL)
+    return;
+#define FINISH()                                                                                  \
+  do {                                                                                            \
+    if (have && declared != backrefs)                                                             \
+      problem(c, "Extent %llu says %llu references but carries %llu", (unsigned long long)cur,   \
+              (unsigned long long)declared, (unsigned long long)backrefs);                       \
+    have = false;                                                                                 \
+  } while (0)
+  for (e = btrfs_search(&p, ext_root, ext_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.type == BTRFS_EXTENT_ITEM || k.type == BTRFS_METADATA_ITEM) {
+      bool     meta = k.type == BTRFS_METADATA_ITEM || (s >= 24 && (btrfs_le64(d + 16) & BTRFS_EXTENT_FLAG_TREE_BLOCK) != 0);
+      uint64_t len = k.type == BTRFS_METADATA_ITEM ? v->nodesize : k.offset;
+      cent_t  *x;
+      uint32_t at;
+
+      FINISH();
+      if (s < 24) {
+        problem(c, "Extent %llu's item is too short", (unsigned long long)k.objectid);
+        continue;
+      }
+      if (c->next > 0 && k.objectid < c->ext[c->next - 1].start + c->ext[c->next - 1].len)
+        problem(c, "Extent %llu overlaps the one before it", (unsigned long long)k.objectid);
+      add_ext(c, k.objectid, len);
+      c->used_bytes += len;
+      cur = k.objectid;
+      declared = btrfs_le64(d);
+      backrefs = 0;
+      have = true;
+      at = 24 + (k.type == BTRFS_EXTENT_ITEM && meta ? 18u : 0u);
+      while (at < s) {
+        uint32_t size;
+        uint64_t n = inline_count(d[at], d + at, &size);
+
+        if (size == 0 || at + size > s) {
+          problem(c, "Extent %llu's backrefs cannot be read", (unsigned long long)k.objectid);
+          break;
+        }
+        backrefs += n;
+        at += size;
+      }
+      x = find(c, k.objectid, true);
+      if (x == NULL)
+        continue;
+      x->in_tree = 1;
+      if (x->found == 0)
+        problem(c, "Extent %llu (%s) is in the extent tree but nothing uses it", (unsigned long long)k.objectid,
+                meta ? "a tree block" : "data");
+      else if (x->found != declared)
+        problem(c, "Extent %llu (%s) has %llu references, %u found", (unsigned long long)k.objectid,
+                meta ? "a tree block" : "data", (unsigned long long)declared, x->found);
+      if (meta)
+        c->blocks += 0;
+      else
+        c->data_extents++;
+    } else if (k.type == BTRFS_TREE_BLOCK_REF || k.type == BTRFS_SHARED_BLOCK_REF) {
+      if (have && k.objectid == cur)
+        backrefs++;
+    } else if (k.type == BTRFS_EXTENT_DATA_REF && s >= 28) {
+      if (have && k.objectid == cur)
+        backrefs += btrfs_le32(d + 24);
+    } else if (k.type == BTRFS_SHARED_DATA_REF && s >= 4) {
+      if (have && k.objectid == cur)
+        backrefs += btrfs_le32(d);
+    }
+  }
+  FINISH();
+#undef FINISH
+  btrfs_path_free(&p);
+  if (e != NULL)
+    problem(c, "The extent tree cannot be read (%s)", e->errmess);
+  /* Used but with no extent item. */
+  for (size_t i = 0; i < c->room; i++)
+    if (c->map[i].bytenr != 0 && !c->map[i].in_tree)
+      problem(c, "%s %llu is used but has no extent item", c->map[i].meta == 1 ? "Tree block" : "Data extent",
+              (unsigned long long)c->map[i].bytenr);
+}
+
+/* The extents, from ext[], inside [start, end). */
+static size_t first_ext(chk_t *c, uint64_t start)
+{
+  size_t lo = 0, hi = c->next;
+
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+
+    if (c->ext[mid].start + c->ext[mid].len <= start)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return lo;
+}
+
+static _kernel_oserror *root_of(btrfs_volume_t *v, uint64_t id, uint64_t *bytenr, uint8_t *level)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      key = { id, BTRFS_ROOT_ITEM, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  _kernel_oserror *e;
+
+  *bytenr = 0;
+  if ((e = btrfs_path_init(v, &p)) != NULL)
+    return e;
+  e = btrfs_search(&p, v->root, v->root_level, &key);
+  if (e == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid == id && k.type == BTRFS_ROOT_ITEM && s >= 239) {
+      *bytenr = btrfs_le64(d + 176);
+      *level = d[238];
+    }
+  }
+  btrfs_path_free(&p);
+  return e;
+}
+
+/* Block groups: used bytes, chunks, and the free space tree. */
+static void block_groups(chk_t *c)
+{
+  btrfs_volume_t  *v = c->v;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { 0, BTRFS_BLOCK_GROUP_ITEM, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  uint64_t         bgr, fst = 0;
+  uint8_t          bgl, fstl = 0;
+  bool             bg_tree = (v->compat_ro & BTRFS_COMPAT_RO_BLOCK_GROUP_TREE) != 0;
+  bool             has_fst = (v->compat_ro & BTRFS_COMPAT_RO_FREE_SPACE_TREE) != 0;
+  unsigned         nbg = 0;
+  _kernel_oserror *e;
+
+  if (root_of(v, bg_tree ? BTRFS_BLOCK_GROUP_TREE : BTRFS_EXTENT_TREE, &bgr, &bgl) != NULL || bgr == 0)
+    return;
+  if (has_fst)
+    (void)root_of(v, BTRFS_FREE_SPACE_TREE, &fst, &fstl);
+  if (btrfs_path_init(v, &p) != NULL)
+    return;
+  for (e = btrfs_search(&p, bgr, bgl, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    uint64_t used = 0, start, len;
+    bool     chunk = false;
+
+    btrfs_item(&p, &k, &d, &s);
+    if (k.type != BTRFS_BLOCK_GROUP_ITEM || s < 24)
+      continue;
+    nbg++;
+    start = k.objectid;
+    len = k.offset;
+    for (size_t i = first_ext(c, start); i < c->next && c->ext[i].start < start + len; i++)
+      used += c->ext[i].len;
+    if (used != btrfs_le64(d)) {
+      problem(c, "Block group %llu says %llu bytes used, its extents %llu", (unsigned long long)start,
+              (unsigned long long)btrfs_le64(d), (unsigned long long)used);
+      if (c->nbg_fix < 64 && (c->bg_fix != NULL || (c->bg_fix = malloc(128 * sizeof (uint64_t))) != NULL)) {
+        c->bg_fix[2 * c->nbg_fix] = start;
+        c->bg_fix[2 * c->nbg_fix + 1] = used;
+        c->nbg_fix++;
+      }
+    }
+    for (unsigned i = 0; i < v->chunk_count; i++)
+      if (v->chunks[i].logical == start && v->chunks[i].length == len)
+        chunk = true;
+    if (!chunk)
+      problem(c, "Block group %llu has no chunk", (unsigned long long)start);
+
+    /* The free space tree's view of it. */
+    if (fst != 0) {
+      btrfs_path_t   q;
+      btrfs_key_t    fk = { start, BTRFS_FREE_SPACE_INFO, len }, kk;
+      const uint8_t *fd;
+      uint32_t       fs;
+      bool           info = false, bitmaps = false, bad = false;
+      uint32_t       count = 0, runs = 0;
+      uint64_t       expect = start;
+      size_t         ei = first_ext(c, start);
+
+      /* What is free: the gaps between extents, in order; the tree's ranges must be those. */
+#define NEXT_GAP(gs, gl)                                                                         \
+  do {                                                                                           \
+    gs = gl = 0;                                                                                 \
+    while (ei < c->next && c->ext[ei].start < start + len && c->ext[ei].start <= expect) {       \
+      if (c->ext[ei].start + c->ext[ei].len > expect)                                            \
+        expect = c->ext[ei].start + c->ext[ei].len;                                              \
+      ei++;                                                                                      \
+    }                                                                                            \
+    if (expect < start + len) {                                                                  \
+      gs = expect;                                                                               \
+      gl = (ei < c->next && c->ext[ei].start < start + len ? c->ext[ei].start : start + len) - expect; \
+    }                                                                                            \
+  } while (0)
+      uint64_t gs, gl;
+
+      if (btrfs_path_init(v, &q) != NULL)
+        break;
+      NEXT_GAP(gs, gl);
+      for (e = btrfs_search(&q, fst, fstl, &fk); e == NULL && !q.end; e = btrfs_next(&q)) {
+        btrfs_item(&q, &kk, &fd, &fs);
+        if (kk.objectid >= start + len)
+          break;
+        if (kk.type == BTRFS_FREE_SPACE_INFO && kk.objectid == start && fs >= 8) {
+          info = true;
+          count = btrfs_le32(fd);
+          bitmaps = (btrfs_le32(fd + 4) & BTRFS_FREE_SPACE_USING_BITMAPS) != 0;
+          continue;
+        }
+        if (kk.type == BTRFS_FREE_SPACE_EXTENT) {
+          runs++;
+          if (kk.objectid != gs || kk.offset != gl)
+            bad = true;
+          expect = kk.objectid + kk.offset;
+          NEXT_GAP(gs, gl);
+        } else if (kk.type == BTRFS_FREE_SPACE_BITMAP) {
+          for (uint64_t a = kk.objectid; a < kk.objectid + kk.offset; a += v->sectorsize) {
+            uint64_t bit = (a - kk.objectid) / v->sectorsize;
+            bool     set = (fd[bit / 8] >> (bit % 8)) & 1;
+            bool     prev = a > kk.objectid && ((fd[(bit - 1) / 8] >> ((bit - 1) % 8)) & 1);
+
+            if (set && !prev) {
+              uint64_t end = a;
+
+              while (end < kk.objectid + kk.offset &&
+                     ((fd[((end - kk.objectid) / v->sectorsize) / 8] >> (((end - kk.objectid) / v->sectorsize) % 8)) & 1))
+                end += v->sectorsize;
+              /* a run may continue from the bitmap before: joined to the gap being matched */
+              runs++;
+              if (!(a >= gs && end <= gs + gl))
+                bad = true;
+              expect = end;
+              if (end == gs + gl)
+                NEXT_GAP(gs, gl);
+            }
+          }
+        }
+      }
+      btrfs_path_free(&q);
+#undef NEXT_GAP
+      if (!info)
+        bad = true;
+      else if (!bitmaps && count != runs)
+        bad = true;
+      if (gl != 0)
+        bad = true;                              /* a gap the tree does not have */
+      if (bad) {
+        problem(c, "Block group %llu's free space tree entries are wrong", (unsigned long long)start);
+        if (c->nfst_fix < 64 && (c->fst_fix != NULL || (c->fst_fix = malloc(64 * sizeof (uint64_t))) != NULL))
+          c->fst_fix[c->nfst_fix++] = start;
+      }
+      e = NULL;
+    }
+  }
+  btrfs_path_free(&p);
+  if (e != NULL)
+    problem(c, "The block groups cannot be read (%s)", e->errmess);
+  for (unsigned i = 0; i < v->chunk_count; i++) {
+    btrfs_path_t q;
+    btrfs_key_t  bk = { v->chunks[i].logical, BTRFS_BLOCK_GROUP_ITEM, v->chunks[i].length }, kk;
+    bool         ok = false;
+
+    if (btrfs_path_init(v, &q) != NULL)
+      break;
+    if (btrfs_search(&q, bgr, bgl, &bk) == NULL && !q.end) {
+      btrfs_item(&q, &kk, &d, &s);
+      ok = btrfs_key_cmp(&kk, &bk) == 0;
+    }
+    btrfs_path_free(&q);
+    if (!ok)
+      problem(c, "Chunk %llu has no block group", (unsigned long long)v->chunks[i].logical);
+  }
+  (void)nbg;
+}
+
+/* 6: devices. */
+static void devices(chk_t *c)
+{
+  btrfs_volume_t *v = c->v;
+  btrfs_path_t    p;
+  btrfs_key_t     key = { 0, 0, 0 }, k;
+  const uint8_t  *d;
+  uint32_t        s;
+  uint64_t        dev, sum = 0, devid = btrfs_le64(v->sb + 0xC9);
+  uint8_t         lvl;
+
+  if (root_of(v, BTRFS_DEV_TREE, &dev, &lvl) != NULL || dev == 0)
+    return;
+  if (btrfs_path_init(v, &p) != NULL)
+    return;
+  for (_kernel_oserror *e = btrfs_search(&p, dev, lvl, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    bool ok = false;
+
+    btrfs_item(&p, &k, &d, &s);
+    if (k.type != BTRFS_DEV_EXTENT || s < 32 || k.objectid != devid)
+      continue;
+    sum += btrfs_le64(d + 24);
+    for (unsigned i = 0; i < v->chunk_count; i++)
+      if (v->chunks[i].logical == btrfs_le64(d + 16))
+        for (unsigned m = 0; m < v->chunks[i].copies; m++)
+          if (v->chunks[i].offset[m] == k.offset)
+            ok = true;
+    if (!ok)
+      problem(c, "Device extent %llu belongs to no chunk", (unsigned long long)k.offset);
+  }
+  btrfs_path_free(&p);
+  if (v->num_devices == 1 && sum != btrfs_le64(v->sb + 0xC9 + 16)) {
+    problem(c, "The device says %llu bytes used, its extents %llu",
+            (unsigned long long)btrfs_le64(v->sb + 0xC9 + 16), (unsigned long long)sum);
+    c->dev_used_fix = true;
+    c->dev_used = sum;
+  }
+}
+
+/* 7: one file tree's objects, in order. */
+typedef struct {
+  uint64_t obj;
+  bool     have;
+  uint32_t mode, nlink;
+  uint64_t size, nbytes, flags;
+  uint64_t names, dir_len, ext_bytes;
+} inode_t;
+
+static void finish_inode(chk_t *c, uint64_t tree, inode_t *in)
+{
+  if (in->obj == 0)
+    return;
+  if (!in->have) {
+    if (in->obj != BTRFS_ORPHAN_OBJECTID && in->obj != BTRFS_FREE_SPACE_OBJECTID)
+      problem(c, "Tree %lld: object %llu has items but no inode", (long long)tree, (unsigned long long)in->obj);
+    return;
+  }
+  c->inodes++;
+  if ((in->mode & 0170000u) == 0040000u) {
+    if (in->size != in->dir_len) {
+      problem(c, "Tree %lld: directory %llu's size is %llu, its names make %llu", (long long)tree,
+              (unsigned long long)in->obj, (unsigned long long)in->size, (unsigned long long)in->dir_len);
+      if (c->nino_fix < 64 && (c->ino_fix != NULL || (c->ino_fix = malloc(64 * 4 * sizeof (uint64_t))) != NULL)) {
+        c->ino_fix[4 * c->nino_fix] = tree;
+        c->ino_fix[4 * c->nino_fix + 1] = in->obj;
+        c->ino_fix[4 * c->nino_fix + 2] = 16;
+        c->ino_fix[4 * c->nino_fix + 3] = in->dir_len;
+        c->nino_fix++;
+      }
+    }
+    if (in->nlink != 1)
+      problem(c, "Tree %lld: directory %llu has %u links, not 1", (long long)tree, (unsigned long long)in->obj,
+              (unsigned)in->nlink);
+  } else {
+    if (in->nlink != in->names)
+      problem(c, "Tree %lld: object %llu has %u links but %llu names", (long long)tree,
+              (unsigned long long)in->obj, (unsigned)in->nlink, (unsigned long long)in->names);
+    if (in->nbytes != in->ext_bytes) {
+      problem(c, "Tree %lld: object %llu says %llu bytes used, its extents %llu", (long long)tree,
+              (unsigned long long)in->obj, (unsigned long long)in->nbytes, (unsigned long long)in->ext_bytes);
+      if (c->nino_fix < 64 && (c->ino_fix != NULL || (c->ino_fix = malloc(64 * 4 * sizeof (uint64_t))) != NULL)) {
+        c->ino_fix[4 * c->nino_fix] = tree;
+        c->ino_fix[4 * c->nino_fix + 1] = in->obj;
+        c->ino_fix[4 * c->nino_fix + 2] = 24;
+        c->ino_fix[4 * c->nino_fix + 3] = in->ext_bytes;
+        c->nino_fix++;
+      }
+    }
+  }
+}
+
+static bool item_has_name(btrfs_volume_t *v, uint64_t root, uint8_t level, const btrfs_key_t *key,
+                          const uint8_t *name, uint32_t len, bool dir_item, uint64_t index)
+{
+  btrfs_path_t   p;
+  btrfs_key_t    k;
+  const uint8_t *d;
+  uint32_t       s;
+  bool           ok = false;
+
+  if (btrfs_path_init(v, &p) != NULL)
+    return true;
+  if (btrfs_search(&p, root, level, key) == NULL && !p.end) {
+    btrfs_item(&p, &k, &d, &s);
+    if (btrfs_key_cmp(&k, key) == 0) {
+      for (uint32_t o = 0; o < s && !ok;) {
+        if (dir_item) {
+          uint32_t dl, nl;
+
+          if (o + 30 > s)
+            break;
+          dl = btrfs_le16(d + o + 25);
+          nl = btrfs_le16(d + o + 27);
+          ok = nl == len && o + 30 + nl <= s && memcmp(d + o + 30, name, len) == 0;
+          o += 30 + nl + dl;
+        } else {
+          uint32_t nl;
+
+          if (o + 10 > s)
+            break;
+          nl = btrfs_le16(d + o + 8);
+          ok = nl == len && o + 10 + nl <= s && memcmp(d + o + 10, name, len) == 0 &&
+               btrfs_le64(d + o) == index;
+          o += 10 + nl;
+        }
+      }
+    }
+  }
+  btrfs_path_free(&p);
+  return ok;
+}
+
+static void file_tree(chk_t *c, uint64_t tree, uint64_t root, uint8_t level)
+{
+  btrfs_volume_t  *v = c->v;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { 0, 0, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  inode_t          in;
+  _kernel_oserror *e;
+
+  memset(&in, 0, sizeof in);
+  c->trees++;
+  if (btrfs_path_init(v, &p) != NULL)
+    return;
+  for (e = btrfs_search(&p, root, level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid != in.obj) {
+      finish_inode(c, tree, &in);
+      memset(&in, 0, sizeof in);
+      in.obj = k.objectid;
+    }
+    switch (k.type) {
+    case BTRFS_INODE_ITEM:
+      if (s >= 160) {
+        in.have = true;
+        in.size = btrfs_le64(d + 16);
+        in.nbytes = btrfs_le64(d + 24);
+        in.nlink = btrfs_le32(d + 40);
+        in.mode = btrfs_le32(d + 52);
+        in.flags = btrfs_le64(d + 64);
+      }
+      break;
+    case BTRFS_INODE_REF:
+      for (uint32_t o = 0; o + 10 <= s; o += 10 + btrfs_le16(d + o + 8))
+        in.names++;
+      break;
+    case BTRFS_INODE_EXTREF:
+      for (uint32_t o = 0; o + 18 <= s; o += 18 + btrfs_le16(d + o + 16))
+        in.names++;
+      break;
+    case BTRFS_DIR_ITEM:
+      for (uint32_t o = 0; o + 30 <= s; o += 30 + btrfs_le16(d + o + 27) + btrfs_le16(d + o + 25))
+        in.dir_len += btrfs_le16(d + o + 27);
+      break;
+    case BTRFS_DIR_INDEX:
+      if (s >= 30) {
+        btrfs_key_t loc, ik;
+        uint32_t    nl = btrfs_le16(d + 27);
+
+        in.dir_len += nl;
+        btrfs_key_get(d, &loc);
+        if (30 + nl > s)
+          break;
+        ik.objectid = k.objectid;
+        ik.type = BTRFS_DIR_ITEM;
+        ik.offset = btrfs_name_hash((const char *)d + 30, nl);
+        if (!item_has_name(v, root, level, &ik, d + 30, nl, true, 0))
+          problem(c, "Tree %lld: name %.*s in directory %llu has no DIR_ITEM", (long long)tree, (int)nl,
+                  (const char *)d + 30, (unsigned long long)k.objectid);
+        if (loc.type == BTRFS_INODE_ITEM) {
+          btrfs_key_t rk = { loc.objectid, BTRFS_INODE_REF, k.objectid };
+          btrfs_key_t ii = { loc.objectid, BTRFS_INODE_ITEM, 0 };
+          btrfs_path_t q;
+          bool         there = false;
+
+          if (btrfs_path_init(v, &q) == NULL) {
+            if (btrfs_search(&q, root, level, &ii) == NULL && !q.end) {
+              btrfs_key_t got;
+              const uint8_t *gd;
+              uint32_t gs;
+
+              btrfs_item(&q, &got, &gd, &gs);
+              there = btrfs_key_cmp(&got, &ii) == 0;
+            }
+            btrfs_path_free(&q);
+          }
+          if (!there)
+            problem(c, "Tree %lld: name %.*s in directory %llu leads to object %llu, which is not there",
+                    (long long)tree, (int)nl, (const char *)d + 30, (unsigned long long)k.objectid,
+                    (unsigned long long)loc.objectid);
+          else if (!item_has_name(v, root, level, &rk, d + 30, nl, false, k.offset) &&
+                   (v->incompat & BTRFS_INCOMPAT_EXTENDED_IREF) == 0)
+            problem(c, "Tree %lld: object %llu does not name itself %.*s in directory %llu", (long long)tree,
+                    (unsigned long long)loc.objectid, (int)nl, (const char *)d + 30,
+                    (unsigned long long)k.objectid);
+        }
+      }
+      break;
+    case BTRFS_EXTENT_DATA:
+      if (s >= 21 && d[20] == BTRFS_EXTENT_INLINE)
+        in.ext_bytes += btrfs_le64(d + 8);
+      else if (s >= 53 && btrfs_le64(d + 21) != 0)
+        in.ext_bytes += btrfs_le64(d + 45);
+      break;
+    }
+  }
+  finish_inode(c, tree, &in);
+  btrfs_path_free(&p);
+  if (e != NULL)
+    problem(c, "Tree %lld cannot be read (%s)", (long long)tree, e->errmess);
+}
+
+/* 8: checksum items for data that is there. */
+static void csums(chk_t *c)
+{
+  btrfs_volume_t  *v = c->v;
+  btrfs_path_t     p;
+  btrfs_key_t      key = { BTRFS_EXTENT_CSUM_ID, BTRFS_EXTENT_CSUM, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  unsigned         orphans = 0;
+  _kernel_oserror *e;
+
+  if (v->csum_root == 0 || btrfs_path_init(v, &p) != NULL)
+    return;
+  for (e = btrfs_search(&p, v->csum_root, v->csum_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    btrfs_item(&p, &k, &d, &s);
+    if (k.objectid != BTRFS_EXTENT_CSUM_ID || k.type != BTRFS_EXTENT_CSUM)
+      continue;
+    for (uint64_t a = k.offset; a < k.offset + (uint64_t)(s / v->csum_size) * v->sectorsize; a += v->sectorsize) {
+      size_t i = first_ext(c, a);
+
+      if (i >= c->next || c->ext[i].start > a)
+        orphans++;
+    }
+  }
+  btrfs_path_free(&p);
+  if (orphans != 0)
+    problem(c, "%u checksums are for data no extent holds", orphans);
+}
+
+/* 1: the superblock's copies. */
+static void supers(chk_t *c)
+{
+  static const uint64_t at[3] = { 0x10000ull, 0x4000000ull, 0x4000000000ull };
+  btrfs_volume_t *v = c->v;
+  uint8_t        *b = malloc(BTRFS_SUPER_SIZE);
+  uint64_t        size = v->sectors * (uint64_t)v->sector_size;
+
+  if (b == NULL)
+    return;
+  for (unsigned i = 0; i < 3; i++) {
+    uint8_t sum[32];
+
+    if (at[i] + BTRFS_SUPER_SIZE > size)
+      break;
+    if (btrfs_block_read(v->device, at[i] / v->sector_size, BTRFS_SUPER_SIZE / v->sector_size, b) != NULL) {
+      problem(c, "Superblock copy %u cannot be read", i);
+      continue;
+    }
+    btrfs_csum(v->csum_type, b + BTRFS_CSUM_FIELD, BTRFS_SUPER_SIZE - BTRFS_CSUM_FIELD, sum);
+    if (btrfs_le64(b + 0x40) != BTRFS_MAGIC || memcmp(sum, b, v->csum_size) != 0 ||
+        memcmp(b + 0x20, v->fsid, 16) != 0 || btrfs_le64(b + 0x30) != at[i]) {
+      problem(c, "Superblock copy %u is damaged", i);
+      c->mirror_fix = true;
+    } else if (btrfs_le64(b + 0x48) != v->generation) {
+      problem(c, "Superblock copy %u is generation %llu, not %llu", i, (unsigned long long)btrfs_le64(b + 0x48),
+              (unsigned long long)v->generation);
+      c->mirror_fix = true;
+    }
+  }
+  free(b);
+}
+
+/* --- repair -------------------------------------------------------------------------------------- */
+
+static _kernel_oserror *repair(chk_t *c)
+{
+  btrfs_volume_t  *v = c->v;
+  _kernel_oserror *e = NULL;
+
+  if (v->w == NULL)
+    return &btrfs_err_read_only;
+  if ((e = btrfs_begin(v)) != NULL)
+    return e;
+  for (unsigned i = 0; e == NULL && i < c->nfst_fix; i++)
+    if ((e = btrfs_fst_rebuild(v, c->fst_fix[i])) == NULL)
+      c->fixed++;
+  for (unsigned i = 0; e == NULL && i < c->nbg_fix; i++)
+    if ((e = btrfs_bg_set_used(v, c->bg_fix[2 * i], c->bg_fix[2 * i + 1])) == NULL)
+      c->fixed++;
+  for (unsigned i = 0; e == NULL && i < c->nino_fix; i++) {
+    btrfs_root_t *r;
+    uint8_t       item[160];
+    uint64_t      tree = c->ino_fix[4 * i], obj = c->ino_fix[4 * i + 1];
+
+    if ((e = btrfs_root_get(v, tree, &r)) == NULL && (e = btrfs_w_inode_read(v, r, obj, item)) == NULL) {
+      btrfs_put64(item + c->ino_fix[4 * i + 2], c->ino_fix[4 * i + 3]);
+      if ((e = btrfs_w_inode_write(v, r, obj, item)) == NULL)
+        c->fixed++;
+    }
+  }
+  if (e == NULL && c->super_used_fix) {
+    btrfs_super_set_used(v, c->super_used);
+    c->fixed++;
+  }
+  if (e == NULL && c->dev_used_fix && (e = btrfs_dev_set_used(v, c->dev_used)) == NULL)
+    c->fixed++;
+  if (e != NULL) {
+    btrfs_abort(v);
+    return e;
+  }
+  /* The commit writes every superblock copy. */
+  if ((e = btrfs_commit(v)) == NULL && c->mirror_fix)
+    c->fixed++;
+  return e;
+}
+
+_kernel_oserror *btrfs_check(btrfs_volume_t *v, bool mend, char *report, size_t size)
+{
+  chk_t            c;
+  _kernel_oserror *e = NULL;
+
+  memset(&c, 0, sizeof c);
+  c.v = v;
+  c.report = report;
+  c.rsize = size;
+  c.repair = mend;
+  if (size > 0)
+    report[0] = 0;
+  if (v->w != NULL && ((btrfs_write_t *)v->w)->open && (e = btrfs_commit(v)) != NULL)
+    return e;
+  supers(&c);
+  /* 2: every tree, from the superblock and the root tree. */
+  walk(&c, BTRFS_ROOT_TREE, v->root, v->root_level, 0, NULL, 0);
+  walk(&c, BTRFS_CHUNK_TREE, v->chunk_root, v->chunk_root_level, 0, NULL, 0);
+  {
+    btrfs_path_t   p;
+    btrfs_key_t    key = { 0, 0, 0 }, k;
+    const uint8_t *d;
+    uint32_t       s;
+
+    if (btrfs_path_init(v, &p) == NULL) {
+      for (e = btrfs_search(&p, v->root, v->root_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+        btrfs_item(&p, &k, &d, &s);
+        if (k.type != BTRFS_ROOT_ITEM || s < 239)
+          continue;
+        walk(&c, k.objectid, btrfs_le64(d + 176), d[238], btrfs_le64(d + 160), NULL, 0);
+      }
+      btrfs_path_free(&p);
+      if (e != NULL)
+        problem(&c, "The root tree cannot be read (%s)", e->errmess);
+      e = NULL;
+    }
+  }
+  extent_tree(&c);
+  if (c.used_bytes != btrfs_le64(v->sb + 0x78)) {
+    problem(&c, "The superblock says %llu bytes used, the extents %llu", (unsigned long long)btrfs_le64(v->sb + 0x78),
+            (unsigned long long)c.used_bytes);
+    c.super_used_fix = true;
+    c.super_used = c.used_bytes;
+  }
+  block_groups(&c);
+  devices(&c);
+  /* 7: every file tree. */
+  {
+    btrfs_path_t   p;
+    btrfs_key_t    key = { 0, 0, 0 }, k;
+    const uint8_t *d;
+    uint32_t       s;
+    uint64_t      *ids = NULL, *roots = NULL;
+    uint8_t       *levels = NULL;
+    unsigned       n = 0, room = 0;
+
+    if (btrfs_path_init(v, &p) == NULL) {
+      for (e = btrfs_search(&p, v->root, v->root_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+        btrfs_item(&p, &k, &d, &s);
+        if (k.type != BTRFS_ROOT_ITEM || s < 239 || !is_fs_tree(k.objectid) || btrfs_le32(d + 216) == 0)
+          continue;
+        if (n == room) {
+          room = room == 0 ? 16 : room * 2;
+          ids = realloc(ids, room * sizeof *ids);
+          roots = realloc(roots, room * sizeof *roots);
+          levels = realloc(levels, room);
+          if (ids == NULL || roots == NULL || levels == NULL) {
+            c.memory = true;
+            break;
+          }
+        }
+        ids[n] = k.objectid;
+        roots[n] = btrfs_le64(d + 176);
+        levels[n] = d[238];
+        n++;
+      }
+      btrfs_path_free(&p);
+      e = NULL;
+      for (unsigned i = 0; i < n && !c.memory; i++)
+        file_tree(&c, ids[i], roots[i], levels[i]);
+    }
+    free(ids);
+    free(roots);
+    free(levels);
+  }
+  csums(&c);
+  if (c.memory)
+    problem(&c, "Not enough memory to check all of it");
+
+  {
+    char head[200];
+    size_t hl;
+
+    snprintf(head, sizeof head, "%u problem%s found: %llu tree blocks, %llu data extents, %llu objects in %llu trees%s",
+             c.problems, c.problems == 1 ? "" : "s", (unsigned long long)c.blocks,
+             (unsigned long long)c.data_extents, (unsigned long long)c.inodes, (unsigned long long)c.trees,
+             c.problems == 0 ? ": the volume is good" : "");
+    if (c.problems == 0)
+      snprintf(head, sizeof head, "No problems found: %llu tree blocks, %llu data extents, %llu objects in %llu trees",
+               (unsigned long long)c.blocks, (unsigned long long)c.data_extents, (unsigned long long)c.inodes,
+               (unsigned long long)c.trees);
+    hl = strlen(head);
+    if (c.rused + hl + 2 < c.rsize) {
+      memmove(report + hl + 1, report, c.rused + 1);
+      memcpy(report, head, hl);
+      report[hl] = '\n';
+      c.rused += hl + 1;
+    }
+  }
+  if (mend && c.problems != 0) {
+    unsigned mendable = c.nbg_fix + c.nfst_fix + c.nino_fix + c.super_used_fix + c.dev_used_fix + c.mirror_fix;
+
+    if (mendable == 0) {
+      say(&c, "Nothing here can be mended safely: use btrfs check --repair on Linux, or a backup");
+    } else if ((e = repair(&c)) != NULL) {
+      say(&c, "Mending failed: %s", e->errmess);
+      e = NULL;
+    } else {
+      say(&c, "Mended %u of %u: check again to see what is left", c.fixed, c.problems);
+    }
+  }
+  free(c.map);
+  free(c.ext);
+  free(c.bg_fix);
+  free(c.fst_fix);
+  free(c.ino_fix);
+  return e;
+}
+
+/* --- scrub ------------------------------------------------------------------------------------- */
+
+_kernel_oserror *btrfs_scrub(btrfs_volume_t *v, char *report, size_t size, uint64_t *errors_out)
+{
+  btrfs_path_t     p;
+  btrfs_key_t      key = { 0, 0, 0 }, k;
+  const uint8_t   *d;
+  uint32_t         s;
+  uint64_t         ext_root, bytes = 0, errors = 0, mended = 0, lost = 0;
+  uint8_t          ext_level;
+  uint8_t         *buf = malloc(v->nodesize > v->sectorsize ? v->nodesize : v->sectorsize);
+  uint8_t         *good = malloc(v->nodesize > v->sectorsize ? v->nodesize : v->sectorsize);
+  bool             can_mend = v->w != NULL && !((btrfs_write_t *)v->w)->failed;
+  _kernel_oserror *e;
+
+  if (buf == NULL || good == NULL) {
+    free(buf);
+    free(good);
+    return &btrfs_err_memory;
+  }
+  if ((e = root_of(v, BTRFS_EXTENT_TREE, &ext_root, &ext_level)) != NULL || ext_root == 0 ||
+      (e = btrfs_path_init(v, &p)) != NULL) {
+    free(buf);
+    free(good);
+    return e != NULL ? e : &btrfs_err_corrupt;
+  }
+  for (e = btrfs_search(&p, ext_root, ext_level, &key); e == NULL && !p.end; e = btrfs_next(&p)) {
+    bool     meta;
+    uint64_t len, start;
+    unsigned copies = 1;
+
+    btrfs_item(&p, &k, &d, &s);
+    if ((k.type != BTRFS_EXTENT_ITEM && k.type != BTRFS_METADATA_ITEM) || s < 24)
+      continue;
+    meta = k.type == BTRFS_METADATA_ITEM || (btrfs_le64(d + 16) & BTRFS_EXTENT_FLAG_TREE_BLOCK) != 0;
+    start = k.objectid;
+    len = k.type == BTRFS_METADATA_ITEM ? v->nodesize : k.offset;
+    bytes += len;
+    if (meta) {
+      int      good_copy = -1;
+      unsigned bad_mask = 0;
+
+      (void)btrfs_read_logical(v, start, v->nodesize, buf, 0, &copies);
+      for (unsigned m = 0; m < copies && m < 8; m++) {
+        uint8_t sum[32];
+
+        if (btrfs_read_logical(v, start, v->nodesize, buf, m, NULL) != NULL) {
+          bad_mask |= 1u << m;
+          continue;
+        }
+        btrfs_csum(v->csum_type, buf + BTRFS_CSUM_FIELD, v->nodesize - BTRFS_CSUM_FIELD, sum);
+        if (memcmp(sum, buf, v->csum_size) != 0 || btrfs_le64(buf + 48) != start)
+          bad_mask |= 1u << m;
+        else if (good_copy < 0) {
+          good_copy = (int)m;
+          memcpy(good, buf, v->nodesize);
+        }
+      }
+      for (unsigned m = 0; m < copies && m < 8; m++)
+        if (bad_mask & (1u << m)) {
+          errors++;
+          if (good_copy >= 0 && can_mend && btrfs_write_mirror(v, start, m, v->nodesize, good) == NULL)
+            mended++;
+          else
+            lost++;
+        }
+    } else {
+      /* Data: each sector against its checksum, where it has one. */
+      for (uint64_t a = start; a < start + len; a += v->sectorsize) {
+        uint8_t  want[32], sum[32];
+        bool     have = false;
+        int      good_copy = -1;
+        unsigned bad_mask = 0;
+
+        if (btrfs_csum_lookup(v, a, want, &have) != NULL || !have)
+          continue;
+        (void)btrfs_read_logical(v, a, v->sectorsize, buf, 0, &copies);
+        for (unsigned m = 0; m < copies && m < 8; m++) {
+          if (btrfs_read_logical(v, a, v->sectorsize, buf, m, NULL) != NULL) {
+            bad_mask |= 1u << m;
+            continue;
+          }
+          btrfs_csum(v->csum_type, buf, v->sectorsize, sum);
+          if (memcmp(sum, want, v->csum_size) != 0)
+            bad_mask |= 1u << m;
+          else if (good_copy < 0) {
+            good_copy = (int)m;
+            memcpy(good, buf, v->sectorsize);
+          }
+        }
+        for (unsigned m = 0; m < copies && m < 8; m++)
+          if (bad_mask & (1u << m)) {
+            errors++;
+            if (good_copy >= 0 && can_mend && btrfs_write_mirror(v, a, m, v->sectorsize, good) == NULL)
+              mended++;
+            else
+              lost++;
+          }
+      }
+    }
+  }
+  btrfs_path_free(&p);
+  free(buf);
+  free(good);
+  if (e == NULL && mended != 0)
+    e = btrfs_block_flush(v->device);
+  snprintf(report, size, "Scrubbed %llu MB: %llu error%s, %llu mended from another copy, %llu not mendable",
+           (unsigned long long)(bytes >> 20), (unsigned long long)errors, errors == 1 ? "" : "s",
+           (unsigned long long)mended, (unsigned long long)lost);
+  if (errors_out != NULL)
+    *errors_out = lost;
+  return e;
+}

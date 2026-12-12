@@ -27,7 +27,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module csum volume file decomp riscos free
+SOURCES  := module csum volume file decomp riscos free tree write compress mkfs check
 OBJECTS  := $(OBJ)/BtrfsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 include upstream.mk
