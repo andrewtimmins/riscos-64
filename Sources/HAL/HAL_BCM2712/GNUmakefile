@@ -39,7 +39,7 @@ SMOKEFLAGS :=
 endif
 INC      := work/inc
 
-C_SOURCES := boot init fdt uart serial entries exception gic timer smp random mailbox video rp1 storage watchdog gpio bmu cpuperf wifi brcmpcie pcieenum mip pcie
+C_SOURCES := boot init fdt uart serial entries exception gic timer smp random mailbox video rp1 rp1irq storage watchdog gpio bmu cpuperf wifi hdmiaudio brcmpcie pcieenum mip pcie
 SHARED    := log cmos
 S_SOURCES := start entries
 
