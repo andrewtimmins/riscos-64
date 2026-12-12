@@ -1066,6 +1066,20 @@ static void test_le_pair_sc(void)
           back.key_size == the_bond.key_size && back.authenticated == the_bond.authenticated &&
           back.has_irk && memcmp(back.irk, the_bond.irk, 16) == 0 && strcmp(back.name, the_bond.name) == 0,
           "store: the SC bond's line read back whole (f5 LTK, EDIV 0, Rand 0, size, MITM, IRK)");
+    /* 12/12/2026: the address it was made under, and an old line without one */
+    {
+      lebond_t with = the_bond, old;
+      char     line2[300];
+      (void)bt_addr_parse("98:FE:54:45:DC:B4", &with.host);
+      with.host_known = true;
+      (void)store_le_line(&with, line2, sizeof line2);
+      CHECK(strstr(line2, " host=98:FE:54:45:DC:B4 ") != NULL && store_le_parse(line2 + 3, &back) &&
+            back.host_known && bt_addr_equal(&back.host, &with.host) &&
+            strcmp(back.name, the_bond.name) == 0,
+            "store: host= written and read back, the name after it whole");
+      CHECK(store_le_parse(line + 3, &old) && !old.host_known,
+            "store: a line from before host= has no host");
+    }
   }
   le_disconnected(0x0041, 0x13);
 }
