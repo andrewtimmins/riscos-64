@@ -1255,3 +1255,31 @@ screenshots and logs are in Backups.rdp-r6.
   as the same person), 6 (Users_SwitchSession at the console) and 7
   (Users_LogOff bit 3) each ending the connection; EndDisconnected with
   two minutes (Users_RemoteSettings 1).
+
+## 19  The server runs as root, never as whoever changes it (12/12/2026)
+
+Found on the Pinebook: an administrator's Set on the RDP page gave
+"!Boot.Choices.Unix.etc.rdp not found".  <UnixFS$/etc> is root's, and
+*RDPServer ran its Start on the caller's thread with the caller's ids, so
+the CDir of etc.rdp was refused without a word and AcornSSL then failed.
+Andy: "rdp server shouldnt run as me".  As built:
+
+| What | Runs on | Ids |
+| --- | --- | --- |
+| *RDPServer Status, RDPServer_Status and _Sessions | the caller | the caller's; they only read (the certificate is public) |
+| every other *RDPServer command (Start, Stop, Allow, Access, EndDisconnected, Certificate, Kill, Boot) | the module's worker, after the caller is checked as root or group wheel (&46D otherwise) | root's (a kernel thread of no task, Kernel c.worker), whoever asked |
+| the listening socket, accepting, the AcornSSL template | the worker | root's |
+| /etc/rdp, cert and key, made by AcornSSL_MakeCertificate and read for the template | the worker | root's; key access owner read and write only, cert public read |
+| Users_RemoteSettings 1, the disconnected limit each minute | the worker | root's |
+| <machine's Choices>.Boot.PreDesk.RDPSetup | the worker (*RDPServer Boot <file>, as *VNCServer Boot); the page writes a scrap file and hands it over | root's |
+| the ticker | OS_CallEvery, interrupt time | none; it only wakes the worker |
+| RDPSession, one per connection | OS_Process 1 from the worker, detached, its own group | nobody's (65534) for all six ids; it reads the public cert, never the key |
+| the RDPServer SWIs RDPSession calls | RDPSession's thread | nobody's, checked by the connection's key |
+| the person's desktop after sign-in | Users_AttachSession | that person's |
+
+RDPServer_Status gives R8, the uid the listener was last started with,
+and R9, the uid of the last RDPSession started before sign-in.  The
+kernel self-test c.testrdp starts the server as an administrator who is
+not root (uid 1000, group wheel) through TestProg "rdp admin" and checks
+R8 is 0, the key cannot be opened by that administrator, a connection's
+RDPSession is 65534, and someone not an administrator is refused.
