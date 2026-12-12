@@ -24,7 +24,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module
+SOURCES  := module tidy
 OBJECTS  := $(OBJ)/TryBootHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
@@ -97,7 +97,11 @@ $(OBJ)/TryBootHdr.s $(OBJ)/TryBootHdr.h &: cmhg/TryBootHdr VersionNum | tools li
 $(OBJ)/TryBootHdr.o: $(OBJ)/TryBootHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% $(OBJ)/TryBootHdr.h | libraries
+$(OBJ)/tidy.h: h/tidy
+	@mkdir -p $(OBJ)
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(OBJ)/TryBootHdr.h $(OBJ)/tidy.h | libraries
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 $(WORK)/TryBoot.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
