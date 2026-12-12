@@ -109,7 +109,7 @@ MODS_DESKTOP := \
   HWSupport/Sound/StringLib:StringLib HWSupport/Sound/Percussion:Percussion \
   HWSupport/Sound/SharedSound:SharedSound HWSupport/Sound/SoundStream:SoundStream \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
-  Programmer/RemoteDebug:RemoteDebug Desktop/Desktop:Desktop
+  Programmer/RemoteDebug:RemoteDebug Programmer/TryBoot:TryBoot5 Desktop/Desktop:Desktop
 MODS_TEST := Kernel/test:TestLegacy Kernel/test:TestSMP
 MODS := $(MODS_M1) $(MODS_DESKTOP) $(MODS_TEST)
 MODS_SMOKE := $(MODS_M1) $(MODS_TEST)
