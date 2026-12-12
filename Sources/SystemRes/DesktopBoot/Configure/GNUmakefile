@@ -212,6 +212,16 @@ $(WORK)/inc/drives.h: ../../../Lib/KernelLib/h/drives
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# The machine's name (KernelLib h.machname, c.machname): the Network page
+# shows the board's own while none is set, as the modules give it.
+$(WORK)/inc/machname.h: ../../../Lib/KernelLib/h/machname
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/machname.o: ../../../Lib/KernelLib/c/machname $(WORK)/inc/machname.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
 $(OBJ)/drives.o: ../../../Lib/KernelLib/c/drives $(WORK)/inc/drives.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
@@ -236,7 +246,7 @@ $(WORK)/inc/usbpointer.h: ../../../HWSupport/USB/h/usbpointer
 # The Network page's headers, and the modules' it reads: DHCP_Status's
 # record and the Internet module's Socket_Sysctl records.
 NET_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/netfiles.h $(WORK)/inc/netpage.h $(WORK)/inc/dhcpstatus.h $(WORK)/inc/inetstat.h \
-               $(WORK)/inc/dnssd.h
+               $(WORK)/inc/dnssd.h $(WORK)/inc/machname.h
 
 $(WORK)/inc/netfiles.h: h/netfiles
 	@mkdir -p $(WORK)/inc
@@ -334,7 +344,7 @@ $(eval $(call page,WindowSetup,windsetup,WindSetup))
 # on 8.00 as the Users page takes Lock's (decision N1; disc manager D2),
 # with 5.30's own co_network icon (copied in iconsdone) and its sprites
 # (mkicons' ns_*).
-EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o $(OBJ)/uikit.o
+EXTRA_NetSetup := $(OBJ)/netlayout.o $(OBJ)/netmodel.o $(OBJ)/netfiles.o $(OBJ)/uikit.o $(OBJ)/machname.o
 $(eval $(call page,NetSetup,netsetup,InetSetup))
 # Mouse (c.mousesetup, its boot file c.mousefiles), published as
 # !MousSetup in 5.30 Mouse's place on 8.00 as the Users page takes Lock's

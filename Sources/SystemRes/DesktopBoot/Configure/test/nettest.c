@@ -216,7 +216,7 @@ static void ro800_template(void)
   SAME(w->name, "Wi-Fi");
   SAME(w->module, "WiFi");
   CHECK(w->dhcp && w->enabled);
-  SAME(s.hostname, "ARM_NoName");
+  SAME(s.hostname, "");                    /* ARM_NoName: none set, the board's own used */
   SAME(s.etherdevice, "USB");
   SAME(s.servers, "");
   CHECK(!s.servers_fixed && s.resolver);
