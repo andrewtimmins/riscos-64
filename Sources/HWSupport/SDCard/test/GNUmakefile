@@ -15,15 +15,17 @@
 # SDCard's host tests: c.dwmmc (the RK3399's SD slot) against a model of
 # the DesignWare controller with an SD card behind it, and c.emmc (the
 # eMMC: adopted, read, written, flushed, boot partitions) against a model SDHCI and eMMC,
-# and c.sdlock (the card's lock) with host threads.
+# c.sdlock (the card's lock) with host threads, and c.sdhci (a standard
+# SDHCI: bring-up, UHS-I and its fallbacks) against a model SDHCI and SD card.
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -DDWMMC_HOST_TEST
 
-all: work/dwmmctest work/emmctest work/sdlocktest
+all: work/dwmmctest work/emmctest work/sdlocktest work/sdhcitest
 	./work/dwmmctest
 	./work/emmctest
 	./work/sdlocktest
+	./work/sdhcitest
 
 work/inc:
 	@mkdir -p work/inc
@@ -35,6 +37,13 @@ work/dwmmctest: dwmmctest.c ../c/dwmmc ../h/dwmmc ../h/sd ../h/sdcard | work/inc
 
 work/emmctest: emmctest.c ../c/emmc ../h/sdhci ../h/sd ../h/sdcard | work/inc
 	$(CC) $(CFLAGS) -DEMMC_HOST_TEST -o $@ emmctest.c -x c ../c/emmc -x none
+
+work/sdhciinc:
+	@mkdir -p work/sdhciinc
+	@for h in swis modlog platform; do ln -sf "$$(pwd)/stub-swis.h" work/sdhciinc/$$h.h; done
+
+work/sdhcitest: sdhcitest.c ../c/sdhci ../h/sdhci ../h/sd ../h/sdcard stub-swis.h | work/inc work/sdhciinc
+	$(CC) $(CFLAGS) -Wno-format-truncation -DSDHCI_HOST_TEST -Iwork/sdhciinc -o $@ sdhcitest.c -x c ../c/sdhci -x none
 
 work/sdlocktest: sdlocktest.c ../c/sdlock ../h/sdlock | work/inc
 	$(CC) $(CFLAGS) -DSDLOCK_HOST_TEST -pthread -o $@ sdlocktest.c -x c ../c/sdlock -x none
