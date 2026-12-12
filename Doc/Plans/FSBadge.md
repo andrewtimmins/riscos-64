@@ -87,12 +87,10 @@ disc's Info name the filing system (WCAG 2.2, 1.4.1).
 | Cloud drives            | Cloud     | #DDCC77 | Tol sand |
 | anything else           | *         | #8C8C8C | neutral grey |
 
-Room for the filing system extension interface (designed separately):
-the Filer decides a disc's colour and name in one function (c.filer,
-disc_badge), and !Network in one (disc_valid).  When that interface lets a
-format supply its own badge colour and display name, it is asked there
-first; the table is the fallback, and the neutral colour after that.
-Nothing here needs to change shape for it.
+Room for the filing system extension interface: see section 6, which
+says how the colour and name will come through FSExtend.  The Filer
+decides a disc's colour and name in one function (c.filer, disc_badge),
+and !Network in one (disc_valid), so only those two change.
 
 exFAT is one colour with FAT, as ADFS's formats are one colour; a line
 `FatFS/exFAT <colour>` would give it its own.
@@ -117,3 +115,44 @@ discs", on by default.  Saved with the page's other Filer settings, as
 `Filer_Visibility ... -DiscBadges` or `-NoDiscBadges` in the Filer's
 choices, which sets `Filer$DiscBadges` (1 or 0).  The Filer and !Network
 look at it once a second and redraw their icons when it changes.
+
+## 6. Through FSExtend (to be done when tfsfeat is merged)
+
+FSExtend (branch tfsfeat, Doc.Interface.FSExtensions, Doc.Plans.
+FSExtensions "The icon bar's filing system badges"; approved 12/12/2026)
+takes these badges in.  Service_FilerBadges (&81C45-&81C47) is withdrawn
+there; this work never used it, so nothing breaks.  Not built here: the
+merge does it.
+
+What changes, and only in disc_badge() (Filer) and disc_valid()
+(!Network):
+
+  - The colour becomes the key `badge.colour` (uint, &RRGGBB) in the
+    disc's description, read with FSExtend_Describe (&83382) on the
+    disc's root ("ADFS::HardDisc.$").  The name comes from the same list:
+    `format.name` (and `format.variant`, which replaces reading
+    `Disc$Variant$<fs>$<disc>`; the variables stay, for 5.30 programs).
+  - FSExtend's base description fills `badge.colour` from the FSColours
+    file (Resources, then Choices), so the table in section 3 stays the
+    default and the file stays where it is; the format's own keys win
+    over the base, and any other extension can give one in its
+    "extension" list.  Order, as now: the extension's colour, then the
+    table, then the neutral grey (#8C8C8C) when Describe has no colour
+    or FSExtend is not running.
+  - h.fsbadge's parser moves to FSExtend (which reads the file); the
+    Filer keeps h.fsbadge only as the fallback when FSExtend_Describe
+    fails, so a ROM without FSExtend still badges.
+  - Redraw: instead of rereading the table on a restyle, the Filer
+    subscribes (FSExtend_Subscribe 0, keys "described,mounted,
+    dismounted") and gives the poll word to Wimp_Poll; a "described"
+    event for a disc reruns disc_badge() for that disc and, if its
+    validation string changed, sets the icon again.  An extension that
+    changes a colour sends that event.
+  - Describe is answered from memory (no disc reads), so it is cheap
+    enough to call on every icon bar refresh; still, the Filer keeps
+    the last answer per disc and asks again only on an event.
+  - Drawing does not change: the Wimp's validation `B<RRGGBB>` stays.
+    Badges on directory and file icons (ShareFS's shared folder) are
+    FSExtend_Badges (&83389), a separate thing.
+  - The Filer$DiscBadges option and the Configure tick box do not change.
+
