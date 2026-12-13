@@ -74,10 +74,12 @@ $(OBJ)/rgbyuv_neon.o: c/rgbyuv h/venc | libraries headers
 
 # !Recorder, the screen recorder (Apps.Recorder, Doc.Plans.ScreenRecording),
 # built there on the SDK and carried in ResourceFS as Apps.!Recorder (and
-# in the card's $.Apps by Tools.mkdiscapps).
+# in the card's $.Apps by Tools.mkdiscapps).  One rule for its four files
+# (&:), so that a parallel build does not run !Recorder's make four times
+# at once in the same folder (13/12/2026: the links trod on each other).
 RECORDER := ../../../Apps/Recorder
 $(RECORDER)/work/RecorderApp,e1f $(RECORDER)/work/Templates $(RECORDER)/work/Sprites,ff9 \
-$(RECORDER)/work/Sprites11,ff9: FORCE
+$(RECORDER)/work/Sprites11,ff9 &: FORCE
 	@$(MAKE) -s -C $(RECORDER) all work/Sprites,ff9
 
 RES_NAME  := VideoEncode

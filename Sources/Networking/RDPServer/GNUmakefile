@@ -36,7 +36,12 @@ RESDIR    ?= RDPServer
 CFLAGS    += -DRESDIR='"$(RESDIR)"'
 
 PORTSWORK ?= ../../Ports/work
-PORTS     := $(abspath $(PORTSWORK))/p
+# RDP_PORTSWORK: FreeRDP from another ports work directory than the one
+# the card's apps take (13/12/2026: the RDP server's FreeRDP has the server
+# NTLM verify hook, trdpusers', where !Remote's and !Scan's come from
+# tvmall's).  Unset: PORTSWORK's.
+RDP_PORTSWORK ?= $(PORTSWORK)
+PORTS     := $(abspath $(RDP_PORTSWORK))/p
 FREERDP   := $(PORTS)/freerdp/root/usr
 RDP_INC   := -I$(FREERDP)/include/freerdp3 -I$(FREERDP)/include/winpr3 \
              -I$(PORTS)/openssl/root/usr/include
@@ -61,7 +66,7 @@ FORCE:
 # --- RDPSession ---------------------------------------------------------------
 
 $(FREERDP)/lib/libfreerdp-server3.a:
-	@echo "RDPServer: no FreeRDP in $(PORTSWORK) (Sources/Ports: ./mkpkg freerdp)" >&2; exit 1
+	@echo "RDPServer: no FreeRDP in $(RDP_PORTSWORK) (Sources/Ports: ./mkpkg freerdp)" >&2; exit 1
 
 $(OBJ)/session_%.o: session/%.c session/keys.h $(SDK_LIBS) $(FREERDP)/lib/libfreerdp-server3.a
 	@mkdir -p $(OBJ)
@@ -104,7 +109,7 @@ ifneq ($(wildcard $(FREERDP)/lib/libfreerdp-server3.a),)
 SESSION   := $(WORK)/RDPSession,e1f
 RES_EXTRA := $(SESSION) Resources.$(RESDIR).RDPSession
 else
-$(info RDPServer: no FreeRDP in $(PORTSWORK): the module is built without RDPSession)
+$(info RDPServer: no FreeRDP in $(RDP_PORTSWORK): the module is built without RDPSession)
 endif
 RES_NAME  := RDPServer
 RES_FILES := Messages
