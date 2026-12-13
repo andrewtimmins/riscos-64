@@ -833,6 +833,36 @@ static void test_ddc(void)
   }
 }
 
+/* The firmware's list need not hold the desktop first nor unity
+ * (13/12/2026, F3 on the board): a 64 by 64 plane at 100, 100 before it,
+ * and the desktop as a nine-word entry with POS1. */
+static void test_capture_walk(void)
+{
+  disp_head_t *h = calloc(1, sizeof *h);
+  uint32_t     other[8] = { 0x480CC007u, 100u << 16 | 100u, 0x2000FFF0u, 63u << 16 | 63u,
+                            0xC0C0C0C0u, 0, 0x3F000000u, 256u };
+  uint32_t     desk[9] = { 0x49084007u, 0, 0x2000FFF0u, 1079u << 16 | 1919u,
+                           1079u << 16 | 1919u, 0xC0C0C0C0u, 0x00007400u, 0x3E100000u, 7680u };
+  unsigned     w = 0x10u;
+
+  printf("  capture walks the firmware's list\n");
+  seed(false);
+  for (unsigned i = 0; i < 8; i++)
+    poke(DISP_HVS + 0x4000 + 4u * (w++), other[i]);
+  for (unsigned i = 0; i < 9; i++)
+    poke(DISP_HVS + 0x4000 + 4u * (w++), desk[i]);
+  poke(DISP_HVS + 0x4000 + 4u * w, DISP_CTL0_END);
+  CHECK(disp_capture(h, P0, &io), "capture: %s (facts &%X)", h->why, h->facts);
+  EQ(h->boot.fb, 0x3E100000u);
+  EQ(h->boot.fb_pitch, 7680u);
+  EQ(h->boot.entry_at, 0x18u);
+  /* And a list with no desktop at all is still declined (F3). */
+  seed(false);
+  poke(DISP_HVS + 0x4000 + 4u * 0x10u, DISP_CTL0_END);
+  CHECK(!disp_capture(h, P0, &io) && (h->facts & DISP_F_SIZE) == 0, "no desktop: declined");
+  free(h);
+}
+
 int main(void)
 {
   printf("disptest: the Pi 5 display driver on the host\n");
@@ -842,6 +872,7 @@ int main(void)
   test_planes();
   test_scaled();
   test_edid_parse();
+  test_capture_walk();
   test_sequences(false);
   test_sequences(true);
   test_ddc();
