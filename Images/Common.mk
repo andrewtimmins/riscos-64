@@ -107,7 +107,7 @@ COMMON_LATE := \
   Networking/WebDAV:WebDAV Networking/SFTPFS:SFTPFS FileSys/MTPFS:MTPFS \
   Networking/PhoneLink:PhoneLink HWSupport/ADB:ADB HWSupport/Joystick:Joystick \
   Networking/CloudFS:CloudFS Networking/WireGuard:WireGuard \
-  HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe FileSys/FatFS:FatFS FileSys/NTFS:NTFS \
+  HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe HWSupport/AHCI:AHCI FileSys/FatFS:FatFS FileSys/NTFS:NTFS \
   FileSys/ExtFS:ExtFS FileSys/UFS:UFS FileSys/Btrfs:Btrfs FileSys/ADFS:ADFS FileSys/ArchiveFS:ArchiveFS \
   HWSupport/RAID:RAID Kernel/test:TestLegacy Kernel/test:TestSMP \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf HWSupport/Portable:Portable

@@ -1,0 +1,742 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ahci.c: the HBA and its drives (h.ahci; Doc.Plans.AHCI).  Each command
+ * is one slot of a port's command list: a Register Host to Device FIS in
+ * its command table and the transfer as PRD entries.  A drive with native
+ * command queuing gets READ and WRITE FPDMA QUEUED, as many in at once as
+ * it and the HBA take (PxSACT and PxCI set together, each finished when
+ * its PxSACT bit clears); any other gets one command at a time.  Every
+ * wait is polled (a tick of the controller's registers, then sleeps) with
+ * a 30 s limit, after which the port is reset and the command fails.  A
+ * task file error fails what was in the port and restarts it (AHCI 1.3.1
+ * 6.2.2.1: ST off, the errors cleared, a COMRESET if the drive stays busy,
+ * ST on). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "ahci.h"
+
+#define TIMEOUT_NS  30000000000ull
+#define SPIN_POLLS  200u
+
+static uint32_t rd(const ahci_t *h, unsigned off) { return h->p->rd32(h->p->ctx, off); }
+static void     wr(const ahci_t *h, unsigned off, uint32_t v) { h->p->wr32(h->p->ctx, off, v); }
+static uint32_t prd(const ahci_t *h, unsigned n, unsigned r) { return rd(h, AHCI_PORT(n) + r); }
+static void     pwr(const ahci_t *h, unsigned n, unsigned r, uint32_t v) { wr(h, AHCI_PORT(n) + r, v); }
+static uint64_t now(const ahci_t *h) { return h->p->now_ns(h->p->ctx); }
+static void     nap(const ahci_t *h, unsigned us) { h->p->sleep_us(h->p->ctx, us); }
+
+static void lock(ahci_t *h, unsigned n)
+{
+  if (h->p->lock != NULL)
+    h->p->lock(h->p->ctx, n);
+}
+
+static void unlock(ahci_t *h, unsigned n)
+{
+  if (h->p->unlock != NULL)
+    h->p->unlock(h->p->ctx, n);
+}
+
+/* Waits for (reg & mask) == want, up to ms. */
+static bool wait_for(ahci_t *h, unsigned off, uint32_t mask, uint32_t want, unsigned ms)
+{
+  uint64_t end = now(h) + (uint64_t)ms * 1000000u;
+  for (;;) {
+    if ((rd(h, off) & mask) == want)
+      return true;
+    if (now(h) >= end)
+      return (rd(h, off) & mask) == want;
+    nap(h, 100);
+  }
+}
+
+static void set_why(char *dst, size_t size, const char *why)
+{
+  size_t k = strlen(why);
+  if (k >= size)
+    k = size - 1u;
+  memcpy(dst, why, k);
+  dst[k] = 0;
+}
+
+static void put32(uint8_t *p, uint32_t v)
+{
+  p[0] = (uint8_t)v;
+  p[1] = (uint8_t)(v >> 8);
+  p[2] = (uint8_t)(v >> 16);
+  p[3] = (uint8_t)(v >> 24);
+}
+
+void ahci_ata_string(const uint16_t *words, unsigned nwords, char *out)
+{
+  unsigned n = 0;
+  for (unsigned i = 0; i < nwords; i++) {
+    out[n++] = (char)(words[i] >> 8);
+    out[n++] = (char)(words[i] & 0xFFu);
+  }
+  out[n] = 0;
+  while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == 0))
+    out[--n] = 0;
+  {
+    unsigned s = 0;
+    while (out[s] == ' ')
+      s++;
+    if (s != 0)
+      memmove(out, out + s, n - s + 1);
+  }
+}
+
+/* --- the port's engine -------------------------------------------------------- */
+
+static void port_stop_engine(ahci_t *h, unsigned n)
+{
+  uint32_t cmd = prd(h, n, AHCI_PxCMD);
+  if ((cmd & (AHCI_CMD_ST | AHCI_CMD_CR)) != 0) {
+    pwr(h, n, AHCI_PxCMD, cmd & ~AHCI_CMD_ST);
+    (void)wait_for(h, AHCI_PORT(n) + AHCI_PxCMD, AHCI_CMD_CR, 0, 500);
+  }
+  cmd = prd(h, n, AHCI_PxCMD);
+  if ((cmd & (AHCI_CMD_FRE | AHCI_CMD_FR)) != 0) {
+    pwr(h, n, AHCI_PxCMD, cmd & ~AHCI_CMD_FRE);
+    (void)wait_for(h, AHCI_PORT(n) + AHCI_PxCMD, AHCI_CMD_FR, 0, 500);
+  }
+}
+
+/* COMRESET (PxSCTL.DET 1 for at least 1 ms, then 0), and the link back. */
+static bool port_comreset(ahci_t *h, unsigned n)
+{
+  uint32_t sctl = prd(h, n, AHCI_PxSCTL) & ~0xFu;
+  pwr(h, n, AHCI_PxSCTL, sctl | 1u);
+  nap(h, 2000);
+  pwr(h, n, AHCI_PxSCTL, sctl);
+  return wait_for(h, AHCI_PORT(n) + AHCI_PxSSTS, 0xFu, 3u, 1000);
+}
+
+/* After an error or a time-out: everything in the port fails, the port
+ * starts again (6.2.2.1). */
+static void port_recover(ahci_t *h, ahci_port_t *pt)
+{
+  unsigned n = pt->n;
+  uint32_t cmd;
+
+  pt->last_tfd = prd(h, n, AHCI_PxTFD);
+  pt->last_serr = prd(h, n, AHCI_PxSERR);
+  cmd = prd(h, n, AHCI_PxCMD);
+  pwr(h, n, AHCI_PxCMD, cmd & ~AHCI_CMD_ST);
+  (void)wait_for(h, AHCI_PORT(n) + AHCI_PxCMD, AHCI_CMD_CR, 0, 500);
+  pwr(h, n, AHCI_PxSERR, 0xFFFFFFFFu);
+  pwr(h, n, AHCI_PxIS, 0xFFFFFFFFu);
+  if ((prd(h, n, AHCI_PxTFD) & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) != 0) {
+    if (!port_comreset(h, n) ||
+        !wait_for(h, AHCI_PORT(n) + AHCI_PxTFD, AHCI_TFD_BSY | AHCI_TFD_DRQ, 0, 10000)) {
+      pt->dead = true;
+      set_why(pt->why, sizeof pt->why, "the drive stayed busy after a COMRESET");
+    }
+    pwr(h, n, AHCI_PxSERR, 0xFFFFFFFFu);
+    pwr(h, n, AHCI_PxIS, 0xFFFFFFFFu);
+  }
+  for (unsigned s = 0; s < AHCI_SLOTS; s++)
+    if (pt->slot[s].used && !pt->slot[s].done) {
+      pt->slot[s].failed = true;
+      pt->slot[s].done = true;
+    }
+  if (!pt->dead)
+    pwr(h, n, AHCI_PxCMD, prd(h, n, AHCI_PxCMD) | AHCI_CMD_FRE | AHCI_CMD_ST);
+}
+
+/* With the port's lock: which commands have finished. */
+static void collect(ahci_t *h, ahci_port_t *pt)
+{
+  unsigned n = pt->n;
+  uint32_t is = prd(h, n, AHCI_PxIS), ci, sact;
+
+  if (is != 0)
+    pwr(h, n, AHCI_PxIS, is);
+  if ((is & AHCI_IS_FATAL) != 0) {
+    pt->errors++;
+    port_recover(h, pt);
+    return;
+  }
+  ci = prd(h, n, AHCI_PxCI);
+  sact = pt->ncq ? prd(h, n, AHCI_PxSACT) : 0u;
+  for (unsigned s = 0; s < pt->slots; s++) {
+    ahci_slot_t *sl = &pt->slot[s];
+    if (sl->used && !sl->done && (ci & (1u << s)) == 0 && (sact & (1u << s)) == 0)
+      sl->done = true;
+  }
+}
+
+/* A free slot, taken (the lock held by the caller), or -1.  A command
+ * that is not queued may not be in the drive with queued ones (ACS-3
+ * 4.20): it waits for the port to empty, and queued ones wait for it. */
+static int take_slot(ahci_port_t *pt, bool queued)
+{
+  if (pt->exclusive || (!queued && pt->in_flight != 0))
+    return -1;
+  if (!queued)
+    pt->exclusive = true;
+  for (unsigned s = 0; s < pt->slots; s++)
+    if (!pt->slot[s].used) {
+      pt->slot[s].used = true;
+      pt->slot[s].done = false;
+      pt->slot[s].failed = false;
+      pt->in_flight++;
+      if (pt->in_flight > pt->most_in_flight)
+        pt->most_in_flight = pt->in_flight;
+      return (int)s;
+    }
+  if (!queued)
+    pt->exclusive = false;
+  return -1;
+}
+
+/* The command in slot s: its header and table. */
+static void build(ahci_port_t *pt, unsigned s, const uint8_t fis[20], bool write,
+                  const ahci_seg_t *seg, unsigned nseg)
+{
+  uint8_t  *hdr = pt->mem + AHCI_LIST_AT + 32u * s;
+  uint8_t  *tab = pt->mem + AHCI_TABLES_AT + AHCI_TABLE * s;
+  uint64_t  tphys = pt->phys + AHCI_TABLES_AT + AHCI_TABLE * s;
+
+  memset(tab, 0, 0x80);
+  memcpy(tab, fis, 20);
+  for (unsigned i = 0; i < nseg; i++) {
+    uint8_t *e = tab + 0x80 + 16u * i;
+    put32(e, (uint32_t)seg[i].phys);
+    put32(e + 4, (uint32_t)(seg[i].phys >> 32));
+    put32(e + 8, 0);
+    put32(e + 12, (seg[i].bytes - 1u) & 0x3FFFFFu);
+  }
+  memset(hdr, 0, 32);
+  put32(hdr, 5u | (write ? 1u << 6 : 0u) | ((uint32_t)nseg << 16));
+  put32(hdr + 8, (uint32_t)tphys);
+  put32(hdr + 12, (uint32_t)(tphys >> 32));
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* One command: a slot taken, built, issued and waited for.  NULL or why. */
+static const char *run(ahci_t *h, ahci_port_t *pt, const uint8_t fis_in[20], bool write, bool queued,
+                       const ahci_seg_t *seg, unsigned nseg)
+{
+  uint8_t     fis[20];
+  uint64_t    start;
+  unsigned    polls = 0;
+  int         s;
+  bool        failed, timed_out = false;
+
+  if (pt->dead)
+    return pt->why[0] != 0 ? pt->why : "AHCI: the port has failed";
+  if (nseg > AHCI_PRDS)
+    return "AHCI: too many pieces in one command";
+  memcpy(fis, fis_in, sizeof fis);
+  start = now(h);
+  for (;;) {
+    lock(h, pt->n);
+    s = take_slot(pt, queued);
+    if (s >= 0)
+      break;
+    collect(h, pt);
+    unlock(h, pt->n);
+    if (now(h) - start > TIMEOUT_NS)
+      return "AHCI: no command slot came free in 30 s";
+    nap(h, 50);
+  }
+  if (queued)
+    fis[12] = (uint8_t)(s << 3);             /* NCQ: the tag in the count's bits 7:3 */
+  build(pt, (unsigned)s, fis, write, seg, nseg);
+  if (queued)
+    pwr(h, pt->n, AHCI_PxSACT, 1u << s);
+  pwr(h, pt->n, AHCI_PxCI, 1u << s);
+  pt->commands++;
+  unlock(h, pt->n);
+
+  for (;;) {
+    bool done;
+    lock(h, pt->n);
+    if (!pt->slot[s].done)
+      collect(h, pt);
+    done = pt->slot[s].done;
+    if (!done && now(h) - start > TIMEOUT_NS) {
+      pt->timeouts++;
+      timed_out = true;
+      port_recover(h, pt);
+      done = true;
+    }
+    if (done) {
+      failed = pt->slot[s].failed || timed_out;
+      pt->slot[s].used = false;
+      pt->in_flight--;
+      if (!queued)
+        pt->exclusive = false;
+      unlock(h, pt->n);
+      break;
+    }
+    unlock(h, pt->n);
+    if (++polls > SPIN_POLLS)
+      nap(h, 100);
+  }
+  if (timed_out)
+    return "AHCI: the drive did not answer in 30 s (the port was reset)";
+  if (failed)
+    return "AHCI: the drive reported an error";
+  return NULL;
+}
+
+static void fis_rw(uint8_t fis[20], uint8_t command, uint64_t lba, uint32_t count, bool queued, bool lba48)
+{
+  memset(fis, 0, 20);
+  fis[0] = 0x27;                               /* Register Host to Device */
+  fis[1] = 0x80;                               /* a command */
+  fis[2] = command;
+  fis[4] = (uint8_t)lba;
+  fis[5] = (uint8_t)(lba >> 8);
+  fis[6] = (uint8_t)(lba >> 16);
+  fis[7] = 0x40;                               /* LBA */
+  if (lba48) {
+    fis[8] = (uint8_t)(lba >> 24);
+    fis[9] = (uint8_t)(lba >> 32);
+    fis[10] = (uint8_t)(lba >> 40);
+  } else
+    fis[7] |= (uint8_t)((lba >> 24) & 0xFu);
+  if (queued) {
+    fis[3] = (uint8_t)count;                   /* FPDMA: the count in the features */
+    fis[11] = (uint8_t)(count >> 8);
+  } else {
+    fis[12] = (uint8_t)count;
+    fis[13] = (uint8_t)(count >> 8);
+  }
+}
+
+static const char *transfer(ahci_t *h, ahci_port_t *pt, bool write, uint64_t sector, uint32_t count,
+                            const ahci_seg_t *seg, unsigned nseg)
+{
+  uint8_t fis[20];
+  bool    q = pt->ncq;
+  uint8_t c;
+
+  if (!pt->present)
+    return "AHCI: no drive on that port";
+  if (count == 0)
+    return NULL;
+  if (sector + count > pt->sectors)
+    return "AHCI: a transfer past the end of the drive";
+  if (q)
+    c = write ? ATA_WRITE_FPDMA : ATA_READ_FPDMA;
+  else if (pt->lba48)
+    c = write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT;
+  else {
+    if (count > 256u || sector + count > (1u << 28))
+      return "AHCI: beyond what a 28-bit drive takes in one command";
+    c = write ? ATA_WRITE_DMA : ATA_READ_DMA;
+  }
+  fis_rw(fis, c, sector, count == 65536u && !q ? 0u : count, q, pt->lba48 || q);
+  return run(h, pt, fis, write, q, seg, nseg);
+}
+
+/* The longest a bounced command is, in sectors. */
+static uint32_t bounce_sectors(const ahci_port_t *pt)
+{
+  uint32_t n = AHCI_BOUNCE / pt->sector_size;
+  if (!pt->lba48 && !pt->ncq && n > 256u)
+    n = 256u;
+  return n;
+}
+
+const char *ahci_read(ahci_t *h, unsigned n, uint64_t sector, uint32_t count, void *to)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint8_t     *out = to;
+
+  while (count > 0) {
+    uint32_t    k = count < bounce_sectors(pt) ? count : bounce_sectors(pt);
+    ahci_seg_t  seg = { pt->phys + AHCI_BOUNCE_AT, k * pt->sector_size };
+    const char *e = transfer(h, pt, false, sector, k, &seg, 1);
+    if (e != NULL)
+      return e;
+    memcpy(out, pt->mem + AHCI_BOUNCE_AT, seg.bytes);
+    out += seg.bytes;
+    sector += k;
+    count -= k;
+  }
+  return NULL;
+}
+
+const char *ahci_write(ahci_t *h, unsigned n, uint64_t sector, uint32_t count, const void *from)
+{
+  ahci_port_t   *pt = &h->port[n];
+  const uint8_t *in = from;
+
+  while (count > 0) {
+    uint32_t    k = count < bounce_sectors(pt) ? count : bounce_sectors(pt);
+    ahci_seg_t  seg = { pt->phys + AHCI_BOUNCE_AT, k * pt->sector_size };
+    const char *e;
+    memcpy(pt->mem + AHCI_BOUNCE_AT, in, seg.bytes);
+    if ((e = transfer(h, pt, true, sector, k, &seg, 1)) != NULL)
+      return e;
+    in += seg.bytes;
+    sector += k;
+    count -= k;
+  }
+  return NULL;
+}
+
+const char *ahci_read_segments(ahci_t *h, unsigned n, uint64_t sector, uint32_t count,
+                               const ahci_seg_t *seg, unsigned nseg)
+{
+  return transfer(h, &h->port[n], false, sector, count, seg, nseg);
+}
+
+const char *ahci_write_segments(ahci_t *h, unsigned n, uint64_t sector, uint32_t count,
+                                const ahci_seg_t *seg, unsigned nseg)
+{
+  return transfer(h, &h->port[n], true, sector, count, seg, nseg);
+}
+
+static void fis_plain(uint8_t fis[20], uint8_t command, uint8_t feature)
+{
+  memset(fis, 0, 20);
+  fis[0] = 0x27;
+  fis[1] = 0x80;
+  fis[2] = command;
+  fis[3] = feature;
+  fis[7] = 0x40;
+}
+
+const char *ahci_flush(ahci_t *h, unsigned n)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint8_t      fis[20];
+
+  if (!pt->present || !pt->flush)
+    return NULL;
+  fis_plain(fis, ATA_FLUSH_EXT, 0);
+  return run(h, pt, fis, false, false, NULL, 0);
+}
+
+const char *ahci_discard(ahci_t *h, unsigned n, uint64_t sector, uint64_t count)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint8_t     *page = pt->mem + AHCI_PAGE_AT;
+
+  if (!pt->present || !pt->trim)
+    return NULL;
+  while (count > 0) {
+    unsigned   ranges = 0;
+    uint8_t    fis[20];
+    ahci_seg_t seg = { pt->phys + AHCI_PAGE_AT, 512 };
+    const char *e;
+    memset(page, 0, 512);
+    /* 64 ranges of 8 bytes in one 512-byte block: the LBA (48 bits) and
+     * the count (16 bits), little-endian. */
+    while (count > 0 && ranges < 64u) {
+      uint64_t k = count < 0xFFFFu ? count : 0xFFFFu;
+      uint64_t e64 = sector | (k << 48);
+      for (unsigned b = 0; b < 8; b++)
+        page[8u * ranges + b] = (uint8_t)(e64 >> (8u * b));
+      ranges++;
+      sector += k;
+      count -= k;
+    }
+    fis_plain(fis, ATA_DSM, 1);                 /* TRIM */
+    fis[12] = 1;                                /* one block of ranges */
+    if ((e = run(h, pt, fis, true, false, &seg, 1)) != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+static void fis_smart(uint8_t fis[20], uint8_t feature, uint8_t lba_low, uint8_t count)
+{
+  fis_plain(fis, ATA_SMART, feature);
+  fis[4] = lba_low;
+  fis[5] = 0x4F;
+  fis[6] = 0xC2;
+  fis[7] = 0;
+  fis[12] = count;
+}
+
+const char *ahci_smart_read(ahci_t *h, unsigned n, uint8_t feature, uint8_t lba_low, void *out512)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint8_t      fis[20];
+  ahci_seg_t   seg = { pt->phys + AHCI_PAGE_AT, 512 };
+  const char  *e;
+
+  if (!pt->present || !pt->smart)
+    return "AHCI: the drive has no SMART";
+  fis_smart(fis, feature, lba_low, 1);
+  memset(pt->mem + AHCI_PAGE_AT, 0, 512);
+  if ((e = run(h, pt, fis, false, false, &seg, 1)) != NULL)
+    return e;
+  memcpy(out512, pt->mem + AHCI_PAGE_AT, 512);
+  return NULL;
+}
+
+const char *ahci_smart_status(ahci_t *h, unsigned n, bool *failing)
+{
+  ahci_port_t   *pt = &h->port[n];
+  uint8_t        fis[20];
+  const uint8_t *d2h = pt->mem + AHCI_FIS_AT + 0x40;   /* the D2H Register FIS the drive answered with */
+  const char    *e;
+
+  if (!pt->present || !pt->smart)
+    return "AHCI: the drive has no SMART";
+  fis_smart(fis, ATA_SMART_STATUS, 0, 0);
+  if ((e = run(h, pt, fis, false, false, NULL, 0)) != NULL)
+    return e;
+  *failing = d2h[5] == 0xF4 && d2h[6] == 0x2C;
+  return NULL;
+}
+
+const char *ahci_smart_execute(ahci_t *h, unsigned n, uint8_t subcommand)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint8_t      fis[20];
+
+  if (!pt->present || !pt->self_test)
+    return "AHCI: the drive has no self-test";
+  fis_smart(fis, ATA_SMART_EXECUTE, subcommand, 0);
+  return run(h, pt, fis, false, false, NULL, 0);
+}
+
+static uint64_t raw48(const uint8_t *r)
+{
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 6; i++)
+    v |= (uint64_t)r[i] << (8u * i);
+  return v;
+}
+
+void ahci_smart_parse(const uint8_t data[512], const uint8_t *thresholds, ahci_smart_t *o)
+{
+  memset(o, 0, sizeof *o);
+  o->temperature_c = -1000;
+  o->power_on_hours = o->power_cycles = o->unsafe_shutdowns = o->reallocated = o->pending = ~(uint64_t)0;
+  o->lbas_written = o->lbas_read = ~(uint64_t)0;
+  o->life_left = 255;
+  /* Thirty attributes of 12 bytes from byte 2: id, flags (2), the
+   * normalised value, the worst, six bytes raw, one reserved. */
+  for (unsigned i = 0; i < 30; i++) {
+    const uint8_t *a = data + 2 + 12 * i;
+    uint64_t       raw = raw48(a + 5);
+    switch (a[0]) {
+      case 5:   o->reallocated = raw; break;
+      case 9:   o->power_on_hours = raw & 0xFFFFFFFFu; break;
+      case 12:  o->power_cycles = raw; break;
+      case 174: case 192: o->unsafe_shutdowns = raw; break;
+      case 194: o->temperature_c = (int32_t)a[5]; break;
+      case 197: o->pending = raw; break;
+      case 231: o->life_left = a[3]; break;
+      case 233: if (o->life_left == 255) o->life_left = a[3]; break;
+      case 241: o->lbas_written = raw; break;
+      case 242: o->lbas_read = raw; break;
+      default:  break;
+    }
+    if (thresholds != NULL && a[0] != 0) {
+      const uint8_t *t = thresholds + 2 + 12 * i;
+      if (t[0] == a[0] && t[1] != 0 && a[3] <= t[1])
+        o->failing = true;
+    }
+  }
+  /* Byte 363: the self-test execution status, 15 in its top half while
+   * one runs, the bottom half the tenths still to do. */
+  if ((data[363] >> 4) == 15) {
+    o->running = true;
+    o->percent_left = 10u * (data[363] & 15u);
+  }
+}
+
+unsigned ahci_test_log_parse(const uint8_t page[512], ahci_test_entry_t *out, unsigned max)
+{
+  unsigned newest = page[508], count = 0;
+
+  /* 21 descriptors of 24 bytes from byte 2; byte 508 the newest's, from 1. */
+  if (newest < 1 || newest > 21)
+    return 0;
+  for (unsigned i = 0; i < 21 && count < max; i++) {
+    unsigned       at = (newest + 21u - 1u - i) % 21u;
+    const uint8_t *d = page + 2 + 24 * at;
+    if (d[0] == 0 && d[1] == 0)
+      break;
+    out[count].test = d[0];
+    out[count].status = d[1] >> 4;
+    out[count].hours = (uint16_t)(d[2] | d[3] << 8);
+    out[count].failing_lba = (uint32_t)d[5] | (uint32_t)d[6] << 8 | (uint32_t)d[7] << 16 |
+                             (uint32_t)d[8] << 24;
+    count++;
+  }
+  return count;
+}
+
+/* --- starting ------------------------------------------------------------------ */
+
+const char *ahci_start(ahci_t *h, const ahci_platform_t *p, bool reset)
+{
+  memset(h, 0, sizeof *h);
+  h->p = p;
+  wr(h, AHCI_GHC, rd(h, AHCI_GHC) | AHCI_GHC_AE);
+  if (reset) {
+    wr(h, AHCI_GHC, rd(h, AHCI_GHC) | AHCI_GHC_HR);
+    if (!wait_for(h, AHCI_GHC, AHCI_GHC_HR, 0, 1000)) {
+      set_why(h->why, sizeof h->why, "AHCI: the HBA did not come out of reset");
+      return h->why;
+    }
+    wr(h, AHCI_GHC, rd(h, AHCI_GHC) | AHCI_GHC_AE);
+  }
+  h->cap = rd(h, AHCI_CAP);
+  h->cap2 = rd(h, AHCI_CAP2);
+  h->version = rd(h, AHCI_VS);
+  h->pi = rd(h, AHCI_PI);
+  h->slots = ((h->cap >> 8) & 0x1Fu) + 1u;
+  h->s64a = (h->cap & AHCI_CAP_S64A) != 0;
+  h->sncq = (h->cap & AHCI_CAP_SNCQ) != 0;
+  h->sss = (h->cap & AHCI_CAP_SSS) != 0;
+  if (h->pi == 0) {
+    /* Some HBAs leave PI to the firmware: CAP.NP + 1 ports from 0. */
+    unsigned np = (h->cap & 0x1Fu) + 1u;
+    h->pi = np >= 32u ? 0xFFFFFFFFu : (1u << np) - 1u;
+  }
+  /* Interrupts off: everything here is polled. */
+  wr(h, AHCI_GHC, rd(h, AHCI_GHC) & ~2u);
+  return NULL;
+}
+
+static const char *port_why(ahci_port_t *pt, const char *why)
+{
+  if (why != pt->why)
+    set_why(pt->why, sizeof pt->why, why);
+  return pt->why;
+}
+
+static const char *identify(ahci_t *h, ahci_port_t *pt)
+{
+  uint8_t         fis[20];
+  ahci_seg_t      seg = { pt->phys + AHCI_PAGE_AT, 512 };
+  const uint16_t *w = (const uint16_t *)(const void *)(pt->mem + AHCI_PAGE_AT);
+  const char     *e;
+  uint16_t        id[256];
+
+  fis_plain(fis, ATA_IDENTIFY, 0);
+  fis[7] = 0;
+  memset(pt->mem + AHCI_PAGE_AT, 0, 512);
+  if ((e = run(h, pt, fis, false, false, &seg, 1)) != NULL)
+    return e;
+  for (unsigned i = 0; i < 256; i++)
+    id[i] = (uint16_t)(((const uint8_t *)w)[2u * i] | ((const uint8_t *)w)[2u * i + 1u] << 8);
+  ahci_ata_string(id + 27, 20, pt->model);
+  ahci_ata_string(id + 10, 10, pt->serial);
+  ahci_ata_string(id + 23, 4, pt->firmware);
+  pt->lba48 = (id[83] & (1u << 10)) != 0;
+  if (pt->lba48)
+    pt->sectors = (uint64_t)id[100] | (uint64_t)id[101] << 16 | (uint64_t)id[102] << 32 |
+                  (uint64_t)id[103] << 48;
+  else
+    pt->sectors = (uint64_t)id[60] | (uint64_t)id[61] << 16;
+  pt->sector_size = 512;
+  pt->physical_sector = 0;
+  /* Word 106: valid when bit 14 is 1 and 15 0; bit 12 a logical sector
+   * longer than 256 words (117-118), bit 13 several to a physical one. */
+  if ((id[106] & 0xC000u) == 0x4000u) {
+    if ((id[106] & (1u << 12)) != 0) {
+      uint32_t words = (uint32_t)id[117] | (uint32_t)id[118] << 16;
+      if (words >= 256u)
+        pt->sector_size = words * 2u;
+    }
+    if ((id[106] & (1u << 13)) != 0)
+      pt->physical_sector = pt->sector_size << (id[106] & 0xFu);
+  }
+  pt->rpm = id[217] == 1u ? 1u : (id[217] >= 0x401u && id[217] <= 0xFFFEu) ? id[217] : 0u;
+  pt->queue_depth = (id[75] & 0x1Fu) + 1u;
+  pt->ncq = h->sncq && (id[76] & (1u << 8)) != 0 && pt->queue_depth > 1u;
+  pt->smart = (id[82] & 1u) != 0;
+  pt->smart_enabled = (id[85] & 1u) != 0;
+  pt->self_test = pt->smart && (id[84] & (1u << 1)) != 0;
+  pt->write_cache = (id[82] & (1u << 5)) != 0 && (id[85] & (1u << 5)) != 0;
+  pt->flush = (id[83] & (1u << 13)) != 0 || pt->write_cache;
+  pt->trim = (id[169] & 1u) != 0;
+  return NULL;
+}
+
+const char *ahci_port_start(ahci_t *h, unsigned n, const ahci_memory_t *m)
+{
+  ahci_port_t *pt = &h->port[n];
+  uint32_t     ssts, sig;
+  const char  *e;
+
+  memset(pt, 0, sizeof *pt);
+  pt->n = n;
+  if (n >= AHCI_PORTS || (h->pi & (1u << n)) == 0)
+    return port_why(pt, "AHCI: no such port");
+  pt->mem = m->log;
+  pt->phys = m->phys;
+  if (!h->s64a && (pt->phys >> 32) != 0)
+    return port_why(pt, "AHCI: the HBA cannot reach the port's memory (32-bit only)");
+  memset(pt->mem, 0, AHCI_BOUNCE_AT);
+  port_stop_engine(h, n);
+  pwr(h, n, AHCI_PxCLB, (uint32_t)(pt->phys + AHCI_LIST_AT));
+  pwr(h, n, AHCI_PxCLBU, (uint32_t)((pt->phys + AHCI_LIST_AT) >> 32));
+  pwr(h, n, AHCI_PxFB, (uint32_t)(pt->phys + AHCI_FIS_AT));
+  pwr(h, n, AHCI_PxFBU, (uint32_t)((pt->phys + AHCI_FIS_AT) >> 32));
+  pwr(h, n, AHCI_PxCMD, prd(h, n, AHCI_PxCMD) | AHCI_CMD_FRE);
+  pwr(h, n, AHCI_PxSERR, 0xFFFFFFFFu);
+  pwr(h, n, AHCI_PxIS, 0xFFFFFFFFu);
+  pwr(h, n, AHCI_PxIE, 0);
+  if (h->sss)
+    pwr(h, n, AHCI_PxCMD, prd(h, n, AHCI_PxCMD) | AHCI_CMD_SUD | AHCI_CMD_POD);
+  /* A drive there: the PHY says so (DET 3) within a second. */
+  if (!wait_for(h, AHCI_PORT(n) + AHCI_PxSSTS, 0xFu, 3u, 1000)) {
+    ssts = prd(h, n, AHCI_PxSSTS);
+    return port_why(pt, (ssts & 0xFu) == 0 ? "no drive" : "the link did not come up");
+  }
+  ssts = prd(h, n, AHCI_PxSSTS);
+  pt->sata_gen = (ssts >> 4) & 0xFu;
+  pwr(h, n, AHCI_PxSERR, 0xFFFFFFFFu);
+  if (!wait_for(h, AHCI_PORT(n) + AHCI_PxTFD, AHCI_TFD_BSY | AHCI_TFD_DRQ, 0, 10000)) {
+    if (!port_comreset(h, n) ||
+        !wait_for(h, AHCI_PORT(n) + AHCI_PxTFD, AHCI_TFD_BSY | AHCI_TFD_DRQ, 0, 10000))
+      return port_why(pt, "the drive stays busy");
+  }
+  sig = prd(h, n, AHCI_PxSIG);
+  if (sig == AHCI_SIG_ATAPI)
+    return port_why(pt, "an ATAPI device (an optical drive: not driven yet)");
+  if (sig != AHCI_SIG_ATA && sig != 0xFFFFFFFFu)
+    return port_why(pt, "not an ATA drive (a port multiplier or enclosure)");
+  pt->slots = 1;
+  pwr(h, n, AHCI_PxCMD, prd(h, n, AHCI_PxCMD) | AHCI_CMD_ST);
+  if ((e = identify(h, pt)) != NULL)
+    return port_why(pt, e);
+  if (pt->sectors == 0)
+    return port_why(pt, "the drive says it has no sectors");
+  pt->slots = pt->ncq ? (h->slots < pt->queue_depth ? h->slots : pt->queue_depth) : 1u;
+  pt->present = true;
+  h->nports++;
+  return NULL;
+}
+
+void ahci_port_stop(ahci_t *h, unsigned n)
+{
+  ahci_port_t *pt = &h->port[n];
+
+  if (pt->present && !pt->dead)
+    (void)ahci_flush(h, n);
+  port_stop_engine(h, n);
+  pt->present = false;
+}
