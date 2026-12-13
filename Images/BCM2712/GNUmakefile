@@ -96,7 +96,7 @@ all: $(IMAGE)
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
-	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
+	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL_ELF)@$(KOFFSET) \
 	           -m $(MODULES)
 	python3 -I $(TOOLS)/rk3399/imagesize $@
 	@# At &80000 the image must end well below where the firmware puts the
@@ -117,7 +117,7 @@ smoke-image: components
 	@$(MAKE) -s -C $(HAL) SMOKE=1
 	@mkdir -p $(WORK)
 	$(ROMLINK) -b $(SMOKEBASE) -o $(SMOKEIMG) $(HAL)/work-smoke/hal.elf@0 \
-	           $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES_SMOKE)
+	           $(KERNEL_ELF)@$(KOFFSET) -m $(MODULES_SMOKE)
 	python3 -I $(TOOLS)/rk3399/imagesize $(SMOKEIMG)
 
 # The boot, to the * prompt, kept in work/smoke.log; QEMU is stopped after

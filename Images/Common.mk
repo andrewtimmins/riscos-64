@@ -47,6 +47,15 @@
 
 S := $(ROOT)/Sources
 
+# The boot self-tests (Sources.Kernel GNUmakefile, BOOT_SELFTESTS): 0, the
+# default, a kernel that makes only its minimum checks at boot, in every
+# board's image; gmake BOOT_SELFTESTS=1 makes the image with the kernel that
+# runs every suite again (built in Kernel work/full).  The QEMU test image
+# (Images.BCM2837 gmake test) always uses that one (KERNEL_FULL_ELF).
+BOOT_SELFTESTS ?= 0
+KERNEL_FULL_ELF := $(KERNEL)/work/full/kernel.elf
+KERNEL_ELF := $(if $(filter 1,$(BOOT_SELFTESTS)),$(KERNEL_FULL_ELF),$(KERNEL)/work/kernel.elf)
+
 # --- the generic modules, in start order -----------------------------------
 
 # 32-bit RISC OS's ROM order (BuildSys Components.ROOL.BCM2835:37-71):
@@ -168,7 +177,7 @@ COMMON_COMPONENTS := $(ROM_LIST) $(COMMON_BUILD) $(BOARD_BUILD)
 
 components:
 	@$(MAKE) -s -C $(ROOT)/Tools
-	@$(MAKE) -s -C $(KERNEL)
+	@$(MAKE) -s -C $(KERNEL) BOOT_SELFTESTS=$(BOOT_SELFTESTS)
 	@$(MAKE) -s -C $(KERNEL)/test
 	@seen=""; for m in $(COMMON_COMPONENTS); do \
 	  d=$$(echo $$m | cut -d: -f1); a=$$(echo $$m | cut -d: -f4); \
