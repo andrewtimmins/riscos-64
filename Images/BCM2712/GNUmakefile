@@ -113,6 +113,13 @@ card: $(IMAGE)
 	python3 -I $(TOOLS)/pi5/sizecheck $(IMAGE) 134217728
 	python3 -I $(TOOLS)/pi5/mkcard --out $(WORK)/pi5boot --kernel $(IMAGE)
 
+# The Pi image (CardImage 2.1, decision 3): the Pi 3's and the Pi 5's
+# partition 1 and the one HardDisc, made by Images.BCM2837 with this board's
+# kernel beside its own; the same arguments (CARD_VERSION, CARD_SIZE, DEV,
+# FAT, RELEASE).
+image: card
+	$(MAKE) -C ../BCM2837 image
+
 smoke-image: components
 	@$(MAKE) -s -C $(HAL) SMOKE=1
 	@mkdir -p $(WORK)
