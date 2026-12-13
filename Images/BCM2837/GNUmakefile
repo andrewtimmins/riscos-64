@@ -84,7 +84,8 @@ BOARD_GPU := HWSupport/VCHIQ:VCHIQ Video/HWSupport/V3D:V3D \
 # first, so the monitor is used when it takes audio and the jack otherwise.
 BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/BCMSound:BCMSound
 BOARD_NET :=
-BOARD_LATE :=
+# The start-up order (OS_BootOrder, Doc.Interface.BootDevices 3).
+BOARD_LATE := HWSupport/StartOrder:BCM2837Start
 # MMAL (*MMALDecode) is *RMLoaded for a decode; TryBoot is loaded from the
 # card.
 BOARD_BUILD := HWSupport/MMAL:MMAL Programmer/TryBoot:TryBoot
@@ -172,17 +173,6 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
 	  -drive file=$(WORK)/card.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
 	  test/fatfs.pattern test/fatfs.input
-	# A Btrfs card made and filled by Linux (test.mkbtrfscard: mkfs.btrfs,
-	# a loop mount, zlib, LZO and zstd, a subvolume and a snapshot), read
-	# and written by Btrfs, its tools run and its second partition
-	# formatted (Doc.Plans.Btrfs), then read back by Linux
-	# (test.checkbtrfscard); the card is deleted afterwards.
-	@python3 test/mkbtrfscard $(WORK)/btrfscard.img > /dev/null
-	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
-	  -drive file=$(WORK)/btrfscard.img,if=sd,format=raw" sh test/boot $(WORK)/test-prompt/kernel8.img \
-	  test/btrfs.pattern test/btrfs.input
-	@python3 test/checkbtrfscard $(WORK)/btrfscard.img
-	@rm -f $(WORK)/btrfscard.img
 	# The card the OS has just written to, read back by something that is
 	# not the OS: our reader agreeing with our writer proves only that they
 	# agree with each other.

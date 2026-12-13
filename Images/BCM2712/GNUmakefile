@@ -74,7 +74,8 @@ BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1S
 # Ethernet (EtherGEM, RP1's GEM), before Wi-Fi and the stack.
 BOARD_NET := Networking/EtherGEM:EtherGEM
 # *TryBoot by the firmware's tryboot flag.
-BOARD_LATE := Programmer/TryBoot:TryBoot5
+# The start-up order (OS_BootOrder, Doc.Interface.BootDevices 3).
+BOARD_LATE := Programmer/TryBoot:TryBoot5 HWSupport/StartOrder:BCM2712Start
 BOARD_BUILD :=
 
 include ../Common.mk

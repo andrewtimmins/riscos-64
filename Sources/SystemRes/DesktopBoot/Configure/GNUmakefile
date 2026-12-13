@@ -212,6 +212,16 @@ $(WORK)/inc/bootcopy.h: h/bootcopy
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# Its boot arguments file (c.bootargs), and OS_BootOrder's records
+# (KernelLib h.bootorder, Doc.Interface.BootDevices 3).
+$(WORK)/inc/bootargs.h: h/bootargs
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/bootorder.h: ../../../Lib/KernelLib/h/bootorder
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 # And its reading of an ADFS map's free space (c.adfsmap).
 $(WORK)/inc/adfsmap.h: h/adfsmap
 	@mkdir -p $(WORK)/inc
@@ -287,7 +297,8 @@ $(WORK)/inc/dnssd.h: ../../../Lib/KernelLib/h/dnssd
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
-             $(WORK)/inc/bootcopy.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
+             $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
+             $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
              $(UI_HEADERS) $(SDK_LIBS)
@@ -382,13 +393,13 @@ $(eval $(call page,CameraSetup,camsetup,CamSetup))
 # !MemSetup, its icon mkicons' co_memory (a memory module).
 $(eval $(call page,MemSetup,memsetup,MemSetup))
 # Board (c.boardsetup): what the board is, from its HAL, and Install to
-# eMMC (c.bootcopy and c.adfsmap, tested here by test.boardtest and
+# another disc (c.bootcopy, c.bootargs and c.adfsmap, tested here by test.boardtest and
 # test.gcopy), published as
 # !BoardSetup with its own icon (mkicons' grid_board: a circuit board).
 # And the keyboard and touchpad firmware (c.kbfiles, tested here by
 # test.kbtest; c.kbfetch, HTTPS through AcornSSL) on KBFlash's SWIs, the
 # module carried in !BoardSetup and loaded when wanted.
-EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
+EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 $(KBFLASH)/$(WORK)/KBFlash: FORCE
