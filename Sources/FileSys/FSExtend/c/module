@@ -1,0 +1,2091 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: FSExtend, the filing system extension interface
+ * (Doc.Plans.FSExtensions; Doc.Interface.FSExtensions).
+ *
+ * Extensions (formats such as Btrfs and ADFS, and any other module:
+ * ShareFS, the demo) register; clients (the Filer, its info window,
+ * Configure's Discs page, programs, * commands) call the SWIs; FSExtend
+ * asks each extension with Service_FSExtension, merges the answers into
+ * one property list (h.fsx), turns tokens into text, filters actions by
+ * what they apply to and who is asking, runs actions as jobs on its own
+ * workers (OS_Worker) and passes events to subscribers.  Nothing here
+ * knows any format's name.
+ *
+ * SMP-safe: one lock, never held across a service call; an extension
+ * being asked is held (users) so that deregistering waits for it. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "FSExtendHdr.h"
+#include "fsxint.h"
+
+const void *Resources(void);
+extern void fsx_worker_entry(void);
+
+mtx_t      fsx_lock;
+messages_t fsx_messages = MESSAGES_INIT("Resources:$.Resources.FSExtend.Messages");
+
+static ext_t   *exts;
+static uint32_t next_handle = 1;
+static void    *private_word;
+
+#define WORKERS 3
+static long workers[WORKERS];
+
+static void klog(const char *format, ...)
+{
+  static void (*put)(long c);
+  char        line[300];
+  va_list     ap;
+
+  if (put == NULL) {
+    long r0 = 0, r1 = 0;
+
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    put = (void (*)(long))(uintptr_t)r0;
+  }
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  for (const char *c = line; *c != 0; c++)
+    put((unsigned char)*c);
+  put('\r');
+  put('\n');
+}
+
+_kernel_oserror *fsx_error(int number, const char *token_default, const char *p0)
+{
+  return messages_error(&fsx_messages, number, token_default, p0, NULL);
+}
+
+static void say(const char *line)
+{
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+static void sayf(const char *format, ...)
+{
+  char    line[400];
+  va_list ap;
+
+  va_start(ap, format);
+  vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  say(line);
+}
+
+/* --- the caller -------------------------------------------------------- */
+
+static unsigned caller_ids(uint32_t ids[6 + 32])
+{
+  long n = 0;
+
+  memset(ids, 0, sizeof(uint32_t) * (6 + 32));
+  if (_swix(OS_Process, _INR(0, 3) | _OUT(0), 20L, 0L, ids, (long)(sizeof(uint32_t) * (6 + 32)),
+            &n) != NULL)
+    return 0;
+  return n > 32 ? 32 : (unsigned)n;
+}
+
+uint32_t fsx_caller_uid(void)
+{
+  uint32_t ids[6 + 32];
+
+  (void)caller_ids(ids);
+  return ids[1];
+}
+
+/* Root, or the wheel group (10): the kernel's cred_admin. */
+bool fsx_caller_admin(void)
+{
+  uint32_t ids[6 + 32];
+  unsigned n = caller_ids(ids);
+
+  if (ids[1] == 0 || ids[4] == 10)
+    return true;
+  for (unsigned i = 0; i < n; i++)
+    if (ids[6 + i] == 10)
+      return true;
+  return false;
+}
+
+/* --- names blocks ------------------------------------------------------- */
+
+unsigned fsx_names_count(const char *names)
+{
+  unsigned n = 0;
+
+  if (names == NULL)
+    return 0;
+  while (*names != 0) {
+    n++;
+    names += strlen(names) + 1;
+  }
+  return n;
+}
+
+static size_t names_size(const char *names)
+{
+  const char *p = names;
+
+  if (names == NULL)
+    return 0;
+  while (*p != 0)
+    p += strlen(p) + 1;
+  return (size_t)(p - names) + 1;
+}
+
+static char *names_copy(const char *names)
+{
+  size_t n = names_size(names);
+  char  *c;
+
+  if (n == 0)
+    n = 1;
+  if ((c = malloc(n + 1)) == NULL)
+    return NULL;
+  if (names != NULL)
+    memcpy(c, names, n);
+  else
+    c[0] = 0;
+  c[n] = 0;
+  return c;
+}
+
+/* One name as a names block. */
+static void one_name(const char *name, char *out, size_t size)
+{
+  size_t n = strlen(name);
+
+  if (n + 2 > size)
+    n = size - 2;
+  memcpy(out, name, n);
+  out[n] = 0;
+  out[n + 1] = 0;
+}
+
+/* --- the extensions ----------------------------------------------------- */
+
+unsigned fsx_hold_all(ext_t **out, unsigned max)
+{
+  unsigned n = 0;
+
+  mtx_lock(&fsx_lock);
+  /* Formats first, so their keys come before other extensions'. */
+  for (int pass = 0; pass < 2; pass++)
+    for (ext_t *x = exts; x != NULL && n < max; x = x->next)
+      if (!x->gone && ((x->flags & FSEXTEND_REGISTER_FORMAT) != 0) == (pass == 0)) {
+        x->users++;
+        out[n++] = x;
+      }
+  mtx_unlock(&fsx_lock);
+  return n;
+}
+
+void fsx_release_all(ext_t **list, unsigned n)
+{
+  mtx_lock(&fsx_lock);
+  for (unsigned i = 0; i < n; i++)
+    list[i]->users--;
+  mtx_unlock(&fsx_lock);
+}
+
+ext_t *fsx_find_ext(const char *name)
+{
+  ext_t *found = NULL;
+
+  mtx_lock(&fsx_lock);
+  for (ext_t *x = exts; x != NULL; x = x->next)
+    if (!x->gone && strcasecmp(x->name, name) == 0) {
+      x->users++;
+      found = x;
+      break;
+    }
+  mtx_unlock(&fsx_lock);
+  return found;
+}
+
+static void release(ext_t *x)
+{
+  mtx_lock(&fsx_lock);
+  x->users--;
+  mtx_unlock(&fsx_lock);
+}
+
+/* The service, to one extension.  answer: a valid list, or NULL when it
+ * did not answer.  An extension's refusal (R0 an error) is returned. */
+_kernel_oserror *fsx_ask(ext_t *x, unsigned reason, const char *names, unsigned flags,
+                         const void *r6, uint64_t r7, const char *r8, uint64_t r9,
+                         void **answer)
+{
+  static const char empty[2] = { 0, 0 };
+  size_t size = 1024;
+  bool   wants_list = reason != FSX_RUN && reason != FSX_CANCEL;
+
+  *answer = NULL;
+  for (int tries = 0; tries < 4; tries++) {
+    _kernel_swi_regs r;
+    void            *buf = NULL;
+
+    if (wants_list && (buf = malloc(size)) == NULL)
+      return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+    memset(&r, 0, sizeof r);
+    r.r[0] = (long)reason;
+    r.r[1] = Service_FSExtension;
+    r.r[2] = (long)x->handle;
+    r.r[3] = FSX_LIST_VERSION;
+    r.r[4] = (long)(uintptr_t)(names != NULL ? names : empty);
+    r.r[5] = (long)flags;
+    if (wants_list) {
+      r.r[6] = reason == FSX_VALIDATE ? (long)(uintptr_t)r6 : (long)(uintptr_t)buf;
+      r.r[7] = (long)size;
+      if (reason == FSX_VALIDATE)
+        r.r[9] = (long)(uintptr_t)buf;
+      else
+        r.r[9] = (long)r9;
+    } else {
+      r.r[6] = (long)(uintptr_t)r6;
+      r.r[7] = (long)r7;
+      r.r[9] = (long)r9;
+    }
+    r.r[8] = (long)(uintptr_t)r8;
+    if (_kernel_swi(OS_ServiceCall, &r, &r) != NULL || r.r[1] != 0) {
+      free(buf);
+      return NULL;                          /* not answered */
+    }
+    if (r.r[0] != 0) {
+      free(buf);
+      return (_kernel_oserror *)(uintptr_t)r.r[0];
+    }
+    if (!wants_list)
+      return NULL;
+    if ((uint64_t)r.r[7] > size) {
+      size = (size_t)r.r[7];
+      free(buf);
+      if (size > (16u << 20))
+        return NULL;
+      continue;
+    }
+    {
+      void *list = reason == FSX_VALIDATE ? buf : buf;
+      if (!fsx_valid(list, size)) {
+        klog("FSExtend: %s answered reason %u with a damaged list: ignored", x->name, reason);
+        free(buf);
+        return NULL;
+      }
+      *answer = list;
+    }
+    return NULL;
+  }
+  return NULL;
+}
+
+/* --- labels ------------------------------------------------------------- */
+
+static void token_of(const char *prefix, const char *key, char *out, size_t size)
+{
+  size_t n = (size_t)snprintf(out, size, "%s%s", prefix, key);
+
+  for (size_t i = 0; i < n && i < size; i++)
+    if (out[i] == '.' || out[i] == ':' || out[i] == '-')
+      out[i] = '_';
+}
+
+static bool lookup_in(messages_t *m, const char *token, char *out, size_t size)
+{
+  char td[80];
+
+  /* "Token:" with an empty default: an empty answer means not there. */
+  snprintf(td, sizeof td, "%s:", token);
+  messages_text(m, td, out, size, NULL);
+  return out[0] != 0;
+}
+
+static bool ext_messages(ext_t *x)
+{
+  return x != NULL && x->msgfile[0] != 0;
+}
+
+void fsx_token_text(ext_t *x, const char *token, char *out, size_t size)
+{
+  if (ext_messages(x) && lookup_in(&x->msgs, token, out, size))
+    return;
+  if (lookup_in(&fsx_messages, token, out, size))
+    return;
+  snprintf(out, size, "%s", token);
+}
+
+void fsx_label(ext_t *x, const char *key, char *label, size_t lsize, char *help, size_t hsize)
+{
+  char        token[80], vendor[32];
+  const char *colon = strchr(key, ':');
+  ext_t      *own = NULL;
+
+  /* A vendor's key ("btrfs:checksum") is labelled by the extension of
+   * that name, whoever's answer it came in. */
+  if (colon != NULL && (size_t)(colon - key) < sizeof vendor) {
+    memcpy(vendor, key, (size_t)(colon - key));
+    vendor[colon - key] = 0;
+    if (x == NULL || strcasecmp(x->name, vendor) != 0) {
+      own = fsx_find_ext(vendor);
+      if (own != NULL)
+        x = own;
+    }
+  }
+
+  token_of("L_", key, token, sizeof token);
+  if (!(ext_messages(x) && lookup_in(&x->msgs, token, label, lsize)) &&
+      !lookup_in(&fsx_messages, token, label, lsize))
+    snprintf(label, lsize, "%s", key);
+  if (help != NULL && hsize > 0) {
+    token_of("H_", key, token, sizeof token);
+    if (!(ext_messages(x) && lookup_in(&x->msgs, token, help, hsize)) &&
+        !lookup_in(&fsx_messages, token, help, hsize))
+      help[0] = 0;
+  }
+  if (own != NULL)
+    release(own);
+}
+
+void fsx_copy_entries(fsx_writer_t *w, const void *list, ext_t *x, unsigned depth)
+{
+  size_t      c = 0;
+  fsx_entry_t e;
+
+  while (fsx_next(list, &c, &e)) {
+    char key[FSX_KEY_MAX + 1];
+    unsigned n = e.key_len > FSX_KEY_MAX ? FSX_KEY_MAX : e.key_len;
+
+    memcpy(key, e.key, n);
+    key[n] = 0;
+    if (e.type == FSX_TOKEN) {
+      char token[80], text[256];
+      fsx_text(&e, token, sizeof token);
+      fsx_token_text(x, token, text, sizeof text);
+      fsx_put_text(w, key, e.flags, text);
+    } else if (e.type == FSX_LIST && depth < FSX_DEPTH - 1) {
+      fsx_open(w, key, e.flags);
+      fsx_copy_entries(w, fsx_list(&e), x, depth + 1);
+      fsx_close(w);
+    } else
+      fsx_put_entry(w, &e);
+  }
+}
+
+/* --- Describe ----------------------------------------------------------- */
+
+static bool seen(char seen_keys[][FSX_KEY_MAX + 1], unsigned n, const fsx_entry_t *e)
+{
+  for (unsigned i = 0; i < n; i++)
+    if (fsx_is(e, seen_keys[i]))
+      return true;
+  return false;
+}
+
+static size_t describe(const char *object, void *buf, size_t size)
+{
+  char         canon[512], fs[32], names[520];
+  unsigned     kind = 0, n, nseen = 0;
+  int          filetype = -1;
+  bool         ro = false;
+  ext_t       *list[32];
+  fsx_writer_t w, bw;
+  void        *base = NULL, *answers[32];
+  size_t       bsize;
+  static char  seen_keys[256][FSX_KEY_MAX + 1];   /* under describe_lock */
+  static mtx_t *describe_lock;
+
+  (void)describe_lock;
+  if (!fsx_canonical(object, canon, sizeof canon))
+    snprintf(canon, sizeof canon, "%s", object);
+  fsx_object_facts(canon, &kind, &filetype, fs, sizeof fs, &ro);
+  one_name(canon, names, sizeof names);
+
+  fsx_begin(&bw, NULL, 0);
+  fsx_base_describe(&bw, canon);
+  bsize = fsx_end(&bw);
+  if ((base = malloc(bsize)) != NULL) {
+    fsx_begin(&bw, base, bsize);
+    fsx_base_describe(&bw, canon);
+    fsx_end(&bw);
+  }
+
+  n = fsx_hold_all(list, 32);
+  for (unsigned i = 0; i < n; i++) {
+    answers[i] = NULL;
+    /* A format answers only for its own filing system's objects. */
+    if ((list[i]->flags & FSEXTEND_REGISTER_FORMAT) != 0 && strcasecmp(list[i]->fs, fs) != 0)
+      continue;
+    (void)fsx_ask(list[i], FSX_DESCRIBE, names, 0, NULL, 0, NULL, 0, &answers[i]);
+  }
+
+  mtx_lock(&fsx_lock);
+  fsx_begin(&w, buf, size);
+  /* The format's keys, then the base's it did not give; then each other
+   * extension's, in a list of its own. */
+  for (unsigned i = 0; i < n; i++)
+    if (answers[i] != NULL && (list[i]->flags & FSEXTEND_REGISTER_FORMAT) != 0) {
+      size_t c = 0;
+      fsx_entry_t e;
+      fsx_copy_entries(&w, answers[i], list[i], 0);
+      while (fsx_next(answers[i], &c, &e) && nseen < 256) {
+        unsigned k = e.key_len > FSX_KEY_MAX ? FSX_KEY_MAX : e.key_len;
+        memcpy(seen_keys[nseen], e.key, k);
+        seen_keys[nseen++][k] = 0;
+      }
+    }
+  if (base != NULL) {
+    size_t c = 0;
+    fsx_entry_t e;
+    while (fsx_next(base, &c, &e))
+      if (!seen(seen_keys, nseen, &e))
+        fsx_put_entry(&w, &e);
+  }
+  for (unsigned i = 0; i < n; i++)
+    if (answers[i] != NULL && (list[i]->flags & FSEXTEND_REGISTER_FORMAT) == 0 &&
+        fsx_size(answers[i]) > FSX_HEADER) {
+      fsx_open(&w, "extension", 0);
+      fsx_put_text(&w, "name", 0, list[i]->name);
+      fsx_copy_entries(&w, answers[i], list[i], 1);
+      fsx_close(&w);
+    }
+  size = fsx_end(&w);
+  mtx_unlock(&fsx_lock);
+  for (unsigned i = 0; i < n; i++)
+    free(answers[i]);
+  fsx_release_all(list, n);
+  free(base);
+  return size;
+}
+
+/* --- Actions ------------------------------------------------------------ */
+
+typedef struct {
+  unsigned count;           /* objects */
+  unsigned kinds;           /* bit per kind present (1 file, 2 dir, 3 image, 4 disc) */
+  int      types[16];
+  unsigned ntypes;
+  char     fs[32];
+  bool     readonly;
+  bool     admin;
+  unsigned context;
+} context_t;
+
+static void read_context(const char *names, unsigned context, context_t *c)
+{
+  const char *p = names;
+
+  memset(c, 0, sizeof *c);
+  c->context = context;
+  c->admin = fsx_caller_admin();
+  if (names == NULL)
+    return;
+  /* A drop's first name is the target, not part of the selection. */
+  if ((context & FSX_CONTEXT_DROP) != 0 && *p != 0)
+    p += strlen(p) + 1;
+  for (; *p != 0; p += strlen(p) + 1) {
+    unsigned kind = 0;
+    int      type = -1;
+    char     fs[32];
+    bool     ro = false;
+
+    fsx_object_facts(p, &kind, &type, fs, sizeof fs, &ro);
+    if ((context & FSX_CONTEXT_ICONBAR) != 0)
+      kind = 4;
+    c->kinds |= 1u << kind;
+    if (type >= 0 && c->ntypes < 16)
+      c->types[c->ntypes++] = type;
+    if (c->count == 0)
+      snprintf(c->fs, sizeof c->fs, "%s", fs);
+    else if (strcasecmp(c->fs, fs) != 0)
+      c->fs[0] = 0;              /* mixed: only actions for any filing system */
+    c->readonly |= ro;
+    c->count++;
+  }
+}
+
+static bool list_has_key(const void *list, const char *value)
+{
+  size_t      c = 0;
+  fsx_entry_t e;
+  char        text[64];
+
+  while (fsx_next(list, &c, &e)) {
+    fsx_text(&e, text, sizeof text);
+    if (strcasecmp(text, value) == 0)
+      return true;
+  }
+  return false;
+}
+
+/* Whether an action applies, and whether the caller may use it. */
+static bool applies(const void *action, const context_t *c, bool *shaded)
+{
+  fsx_entry_t e;
+  static const char *const kind_names[5] = { "", "file", "directory", "image", "disc" };
+
+  *shaded = false;
+  if (c->count == 0)
+    return false;
+  if (fsx_find(action, "applies", &e) && fsx_list(&e) != NULL) {
+    const void *l = fsx_list(&e);
+    if (c->count > 1 && !list_has_key(l, "selection"))
+      return false;
+    for (unsigned k = 1; k <= 4; k++)
+      if ((c->kinds & (1u << k)) != 0 && !list_has_key(l, kind_names[k]) &&
+          !(k == 3 && list_has_key(l, "file")))   /* an image is a file too */
+        return false;
+  }
+  if (fsx_find(action, "types", &e) && fsx_list(&e) != NULL && fsx_size(fsx_list(&e)) > FSX_HEADER) {
+    const void *l = fsx_list(&e);
+    for (unsigned i = 0; i < c->ntypes; i++) {
+      size_t      cur = 0;
+      fsx_entry_t t;
+      bool        ok = false;
+      while (fsx_next(l, &cur, &t))
+        if (fsx_number(&t) == c->types[i])
+          ok = true;
+      if (!ok)
+        return false;
+    }
+    if (c->ntypes < c->count)
+      return false;              /* untyped objects in a typed action */
+  }
+  if (fsx_find(action, "fs", &e) && fsx_list(&e) != NULL && fsx_size(fsx_list(&e)) > FSX_HEADER &&
+      (c->fs[0] == 0 || !list_has_key(fsx_list(&e), c->fs)))
+    return false;
+  if (fsx_find(action, "needs", &e) && fsx_list(&e) != NULL) {
+    const void *l = fsx_list(&e);
+    if (list_has_key(l, "admin") && !c->admin)
+      *shaded = true;
+    if (list_has_key(l, "writable") && c->readonly)
+      *shaded = true;
+  }
+  return true;
+}
+
+static size_t actions(const char *names, unsigned context, void *buf, size_t size,
+                      const char *only_ext, const char *only_id, bool *found, bool *shaded_out)
+{
+  ext_t       *list[32];
+  void        *answers[32];
+  unsigned     n;
+  context_t    c;
+  fsx_writer_t w;
+
+  read_context(names, context, &c);
+  n = fsx_hold_all(list, 32);
+  for (unsigned i = 0; i < n; i++) {
+    answers[i] = NULL;
+    if (only_ext != NULL && strcasecmp(list[i]->name, only_ext) != 0)
+      continue;
+    if ((list[i]->flags & FSEXTEND_REGISTER_FORMAT) != 0 && strcasecmp(list[i]->fs, c.fs) != 0)
+      continue;
+    (void)fsx_ask(list[i], FSX_ACTIONS, names, context, NULL, 0, NULL, 0, &answers[i]);
+  }
+  fsx_begin(&w, buf, size);
+  for (unsigned i = 0; i < n; i++) {
+    size_t      cur = 0;
+    fsx_entry_t e;
+
+    if (answers[i] == NULL)
+      continue;
+    while (fsx_next(answers[i], &cur, &e)) {
+      const void *a = fsx_list(&e);
+      bool        shaded;
+      fsx_entry_t id;
+      char        idtext[64];
+
+      if (a == NULL || !fsx_is(&e, "action") || !applies(a, &c, &shaded))
+        continue;
+      idtext[0] = 0;
+      if (fsx_find(a, "id", &id))
+        fsx_text(&id, idtext, sizeof idtext);
+      if (only_id != NULL) {
+        if (strcmp(idtext, only_id) != 0)
+          continue;
+        *found = true;
+        *shaded_out = shaded;
+      }
+      fsx_open(&w, "action", 0);
+      fsx_put_text(&w, "extension", 0, list[i]->name);
+      fsx_copy_entries(&w, a, list[i], 1);
+      if (shaded)
+        fsx_put_bool(&w, "shaded", 0, true);
+      fsx_close(&w);
+    }
+  }
+  size = fsx_end(&w);
+  for (unsigned i = 0; i < n; i++)
+    free(answers[i]);
+  fsx_release_all(list, n);
+  return size;
+}
+
+/* --- jobs --------------------------------------------------------------- */
+
+typedef struct job {
+  struct job      *next;
+  uint32_t         number;
+  int              state;
+  unsigned         permille;
+  bool             asked, held;
+  char             line[160];
+  char            *report;
+  size_t           report_len;
+  char             ext[32], id[64];
+  char            *names;
+  void            *options;
+  uint32_t         uid;
+  unsigned         flags;
+  _kernel_oserror  error;
+  uint64_t         ended;         /* centiseconds, OS_ReadMonotonicTime */
+} job_t;
+
+static job_t   *jobs;
+static uint32_t next_job = 1;
+static cnd_t    job_changed;
+
+static uint64_t now_cs(void)
+{
+  long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return (uint64_t)t;
+}
+
+static job_t *find_job(uint32_t number)
+{
+  for (job_t *j = jobs; j != NULL; j = j->next)
+    if (j->number == number)
+      return j;
+  return NULL;
+}
+
+static void post_event(const char *key, const char *object, const void *details);
+
+static void job_event(job_t *j)
+{
+  char object[16];
+  snprintf(object, sizeof object, "%u", (unsigned)j->number);
+  post_event("job", object, NULL);
+}
+
+/* Finished jobs beyond 32, or older than an hour, are forgotten. */
+static void trim_jobs(void)
+{
+  unsigned done = 0;
+  uint64_t now = now_cs();
+  job_t  **p = &jobs;
+
+  while (*p != NULL) {
+    job_t *j = *p;
+    bool   finished = j->state >= FSX_JOB_DONE;
+
+    if (finished && (++done > 32 || now - j->ended > 360000u)) {
+      *p = j->next;
+      free(j->report);
+      free(j->names);
+      free(j->options);
+      free(j);
+      continue;
+    }
+    p = &j->next;
+  }
+}
+
+static void job_append(job_t *j, const char *text)
+{
+  size_t n = strlen(text);
+  char  *r;
+
+  if (j->report_len + n + 2 > 256 * 1024)
+    return;
+  if ((r = realloc(j->report, j->report_len + n + 2)) == NULL)
+    return;
+  j->report = r;
+  memcpy(r + j->report_len, text, n);
+  j->report_len += n;
+  r[j->report_len++] = '\n';
+  r[j->report_len] = 0;
+}
+
+static void wake_workers(void)
+{
+  for (unsigned i = 0; i < WORKERS; i++)
+    if (workers[i] != 0)
+      (void)_swix(OS_Worker, _INR(0, 1), 1L, workers[i]);
+}
+
+static job_t *take_job(void)
+{
+  job_t *found = NULL;
+
+  mtx_lock(&fsx_lock);
+  for (job_t *j = jobs; j != NULL; j = j->next)
+    if (j->state == FSX_JOB_QUEUED && !j->held)
+      found = j;                  /* the oldest: jobs are pushed at the front */
+  if (found != NULL)
+    found->state = FSX_JOB_RUNNING;
+  mtx_unlock(&fsx_lock);
+  return found;
+}
+
+static void after_format(job_t *j);
+
+static void run_job(job_t *j)
+{
+  ext_t           *x = fsx_find_ext(j->ext);
+  _kernel_oserror *e = NULL;
+  void            *unused = NULL;
+  bool             answered = false;
+
+  job_event(j);
+  if (x != NULL) {
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = FSX_RUN;
+    r.r[1] = Service_FSExtension;
+    r.r[2] = (long)x->handle;
+    r.r[3] = FSX_LIST_VERSION;
+    r.r[4] = (long)(uintptr_t)j->names;
+    r.r[5] = (long)j->flags;
+    r.r[6] = (long)(uintptr_t)j->options;
+    r.r[7] = (long)j->number;
+    r.r[8] = (long)(uintptr_t)j->id;
+    r.r[9] = (long)j->uid;
+    if (_kernel_swi(OS_ServiceCall, &r, &r) == NULL && r.r[1] == 0) {
+      answered = true;
+      if (r.r[0] != 0)
+        e = (_kernel_oserror *)(uintptr_t)r.r[0];
+    }
+    release(x);
+  }
+  (void)unused;
+  mtx_lock(&fsx_lock);
+  if (!answered) {
+    j->state = FSX_JOB_FAILED;
+    j->error.errnum = ERR_NOANSWER;
+    snprintf(j->error.errmess, sizeof j->error.errmess, "%s did not answer the action %s",
+             j->ext, j->id);
+  } else if (e != NULL) {
+    j->state = j->asked ? FSX_JOB_CANCELLED : FSX_JOB_FAILED;
+    j->error.errnum = e->errnum;
+    snprintf(j->error.errmess, sizeof j->error.errmess, "%s", e->errmess);
+  } else
+    j->state = FSX_JOB_DONE;
+  if (j->state == FSX_JOB_DONE && (j->flags & 1u) != 0 && strcmp(j->id, "format") == 0) {
+    mtx_unlock(&fsx_lock);
+    after_format(j);
+    mtx_lock(&fsx_lock);
+  }
+  if (j->state != FSX_JOB_DONE)
+    job_append(j, j->error.errmess);
+  j->permille = 1000;
+  j->ended = now_cs();
+  cnd_broadcast(&job_changed);
+  mtx_unlock(&fsx_lock);
+  job_event(j);
+}
+
+_kernel_oserror *fsx_worker_handler(_kernel_swi_regs *r, void *pw)
+{
+  job_t *j;
+  (void)r;
+  (void)pw;
+
+  while ((j = take_job()) != NULL)
+    run_job(j);
+  return NULL;
+}
+
+/* A format operation's ids: anyone may check, the rest change the disc. */
+static bool format_op_needs_admin(const char *id)
+{
+  return strcmp(id, "check") != 0;
+}
+
+static _kernel_oserror *start_job(unsigned flags, const char *ext, const char *id,
+                                  const char *names, const void *options, uint32_t *number)
+{
+  job_t *j;
+  ext_t *x;
+
+  if (ext == NULL || id == NULL || names == NULL)
+    return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+  if (options != NULL && !fsx_valid(options, fsx_size(options)))
+    return fsx_error(ERR_BADLIST, "BadList:A damaged property list was given", NULL);
+  if ((x = fsx_find_ext(ext)) == NULL)
+    return fsx_error(ERR_NOEXT, "NoExt:There is no extension called %0", ext);
+  release(x);
+  /* The caller may do it: FSExtend refuses first (Doc.Plans.FSExtensions
+   * 5.2), the extension checks again with the uid it is given. */
+  if ((flags & 1u) != 0) {                /* a format operation */
+    if (format_op_needs_admin(id) && !fsx_caller_admin())
+      return fsx_error(ERR_NOTADMIN, "NotAdmin:Only an administrator may do that", NULL);
+  } else {
+    bool found = false, shaded = false;
+    size_t need = actions(names, (flags >> 8) & 7u, NULL, 0, ext, id, &found, &shaded);
+    (void)need;
+    if (!found)
+      return fsx_error(ERR_NOACTION, "NoAction:%0 has no such action for that", ext);
+    if (shaded)
+      return fsx_error(ERR_NOTADMIN, "NotAllowed:You may not do that here", NULL);
+  }
+  if ((j = calloc(1, sizeof *j)) == NULL)
+    return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+  snprintf(j->ext, sizeof j->ext, "%s", ext);
+  snprintf(j->id, sizeof j->id, "%s", id);
+  j->names = names_copy(names);
+  if (options != NULL && (j->options = malloc(fsx_size(options))) != NULL)
+    memcpy(j->options, options, fsx_size(options));
+  j->uid = fsx_caller_uid();
+  j->flags = flags;
+  j->held = (flags & 2u) != 0;
+  j->state = FSX_JOB_QUEUED;
+  mtx_lock(&fsx_lock);
+  trim_jobs();
+  j->number = next_job++;
+  if (next_job == 0)
+    next_job = 1;
+  j->next = jobs;
+  jobs = j;
+  mtx_unlock(&fsx_lock);
+  *number = j->number;
+  job_event(j);
+  wake_workers();
+  return NULL;
+}
+
+static _kernel_oserror *cancel_job(uint32_t number)
+{
+  job_t *j;
+  char   ext[32] = "";
+  bool   running = false;
+
+  mtx_lock(&fsx_lock);
+  if ((j = find_job(number)) == NULL) {
+    mtx_unlock(&fsx_lock);
+    return fsx_error(ERR_NOJOB, "NoJob:There is no such job", NULL);
+  }
+  if (j->state == FSX_JOB_QUEUED) {
+    j->state = FSX_JOB_CANCELLED;
+    j->ended = now_cs();
+    j->error.errnum = ERR_CANCELLED;
+    snprintf(j->error.errmess, sizeof j->error.errmess, "Cancelled");
+    cnd_broadcast(&job_changed);
+  } else if (j->state == FSX_JOB_RUNNING) {
+    j->asked = true;
+    running = true;
+    snprintf(ext, sizeof ext, "%s", j->ext);
+  }
+  mtx_unlock(&fsx_lock);
+  if (running) {
+    ext_t *x = fsx_find_ext(ext);
+    if (x != NULL) {
+      void *unused;
+      (void)fsx_ask(x, FSX_CANCEL, NULL, 0, NULL, number, NULL, 0, &unused);
+      release(x);
+    }
+  }
+  return NULL;
+}
+
+static _kernel_oserror *job_swi(_kernel_swi_regs *r)
+{
+  job_t           *j;
+  _kernel_oserror *e = NULL;
+  uint32_t         number = (uint32_t)r->r[1];
+
+  switch (r->r[0]) {
+  case FSX_JOB_CANCEL:
+    return cancel_job(number);
+
+  case FSX_JOB_LIST: {
+    fsx_writer_t w;
+    mtx_lock(&fsx_lock);
+    fsx_begin(&w, (void *)(uintptr_t)r->r[2], (size_t)r->r[3]);
+    for (j = jobs; j != NULL; j = j->next) {
+      fsx_open(&w, "job", 0);
+      fsx_put_uint(&w, "number", 0, j->number);
+      fsx_put_uint(&w, "state", 0, (uint64_t)j->state);
+      fsx_put_uint(&w, "permille", 0, j->permille);
+      fsx_put_text(&w, "extension", 0, j->ext);
+      fsx_put_text(&w, "action", 0, j->id);
+      fsx_put_text(&w, "object", 0, j->names != NULL ? j->names : "");
+      fsx_put_text(&w, "line", 0, j->line);
+      fsx_close(&w);
+    }
+    r->r[3] = (long)fsx_end(&w);
+    mtx_unlock(&fsx_lock);
+    return NULL;
+  }
+
+  case FSX_JOB_WAIT: {
+    /* R1 the job, R2 centiseconds (-1 for ever): until it has ended. */
+    uint64_t until = r->r[2] < 0 ? UINT64_MAX : now_cs() + (uint64_t)r->r[2];
+    mtx_lock(&fsx_lock);
+    while ((j = find_job(number)) != NULL && j->state < FSX_JOB_DONE && now_cs() < until) {
+      struct timespec ts;
+      timespec_get(&ts, TIME_UTC);
+      ts.tv_nsec += 100000000;
+      if (ts.tv_nsec >= 1000000000) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+      }
+      (void)cnd_timedwait(&job_changed, &fsx_lock, &ts);
+    }
+    r->r[0] = j != NULL ? j->state : -1;
+    mtx_unlock(&fsx_lock);
+    return j != NULL ? NULL : fsx_error(ERR_NOJOB, "NoJob:There is no such job", NULL);
+  }
+  }
+
+  mtx_lock(&fsx_lock);
+  if ((j = find_job(number)) == NULL) {
+    mtx_unlock(&fsx_lock);
+    return fsx_error(ERR_NOJOB, "NoJob:There is no such job", NULL);
+  }
+  switch (r->r[0]) {
+  case FSX_JOB_STATE:
+    r->r[0] = j->state;
+    r->r[1] = (long)j->permille;
+    if (r->r[2] != 0 && r->r[3] > 0)
+      snprintf((char *)(uintptr_t)r->r[2], (size_t)r->r[3], "%s", j->line);
+    r->r[4] = (long)(j->state == FSX_JOB_FAILED || j->state == FSX_JOB_CANCELLED ? j->error.errnum : 0);
+    break;
+  case FSX_JOB_REPORT: {
+    size_t need = j->report_len + 1;
+    if (r->r[2] != 0 && r->r[3] > 0)
+      snprintf((char *)(uintptr_t)r->r[2], (size_t)r->r[3], "%s", j->report != NULL ? j->report : "");
+    r->r[3] = (long)need;
+    break;
+  }
+  case FSX_JOB_PROGRESS:
+    j->permille = r->r[2] > 1000 ? 1000u : (unsigned)r->r[2];
+    if (r->r[3] != 0)
+      snprintf(j->line, sizeof j->line, "%s", (const char *)(uintptr_t)r->r[3]);
+    break;
+  case FSX_JOB_LINE:
+    if (r->r[2] != 0)
+      job_append(j, (const char *)(uintptr_t)r->r[2]);
+    break;
+  case FSX_JOB_ASKED:
+    r->r[0] = j->asked ? 1 : 0;
+    break;
+  case FSX_JOB_FORGET:
+    if (j->state >= FSX_JOB_DONE)
+      j->ended = 0;              /* trimmed at the next start */
+    break;
+  case FSX_JOB_SET_OPTION:
+    /* R2 0: the window escape hatch has set what it will; the job runs. */
+    if (r->r[2] == 0) {
+      j->held = false;
+      mtx_unlock(&fsx_lock);
+      wake_workers();
+      return NULL;
+    } else {
+      fsx_writer_t w;
+      size_t       need;
+      void        *nl;
+      fsx_entry_t  en;
+      const char  *key = (const char *)(uintptr_t)r->r[2];
+      const char  *val = r->r[3] != 0 ? (const char *)(uintptr_t)r->r[3] : "";
+
+      fsx_begin(&w, NULL, 0);
+      if (j->options != NULL) {
+        size_t c = 0;
+        while (fsx_next(j->options, &c, &en))
+          if (!fsx_is(&en, key))
+            fsx_put_entry(&w, &en);
+      }
+      fsx_put_text(&w, key, 0, val);
+      need = fsx_end(&w);
+      if ((nl = malloc(need)) == NULL) {
+        e = fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+        break;
+      }
+      fsx_begin(&w, nl, need);
+      if (j->options != NULL) {
+        size_t c = 0;
+        while (fsx_next(j->options, &c, &en))
+          if (!fsx_is(&en, key))
+            fsx_put_entry(&w, &en);
+      }
+      fsx_put_text(&w, key, 0, val);
+      fsx_end(&w);
+      free(j->options);
+      j->options = nl;
+    }
+    break;
+  default:
+    e = fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+  }
+  mtx_unlock(&fsx_lock);
+  return e;
+}
+
+/* --- events ------------------------------------------------------------- */
+
+#define SUB_QUEUE 64
+
+typedef struct {
+  char key[24];
+  char object[232];
+} event_t;
+
+typedef struct sub {
+  struct sub       *next;
+  uint32_t          id;
+  unsigned          flags;
+  uint32_t          task;
+  char              prefix[256];
+  char              keys[256];
+  volatile uint32_t poll;
+  event_t           queue[SUB_QUEUE];
+  unsigned          head, count;
+  bool              overflow;
+} sub_t;
+
+static sub_t   *subs;
+static uint32_t next_sub = 1;
+
+static uint32_t current_task(void)
+{
+  long id = 0;
+  (void)_swix(OS_Process, _IN(0) | _OUT(0), 1L << 8 | 0L, &id);
+  return (uint32_t)id;
+}
+
+static bool key_wanted(const char *keys, const char *key)
+{
+  size_t      n = strlen(key);
+  const char *p = keys;
+
+  if (keys[0] == 0)
+    return true;
+  while (*p != 0) {
+    const char *end = strchr(p, ',');
+    size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+    if (len == n && strncmp(p, key, n) == 0)
+      return true;
+    if (end == NULL)
+      break;
+    p = end + 1;
+  }
+  return false;
+}
+
+static void post_event(const char *key, const char *object, const void *details)
+{
+  uint32_t mods[32];
+  unsigned nmods = 0;
+
+  if (object == NULL)
+    object = "";
+  mtx_lock(&fsx_lock);
+  for (sub_t *s = subs; s != NULL; s = s->next) {
+    size_t plen = strlen(s->prefix);
+    if (!key_wanted(s->keys, key))
+      continue;
+    if (plen > 0 && object[0] != 0 && strncasecmp(object, s->prefix, plen) != 0)
+      continue;
+    if ((s->flags & FSX_SUB_MODULE) != 0) {
+      if (nmods < 32)
+        mods[nmods++] = s->id;
+      continue;
+    }
+    /* Coalesced: the same key and object already waiting is enough. */
+    bool there = false;
+    for (unsigned i = 0; i < s->count && !there; i++) {
+      event_t *q = &s->queue[(s->head + i) % SUB_QUEUE];
+      there = strcmp(q->key, key) == 0 && strcmp(q->object, object) == 0;
+    }
+    if (!there) {
+      if (s->count == SUB_QUEUE)
+        s->overflow = true;
+      else {
+        event_t *q = &s->queue[(s->head + s->count++) % SUB_QUEUE];
+        snprintf(q->key, sizeof q->key, "%s", key);
+        snprintf(q->object, sizeof q->object, "%s", object);
+      }
+    }
+    __atomic_store_n(&s->poll, 1u, __ATOMIC_RELEASE);
+  }
+  mtx_unlock(&fsx_lock);
+  for (unsigned i = 0; i < nmods; i++)
+    (void)_swix(OS_ServiceCall, _INR(1, 5), (long)Service_FSExtensionEvent, (long)mods[i], key,
+                object, details);
+}
+
+static _kernel_oserror *subscribe_swi(_kernel_swi_regs *r)
+{
+  sub_t *s, **p;
+
+  switch (r->r[0]) {
+  case FSX_SUB_ADD:
+    if ((s = calloc(1, sizeof *s)) == NULL)
+      return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+    s->flags = (unsigned)r->r[1];
+    if (r->r[2] != 0)
+      snprintf(s->prefix, sizeof s->prefix, "%s", (const char *)(uintptr_t)r->r[2]);
+    if (r->r[3] != 0)
+      snprintf(s->keys, sizeof s->keys, "%s", (const char *)(uintptr_t)r->r[3]);
+    s->task = (s->flags & FSX_SUB_MODULE) != 0 ? 0 : current_task();
+    mtx_lock(&fsx_lock);
+    s->id = next_sub++;
+    s->next = subs;
+    subs = s;
+    mtx_unlock(&fsx_lock);
+    r->r[0] = (long)s->id;
+    r->r[1] = (long)(uintptr_t)&s->poll;
+    return NULL;
+
+  case FSX_SUB_REMOVE:
+    mtx_lock(&fsx_lock);
+    for (p = &subs; *p != NULL; p = &(*p)->next)
+      if ((*p)->id == (uint32_t)r->r[1]) {
+        s = *p;
+        *p = s->next;
+        mtx_unlock(&fsx_lock);
+        free(s);
+        return NULL;
+      }
+    mtx_unlock(&fsx_lock);
+    return fsx_error(ERR_NOSUB, "NoSub:There is no such subscription", NULL);
+
+  case FSX_SUB_READ: {
+    fsx_writer_t w;
+    size_t       need;
+
+    mtx_lock(&fsx_lock);
+    for (s = subs; s != NULL && s->id != (uint32_t)r->r[1]; s = s->next)
+      ;
+    if (s == NULL) {
+      mtx_unlock(&fsx_lock);
+      return fsx_error(ERR_NOSUB, "NoSub:There is no such subscription", NULL);
+    }
+    fsx_begin(&w, (void *)(uintptr_t)r->r[2], (size_t)r->r[3]);
+    if (s->overflow) {
+      fsx_open(&w, "event", 0);
+      fsx_put_key(&w, "key", 0, "overflow");
+      fsx_close(&w);
+    }
+    for (unsigned i = 0; i < s->count; i++) {
+      event_t *q = &s->queue[(s->head + i) % SUB_QUEUE];
+      fsx_open(&w, "event", 0);
+      fsx_put_key(&w, "key", 0, q->key);
+      fsx_put_text(&w, "object", 0, q->object);
+      fsx_close(&w);
+    }
+    need = fsx_end(&w);
+    if (need <= (size_t)r->r[3]) {
+      s->head = s->count = 0;
+      s->overflow = false;
+      __atomic_store_n(&s->poll, 0u, __ATOMIC_RELEASE);
+    }
+    r->r[3] = (long)need;
+    mtx_unlock(&fsx_lock);
+    return NULL;
+  }
+  }
+  return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+}
+
+/* --- the merged lists of every extension, for one reason ---------------- */
+
+static size_t gather(unsigned reason, const char *names, unsigned flags, const char *entry_key,
+                     const char *fs_only, void *buf, size_t size)
+{
+  ext_t       *list[32];
+  void        *answers[32];
+  unsigned     n = fsx_hold_all(list, 32);
+  fsx_writer_t w;
+
+  for (unsigned i = 0; i < n; i++) {
+    answers[i] = NULL;
+    if (fs_only != NULL && (list[i]->flags & FSEXTEND_REGISTER_FORMAT) != 0 &&
+        strcasecmp(list[i]->fs, fs_only) != 0)
+      continue;
+    if (reason == FSX_FORMATS && (list[i]->flags & FSEXTEND_REGISTER_FORMAT) == 0)
+      continue;
+    (void)fsx_ask(list[i], reason, names, flags, NULL, 0, NULL, 0, &answers[i]);
+  }
+  fsx_begin(&w, buf, size);
+  for (unsigned i = 0; i < n; i++) {
+    size_t      c = 0;
+    fsx_entry_t e;
+
+    if (answers[i] == NULL)
+      continue;
+    while (fsx_next(answers[i], &c, &e)) {
+      if (e.type != FSX_LIST || (entry_key != NULL && !fsx_is(&e, entry_key)))
+        continue;
+      char key[FSX_KEY_MAX + 1];
+      unsigned k = e.key_len > FSX_KEY_MAX ? FSX_KEY_MAX : e.key_len;
+      memcpy(key, e.key, k);
+      key[k] = 0;
+      fsx_open(&w, key, e.flags);
+      fsx_put_text(&w, "extension", 0, list[i]->name);
+      fsx_copy_entries(&w, fsx_list(&e), list[i], 1);
+      fsx_close(&w);
+    }
+  }
+  size = fsx_end(&w);
+  for (unsigned i = 0; i < n; i++)
+    free(answers[i]);
+  fsx_release_all(list, n);
+  return size;
+}
+
+/* Formats: each format extension's "format" lists, with the options
+ * other extensions add to every format's Format (a "format" list named
+ * "*" with options.format; Doc.Plans.FSExtensions 2.6) put after the
+ * format's own, each marked with its extension. */
+static void copy_except(fsx_writer_t *w, const void *list, ext_t *x, const char *skip)
+{
+  size_t      c = 0;
+  fsx_entry_t e;
+
+  while (fsx_next(list, &c, &e)) {
+    char key[FSX_KEY_MAX + 1];
+    unsigned k = e.key_len > FSX_KEY_MAX ? FSX_KEY_MAX : e.key_len;
+
+    if (fsx_is(&e, skip))
+      continue;
+    memcpy(key, e.key, k);
+    key[k] = 0;
+    if (e.type == FSX_LIST) {
+      fsx_open(w, key, e.flags);
+      fsx_copy_entries(w, fsx_list(&e), x, 2);
+      fsx_close(w);
+    } else {
+      /* one entry: through a one-entry copy so tokens become text */
+      uint8_t one[512];
+      fsx_writer_t ow;
+      fsx_begin(&ow, one, sizeof one);
+      fsx_put_entry(&ow, &e);
+      fsx_end(&ow);
+      if (!ow.partial)
+        fsx_copy_entries(w, one, x, 2);
+      else
+        fsx_put_entry(w, &e);
+    }
+  }
+}
+
+static size_t formats(const char *names, void *buf, size_t size)
+{
+  ext_t       *list[32];
+  void        *answers[32];
+  unsigned     n = fsx_hold_all(list, 32);
+  fsx_writer_t w;
+
+  for (unsigned i = 0; i < n; i++) {
+    answers[i] = NULL;
+    (void)fsx_ask(list[i], FSX_FORMATS, names, 0, NULL, 0, NULL, 0, &answers[i]);
+  }
+  fsx_begin(&w, buf, size);
+  for (unsigned i = 0; i < n; i++) {
+    size_t      c = 0;
+    fsx_entry_t e, opts;
+
+    if (answers[i] == NULL || (list[i]->flags & FSEXTEND_REGISTER_FORMAT) == 0)
+      continue;
+    while (fsx_next(answers[i], &c, &e)) {
+      const void *f = fsx_list(&e);
+      if (!fsx_is(&e, "format") || f == NULL)
+        continue;
+      fsx_open(&w, "format", 0);
+      fsx_put_text(&w, "extension", 0, list[i]->name);
+      copy_except(&w, f, list[i], "options.format");
+      fsx_open(&w, "options.format", 0);
+      if (fsx_find(f, "options.format", &opts) && fsx_list(&opts) != NULL)
+        fsx_copy_entries(&w, fsx_list(&opts), list[i], 3);
+      for (unsigned j = 0; j < n; j++) {
+        size_t      c2 = 0;
+        fsx_entry_t g, o;
+        if (answers[j] == NULL || (list[j]->flags & FSEXTEND_REGISTER_FORMAT) != 0)
+          continue;
+        while (fsx_next(answers[j], &c2, &g)) {
+          char name[8];
+          const void *gl = fsx_list(&g);
+          fsx_entry_t nm;
+          if (gl == NULL || !fsx_is(&g, "format") || !fsx_find(gl, "name", &nm))
+            continue;
+          fsx_text(&nm, name, sizeof name);
+          if (strcmp(name, "*") != 0 || !fsx_find(gl, "options.format", &o) || fsx_list(&o) == NULL)
+            continue;
+          size_t c3 = 0;
+          fsx_entry_t op;
+          while (fsx_next(fsx_list(&o), &c3, &op))
+            if (fsx_is(&op, "option") && fsx_list(&op) != NULL) {
+              fsx_open(&w, "option", 0);
+              fsx_put_text(&w, "extension", 0, list[j]->name);
+              fsx_copy_entries(&w, fsx_list(&op), list[j], 4);
+              fsx_close(&w);
+            }
+        }
+      }
+      fsx_close(&w);
+      fsx_close(&w);
+    }
+  }
+  size = fsx_end(&w);
+  for (unsigned i = 0; i < n; i++)
+    free(answers[i]);
+  fsx_release_all(list, n);
+  return size;
+}
+
+/* After a format succeeds: each other extension that adds Format options
+ * is asked to do its part (Run "after.format" on the device). */
+static void after_format(job_t *j)
+{
+  ext_t   *list[32];
+  unsigned n = fsx_hold_all(list, 32);
+
+  for (unsigned i = 0; i < n; i++) {
+    void *ans = NULL;
+    if ((list[i]->flags & FSEXTEND_REGISTER_FORMAT) != 0)
+      continue;
+    (void)fsx_ask(list[i], FSX_FORMATS, j->names, 0, NULL, 0, NULL, 0, &ans);
+    if (ans == NULL)
+      continue;
+    free(ans);
+    {
+      _kernel_swi_regs r;
+      memset(&r, 0, sizeof r);
+      r.r[0] = FSX_RUN;
+      r.r[1] = Service_FSExtension;
+      r.r[2] = (long)list[i]->handle;
+      r.r[3] = FSX_LIST_VERSION;
+      r.r[4] = (long)(uintptr_t)j->names;
+      r.r[5] = 1;
+      r.r[6] = (long)(uintptr_t)j->options;
+      r.r[7] = (long)j->number;
+      r.r[8] = (long)(uintptr_t)"after.format";
+      r.r[9] = (long)j->uid;
+      (void)_kernel_swi(OS_ServiceCall, &r, &r);
+    }
+  }
+  fsx_release_all(list, n);
+}
+
+/* Badges, in the Filer's form: <leaf>0<sprite>0 for each. */
+static size_t badges(const char *dir, char *buf, size_t size)
+{
+  char         names[520];
+  size_t       need, used = 0;
+  void        *list;
+  fsx_writer_t w;
+
+  one_name(dir, names, sizeof names);
+  fsx_begin(&w, NULL, 0);
+  need = gather(FSX_BADGES, names, 0, "badge", NULL, NULL, 0);
+  if ((list = malloc(need)) == NULL)
+    return 0;
+  (void)gather(FSX_BADGES, names, 0, "badge", NULL, list, need);
+  {
+    size_t      c = 0;
+    fsx_entry_t e, f;
+    while (fsx_next(list, &c, &e)) {
+      char leaf[256], sprite[32];
+      const void *b = fsx_list(&e);
+      if (b == NULL || !fsx_find(b, "leaf", &f))
+        continue;
+      fsx_text(&f, leaf, sizeof leaf);
+      if (!fsx_find(b, "sprite", &f))
+        continue;
+      fsx_text(&f, sprite, sizeof sprite);
+      size_t a = strlen(leaf) + 1, s = strlen(sprite) + 1;
+      if (buf != NULL && used + a + s <= size) {
+        memcpy(buf + used, leaf, a);
+        memcpy(buf + used + a, sprite, s);
+      }
+      used += a + s;
+    }
+  }
+  free(list);
+  return used;
+}
+
+/* --- Validate ----------------------------------------------------------- */
+
+static _kernel_oserror *validate(const char *ext, const char *id, const char *names,
+                                 const void *options, void *buf, size_t size, size_t *need)
+{
+  ext_t           *x = fsx_find_ext(ext);
+  void            *answer = NULL;
+  _kernel_oserror *e;
+  fsx_writer_t     w;
+
+  if (x == NULL)
+    return fsx_error(ERR_NOEXT, "NoExt:There is no extension called %0", ext);
+  if (options != NULL && !fsx_valid(options, fsx_size(options))) {
+    release(x);
+    return fsx_error(ERR_BADLIST, "BadList:A damaged property list was given", NULL);
+  }
+  e = fsx_ask(x, FSX_VALIDATE, names, 0, options, 0, id, 0, &answer);
+  fsx_begin(&w, buf, size);
+  if (e == NULL) {
+    if (answer != NULL)
+      fsx_copy_entries(&w, answer, x, 0);
+    else if (options != NULL)
+      fsx_copy_entries(&w, options, x, 0);
+  }
+  *need = fsx_end(&w);
+  free(answer);
+  release(x);
+  return e;
+}
+
+/* --- SWIs --------------------------------------------------------------- */
+
+static _kernel_oserror *do_register(_kernel_swi_regs *r)
+{
+  ext_t      *x;
+  const char *name = (const char *)(uintptr_t)r->r[1];
+
+  if (name == NULL || name[0] == 0)
+    return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+  if ((x = calloc(1, sizeof *x)) == NULL)
+    return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+  x->flags = (uint32_t)r->r[0];
+  x->version = (uint32_t)r->r[3];
+  snprintf(x->name, sizeof x->name, "%s", name);
+  if ((x->flags & FSEXTEND_REGISTER_FORMAT) != 0 && r->r[2] != 0)
+    snprintf(x->fs, sizeof x->fs, "%s", (const char *)(uintptr_t)r->r[2]);
+  if (r->r[4] != 0) {
+    snprintf(x->msgfile, sizeof x->msgfile, "%s", (const char *)(uintptr_t)r->r[4]);
+    x->msgs = (messages_t)MESSAGES_INIT(x->msgfile);
+  }
+  mtx_lock(&fsx_lock);
+  for (ext_t *o = exts; o != NULL; o = o->next)
+    if (!o->gone && strcasecmp(o->name, x->name) == 0) {
+      mtx_unlock(&fsx_lock);
+      free(x);
+      return fsx_error(ERR_THERE, "There:An extension called %0 is registered already", name);
+    }
+  x->handle = next_handle++;
+  x->next = exts;
+  exts = x;
+  mtx_unlock(&fsx_lock);
+  r->r[0] = (long)x->handle;
+  klog("FSExtend: %s registered%s%s (handle %u)", x->name,
+       x->fs[0] != 0 ? " as the format of " : "", x->fs, (unsigned)x->handle);
+  post_event("extensions", x->name, NULL);
+  return NULL;
+}
+
+static _kernel_oserror *do_deregister(uint32_t handle)
+{
+  ext_t *x, **p;
+
+  mtx_lock(&fsx_lock);
+  for (p = &exts; *p != NULL && (*p)->handle != handle; p = &(*p)->next)
+    ;
+  if ((x = *p) == NULL) {
+    mtx_unlock(&fsx_lock);
+    return fsx_error(ERR_NOEXT, "NoExt:There is no extension called %0", "?");
+  }
+  x->gone = true;
+  /* Wait for calls into it to return. */
+  while (x->users > 0) {
+    mtx_unlock(&fsx_lock);
+    (void)_swix(OS_Thread, _IN(0), 5L);
+    mtx_lock(&fsx_lock);
+  }
+  for (p = &exts; *p != NULL && *p != x; p = &(*p)->next)
+    ;
+  if (*p == x)
+    *p = x->next;
+  mtx_unlock(&fsx_lock);
+  if (x->msgfile[0] != 0)
+    messages_close(&x->msgs);
+  post_event("extensions", x->name, NULL);
+  free(x);
+  return NULL;
+}
+
+_kernel_oserror *fsx_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+
+  switch (number) {
+  case 0:                                    /* Register */
+    return do_register(r);
+  case 1:                                    /* Deregister */
+    return do_deregister((uint32_t)r->r[0]);
+  case 2:                                    /* Describe: R1 object, R2 buf, R3 size, R4 version */
+    if (r->r[1] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    r->r[3] = (long)describe((const char *)(uintptr_t)r->r[1], (void *)(uintptr_t)r->r[2],
+                             r->r[2] != 0 ? (size_t)r->r[3] : 0);
+    r->r[4] = FSX_LIST_VERSION;
+    return NULL;
+  case 3:                                    /* Actions: R0 context, R1 names, R2 buf, R3 size */
+  case 14: {                                 /* Drop: R1 target then the objects */
+    bool f = false, s = false;
+    unsigned context = (unsigned)r->r[0] | (number == 14 ? FSX_CONTEXT_DROP : 0u);
+    if (r->r[1] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    r->r[3] = (long)actions((const char *)(uintptr_t)r->r[1], context, (void *)(uintptr_t)r->r[2],
+                            r->r[2] != 0 ? (size_t)r->r[3] : 0, NULL, NULL, &f, &s);
+    r->r[4] = FSX_LIST_VERSION;
+    return NULL;
+  }
+  case 4: {                                  /* Run: R0 flags, R1 ext, R2 id, R3 names, R4 options */
+    uint32_t job = 0;
+    _kernel_oserror *e = start_job((unsigned)r->r[0], (const char *)(uintptr_t)r->r[1],
+                                   (const char *)(uintptr_t)r->r[2],
+                                   (const char *)(uintptr_t)r->r[3],
+                                   (const void *)(uintptr_t)r->r[4], &job);
+    if (e == NULL)
+      r->r[0] = (long)job;
+    return e;
+  }
+  case 5:
+    return job_swi(r);
+  case 6: {                                  /* Formats: R1 device or 0, R2 buf, R3 size */
+    char names[64];
+    one_name(r->r[1] != 0 ? (const char *)(uintptr_t)r->r[1] : "", names, sizeof names);
+    r->r[3] = (long)formats(names, (void *)(uintptr_t)r->r[2], r->r[2] != 0 ? (size_t)r->r[3] : 0);
+    r->r[4] = FSX_LIST_VERSION;
+    return NULL;
+  }
+  case 7:                                    /* Columns: R1 directory */
+  case 8: {                                  /* ColumnValues */
+    char names[520], fs[32], canon[512];
+    unsigned kind;
+    int type;
+    bool ro;
+    if (r->r[1] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    if (!fsx_canonical((const char *)(uintptr_t)r->r[1], canon, sizeof canon))
+      snprintf(canon, sizeof canon, "%s", (const char *)(uintptr_t)r->r[1]);
+    fsx_object_facts(canon, &kind, &type, fs, sizeof fs, &ro);
+    one_name(canon, names, sizeof names);
+    r->r[3] = (long)gather(number == 7 ? FSX_COLUMNS : FSX_COLUMN_VALUES, names, 0,
+                           number == 7 ? "column" : "object", fs, (void *)(uintptr_t)r->r[2],
+                           r->r[2] != 0 ? (size_t)r->r[3] : 0);
+    r->r[4] = FSX_LIST_VERSION;
+    return NULL;
+  }
+  case 9: {                                  /* Badges: R1 directory, R2 buf, R3 size */
+    char canon[512];
+    if (r->r[1] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    if (!fsx_canonical((const char *)(uintptr_t)r->r[1], canon, sizeof canon))
+      snprintf(canon, sizeof canon, "%s", (const char *)(uintptr_t)r->r[1]);
+    r->r[3] = (long)badges(canon, (char *)(uintptr_t)r->r[2], r->r[2] != 0 ? (size_t)r->r[3] : 0);
+    return NULL;
+  }
+  case 10:
+    return subscribe_swi(r);
+  case 11:                                   /* Changed: R0 key, R1 object, R2 details */
+    if (r->r[0] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    post_event((const char *)(uintptr_t)r->r[0], (const char *)(uintptr_t)r->r[1],
+               (const void *)(uintptr_t)r->r[2]);
+    return NULL;
+  case 12: {                                 /* Lookup: R1 ext or 0, R2 key, R3 buf, R4 size */
+    ext_t *x = r->r[1] != 0 ? fsx_find_ext((const char *)(uintptr_t)r->r[1]) : NULL;
+    char   label[128], help[256];
+    size_t ll, hl;
+    if (r->r[2] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    fsx_label(x, (const char *)(uintptr_t)r->r[2], label, sizeof label, help, sizeof help);
+    if (x != NULL)
+      release(x);
+    ll = strlen(label) + 1;
+    hl = strlen(help) + 1;
+    if (r->r[3] != 0 && (size_t)r->r[4] >= ll + hl) {
+      memcpy((char *)(uintptr_t)r->r[3], label, ll);
+      memcpy((char *)(uintptr_t)r->r[3] + ll, help, hl);
+    }
+    r->r[4] = (long)(ll + hl);
+    return NULL;
+  }
+  case 13: {                                 /* Preview: R1 object */
+    char names[520];
+    if (r->r[1] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    one_name((const char *)(uintptr_t)r->r[1], names, sizeof names);
+    r->r[3] = (long)gather(FSX_PREVIEW, names, 0, "preview", NULL, (void *)(uintptr_t)r->r[2],
+                           r->r[2] != 0 ? (size_t)r->r[3] : 0);
+    return NULL;
+  }
+  case 15: {                                 /* Validate: R1 ext, R2 id, R3 names, R4 options, R5 buf, R6 size */
+    size_t need = 0;
+    _kernel_oserror *e;
+    if (r->r[1] == 0 || r->r[2] == 0)
+      return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+    e = validate((const char *)(uintptr_t)r->r[1], (const char *)(uintptr_t)r->r[2],
+                 (const char *)(uintptr_t)r->r[3], (const void *)(uintptr_t)r->r[4],
+                 (void *)(uintptr_t)r->r[5], r->r[5] != 0 ? (size_t)r->r[6] : 0, &need);
+    r->r[6] = (long)need;
+    return e;
+  }
+  case 16: {                                 /* Check: R1 ext or 0, R2 buf, R3 size */
+    size_t need = 0;
+    r->r[0] = (long)fsx_check((const char *)(uintptr_t)r->r[1], (char *)(uintptr_t)r->r[2],
+                              r->r[2] != 0 ? (size_t)r->r[3] : 0, &need);
+    r->r[3] = (long)need;
+    return NULL;
+  }
+  }
+  return fsx_error(ERR_BADARGS, "BadSWI:FSExtend has no SWI of that number", NULL);
+}
+
+/* --- * commands ---------------------------------------------------------- */
+
+static void value_text(const fsx_entry_t *e, char *out, size_t size)
+{
+  int64_t v = fsx_number(e);
+
+  switch (e->type) {
+  case FSX_BOOL:
+    snprintf(out, size, "%s", v ? "yes" : "no");
+    break;
+  case FSX_BYTES: {
+    static const char *const unit[] = { "bytes", "KB", "MB", "GB", "TB", "PB" };
+    uint64_t b = (uint64_t)v, tenths;
+    unsigned u = 0;
+    while (b >= 1024u * 1024u && u < 4) {
+      b /= 1024u;
+      u++;
+    }
+    if (u == 0 && b < 1024u)
+      snprintf(out, size, "%llu bytes", (unsigned long long)b);
+    else {
+      tenths = (b * 10u + 512u) / 1024u;      /* one more step, to tenths */
+      snprintf(out, size, "%llu.%llu %s", (unsigned long long)(tenths / 10u),
+               (unsigned long long)(tenths % 10u), unit[u + 1]);
+    }
+    break;
+  }
+  case FSX_RATIO:
+    snprintf(out, size, "%lld.%02lld:1", (long long)(v / 1000000), (long long)(v % 1000000 / 10000));
+    break;
+  case FSX_TIME: {
+    long long s = (long long)(v / 1000000000);
+    long long days = s / 86400, rem = s % 86400;
+    /* Civil from days (Howard Hinnant's), UTC. */
+    long long z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long long y = (long long)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    unsigned m = mp < 10 ? mp + 3 : mp - 9;
+    snprintf(out, size, "%02u/%02u/%04lld %02lld:%02lld UTC", d, m, y + (m <= 2), rem / 3600,
+             rem % 3600 / 60);
+    break;
+  }
+  case FSX_INT:
+    snprintf(out, size, "%lld", (long long)v);
+    break;
+  case FSX_UINT:
+    snprintf(out, size, "%llu", (unsigned long long)v);
+    break;
+  case FSX_TEXT:
+  case FSX_TOKEN:
+  case FSX_KEY:
+    fsx_text(e, out, size);
+    break;
+  default:
+    snprintf(out, size, "(%u bytes)", (unsigned)e->len);
+  }
+}
+
+static void print_list(const void *list, ext_t *x, unsigned indent)
+{
+  size_t      c = 0;
+  fsx_entry_t e;
+
+  while (fsx_next(list, &c, &e)) {
+    char key[FSX_KEY_MAX + 1], label[128], value[256];
+    unsigned k = e.key_len > FSX_KEY_MAX ? FSX_KEY_MAX : e.key_len;
+
+    memcpy(key, e.key, k);
+    key[k] = 0;
+    if (e.type == FSX_LIST) {
+      fsx_entry_t nm;
+      char        name[64] = "";
+      ext_t      *y = x;
+      if (fsx_find(fsx_list(&e), "name", &nm))
+        fsx_text(&nm, name, sizeof name);
+      if (strcmp(key, "extension") == 0 && name[0] != 0)
+        y = fsx_find_ext(name);
+      sayf("%*s%s%s%s:", (int)indent, "", key, name[0] != 0 ? " " : "", name);
+      print_list(fsx_list(&e), y, indent + 2);
+      if (y != x && y != NULL)
+        release(y);
+      continue;
+    }
+    if (strcmp(key, "name") == 0 && indent > 0)
+      continue;
+    fsx_label(x, key, label, sizeof label, NULL, 0);
+    value_text(&e, value, sizeof value);
+    sayf("%*s%-24s %s", (int)indent, "", label, value);
+  }
+}
+
+static void *call_list(int swi_number, const char *object, unsigned flags)
+{
+  long  need = 0;
+  void *buf;
+
+  if (_swix(swi_number, _INR(0, 4) | _OUT(3), (long)flags, object, 0L, 0L, (long)FSX_LIST_VERSION,
+            &need) != NULL || need <= 0)
+    return NULL;
+  if ((buf = malloc((size_t)need)) == NULL)
+    return NULL;
+  if (_swix(swi_number, _INR(0, 4), (long)flags, object, buf, need, (long)FSX_LIST_VERSION) != NULL) {
+    free(buf);
+    return NULL;
+  }
+  return buf;
+}
+
+static _kernel_oserror *cmd_run(const char *args)
+{
+  char    words[16][256], names[300];
+  int     n = 0;
+  const char *p = args;
+  uint32_t job;
+  long     state = 0;
+  _kernel_oserror *e;
+  fsx_writer_t w;
+  void    *options = NULL;
+  size_t   need;
+
+  while (*p != 0 && *p >= ' ' && n < 16) {
+    int len = 0;
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    while (*p > ' ' && len < 255)
+      words[n][len++] = *p++;
+    words[n++][len] = 0;
+  }
+  if (n < 3)
+    return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+  one_name(words[2], names, sizeof names);
+  for (int pass = 0; pass < 2; pass++) {
+    fsx_begin(&w, options, options != NULL ? need : 0);
+    for (int i = 3; i < n; i++) {
+      char *eq = strchr(words[i], '=');
+      if (eq == NULL)
+        continue;
+      *eq = 0;
+      fsx_put_text(&w, words[i], 0, eq + 1);
+      *eq = '=';
+    }
+    need = fsx_end(&w);
+    if (pass == 0 && (options = malloc(need)) == NULL)
+      return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+  }
+  e = start_job(strchr(words[1], '.') == NULL && (strcmp(words[1], "format") == 0 ||
+                strcmp(words[1], "check") == 0 || strcmp(words[1], "repair") == 0 ||
+                strcmp(words[1], "label") == 0 || strcmp(words[1], "grow") == 0 ||
+                strcmp(words[1], "convert") == 0) ? 1u : 0u,
+                words[0], words[1], names, options, &job);
+  free(options);
+  if (e != NULL)
+    return e;
+  sayf("Job %u: %s %s %s", (unsigned)job, words[0], words[1], words[2]);
+  {
+    unsigned last = 1001;
+    for (;;) {
+      long pm = 0;
+      char line[160];
+      (void)_swix(FSExtend_Job, _INR(0, 2), (long)FSX_JOB_WAIT, (long)job, 100L);
+      if (_swix(FSExtend_Job, _INR(0, 3) | _OUTR(0, 1), (long)FSX_JOB_STATE, (long)job, line,
+                (long)sizeof line, &state, &pm) != NULL)
+        break;
+      if ((unsigned)pm != last && state == FSX_JOB_RUNNING) {
+        sayf("  %u.%u%% %s", (unsigned)pm / 10, (unsigned)pm % 10, line);
+        last = (unsigned)pm;
+      }
+      if (state >= FSX_JOB_DONE)
+        break;
+      {
+        long esc = 0;
+        (void)_swix(OS_Byte, _INR(0, 2) | _OUT(1), 229L, 0L, 255L, &esc);
+      }
+    }
+  }
+  {
+    long  rn = 0;
+    char *rep;
+    (void)_swix(FSExtend_Job, _INR(0, 3) | _OUT(3), (long)FSX_JOB_REPORT, (long)job, 0L, 0L, &rn);
+    if (rn > 1 && (rep = malloc((size_t)rn)) != NULL) {
+      (void)_swix(FSExtend_Job, _INR(0, 3), (long)FSX_JOB_REPORT, (long)job, rep, rn);
+      for (char *l = rep; *l != 0;) {
+        char *end = strchr(l, '\n');
+        if (end != NULL)
+          *end = 0;
+        sayf("  %s", l);
+        if (end == NULL)
+          break;
+        l = end + 1;
+      }
+      free(rep);
+    }
+  }
+  sayf("Job %u %s", (unsigned)job, state == FSX_JOB_DONE ? "done" :
+       state == FSX_JOB_CANCELLED ? "cancelled" : "failed");
+  return NULL;
+}
+
+_kernel_oserror *fsx_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char  object[512];
+  void *list;
+  (void)argc;
+  (void)pw;
+
+  if (cmd_no <= CMD_FSActions) {
+    size_t n = 0;
+    while (args[n] > ' ' && n < sizeof object - 1) {
+      object[n] = args[n];
+      n++;
+    }
+    object[n] = 0;
+  }
+  switch (cmd_no) {
+  case CMD_FSInfo:
+    if ((list = call_list(FSExtend_Describe, object, 0)) == NULL)
+      return fsx_error(ERR_NOTOBJECT, "NotObject:Nothing is known about %0", object);
+    print_list(list, NULL, 0);
+    free(list);
+    return NULL;
+  case CMD_FSActions: {
+    char names[520];
+    if (strncasecmp(args, "-drop ", 6) == 0) {
+      /* The folder, then the object: FSExtend_Drop's names. */
+      const char *t = args + 6, *o;
+      size_t      tl, ol;
+      while (*t == ' ')
+        t++;
+      for (tl = 0; t[tl] > ' '; tl++)
+        ;
+      for (o = t + tl; *o == ' '; o++)
+        ;
+      for (ol = 0; o[ol] > ' '; ol++)
+        ;
+      if (tl == 0 || ol == 0 || tl + ol + 3 > sizeof names)
+        return fsx_error(ERR_BADARGS, "BadArgs:Bad FSExtend call", NULL);
+      memcpy(names, t, tl);
+      names[tl] = 0;
+      memcpy(names + tl + 1, o, ol);
+      names[tl + 1 + ol] = 0;
+      names[tl + 2 + ol] = 0;
+      if ((list = call_list(FSExtend_Drop, names, 0)) == NULL)
+        return NULL;
+      print_list(list, NULL, 0);
+      free(list);
+      return NULL;
+    }
+    one_name(object, names, sizeof names);
+    if ((list = call_list(FSExtend_Actions, names, 0)) == NULL)
+      return NULL;
+    print_list(list, NULL, 0);
+    free(list);
+    return NULL;
+  }
+  case CMD_FSFormats:
+    if ((list = call_list(FSExtend_Formats, NULL, 0)) == NULL)
+      return NULL;
+    print_list(list, NULL, 0);
+    free(list);
+    return NULL;
+  case CMD_FSRun:
+    return cmd_run(args);
+  case CMD_FSExtensions: {
+    ext_t   *xs[32];
+    unsigned n = fsx_hold_all(xs, 32);
+    for (unsigned i = 0; i < n; i++)
+      sayf("%-16s %s%s", xs[i]->name, xs[i]->fs[0] != 0 ? "format of " : "extension",
+           xs[i]->fs);
+    fsx_release_all(xs, n);
+    mtx_lock(&fsx_lock);
+    for (job_t *j = jobs; j != NULL; j = j->next)
+      sayf("Job %-4u %-10s %-10s %s %u.%u%%", (unsigned)j->number, j->ext, j->id,
+           j->state == FSX_JOB_QUEUED ? "queued" : j->state == FSX_JOB_RUNNING ? "running" :
+           j->state == FSX_JOB_DONE ? "done" : j->state == FSX_JOB_FAILED ? "failed" : "cancelled",
+           j->permille / 10, j->permille % 10);
+    mtx_unlock(&fsx_lock);
+    return NULL;
+  }
+  case CMD_FSExtendCheck: {
+    size_t   need = 0;
+    char    *report;
+    unsigned failed;
+    char     only[64] = "";
+    size_t   n = 0;
+    while (args[n] > ' ' && n < sizeof only - 1) {
+      only[n] = args[n];
+      n++;
+    }
+    only[n] = 0;
+    failed = fsx_check(only[0] != 0 ? only : NULL, NULL, 0, &need);
+    if ((report = malloc(need + 1)) == NULL)
+      return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+    failed = fsx_check(only[0] != 0 ? only : NULL, report, need + 1, &need);
+    for (char *l = report; *l != 0;) {
+      char *end = strchr(l, '\n');
+      if (end != NULL)
+        *end = 0;
+      say(l);
+      if (end == NULL)
+        break;
+      l = end + 1;
+    }
+    free(report);
+    (void)failed;
+    return NULL;
+  }
+  }
+  return NULL;
+}
+
+/* --- start, end, services ----------------------------------------------- */
+
+/* Service_FSExtension 0 from a callback, once the module is fully
+ * started: from inside its initialisation its SWIs are not there yet, so
+ * a module registering at the service would be refused. */
+static void started_callback(void)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 2), (long)FSX_STARTED, (long)Service_FSExtension, 0L);
+}
+
+_kernel_oserror *fsx_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  if (mtx_init(&fsx_lock, mtx_plain) != thrd_success || cnd_init(&job_changed) != thrd_success)
+    return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+  resourcefiles_register(Resources());
+  for (unsigned i = 0; i < WORKERS; i++) {
+    char name[24];
+    long handle = 0;
+    snprintf(name, sizeof name, "FSExtend job %u", i + 1);
+    if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, fsx_worker_entry, pw, name, -1L, &handle) == NULL)
+      workers[i] = handle;
+  }
+  klog("FSExtend: started; asking extensions to register");
+  /* Extensions that started first register once it has (a callback). */
+  if (_swix(OS_AddCallBack, _INR(0, 1), started_callback, 0L) != NULL)
+    (void)_swix(OS_ServiceCall, _INR(0, 2), (long)FSX_STARTED, (long)Service_FSExtension, 0L);
+  return NULL;
+}
+
+_kernel_oserror *fsx_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  for (unsigned i = 0; i < WORKERS; i++)
+    if (workers[i] != 0) {
+      (void)_swix(OS_Worker, _INR(0, 1), 2L, workers[i]);
+      workers[i] = 0;
+    }
+  mtx_lock(&fsx_lock);
+  while (exts != NULL) {
+    ext_t *x = exts;
+    exts = x->next;
+    if (x->msgfile[0] != 0)
+      messages_close(&x->msgs);
+    free(x);
+  }
+  while (jobs != NULL) {
+    job_t *j = jobs;
+    jobs = j->next;
+    free(j->report);
+    free(j->names);
+    free(j->options);
+    free(j);
+  }
+  while (subs != NULL) {
+    sub_t *s = subs;
+    subs = s->next;
+    free(s);
+  }
+  mtx_unlock(&fsx_lock);
+  messages_close(&fsx_messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void fsx_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  resourcefiles_service(service_number, r, Resources());
+  switch (service_number) {
+  case Service_DiscDismounted:
+    post_event("dismounted", (const char *)(uintptr_t)r->r[2], NULL);
+    break;
+  case Service_BlockDeviceAdded:
+    post_event("devices", (const char *)(uintptr_t)r->r[2], NULL);
+    break;
+  case Service_BlockDeviceRemoved:
+    post_event("devices", (const char *)(uintptr_t)r->r[2], NULL);
+    break;
+  case Service_ProcessEnded: {
+    sub_t *gone = NULL, **p;
+    mtx_lock(&fsx_lock);
+    for (p = &subs; *p != NULL;) {
+      sub_t *s = *p;
+      if (s->task != 0 && s->task == (uint32_t)r->r[2]) {
+        *p = s->next;
+        s->next = gone;
+        gone = s;
+      } else
+        p = &s->next;
+    }
+    mtx_unlock(&fsx_lock);
+    while (gone != NULL) {
+      sub_t *s = gone;
+      gone = s->next;
+      free(s);
+    }
+    break;
+  }
+  }
+}

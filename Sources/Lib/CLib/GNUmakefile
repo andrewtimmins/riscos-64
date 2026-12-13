@@ -93,11 +93,11 @@ UPSTREAM := $(shell find upstream -type f)
 # on musl's headers unchanged, and there is one kernel.h in the tree.
 KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs
 KERNELLIB_SOURCES := swi kernel swix messages
-OWN_HEADERS  := appspace asmport filenames filetypes oserror osthread
+OWN_HEADERS  := appspace asmport filenames filetypes ioring oserror osthread
 # Linux UAPI headers a port includes by name (include/linux/): constants
 # only, none of the kernel's calls.
 LINUX_HEADERS := input-event-codes.h
-OWN_SOURCES  := appspace filenames filetypes oserror osthread
+OWN_SOURCES  := appspace filenames filetypes ioring oserror osthread
 LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 

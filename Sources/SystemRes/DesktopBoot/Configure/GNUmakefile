@@ -72,6 +72,23 @@ $(OBJ)/when.o: $(SCHEDULER)/c/when $(WORK)/inc/when.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
+# The Discs page's formats and actions (Doc.Interface.FSExtensions):
+# KernelLib's property lists and FSExtend's numbers, plain C.
+KERNELLIB_DIR := ../../../Lib/KernelLib
+$(WORK)/inc/fsx.h: $(KERNELLIB_DIR)/h/fsx
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/fsextend.h: $(KERNELLIB_DIR)/h/fsextend
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/fsx.o: $(KERNELLIB_DIR)/c/fsx $(WORK)/inc/fsx.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+
+$(OBJ)/discmgr.o: $(WORK)/inc/fsx.h $(WORK)/inc/fsextend.h
+
 # The Theme page's files (c.themefiles), which test.themetest checks.
 $(WORK)/inc/themefiles.h: h/themefiles
 	@mkdir -p $(WORK)/inc
@@ -328,7 +345,7 @@ $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # Doc.Plans.DiscManager D2), with 5.30 Discs' own icon, co_discs (copied
 # in iconsdone).  The RAM discs page is its own, !RAMSetup, its icon
 # mkicons' co_ramdisc.
-EXTRA_DiscManager := $(OBJ)/rows.o
+EXTRA_DiscManager := $(OBJ)/rows.o $(OBJ)/fsx.o
 $(eval $(call page,DiscManager,discmgr,DiscSetup))
 $(eval $(call page,RAMSetup,ramsetup,RAMSetup))
 # Wayland (c.waylandsetup), its icon mkicons' co_wayland.

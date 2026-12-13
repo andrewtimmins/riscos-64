@@ -28,7 +28,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module csum volume file decomp riscos free tree write compress mkfs check
-OBJECTS  := $(OBJ)/BtrfsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+OBJECTS  := $(OBJ)/BtrfsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 include upstream.mk
 UOBJ     := $(WORK)/u
@@ -89,6 +89,10 @@ $(WORK)/Btrfs.elf: $(OBJECTS) $(WORK)/libupstream.a $(TOOLS)/mk/module.ld $(LIBR
 
 $(WORK)/Btrfs: $(WORK)/Btrfs.elf | tools
 	$(BIN)/modlink -o $@ $<
+
+RES_NAME  := Btrfs
+RES_FILES := Messages
+include $(TOOLS)/mk/resources.mk
 
 -include $(wildcard $(OBJ)/*.d) $(wildcard $(UOBJ)/*.d)
 
