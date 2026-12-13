@@ -10,6 +10,8 @@ The lz4 files come from "gmake -C Sources/Programmer/RemoteDebug hosttest"
 (work/host/lz4): the C compressor's output, decoded here with rd's decoder.
 """
 import glob
+import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import os
@@ -41,6 +43,7 @@ class Board:
         self.log = []
         os.makedirs(os.path.join(root, "Disc"), exist_ok=True)
         self.drop_after = None              # cut the next GET after this many bytes, once
+        self.key = None                     # a key the machine asks for (*RemoteDebug Key)
 
     def path(self, name):
         return os.path.join(self.root, *[p.replace("/", ".") for p in name.split(".")])
@@ -53,6 +56,15 @@ def handler_for(board):
             self.wfile.flush()
 
         def handle(self):
+            if board.key is not None:
+                # The machine's challenge (Programmer.RemoteDebug c.net, authenticate).
+                nonce = os.urandom(16).hex()
+                self.reply("RemoteDebug key %s\n" % nonce)
+                want = hmac.new(board.key, nonce.encode(), hashlib.sha256).hexdigest()
+                got = self.rfile.readline().decode("latin-1").rstrip("\r\n")
+                if got != "AUTH " + want:
+                    self.reply("ERR &4B6 RemoteDebug: the key was not given\n")
+                    return
             self.reply("RemoteDebug ready\n")
             while True:
                 line = self.rfile.readline()
@@ -238,6 +250,38 @@ class Tree(unittest.TestCase):
         with self.assertRaises(rd.Fail):
             rd.putdir(rd.Conn(host), t, "Disc.S")
         self.assertTrue(os.path.exists(self.srv.board.path("Disc.S.good")))
+
+
+class Key(unittest.TestCase):
+    """*RemoteDebug Key (Doc.Plans.Security 3.12): rd answers the challenge
+    from RD_KEY_FILE, and a wrong key is refused."""
+
+    def run_with(self, machine_key, file_key):
+        srv = Server(True)
+        self.addCleanup(srv.close)
+        srv.board.key = machine_key
+        tmp = tempfile.mkdtemp()
+        kf = os.path.join(tmp, "rd.key")
+        open(kf, "w").write(file_key.hex() + "\n")
+        old = os.environ.get("RD_KEY_FILE")
+        os.environ["RD_KEY_FILE"] = kf
+        try:
+            src = os.path.join(tmp, "f")
+            open(src, "wb").write(b"key test")
+            rd.put(rd.Conn(srv.host), src, "Disc.K", "FFD")
+        finally:
+            if old is None:
+                del os.environ["RD_KEY_FILE"]
+            else:
+                os.environ["RD_KEY_FILE"] = old
+
+    def test_right_key(self):
+        k = os.urandom(32)
+        self.run_with(k, k)
+
+    def test_wrong_key(self):
+        with self.assertRaises(rd.Fail):
+            self.run_with(os.urandom(32), os.urandom(32))
 
 
 class Single(unittest.TestCase):
