@@ -309,13 +309,19 @@ $(WORK)/inc/dnssd.h: ../../../Lib/KernelLib/h/dnssd
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# GraphicsV 40 Scanout's calls (KernelLib h.scanout), for the Windows
+# page's question whether the display can have hardware planes.
+$(WORK)/inc/scanout.h: ../../../Lib/KernelLib/h/scanout
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
              $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
-             $(UI_HEADERS) $(SDK_LIBS)
+             $(WORK)/inc/scanout.h $(UI_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
