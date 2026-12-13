@@ -132,6 +132,15 @@ bool ui_cards(void)
   return c != NULL && c[0] == '1';
 }
 
+/* The card's colour, as c.plugin gives it: 12 on the dark variant
+ * (DARK=1 as well), white otherwise. */
+unsigned ui_card_colour(void)
+{
+  const char *d = getenv("DARK");
+
+  return ui_cards() && d != NULL && d[0] == '1' ? 12u : 0u;
+}
+
 void ui_target(int which)
 {
   (void)which;                     /* the toolbar is drawn over the window's top */
@@ -167,8 +176,20 @@ static void shot(const char *name, int w, void (*toolbar)(const void *), int (*l
     toolbar(model);
   h = layout(model);
   if (out != NULL) {
-    if (ui_cards())
+    if (ui_cards()) {
       h += uk_cards(items, &nitems, 512);
+      /* The page's grey behind the cards, first (c.uipage). */
+      if (nitems < 512) {
+        memmove(&items[1], &items[0], sizeof items[0] * (size_t)nitems);
+        nitems++;
+        memset(&items[0], 0, sizeof items[0]);
+        items[0].kind = UI_RULE;
+        items[0].box[1] = -h - 4000;
+        items[0].box[2] = w;
+        items[0].fg = 7;
+        items[0].bg = 2;
+      }
+    }
     for (int k = 0; k < nitems; k++)
       fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", items[k].kind, items[k].box[0], items[k].box[1],
               items[k].box[2], items[k].box[3], items[k].fg, items[k].bg, items[k].on ? 1 : 0,
