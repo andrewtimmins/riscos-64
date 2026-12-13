@@ -45,7 +45,7 @@ KERNELLIB := ../KernelLib
 WORK      := work
 UP        := upstream/codec
 
-CXX       := $(CROSS)g++
+# CXX: Tools/mk/aarch64.mk's, the same toolchain as CC.
 
 # Each part's own headers only: the decoder's and the encoder's have files
 # of the same names (picture.h, parameter_sets.h and others).

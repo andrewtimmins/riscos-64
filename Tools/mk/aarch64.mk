@@ -24,6 +24,10 @@ include $(dir $(lastword $(MAKEFILE_LIST)))base.mk
 
 CROSS    ?= aarch64-elf-
 CC       := $(CROSS)gcc
+# C++ from the same toolchain as CC: on PATH if it is there, else beside
+# the gcc that PATH finds (a machine may link only gcc into /usr/local/bin,
+# 13/12/2026: OpenH264 then failed with "aarch64-elf-g++: No such file").
+CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(dir $(realpath $(shell command -v $(CROSS)gcc 2>/dev/null)))$(CROSS)g++)
 AS       := $(CROSS)as
 LD       := $(CROSS)ld
 AR       := $(CROSS)ar
