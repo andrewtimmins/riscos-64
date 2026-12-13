@@ -28,12 +28,12 @@ card from main; should it be there.
 | Resources.!UnixGUI | Sources/Ports/apps/mkappsunix (unixgui_theme, libs_gui, Xwayland) | NO | NO | yes (Andy's finding) |
 | Resources.!Fonts, !ThemeDefs, !Internet, !Certs, !Scrap, !System(.800), !Unicode, !PrintDefs, Configure, Wimp | mkboot | yes | yes | yes |
 | Resources.!Bin | tbinloc (not merged) | no | no | yes once tbinloc merges; created by Users at log-in (bin-lives-in-boot) |
-| Apps.!SciCalc | Reference HardDisc4 | yes | NO | yes |
-| Apps.!Edit | Tools/pi/card/Apps/!Edit | yes | NO | yes |
-| Apps.Draw, Paint, Chars | in the ROM's Resources (Paper: Apps folder on the icon bar) | ROM | ROM | nothing on disc |
+| !Boot.RO800Hook.Apps.!SciCalc | Reference HardDisc4 (32-bit, for the translator) | yes | yes | yes |
+| !Boot.RO800Hook.Apps.!Edit, !Draw, !Paint, !Chars | Sources/Apps/Edit, Draw, Paint, Chars (native), via Tools/mkdiscapps | yes | yes | yes. The OS's own applications are in its hook, not $.Apps (Andy 10/12/2026); the older hooks' 32-bit copies are for the older OSes and are untouched; cardcheck fails a card with any of them in $.Apps |
 | Apps.Configure pages | ROM ResourceFS + Resources.Configure | ROM | ROM | nothing more |
-| Apps.!Camera, !Remote, !Scan, !Recorder | Tools/mkdiscapps | yes | yes | yes |
-| Apps.!AppStore | Sources/Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
+| !Boot.RO800Hook.Apps.!Camera, !Remote, !Scan, !Recorder | Tools/mkdiscapps | yes | yes | yes |
+| Apps (empty: the person's) | @dir | yes | yes | yes |
+| Apps.!AppStore (stays in $.Apps where Andy put it: it updates itself in place) | Sources/Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
 | AppsUnix | mkappsunix | NO | NO | yes, with !Mousepad and !Foot (decision below) |
 | AppsWin | @dir | yes | NO | yes (group wheel 0775 on ADFS G) |
 | Public, Scratch | @dir | yes | NO | yes |
