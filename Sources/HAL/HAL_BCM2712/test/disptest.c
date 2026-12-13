@@ -595,6 +595,16 @@ static void test_sequences(bool c0)
   EQ(list_at(lp + 5), 0x027D7400u);
   EQ(list_at(lp + 6), 0x3E000000u);
   EQ(list_at(lp + 8), DISP_CTL0_END);
+  /* Every word a head claimed reads taken, so a second head's claim
+   * cannot land inside it (HDMI 1 on the board, 13/12/2026). */
+  {
+    unsigned free_in = 0;
+
+    for (uint32_t w = h->slot[0]; w < h->slot[DISP_SLOTS - 1] + h->slot_words; w++)
+      if (list_at(w) == DISP_LIST_FREE)
+        free_in++;
+    EQ(free_in, 0u);
+  }
   CHECK(find_write(0, P0->pv + 0, 0, true) == ~0u, "take does not touch the pixel valve");
   CHECK(find_write(0, P0->phy + 0x2C, 0, true) == ~0u, "nor the PHY");
 
