@@ -1,0 +1,686 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v7module.c: the V3D module on a V3D 7.x (the Pi 5's 7.1; Doc.Plans.Pi5GPU
+ * 3.1, 4, 7.2).  c.module asks v7_init first; when HAL_GPU (entry 145)
+ * says kind HAL_GPU_V3D, everything after goes here instead of to the
+ * VideoCore IV code, so CLib, the Wimp and the WaylandServer reach the
+ * Pi 5's GPU through the same chunk (&81C80) and SWIs as the Pi 3's.
+ *
+ * SWIs on the 7.1:
+ *   V3D_GetParam (0)  R0 0, R1 a DRM_V3D_PARAM_ -> R0 its value; R1 0
+ *                     gives HUB_IDENT1 (never 0), not UIFCFG, so that "is
+ *                     there a GPU" (the WaylandServer's question) is
+ *                     answered as on the Pi 3
+ *   V3D_SelfTest (9)  -> R0 checks passed, R1 failed
+ *   V3D_OpenBO (11)   R0 1, R1 a global name -> R0 a module reference, R1
+ *                     the address, R2 0 (no bus address: the Wimp copies;
+ *                     Doc.Plans.Pi5GPU D4), R3 the size
+ *   V3D_CloseBO (12)  R0 1, R1 a module reference
+ *   V3D_DRM (14)      c.v7drm
+ *   the rest          ENODEV: VideoCore IV command lists, shaders and the
+ *                     2D engine's QPU code are not the 7.1's
+ *
+ * The self-test (every start, and *V3DDriverTest; each check idempotent):
+ *   1. the identity: version 7.1, one core, an MMU, the TFU;
+ *   2. a TFU job through the queue: a 16x4 raster of 32-bit words into
+ *      LINEARTILE (Mesa's src/broadcom/common/v3d_tfu.h and v3d_tiling.c,
+ *      MIT: IFORMAT raster at ICFG bit 23, the texture type at 16 (R32F is
+ *      29 in Mesa's v3d_packet.xml), the output format at IOC bit 12
+ *      (LINEARTILE 3), IOS height << 16 | width; a LINEARTILE pixel is at
+ *      64 x (x / 4) + 16 y + 4 (x % 4) for 4-byte pixels four high);
+ *   3. the same through the DRM device's own ioctls (CREATE_BO, MMAP_BO,
+ *      GET_BO_OFFSET, SUBMIT_TFU with an out_sync, SYNCOBJ_WAIT, WAIT_BO,
+ *      GEM_FLINK and GEM_OPEN, GEM_CLOSE);
+ *   and from *V3DDriverTest only (it resets the GPU when the block does
+ *   not end the job by itself, which boot should not do every time):
+ *   4. an MMU fault on purpose (a TFU job reading GPU address 1 MB, below
+ *      the pool, where nothing is mapped): logged as a fault, the job
+ *      failed, and step 2 passing again after it. */
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "linuxbits.h"
+#include "v3d7.h"
+#include "v3d_drm.h"
+
+#define EntryNo_HAL_IRQEnable  1                 /* Kernel h.halapi */
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_GPU        145
+#define HAL_GPU_V3D            2u
+#define ERROR_BASE             0x81C80u
+#define VECTOR_CLAIM           0
+#define VECTOR_PASSON          1
+#define GPU_WORKER_LEVEL       5L
+#define DEFERRED               1024u
+#define MODREFS                256u
+
+/* Kernel h.halapi's hal_gpu_t. */
+typedef struct {
+	uint32_t kind, length;
+	uint64_t base;
+	int32_t  irq_job, irq_mmu, irq_gpu;
+	uint32_t max_address, clock_hz, reserved;
+	char     name[24];
+} hal_gpu_t;
+
+bool     v7_active;
+uint32_t v7_done_worker, v7_overflow_worker, v7_close_worker;
+void    *v7_private_word;
+
+static uint32_t          test_worker;
+static volatile uint32_t test_runs;
+static unsigned          test_passed, test_failed;
+static volatile bool     test_with_fault;
+static bool              bound;
+static hal_gpu_t         info;
+static int32_t           devices[2];       /* core, hub */
+static bool              claimed[2];
+static struct v7_bo     *modrefs[MODREFS];
+static struct mutex      modref_lock;
+
+extern void v3d_worker_entry(void);
+extern void v3d_irq_entry(void);
+
+int  v7_drm_test_ioctl(unsigned handle, unsigned long request, void *arg);
+int  v7_drm_test_open(unsigned *handle);
+void v7_drm_test_close(unsigned handle);
+
+static long hal(long entry, long a0, long a1)
+{
+	long result = 0;
+
+	if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), a0, a1, 0L, entry, &result) !=
+	    NULL)
+		return 0;
+	return result;
+}
+
+static void say(const char *line)
+{
+	v3d_log("%s", line);
+	(void)_swix(OS_Write0, _IN(0), line);
+	(void)_swix(OS_NewLine, 0);
+}
+
+/* --- deferred closes (never waited for where they are asked) ---------------------------- */
+
+typedef struct {
+	int   kind;
+	void *ptr;
+} deferred_t;
+
+static deferred_t deferred[DEFERRED];
+static unsigned   d_head, d_count;
+static spinlock_t d_lock;
+
+void v7_defer(int kind, void *ptr)
+{
+	bool queued = false;
+
+	spin_lock(&d_lock);
+	if (d_count < DEFERRED) {
+		deferred[(d_head + d_count) % DEFERRED] = (deferred_t){ kind, ptr };
+		d_count++;
+		queued = true;
+	}
+	spin_unlock(&d_lock);
+	if (!queued)
+		v3d_log("V3D 7.1: the close queue is full: a file or BO is left open");
+	v3d_worker_wake(v7_close_worker);
+}
+
+void v7_drm_drain(void)
+{
+	for (;;) {
+		deferred_t d;
+		bool       any = false;
+
+		spin_lock(&d_lock);
+		if (d_count != 0) {
+			d = deferred[d_head];
+			d_head = (d_head + 1) % DEFERRED;
+			d_count--;
+			any = true;
+		}
+		spin_unlock(&d_lock);
+		if (!any)
+			return;
+		v7_drm_drain_item(d.kind, d.ptr);
+	}
+}
+
+/* --- the self-test --------------------------------------------------------------------- */
+
+#define TFU_W 16u
+#define TFU_H 4u
+
+static void check(bool ok, unsigned *passed, unsigned *failed, const char *what)
+{
+	if (ok)
+		(*passed)++;
+	else
+		(*failed)++;
+	v3d_log("V3D 7.1 self-test: %s: %s", what, ok ? "passed" : "FAILED");
+}
+
+static uint32_t lt_offset(unsigned x, unsigned y)
+{
+	return 64u * (x / 4u) + 16u * y + 4u * (x % 4u);
+}
+
+static void tfu_fill(uint32_t *src, uint32_t seed)
+{
+	for (unsigned i = 0; i < TFU_W * TFU_H; i++)
+		src[i] = 0x3F800000u + seed * 0x1000u + i;      /* finite floats */
+}
+
+static bool tfu_compare(const uint8_t *dst, uint32_t seed)
+{
+	for (unsigned y = 0; y < TFU_H; y++)
+		for (unsigned x = 0; x < TFU_W; x++) {
+			uint32_t got, want = 0x3F800000u + seed * 0x1000u + y * TFU_W + x;
+
+			memcpy(&got, dst + lt_offset(x, y), 4);
+			if (got != want) {
+				v3d_log("V3D 7.1 self-test: TFU output (%u,%u) &%08X, wanted &%08X", x, y,
+					(unsigned)got, (unsigned)want);
+				return false;
+			}
+		}
+	return true;
+}
+
+static void tfu_args(struct drm_v3d_submit_tfu *a, uint32_t src_va, uint32_t dst_va)
+{
+	memset(a, 0, sizeof *a);
+	a->icfg = (0u << 23) | (29u << 16);                 /* raster in, R32F */
+	a->iia = src_va;
+	a->iis = TFU_W;                                     /* stride in pixels */
+	a->ioa = dst_va;
+	a->v71.ioc = 3u << 12;                              /* LINEARTILE out */
+	a->ios = (TFU_H << 16) | TFU_W;
+}
+
+/* Step 2: straight through the queue. */
+static bool tfu_direct(uint32_t seed, uint32_t src_override)
+{
+	struct v7_bo             *src = v7_bo_create(4096), *dst = v7_bo_create(4096);
+	struct v7_bo            **bos = calloc(2, sizeof *bos);
+	struct drm_v3d_submit_tfu a;
+	v7_work_t                 w;
+	uint64_t                  seqno;
+	int                       err = 0;
+	bool                      ok = false;
+
+	if (src == NULL || dst == NULL || bos == NULL) {
+		v3d_log("V3D 7.1 self-test: no memory for the TFU test");
+		v7_bo_put(src);
+		v7_bo_put(dst);
+		free(bos);
+		return false;
+	}
+	tfu_fill((uint32_t *)(void *)src->cpu, seed);
+	memset(dst->cpu, 0, 4096);
+	__asm__ volatile("dsb sy" ::: "memory");
+	tfu_args(&a, src_override != 0 ? src_override : src->gpu_va, dst->gpu_va);
+	(void)v7_work_tfu(&w, &a);
+	bos[0] = dst;
+	bos[1] = src;
+	v7_bo_get(dst);
+	v7_bo_get(src);
+	seqno = v7_submit(&w, bos, 2, &err);
+	if (seqno == 0) {
+		v3d_log("V3D 7.1 self-test: the TFU job was not queued (%d)", err);
+		v7_bo_put(dst);
+		v7_bo_put(src);
+		free(bos);
+	} else if (v7_wait_seqno(seqno, (int64_t)v3d_now_ns() + 2000000000LL) != 0)
+		v3d_log("V3D 7.1 self-test: the TFU job did not end in 2 s");
+	else if (src_override != 0)
+		ok = v7_job_failed(seqno);              /* the fault test wants it failed */
+	else
+		ok = !v7_job_failed(seqno) && tfu_compare(dst->cpu, seed);
+	v7_bo_put(src);
+	v7_bo_put(dst);
+	return ok;
+}
+
+#define DRM_IOC(dir, nr, size) (((unsigned long)(dir) << 30) | ((unsigned long)(size) << 16) | \
+				('d' << 8) | (unsigned long)(nr))
+#define IOWR(nr, t)  DRM_IOC(3u, (nr), sizeof(t))
+#define IOW(nr, t)   DRM_IOC(1u, (nr), sizeof(t))
+
+struct t_gem_close { uint32_t handle, pad; };
+struct t_gem_flink { uint32_t handle, name; };
+struct t_gem_open  { uint32_t name, handle; uint64_t size; };
+struct t_sync_create { uint32_t handle, flags; };
+struct t_sync_wait {
+	uint64_t handles;
+	int64_t  timeout_nsec;
+	uint32_t count_handles, flags, first_signaled, pad;
+	uint64_t deadline_nsec;
+};
+
+/* Step 3: the DRM device, as Mesa uses it. */
+static bool tfu_drm(void)
+{
+	unsigned                     fh;
+	struct drm_v3d_create_bo     cs = { .size = 4096 }, cd = { .size = 4096 };
+	struct drm_v3d_mmap_bo       ms = { 0 }, md = { 0 };
+	struct drm_v3d_get_bo_offset os = { 0 };
+	struct drm_v3d_submit_tfu    t;
+	struct drm_v3d_wait_bo       wb = { 0 };
+	struct t_sync_create         sc = { 0, 0 };
+	struct t_sync_wait           sw = { 0 };
+	struct t_gem_flink           fl = { 0, 0 };
+	struct t_gem_open            op = { 0, 0, 0 };
+	struct t_gem_close           cl = { 0, 0 };
+	bool                         ok = false;
+	const char                  *stage = "open";
+
+	if (v7_drm_test_open(&fh) != 0) {
+		v3d_log("V3D 7.1 self-test: the DRM device would not open");
+		return false;
+	}
+	stage = "CREATE_BO";
+	if (v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_CREATE_BO, cs), &cs) != 0 ||
+	    v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_CREATE_BO, cd), &cd) != 0)
+		goto out;
+	stage = "MMAP_BO";
+	ms.handle = cs.handle;
+	md.handle = cd.handle;
+	if (v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_MMAP_BO, ms), &ms) != 0 ||
+	    v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_MMAP_BO, md), &md) != 0)
+		goto out;
+	stage = "GET_BO_OFFSET";
+	os.handle = cs.handle;
+	if (v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_GET_BO_OFFSET, os), &os) != 0 ||
+	    os.offset != cs.offset)
+		goto out;
+	stage = "SYNCOBJ_CREATE";
+	if (v7_drm_test_ioctl(fh, IOWR(0xBF, sc), &sc) != 0)
+		goto out;
+	tfu_fill((uint32_t *)(uintptr_t)ms.offset, 7);
+	memset((void *)(uintptr_t)md.offset, 0, 4096);
+	__asm__ volatile("dsb sy" ::: "memory");
+	tfu_args(&t, cs.offset, cd.offset);
+	t.bo_handles[0] = cd.handle;
+	t.bo_handles[1] = cs.handle;
+	t.out_sync = sc.handle;
+	stage = "SUBMIT_TFU";
+	if (v7_drm_test_ioctl(fh, IOW(0x40 + DRM_V3D_SUBMIT_TFU, t), &t) != 0)
+		goto out;
+	stage = "SYNCOBJ_WAIT";
+	sw.handles = (uint64_t)(uintptr_t)&sc.handle;
+	sw.count_handles = 1;
+	sw.timeout_nsec = (int64_t)v3d_now_ns() + 2000000000LL;
+	if (v7_drm_test_ioctl(fh, IOWR(0xC3, sw), &sw) != 0)
+		goto out;
+	stage = "WAIT_BO";
+	wb.handle = cd.handle;
+	wb.timeout_ns = 1000000000ull;
+	if (v7_drm_test_ioctl(fh, IOWR(0x40 + DRM_V3D_WAIT_BO, wb), &wb) != 0)
+		goto out;
+	stage = "the TFU's output";
+	if (!tfu_compare((const uint8_t *)(uintptr_t)md.offset, 7))
+		goto out;
+	stage = "GEM_FLINK/GEM_OPEN";
+	fl.handle = cd.handle;
+	if (v7_drm_test_ioctl(fh, IOWR(0x0A, fl), &fl) != 0 || fl.name == 0)
+		goto out;
+	op.name = fl.name;
+	if (v7_drm_test_ioctl(fh, IOWR(0x0B, op), &op) != 0 || op.handle != cd.handle ||
+	    op.size != 4096)
+		goto out;
+	stage = "GEM_CLOSE";
+	cl.handle = cs.handle;
+	if (v7_drm_test_ioctl(fh, IOW(0x09, cl), &cl) != 0)
+		goto out;
+	ok = true;
+out:
+	if (!ok)
+		v3d_log("V3D 7.1 self-test: the DRM round trip failed at %s", stage);
+	v7_drm_test_close(fh);
+	return ok;
+}
+
+static void self_test(unsigned *passed, unsigned *failed, bool with_fault)
+{
+	char line[120];
+
+	*passed = *failed = 0;
+	check(v7_ident.version == 71u && V7_IDENT1_NCORES(v7_ident.hub_ident[1]) == 1u &&
+	      (v7_ident.hub_ident[2] & V7_IDENT2_WITH_MMU) != 0 &&
+	      (v7_ident.hub_ident[1] & V7_IDENT1_WITH_TFU) != 0, passed, failed,
+	      "identity (7.1, one core, MMU, TFU)");
+	check(tfu_direct(1, 0), passed, failed, "TFU job through the queue");
+	check(tfu_drm(), passed, failed, "TFU job through the DRM device");
+	if (with_fault) {
+		check(tfu_direct(2, 0x00100000u), passed, failed, "MMU fault on purpose");
+		check(tfu_direct(3, 0), passed, failed, "TFU job after the fault");
+	}
+	snprintf(line, sizeof line, "V3D 7.1: self-test %u passed, %u failed%s", *passed, *failed,
+		 *failed != 0 ? " (*V3DLog says which)" : "");
+	v3d_log("%s", line);
+}
+
+/* --- the module's entry points ---------------------------------------------------------- */
+
+static uint32_t start_worker(const char *name, bool gpu)
+{
+	long handle = 0;
+
+	if (gpu && _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, v3d_worker_entry, v7_private_word,
+			 name, -1L, GPU_WORKER_LEVEL, &handle) == NULL)
+		return (uint32_t)handle;
+	if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, v3d_worker_entry, v7_private_word, name, -1L,
+		  &handle) != NULL)
+		return 0;
+	return (uint32_t)handle;
+}
+
+static void stop_worker(uint32_t *w)
+{
+	if (*w != 0)
+		(void)_swix(OS_Worker, _INR(0, 1), 2L, (long)*w);
+	*w = 0;
+}
+
+static void release_irqs(void)
+{
+	for (int i = 0; i < 2; i++)
+		if (claimed[i]) {
+			(void)hal(EntryNo_HAL_IRQDisable, devices[i], 0);
+			(void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)devices[i], v3d_irq_entry,
+				    v7_private_word);
+			claimed[i] = false;
+		}
+}
+
+static void stop_workers(void)
+{
+	stop_worker(&test_worker);
+	stop_worker(&v7_close_worker);
+	stop_worker(&v7_done_worker);
+	stop_worker(&v7_overflow_worker);
+}
+
+/* True if this is a V3D 7.x (whether it then started or not): c.module
+ * leaves the VideoCore IV path alone. */
+bool v7_init(void *pw)
+{
+	char line[200];
+
+	v7_private_word = pw;
+	memset(&info, 0, sizeof info);
+	if (hal(EntryNo_HAL_GPU, 0, (long)(uintptr_t)&info) != 1 || info.kind != HAL_GPU_V3D)
+		return false;
+	v7_active = true;
+	info.name[sizeof info.name - 1] = 0;
+	snprintf(line, sizeof line, "V3D: HAL_GPU says %s: registers &%lX (&%X bytes), interrupts "
+		 "%d (core) and %d (hub)", info.name, (unsigned long)info.base,
+		 (unsigned)info.length, (int)info.irq_job, (int)info.irq_mmu);
+	say(line);
+	if (hal(EntryNo_HAL_GPU, 1, 0) != 1) {
+		say("V3D 7.1: the HAL could not power it (HAL_GPU 1); the driver is idle");
+		return true;
+	}
+	(void)hal(EntryNo_HAL_GPU, 0, (long)(uintptr_t)&info);      /* its clock, now set */
+	v7_done_worker = start_worker("V3D 7.1 jobs done", true);
+	v7_overflow_worker = start_worker("V3D 7.1 binner memory", true);
+	v7_close_worker = start_worker("V3D 7.1 close", false);
+	test_worker = start_worker("V3D 7.1 self-test", false);
+	if (v7_done_worker == 0 || v7_overflow_worker == 0 || v7_close_worker == 0 ||
+	    test_worker == 0) {
+		say("V3D 7.1: its workers could not be started (OS_Worker); the driver is idle");
+		stop_workers();
+		return true;
+	}
+	devices[0] = info.irq_job;
+	devices[1] = info.irq_mmu;
+	for (int i = 0; i < 2; i++) {
+		_kernel_oserror *e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)devices[i],
+					   v3d_irq_entry, pw);
+
+		if (e != NULL) {
+			snprintf(line, sizeof line, "V3D 7.1: interrupt %d could not be claimed: %s",
+				 (int)devices[i], e->errmess);
+			say(line);
+			release_irqs();
+			stop_workers();
+			return true;
+		}
+		claimed[i] = true;
+	}
+	if (!v7_hw_start(info.base, info.length)) {
+		char last[160] = "";
+
+		(void)v3d_log_line(v3d_log_total() - 1, last, sizeof last);
+		snprintf(line, sizeof line, "V3D 7.1: not started: %s", last);
+		say(line);
+		release_irqs();
+		stop_workers();
+		(void)hal(EntryNo_HAL_GPU, 2, 0);
+		return true;
+	}
+	for (int i = 0; i < 2; i++)
+		(void)hal(EntryNo_HAL_IRQEnable, devices[i], 0);
+	bound = true;
+	snprintf(line, sizeof line, "V3D: V3D %u.%u at &%lX, %u MHz, VA %u bits, PA %u bits, "
+		 "interrupts %d %d; SWIs &%X", v7_ident.version / 10u, v7_ident.version % 10u,
+		 (unsigned long)info.base, (unsigned)(info.clock_hz / 1000000u), v7_ident.va_width,
+		 v7_ident.pa_width, (int)devices[0], (int)devices[1], (unsigned)ERROR_BASE);
+	say(line);
+	v7_drm_init(pw);
+	v3d_worker_wake(test_worker);
+	return true;
+}
+
+_kernel_oserror *v7_final(void)
+{
+	static _kernel_oserror busy = { (int)ERROR_BASE + EBUSY,
+					"V3D: programs hold GPU buffers or jobs are queued" };
+	bool held = false;
+
+	if (bound) {
+		mutex_lock(&modref_lock);
+		for (unsigned i = 0; i < MODREFS && !held; i++)
+			held = modrefs[i] != NULL;
+		mutex_unlock(&modref_lock);
+		if (held || v7_drm_busy())
+			return &busy;
+		v7_drm_final();
+		v7_drm_drain();
+		v7_done_work();
+		v7_hw_stop();
+		bound = false;
+	}
+	release_irqs();
+	stop_workers();
+	v7_drm_drain();
+	v7_mem_final();
+	return NULL;
+}
+
+int v7_irq_handler(_kernel_swi_regs *r);
+int v7_irq_handler(_kernel_swi_regs *r)
+{
+	int device = (int)r->r[0];
+
+	for (unsigned i = 0; i < 2; i++)
+		if (claimed[i] && device == devices[i]) {
+			v7_irq(i == 0 ? V7_BLOCK_CORE : V7_BLOCK_HUB);
+			(void)hal(EntryNo_HAL_IRQClear, device, 0);
+			return VECTOR_CLAIM;
+		}
+	return VECTOR_PASSON;
+}
+
+void v7_worker(uint32_t w);
+void v7_worker(uint32_t w)
+{
+	if (w == v7_done_worker)
+		v7_done_work();
+	else if (w == v7_overflow_worker)
+		v7_overflow_work();
+	else if (w == v7_close_worker)
+		v7_drm_drain();
+	else if (w == test_worker) {
+		unsigned passed = 0, failed = 0;
+
+		self_test(&passed, &failed, __atomic_exchange_n(&test_with_fault, false,
+								 __ATOMIC_ACQ_REL));
+		test_passed = passed;
+		test_failed = failed;
+		__atomic_add_fetch(&test_runs, 1u, __ATOMIC_RELEASE);
+		v3d_futex_wake(&test_runs);
+	}
+}
+
+static _kernel_oserror *error(int e)
+{
+	static _kernel_oserror errors[128];
+	unsigned               n = (unsigned)e & 127u;
+	char                   last[160] = "";
+
+	errors[n].errnum = (int)(ERROR_BASE + n);
+	(void)v3d_log_line(v3d_log_total() - 1, last, sizeof last);
+	snprintf(errors[n].errmess, sizeof errors[n].errmess, "V3D: %s",
+		 n == ENODEV ? "not on the V3D 7.1 (the Pi 5's GPU)" : n == EINVAL ? "invalid (EINVAL)"
+		 : n == ENOENT ? "no such object (ENOENT)" : n == ENOSPC ? "no references left (ENOSPC)"
+		 : last[0] != 0 ? last : "error");
+	return &errors[n];
+}
+
+/* Runs the self-test in its worker and waits for it. */
+static void run_test(bool with_fault)
+{
+	uint32_t runs = __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE);
+
+	test_with_fault = with_fault;
+	v3d_worker_wake(test_worker);
+	for (unsigned i = 0; i < 60 && __atomic_load_n(&test_runs, __ATOMIC_ACQUIRE) == runs; i++)
+		v3d_futex_wait(&test_runs, runs, 500000000L);
+}
+
+_kernel_oserror *v7_swi(int swi_offset, _kernel_swi_regs *r);
+_kernel_oserror *v7_swi(int swi_offset, _kernel_swi_regs *r)
+{
+	int ret;
+
+	if (!bound)
+		return error(ENODEV);
+	switch (swi_offset) {
+	case 0: {                                       /* GetParam */
+		uint64_t value = 0;
+
+		if (r->r[0] != 0)
+			return error(EINVAL);
+		if (r->r[1] == 0)
+			value = v7_ident.hub_ident[1];
+		else if ((ret = v7_get_param((uint32_t)r->r[1], &value)) != 0)
+			return error(-ret);
+		r->r[0] = (long)value;
+		return NULL;
+	}
+	case 9:                                         /* SelfTest */
+		run_test(false);
+		r->r[0] = (long)test_passed;
+		r->r[1] = (long)test_failed;
+		return NULL;
+	case 11: {                                      /* OpenBO, a module's reference */
+		struct v7_bo *bo;
+		unsigned      slot = MODREFS;
+
+		if (r->r[0] != 1)
+			return error(EINVAL);
+		if ((bo = v7_bo_by_name((uint32_t)r->r[1])) == NULL)
+			return error(ENOENT);
+		mutex_lock(&modref_lock);
+		for (unsigned i = 0; i < MODREFS && slot == MODREFS; i++)
+			if (modrefs[i] == NULL) {
+				modrefs[i] = bo;
+				slot = i;
+			}
+		mutex_unlock(&modref_lock);
+		if (slot == MODREFS) {
+			v7_bo_put(bo);
+			return error(ENOSPC);
+		}
+		r->r[0] = (long)(slot + 1u);
+		r->r[1] = (long)(uintptr_t)bo->cpu;
+		r->r[2] = 0;
+		r->r[3] = (long)bo->size;
+		return NULL;
+	}
+	case 12: {                                      /* CloseBO */
+		struct v7_bo *bo = NULL;
+		unsigned long ref = (unsigned long)r->r[1];
+
+		if (r->r[0] != 1 || ref == 0 || ref > MODREFS)
+			return error(EINVAL);
+		mutex_lock(&modref_lock);
+		bo = modrefs[ref - 1u];
+		modrefs[ref - 1u] = NULL;
+		mutex_unlock(&modref_lock);
+		if (bo == NULL)
+			return error(EINVAL);
+		v7_bo_put(bo);
+		return NULL;
+	}
+	case 14:                                        /* DRM */
+		ret = v7_drm_swi((long *)r->r);
+		return ret != 0 ? error(-ret) : NULL;
+	default:
+		return error(ENODEV);
+	}
+}
+
+/* *V3DInfo, *V3DLog (c.module's), *V3DDriverTest, *V3DEngine. */
+void v7_command(int which, void (*out)(const char *line));
+void v7_command(int which, void (*out)(const char *line))
+{
+	char line[160];
+
+	switch (which) {
+	case 0: {                                       /* *V3DDriverTest */
+		unsigned from = v3d_log_total();
+
+		if (!bound) {
+			out("V3D: not started (*V3DLog says why)");
+			return;
+		}
+		run_test(true);
+		for (unsigned n = from; n < v3d_log_total(); n++)
+			if (v3d_log_line(n, line, sizeof line))
+				out(line);
+		return;
+	}
+	case 1:                                         /* *V3DInfo */
+		if (!bound) {
+			out("V3D: not started (*V3DLog says why)");
+			return;
+		}
+		v7_hw_info(out);
+		return;
+	default:                                        /* *V3DEngine */
+		out("V3D: the 2D engine is the VideoCore IV's; the V3D 7.1 has none yet");
+		return;
+	}
+}

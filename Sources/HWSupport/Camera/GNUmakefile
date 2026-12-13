@@ -27,8 +27,8 @@ KERNELLIB := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module uvc uvcparse v4l2
-OBJECTS  := $(OBJ)/CameraHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
+SOURCES  := module uvc uvcparse v4l2 csi camsensor debayer
+OBJECTS  := $(OBJ)/CameraHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/rawcopy.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 
@@ -61,6 +61,12 @@ $(OBJ)/CameraHdr.s $(OBJ)/CameraHdr.h &: cmhg/CameraHdr VersionNum | tools libra
 $(OBJ)/CameraHdr.o: $(OBJ)/CameraHdr.s
 	$(AS) -o $@ $<
 
+# The one file built for the SIMD unit (KernelLib h.simd): called only
+# inside an OS_SIMD claim (c.csi).
+$(OBJ)/rawcopy.o: c/rawcopy | libraries headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SIMD_CFLAGS) -x c -c -o $@ $<
+
 $(OBJ)/%.o: c/% $(OBJ)/CameraHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
@@ -82,6 +88,11 @@ test:
 	$(HOSTCC) -std=c11 -O2 -Wall -Wextra -Werror -Wshadow -I$(HOSTINC) -x c c/uvcparse \
 	      test/uvctest.c -o $(WORK)/uvctest
 	$(WORK)/uvctest
+	@ln -sf "$$(pwd)/h/camsensor" $(HOSTINC)/camsensor.h
+	@ln -sf "$$(pwd)/h/debayer" $(HOSTINC)/debayer.h
+	$(HOSTCC) -std=c11 -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror -Wshadow -I$(HOSTINC) -x c c/camsensor \
+	      -x c c/debayer -x none test/camtest.c -lm -o $(WORK)/camtest
+	$(WORK)/camtest
 
 -include $(wildcard $(OBJ)/*.d)
 

@@ -1,0 +1,498 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* EtherGEM: the Raspberry Pi 5's Gigabit Ethernet socket, RP1's Cadence
+ * GEM, as a DCI 4 driver, "ge0" (Doc.Plans.RaspberryPi5 5.4).
+ *
+ * The device half is c.gemhw, adapted from RISC OS One's EtherGEM
+ * (Apache-2.0, its own header).  This file is the DCI side, written as
+ * VirtioNet's is (HWSupport.VirtioNet c.module): one dib,
+ * Service_EnumerateNetworkDrivers, the eight DCI SWIs at the start of the
+ * module's chunk, the filters sorted as the Internet module expects.
+ *
+ * The controller is HAL_NetControllerInfo's (entry 150: HAL_BCM2712 c.rp1),
+ * which also gives the board's address from the firmware.  Nothing is
+ * interrupt driven yet: a ticker every centisecond, in the kernel's timer
+ * thread, takes received frames from the ring (512 of them, so up to
+ * 51,200 frames a second) and reclaims sent ones; every half second it
+ * looks at the PHY.  News (the link coming and going) is logged from a
+ * callback. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "dci.h"
+#include "kernel.h"
+#include "modlog.h"
+#include "services.h"
+#include "swis.h"
+
+#include "EtherGEMHdr.h"
+#include "gemhw.h"
+
+#define SWI_BASE          0x82940u
+#define SPECIFIC_FILTERS  8u
+#define ETHER_HDR_LEN     14u
+#define ETHER_MTU         1500u
+#define EntryNo_HAL_NetControllerInfo 150
+#define HAL_NET_CADENCE_GEM   1u
+
+typedef struct {                        /* Kernel h.halapi hal_net_t */
+  uint32_t type, flags;
+  uint64_t base;
+  uint32_t size, device;
+  uint64_t dma_offset;
+  uint64_t bridge;
+  uint32_t bridge_size;
+  uint8_t  mac[6], mac_valid, spare;
+} net_info_t;
+
+typedef struct {
+  bool           used;
+  unsigned       type;
+  dci_handler_t *handler;
+  void          *pw;
+} filter_t;
+
+static struct gem_hw hw;
+static bool          started, ticking, reporting, announced;
+
+/* The GEM's interrupt (RP1 line 6, with rp1_irq in cmdline5.txt): claimed
+ * when the HAL gives a device for it.  The ticker still polls, every
+ * centisecond until an interrupt has been seen and every tenth after, so a
+ * line that never comes costs only latency; a poll that finds work after
+ * ten seconds of no interrupt says so once in the log. */
+#define HAL_DEVICE_NONE 0xFFFFFFFFu
+static long          irq_device = -1;
+static bool          irq_claimed, irq_silence_said;
+static uint32_t      irq_count, irq_ticks, tick_count;
+static volatile int  poll_busy;
+
+/* One poll at a time: the interrupt and the ticker may be on different
+ * CPUs; whichever comes second leaves it to the first. */
+static void poll_once(void)
+{
+  if (__atomic_exchange_n(&poll_busy, 1, __ATOMIC_ACQUIRE) != 0)
+    return;
+  gem_hw_poll(&hw);
+  __atomic_store_n(&poll_busy, 0, __ATOMIC_RELEASE);
+}
+
+int gem_irq_handler(_kernel_swi_regs *r, void *pw);
+int gem_irq_handler(_kernel_swi_regs *r, void *pw)
+{
+  (void)r; (void)pw;
+  if (!started || gem_hw_irq_status(&hw) == 0)
+    return 1;                           /* VECTOR_PASSON: not ours */
+  irq_count++;
+  poll_once();
+  return 0;                             /* VECTOR_CLAIM */
+}
+static void         *module_pw;
+static dib_t         dib;
+static char          location[64];
+static filter_t      specific[SPECIFIC_FILTERS], sink, monitor, ieee;
+static unsigned      mtu = ETHER_MTU;
+static unsigned      unwanted, tx_refused;
+static volatile int  held;
+static uint32_t      last_news;
+
+static _kernel_oserror bad_unit = { DCI4ERRORBLOCK + 0x13, "No such EtherGEM unit" };
+static _kernel_oserror in_use   = { DCI4ERRORBLOCK + 0x30, "That frame type is claimed already" };
+static _kernel_oserror no_room  = { DCI4ERRORBLOCK + 0x37, "EtherGEM: no room to send the frame (or the link is down)" };
+static _kernel_oserror too_big  = { DCI4ERRORBLOCK + 0x28, "EtherGEM: the frame is too big" };
+static _kernel_oserror bad_swi  = { 0x1E6, "Unknown EtherGEM operation" };
+
+void gem_say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+/* --- receive -------------------------------------------------------------- */
+
+void gem_deliver(struct gem_hw *h, const uint8_t *frame, uint32_t length)
+{
+  filter_t  f = { 0 };
+  unsigned  type;
+  RxHdr     rx;
+  dci_buf_t first, second;
+
+  if (!started || length < ETHER_HDR_LEN)
+    return;
+  type = (unsigned)frame[12] << 8 | frame[13];
+  lock();
+  h->stats.st_rx_frames++;
+  h->stats.st_rx_bytes += length;
+  if (type > 1500) {
+    if (monitor.used)
+      f = monitor;
+    else {
+      for (unsigned i = 0; i < SPECIFIC_FILTERS; i++)
+        if (specific[i].used && specific[i].type == type) {
+          f = specific[i];
+          break;
+        }
+      if (!f.used && sink.used)
+        f = sink;
+    }
+  } else if (ieee.used)
+    f = ieee;
+  if (!f.used)
+    unwanted++;
+  unlock();
+  if (!f.used)
+    return;
+  memset(&rx, 0, sizeof rx);
+  memcpy(rx.rx_dst_addr, frame, 6);
+  memcpy(rx.rx_src_addr, frame + 6, 6);
+  rx.rx_frame_type = type;
+  first.next = &second;
+  first.data = &rx;
+  first.length = sizeof rx;
+  second.next = NULL;
+  second.data = (void *)(uintptr_t)(frame + ETHER_HDR_LEN);
+  second.length = length - ETHER_HDR_LEN;
+  f.handler(&dib, &first, f.pw);
+}
+
+/* --- the ticker and its news ------------------------------------------------ */
+
+_kernel_oserror *gem_report(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *gem_report(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t news = last_news;
+
+  (void)r;
+  (void)pw;
+  reporting = false;
+  if (news == NEWS_UP)
+    gem_say("EtherGEM: ge0 link up, %u Mb/s, %s duplex", (unsigned)hw.speed,
+            hw.full_duplex ? "full" : "half");
+  else if (news == NEWS_DOWN)
+    gem_say("EtherGEM: ge0 link down");
+  else if (news == NEWS_TX_RESTART)
+    gem_say("EtherGEM: the transmitter stopped on an error and was restarted (%u times)",
+            (unsigned)hw.tx_errors);
+  return NULL;
+}
+
+_kernel_oserror *gem_tick(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *gem_tick(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  tick_count++;
+  if (irq_claimed && irq_count != 0 && tick_count % 10u != 0)
+    return NULL;
+  {
+    uint32_t before = hw.stats.st_rx_frames;
+    poll_once();
+    if (irq_claimed && irq_count == 0 && !irq_silence_said && hw.stats.st_rx_frames != before &&
+        ++irq_ticks > 1000u) {
+      irq_silence_said = true;
+      gem_say("EtherGEM: frames arrive but RP1 line 6 has not interrupted in ten seconds of "
+              "them: ge0 is polled");
+    }
+  }
+  if (hw.news != NEWS_NONE) {
+    uint32_t news = hw.news;
+
+    hw.news = NEWS_NONE;
+    if (news != NEWS_PHY && !reporting) {
+      last_news = news;
+      reporting = _swix(OS_AddCallBack, _INR(0, 1), gem_report_entry, pw) == NULL;
+    }
+  }
+  return NULL;
+}
+
+/* --- DCI ---------------------------------------------------------------- */
+
+static _kernel_oserror *filter(_kernel_swi_regs *r)
+{
+  unsigned  flags = (unsigned)r->r[0];
+  unsigned  level = GET_FRAMELEVEL(r->r[2]), type = GET_FRAMETYPE(r->r[2]);
+  filter_t *slot = NULL;
+  _kernel_oserror *e = NULL;
+
+  lock();
+  switch (level) {
+  case FRMLVL_E2SINK:    slot = &sink; break;
+  case FRMLVL_E2MONITOR: slot = &monitor; break;
+  case FRMLVL_IEEE:      slot = &ieee; break;
+  case FRMLVL_E2SPECIFIC:
+    for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+      if (specific[i].used && specific[i].type == type)
+        slot = &specific[i];
+    if (slot == NULL && (flags & FILTER_RELEASE) == 0)
+      for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+        if (!specific[i].used)
+          slot = &specific[i];
+    break;
+  default:
+    break;
+  }
+  if (slot == NULL)
+    e = (flags & FILTER_RELEASE) != 0 ? NULL : &in_use;
+  else if ((flags & FILTER_RELEASE) != 0) {
+    if (slot->used && slot->pw == (void *)r->r[5])
+      slot->used = false;
+  } else if (slot->used)
+    e = &in_use;
+  else {
+    slot->used = true;
+    slot->type = type;
+    slot->pw = (void *)r->r[5];
+    slot->handler = (dci_handler_t *)r->r[6];
+  }
+  unlock();
+  return e;
+}
+
+static _kernel_oserror *transmit(_kernel_swi_regs *r)
+{
+  const uint8_t *src = ((unsigned)r->r[0] & TX_FAKESOURCE) != 0 ? (const uint8_t *)r->r[5] : hw.mac;
+  uint8_t        hdr[ETHER_HDR_LEN];
+  uint32_t       bytes = 0, length = ETHER_HDR_LEN;
+
+  for (const dci_buf_t *b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next)
+    length += b->length;
+  if (length > ETHER_HDR_LEN + ETHER_MTU) {
+    tx_refused++;
+    return &too_big;
+  }
+  memcpy(hdr, (const void *)r->r[4], 6);
+  memcpy(hdr + 6, src, 6);
+  hdr[12] = (uint8_t)(r->r[2] >> 8);
+  hdr[13] = (uint8_t)r->r[2];
+  if (!gem_hw_send(&hw, hdr, ETHER_HDR_LEN, (const dci_buf_t *)r->r[3], &bytes)) {
+    tx_refused++;
+    return &no_room;
+  }
+  return NULL;
+}
+
+_kernel_oserror *gem_swi(int offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *gem_swi(int offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (offset == DCI4Version) {
+    r->r[1] = DCIVERSION;
+    return NULL;
+  }
+  if (offset > DCI4MulticastRequest)
+    return &bad_swi;
+  if (r->r[1] != 0 || !started)
+    return &bad_unit;
+  switch (offset) {
+  case DCI4Inquire:
+    r->r[2] = dib.dib_inquire;
+    return NULL;
+  case DCI4GetNetworkMTU:
+    r->r[2] = mtu;
+    return NULL;
+  case DCI4SetNetworkMTU:
+    if (r->r[2] < 576 || r->r[2] > (long)ETHER_MTU)
+      return &too_big;
+    mtu = (unsigned)r->r[2];
+    return NULL;
+  case DCI4Transmit:
+    return transmit(r);
+  case DCI4Filter:
+    return filter(r);
+  case DCI4Stats:
+    if ((r->r[0] & 1) == 0)
+      memset((void *)r->r[2], 0xFF, sizeof(dci_stats_t));
+    else {
+      dci_stats_t *s = (dci_stats_t *)r->r[2];
+      *s = hw.stats;
+      s->st_unwanted_frames = unwanted;
+    }
+    return NULL;
+  case DCI4MulticastRequest:            /* every multicast is passed already (c.gemhw) */
+    return NULL;
+  default:
+    return &bad_swi;
+  }
+}
+
+void gem_service(int service, _kernel_swi_regs *r, void *pw);
+void gem_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service == Service_DMAWriters) {  /* hibernation: its hardware writes to memory */
+    servicedma_add(r->r, "EtherGEM");
+    return;
+  }
+  if (service == 0xDA || service == 0x73) {      /* Service_ModulePostInit, Service_PostInit */
+    if (started && !announced) {
+      announced = true;
+      (void)_swix(OS_ServiceCall, _INR(0, 3), &dib, (long)Service_DCIDriverStatus,
+                  (long)DCIDRIVER_STARTING, (long)DCIVERSION);
+    }
+    return;
+  }
+  if (service == Service_EnumerateNetworkDrivers && started) {
+    chaindib_t *c = NULL;
+    if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof *c, &c) != NULL || c == NULL)
+      return;
+    c->chd_next = (chaindib_t *)r->r[0];
+    c->chd_dib = &dib;
+    r->r[0] = (long)c;
+  }
+}
+
+_kernel_oserror *gem_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *gem_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  (void)arg; (void)argc; (void)cmd_no; (void)pw;
+  if (!started) {
+    modlog_say("No Gigabit Ethernet controller is running");
+    return NULL;
+  }
+  gem_say("ge0: %02X:%02X:%02X:%02X:%02X:%02X (%s); GEM module ID &%08X; PHY &%08X at MDIO %u; "
+          "link %s", hw.mac[0], hw.mac[1], hw.mac[2], hw.mac[3], hw.mac[4], hw.mac[5],
+          hw.mac_from, (unsigned)hw.module_id, (unsigned)hw.phy_id, (unsigned)hw.phy_address,
+          hw.link == LINK_UP ? (hw.speed == 1000 ? "up, 1000 Mb/s" : hw.speed == 100 ?
+                                "up, 100 Mb/s" : "up, 10 Mb/s") : "down");
+  gem_say("ge0: sent %u frames (%u bytes, %u refused, %u errors, at most %u queued); received %u "
+          "(%u bytes, %u unwanted, %u bad); no buffer %u times, overrun %u, budget hit %u, "
+          "at most %u in one poll", hw.stats.st_tx_frames, hw.stats.st_tx_bytes, tx_refused,
+          hw.stats.st_tx_general_errors, (unsigned)hw.tx_queued_max, hw.stats.st_rx_frames,
+          hw.stats.st_rx_bytes, unwanted, (unsigned)hw.rx_bad, (unsigned)hw.rx_bna,
+          (unsigned)hw.rx_ovr, (unsigned)hw.rx_budget_hits, (unsigned)hw.rx_burst_max);
+  gem_say("ge0: %s; %u interrupts", irq_claimed ? "RP1 line 6 claimed" : "polled",
+          (unsigned)irq_count);
+  return NULL;
+}
+
+static void *map(uint64_t physical, uint32_t size)
+{
+  long at = 0;
+
+  if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)physical, (long)size, &at) != NULL)
+    return NULL;
+  return (void *)(uintptr_t)at;
+}
+
+_kernel_oserror *gem_init(const char *tail, int podule, void *pw);
+_kernel_oserror *gem_init(const char *tail, int podule, void *pw)
+{
+  net_info_t  info;
+  long        found = 0;
+  const char *why;
+
+  (void)tail; (void)podule;
+  module_pw = pw;
+  memset(&info, 0, sizeof info);
+  if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), 0L, &info, 0L,
+            (long)EntryNo_HAL_NetControllerInfo, &found) != NULL || found != 1 ||
+      info.type != HAL_NET_CADENCE_GEM) {
+    gem_say("EtherGEM: no RP1 Gigabit Ethernet on this machine");
+    return NULL;
+  }
+  hw.rp1 = map(info.bridge, info.bridge_size);
+  hw.gem = (volatile uint32_t *)map(info.base, info.size);
+  if (hw.rp1 == NULL || hw.gem == NULL) {
+    gem_say("EtherGEM: RP1 (&%llX) or the GEM (&%llX) could not be mapped",
+            (unsigned long long)info.bridge, (unsigned long long)info.base);
+    return NULL;
+  }
+  if (info.mac_valid) {
+    memcpy(hw.mac, info.mac, 6);
+    hw.mac_from = "the firmware's";
+  }
+  why = gem_hw_start(&hw);
+  if (why != NULL) {
+    gem_say("EtherGEM: the GEM at &%llX (module ID &%08X): %s", (unsigned long long)info.base,
+            (unsigned)hw.module_id, why);
+    gem_hw_stop(&hw);
+    return NULL;
+  }
+  snprintf(location, sizeof location, "RP1 Gigabit Ethernet");
+  dib.dib_swibase = SWI_BASE;
+  dib.dib_name = (unsigned char *)"ge";
+  dib.dib_unit = 0;
+  dib.dib_address = hw.mac;
+  dib.dib_module = (unsigned char *)"EtherGEM";
+  dib.dib_location = (unsigned char *)location;
+  dib.dib_inquire = INQ_MULTICAST | INQ_HWADDRVALID | INQ_HASSTATS;
+  started = true;
+  announced = false;
+  if (_swix(OS_CallEvery, _INR(0, 2), 0L, gem_tick_entry, pw) == NULL)
+    ticking = true;
+  if (info.device != HAL_DEVICE_NONE &&
+      _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.device, gem_irq_entry, pw) == NULL) {
+    irq_device = (long)info.device;
+    irq_claimed = true;
+    gem_hw_irq(&hw, true);
+    (void)_swix(OS_Hardware, _IN(0) | _INR(8, 9), irq_device, 0L, 1L);     /* HAL_IRQEnable */
+  }
+  gem_say("EtherGEM: ge0 is the GEM at &%llX (module ID &%08X), PHY &%08X at MDIO address %u, "
+          "MAC address %02X:%02X:%02X:%02X:%02X:%02X (%s); %s; waiting for the link",
+          (unsigned long long)info.base, (unsigned)hw.module_id,
+          (unsigned)hw.phy_id, (unsigned)hw.phy_address, hw.mac[0], hw.mac[1], hw.mac[2],
+          hw.mac[3], hw.mac[4], hw.mac[5], hw.mac_from, irq_claimed ?
+          "its interrupt (RP1 line 6) claimed, polled every centisecond as well until it comes" :
+          info.device != HAL_DEVICE_NONE ? "its interrupt could not be claimed: polled every "
+          "centisecond" : "polled every centisecond (RP1's interrupts not routed)");
+  return NULL;
+}
+
+_kernel_oserror *gem_final(int fatal, int podule, void *pw);
+_kernel_oserror *gem_final(int fatal, int podule, void *pw)
+{
+  (void)fatal; (void)podule;
+  if (irq_claimed) {
+    gem_hw_irq(&hw, false);
+    (void)_swix(OS_Hardware, _IN(0) | _INR(8, 9), irq_device, 0L, 2L);     /* HAL_IRQDisable */
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), irq_device, gem_irq_entry, pw);
+    irq_claimed = false;
+  }
+  if (ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), gem_tick_entry, pw);
+  ticking = false;
+  if (reporting)
+    (void)_swix(OS_RemoveCallBack, _INR(0, 1), gem_report_entry, pw);
+  reporting = false;
+  if (started) {
+    (void)_swix(OS_ServiceCall, _INR(0, 3), &dib, (long)Service_DCIDriverStatus,
+                (long)DCIDRIVER_DYING, (long)DCIVERSION);
+    started = false;
+  }
+  gem_hw_stop(&hw);
+  return NULL;
+}
