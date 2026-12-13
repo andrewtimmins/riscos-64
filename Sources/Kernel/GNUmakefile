@@ -38,7 +38,7 @@ C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslo
              memcheck mutex vectors aborttrap filing vfscore namecache vfserror vfsfile inotify loaderdisc bootpart trytidy block blockcache parttable partsub growdisc osvfs elf osprocess describe osthread lz4 swap futex osclock deadline timers ticker worker tasktimers osdebug debugpoints watch terminal osdescriptor ospath pipe fifo mqueue pty epoll filelocks random vm osvm vmshared pagecache progimage reclaim modulelog prefetch fork convert swiname events upcall sysinfo confirm printer prettyprint readargs datetime rtcword intervaltimer heapsort callback daspace dynamicarea memory screen mouse mousebuf inputword vdu sigqueue signal sigframe ossignal crashwalk crashreport taskgroups kmessages \
              bootscreen sysvars sysvarboot gstrans substargs evaluate varcommands reboot watchdog lastwords bootlog hiblz hibernate taskcommands \
              cred loginsession subsystem simd testsubsystem testcreds testlsess testusers testsharefs testnfs testsmb testlocks testramfs testswis testthreads testmodules testprocesses testfiles testspecial testmountpoint testorphans testimages testinotify testmessages testvars testrun testprogpages testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testblockcache testgdate testposixg testpipefs testcallback testaborttrap testpicture testcolour testhourglass testdragasprite testdragan testtaskwindow testfilerswis testshellcli testexec testdynamicarea testmemory teststring testscreen testplot testpinboard testwimpconfig testwimpsurface testmouse testpointer testsprite testspritedata testvdu5 testblock testfont testdraw testfiler testsplash testvideo testdisplays testconsole testsquash testsquashdata testusage testfree testmimemap testmimemapdata testinet testfontpath testdrawfile testdrawfiledata teststack testv3d testbluetooth testbootlog testsimd stage2 hypdecode hypervisor oshypervisor testhypervisor vmboot
-S_SOURCES := header mmu switch secondary hibernate modcall user testsort testhandler testsimd testhypguest vdsoimage
+S_SOURCES := header mmu screencopy switch secondary hibernate modcall user testsort testhandler testsimd testhypguest vdsoimage
 
 # A test build: its own objects and ELF, and c.testfault.
 ifneq ($(TEST_FAULT),)
@@ -51,7 +51,8 @@ endif
 OBJ      := $(BUILD)/o
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)))
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) -I$(INC) -I$(AARCH64)/$(INC) \
+# KERNEL_DEFINES: a test kernel's own -D options (c.screen, BACKSTORE_FORCE).
+CFLAGS   := $(PRIVILEGED_CFLAGS) $(TESTFLAGS) $(KERNEL_DEFINES) -I$(INC) -I$(AARCH64)/$(INC) \
             -I$(KERNELLIB)/$(INC)
 
 # The OS's SWIs are described once, in SWIs; Tools.swigen makes the SWI
