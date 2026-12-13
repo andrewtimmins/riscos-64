@@ -28,6 +28,7 @@
 #   hyptest     c.hypdecode and c.stage2: the hypervisor's syndrome decoding and its tables
 #   lsesstest   h.loginrule: where a task's login session comes from, who sets it
 #   seektest    h.sourceseek: a sized source's seek (a PRIME descriptor), Linux's dma-buf rules
+#   fsfeedtest  c.fsfeed: the queue of changes made outside FileSwitch (OS_VFS 89)
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -35,7 +36,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -103,6 +104,13 @@ work/parttest: parttest.c ../c/parttable ../h/parttable ../c/formatdone ../h/for
 	@ln -sf $(KLH)/parttypes work/inc/parttypes.h
 	@ln -sf $(KLH)/vfs work/inc/vfs.h
 	$(CC) $(CFLAGS) -iquote stub -o $@ parttest.c -x c ../c/parttable ../c/formatdone -x none
+
+# c.fsfeed with the stand-in spinlock and KernelLib h.vfs (a CLib kernel.h
+# from stub/).
+work/fsfeedtest: fsfeedtest.c ../c/fsfeed ../h/fsfeed $(KLH)/vfs | work/inc
+	@ln -sf $(KH)/fsfeed work/inc/fsfeed.h
+	@ln -sf $(KLH)/vfs work/inc/vfs.h
+	$(CC) $(CFLAGS) -iquote stub -o $@ fsfeedtest.c -x c ../c/fsfeed -x none
 
 clean:
 	rm -rf work

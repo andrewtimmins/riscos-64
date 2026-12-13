@@ -24,8 +24,8 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module describe check
-HEADERS  := fsxint
+SOURCES  := module describe check fsxevents
+HEADERS  := fsxint fsxevents
 OBJECTS  := $(OBJ)/FSExtendHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/resources.s.o
 
@@ -33,7 +33,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/in
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all libraries tools clean FORCE
+.PHONY: all libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/FSExtend
@@ -72,6 +72,16 @@ $(WORK)/FSExtend: $(WORK)/FSExtend.elf | tools
 RES_NAME  := FSExtend
 RES_FILES := Messages
 include $(TOOLS)/mk/resources.mk
+
+# The host test of the file events' matching and filter (c.fsxevents).
+$(WORK)/eventtest: test/c/eventtest c/fsxevents h/fsxevents
+	@mkdir -p $(WORK)/hostinc
+	cp h/fsxevents $(WORK)/hostinc/fsxevents.h
+	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
+	   -x c test/c/eventtest -x c c/fsxevents
+
+test: $(WORK)/eventtest
+	$(WORK)/eventtest
 
 -include $(wildcard $(OBJ)/*.d)
 
