@@ -93,7 +93,7 @@ $(WORK)/inc/parttypes.h: $(KERNELLIB_DIR)/h/parttypes
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/discmgr.o: $(WORK)/inc/fsx.h $(WORK)/inc/fsextend.h $(WORK)/inc/parttypes.h
+$(OBJ)/discmgr.o: $(WORK)/inc/fsx.h $(WORK)/inc/fsextend.h $(WORK)/inc/parttypes.h $(WORK)/inc/bin.h
 
 # The Theme page's files (c.themefiles), which test.themetest checks.
 $(WORK)/inc/themefiles.h: h/themefiles
@@ -382,7 +382,7 @@ $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # Doc.Plans.DiscManager D2), with 5.30 Discs' own icon, co_discs (copied
 # in iconsdone).  The RAM discs page is its own, !RAMSetup, its icon
 # mkicons' co_ramdisc.
-EXTRA_DiscManager := $(OBJ)/rows.o $(OBJ)/fsx.o
+EXTRA_DiscManager := $(OBJ)/rows.o $(OBJ)/fsx.o $(OBJ)/bin.o
 $(eval $(call page,DiscManager,discmgr,DiscSetup))
 $(eval $(call page,RAMSetup,ramsetup,RAMSetup))
 # Wayland (c.waylandsetup), its icon mkicons' co_wayland.
