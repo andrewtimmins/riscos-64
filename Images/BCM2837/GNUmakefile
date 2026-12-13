@@ -100,7 +100,7 @@ CLIB     := $(S)/Lib/CLib
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
-	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
+	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL_ELF)@$(KOFFSET) \
 	           -m $(MODULES)
 	@python3 -I $(ROOT)/Tools/parity --root $(ROOT) --board $(BOARD) --modules-only
 
@@ -113,10 +113,14 @@ $(IMAGE): components
 # the prompt.
 MODULES_NO_DESKTOP := $(filter-out $(DESKTOP)/$(WORK)/Desktop,$(MODULES))
 
+# Its kernel runs every boot self-test (BOOT_SELFTESTS=1, Common.mk), which
+# test/boot.expected checks line by line; the shipped image makes only the
+# kernel's minimum checks.
 $(WORK)/test-prompt/kernel8.img: components
+	@$(MAKE) -s -C $(KERNEL) BOOT_SELFTESTS=1
 	@mkdir -p $(dir $@)
 	@$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 \
-	            $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES_NO_DESKTOP) > /dev/null
+	            $(KERNEL_FULL_ELF)@$(KOFFSET) -m $(MODULES_NO_DESKTOP) > /dev/null
 
 # $(WORK)/test-<name>/kernel8.img for each fault test.
 $(WORK)/test-kernel-%/kernel8.img: components
@@ -129,7 +133,7 @@ $(WORK)/test-hal-%/kernel8.img: components
 	@$(MAKE) -s -C $(HAL) TEST_FAULT=$*
 	@mkdir -p $(dir $@)
 	@$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/test-$*/hal.elf@0 \
-	            $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) -m $(MODULES) > /dev/null
+	            $(KERNEL_ELF)@$(KOFFSET) -m $(MODULES) > /dev/null
 
 # A card image for testers, from Tools.pi.mkimage.list: work/RiscOS-64-
 # <version>-<date>.img and .img.xz (Doc.Testing.CardImage).

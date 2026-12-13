@@ -82,7 +82,7 @@ $(WORK)/boot.scr: boot.cmd $(TOOLS)/rk3399/mkcard
 
 $(IMAGE): components
 	@mkdir -p $(WORK)
-	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL)/$(WORK)/kernel.elf@$(KOFFSET) \
+	$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/hal.elf@0 $(KERNEL_ELF)@$(KOFFSET) \
 	           -m $(MODULES)
 	python3 -I $(TOOLS)/rk3399/imagesize $@
 	@python3 -I $(ROOT)/Tools/parity --root $(ROOT) --board $(BOARD) --modules-only

@@ -21,6 +21,11 @@
 #                  a test build, in work/test-<fault>, that provokes that
 #                  fault after booting, so the exception report can be
 #                  checked (Images.BCM2837, gmake test)
+#   gmake BOOT_SELFTESTS=1
+#                  the kernel that runs every boot self-test, in work/full
+#                  (the QEMU test image, Images.BCM2837 gmake test); the
+#                  normal build (BOOT_SELFTESTS=0) makes only the five boot
+#                  checks (Backups/diagnostics/Diagnostics.md, phase 1)
 #   gmake hosttest the host tests of the kernel's logic alone (hosttest)
 #   gmake clean
 
@@ -40,11 +45,22 @@ C_SOURCES := start hal cpu ram pages mmu exception spinlock console log riscoslo
              cred loginsession seat bootorder testseat testrdp subsystem simd testsubsystem testcreds testlsess testusers testsharefs testnfs testdnssd testsmb testlocks testramfs testswis testthreads testmodules testprocesses testfiles testspecial testmountpoint testorphans testkeep testimages testinotify testmessages testvars testrun testprogpages testtasks testprogthreads testsignals testtimers testdebug testconvert testplatform testpretty testreadargs testdatetime testheapsort testblockcache testgdate testposixg testpipefs testcallback testaborttrap testpicture testcolour testhourglass testdragasprite testdragan testtaskwindow testfilerswis testshellcli testexec testdynamicarea testmemory teststring testscreen testplot testpinboard testwimpconfig testwimpsurface testmouse testpointer testsprite testspritedata testvdu5 testblock testfont testdraw testfiler testsplash testvideo testdisplays testconsole testkeys testsquash testsquashdata testusage testfree testmimemap testmimemapdata testinet testfontpath testdrawfile testdrawfiledata teststack testv3d testbluetooth testbootlog testsimd stage2 hypdecode hypervisor oshypervisor testhypervisor vmboot
 S_SOURCES := header mmu screencopy switch secondary hibernate modcall user testsort testhandler testsimd testhypguest vdsoimage
 
+# The boot self-tests: 0, the normal boot, runs only the kernel's minimum
+# checks (c.start: SWIs, threads, files, string, memory, the first three
+# trimmed), which is what every board ships; 1 runs every suite as before,
+# in a build of its own (work/full), for the QEMU test image.  A fault
+# test build runs every suite, as its patterns expect.  The switch back is
+# BOOT_SELFTESTS=1 on the board's build too.
+BOOT_SELFTESTS ?= 0
+
 # A test build: its own objects and ELF, and c.testfault.
 ifneq ($(TEST_FAULT),)
   BUILD    := $(WORK)/test-$(TEST_FAULT)
   C_SOURCES += testfault
-  TESTFLAGS := -DKERNEL_TEST_FAULT -DKERNEL_TEST_FAULT_$(TEST_FAULT)
+  TESTFLAGS := -DKERNEL_TEST_FAULT -DKERNEL_TEST_FAULT_$(TEST_FAULT) -DKERNEL_BOOT_SELFTESTS
+else ifeq ($(BOOT_SELFTESTS),1)
+  BUILD    := $(WORK)/full
+  TESTFLAGS := -DKERNEL_BOOT_SELFTESTS
 else
   BUILD    := $(WORK)
 endif
@@ -146,7 +162,13 @@ reference-check: SWIs $(SWIGEN)
 # The splash's "Self-tests: n of m": m is the number of boot self-tests
 # c.start reports (h.bootscreen), counted here so that it cannot fall
 # behind a test added there.
-BOOT_TESTS := $(shell grep -o 'BOOT_TEST\(_SCREEN\)\?([a-z_0-9]*)' c/start | wc -l)
+# BOOT_CHECK is one of the minimum checks, run in every build; BOOT_TEST
+# and BOOT_TEST_SCREEN only where every suite runs.
+ifneq ($(filter -DKERNEL_BOOT_SELFTESTS,$(TESTFLAGS)),)
+BOOT_TESTS := $(shell grep -o 'BOOT_\(CHECK\|TEST\|TEST_SCREEN\)([a-z_0-9]*)' c/start | wc -l)
+else
+BOOT_TESTS := $(shell grep -o 'BOOT_CHECK([a-z_0-9]*)' c/start | wc -l)
+endif
 $(OBJ)/bootscreen.o: CFLAGS += -DBOOTSCREEN_SELFTESTS=$(BOOT_TESTS)u
 $(OBJ)/bootscreen.o: c/start
 
