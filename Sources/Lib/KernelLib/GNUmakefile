@@ -38,6 +38,8 @@ OS_ALLOWED := main
 
 # Disc encryption's cryptography (h.cipher, Doc.Plans.FSFeatures 3).
 CIPHER   := cipherutil sha256 sha512 blake2b argon2 aes xts chacha poly1305 adiantum
+# Per-home encryption's records (h.fscrypt), on those.
+FSCRYPT  := fscrypt
 # aesce: the Cryptography Extension's (h.cipher), built with CRYPTO_CFLAGS.
 CIPHER_CE := aesce
 
@@ -45,7 +47,7 @@ CIPHER_CE := aesce
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
             bands userdb shares ntlm drives machname fsx fsxformat \
-            $(CIPHER)
+            $(CIPHER) $(FSCRYPT)
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
             $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/aesce.o
 
@@ -163,13 +165,24 @@ $(HOST)/t_cipher_ce: $(addprefix c/,$(CIPHER) $(CIPHER_CE)) h/cipher test/c/t_ci
 	$(CE_CC) -std=c11 -O1 -static -march=armv8-a+crypto -Wall -Wextra -Werror -DCIPHER_CE -I$(HOST)/cipherinc \
 	          $(addprefix -x c c/,$(CIPHER) $(CIPHER_CE)) -x c test/c/t_cipher -o $@
 
+# Per-home encryption (h.fscrypt): test/fscrypt.py works the same names and
+# contents out as Linux's fscrypt does.
+$(HOST)/t_fscrypt: $(addprefix c/,$(CIPHER) $(FSCRYPT)) h/cipher h/fscrypt test/c/t_fscrypt
+	@mkdir -p $(HOST)/cipherinc
+	@ln -sf ../../../h/cipher $(HOST)/cipherinc/cipher.h
+	@ln -sf ../../../h/fscrypt $(HOST)/cipherinc/fscrypt.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -I$(HOST)/cipherinc $(addprefix -x c c/,$(CIPHER) $(FSCRYPT)) \
+	          -x c test/c/t_fscrypt -o $@
+
 test-ce: $(HOST)/t_cipher_ce
 	$(CE_RUN) -cpu max $(HOST)/t_cipher_ce | python3 -I test/cipher.py
 
-test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher
+test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher $(HOST)/t_fscrypt
 	$(HOST)/t_clib
 	$(HOST)/t_fsx
 	$(HOST)/t_cipher | python3 -I test/cipher.py
+	$(HOST)/t_fscrypt | python3 -I test/fscrypt.py
 
 -include $(DEPENDENCIES)
 

@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module adfs map mapbits alloc newmap dir dirwrite bigdir bigwrite gdir name dircache gcheck grepair
+SOURCES  := module adfs map mapbits alloc newmap dir dirwrite bigdir bigwrite gdir name dircache gcheck grepair crypt
 OBJECTS  := $(OBJ)/ADFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
