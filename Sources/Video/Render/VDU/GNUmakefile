@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver banks output splash splashlook seat
+SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown swis driver engines banks output splash splashlook seat
 OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o $(OBJ)/splashback.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 

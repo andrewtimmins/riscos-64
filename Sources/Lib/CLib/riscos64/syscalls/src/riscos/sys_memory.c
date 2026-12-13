@@ -96,8 +96,8 @@ static long shared_anonymous(long where, long length, long protect, long fixed)
 	return out[0];
 }
 
-/* A DRM device's buffer object (/dev/dri/renderD128, the V3D module's or
- * the Panfrost module's): MMAP_BO's offset is the BO's address in the
+/* A device's buffer (a GPU's DRM buffer object, /dev/dri/renderD128, or
+ * a V4L2 buffer; sys_device.c): MMAP_BO's offset is the BO's address in the
  * shared space already, so the module's DRM SWI 1 checks it is this
  * file's BO and gives it back; nothing is mapped.  -ENOTSOCK if fd is
  * not a GPU driver's. */
@@ -327,6 +327,7 @@ static long memfd(const char *what, unsigned flags)
  * is what Linux says when it cannot, and an allocator then copies itself.
  * Application space, below 4 GB, is not a mapping: EFAULT. */
 #define VM_FLOOR 0x100000000ul
+#define APP_SPACE_BASE 0x8000ul
 
 static long copy_runs(unsigned long from, unsigned long to, unsigned long length)
 {
@@ -432,7 +433,7 @@ static long remap(unsigned long old, unsigned long old_size, unsigned long new_s
 /* mincore: whether each page is in memory.  OS_VM's committed pages are
  * (it has no swap); a reserved page is not; a free one is ENOMEM.
  * Application space below 4 GB is the task's, paged in as touched, and
- * said to be in. */
+ * said to be in; below it (&8000) is ENOMEM. */
 static long in_core(unsigned long at, unsigned long length, unsigned char *vec)
 {
 	unsigned long end, pages, i = 0;
@@ -444,6 +445,13 @@ static long in_core(unsigned long at, unsigned long length, unsigned char *vec)
 	pages = (length + 4095) / 4096;
 	while (i < pages) {
 		unsigned long page = at + i * 4096, run_end;
+		/* Below application space (&8000) is never the task's: ENOMEM,
+		 * as Linux for an unmapped page.  Mesa's EGL asks mincore
+		 * whether a wl_egl_window's first word is a pointer (version 3
+		 * puts the number 3 there, _eglPointerIsDereferenceable), and
+		 * "in" for page 0 sent every Wayland GL program to
+		 * wl_proxy_create_wrapper((void *)3) (tpi53d, 12/12/2026). */
+		if (page < APP_SPACE_BASE) return -ENOMEM;
 		if (page < VM_FLOOR) {
 			if (!__riscos_user_writable(vec + i, 1)) return -EFAULT;
 			vec[i++] = 1;
@@ -469,34 +477,16 @@ hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, 
 		return map(a, b, c, d, e, f);
 	}
 	case SYS_munmap: {
-		long r[10];
 		if (a & 4095) return -EINVAL;
-		/* A DRM buffer object's (drm_map) is in a shared window, below
+		/* A device's buffer (drm_map) is in a shared window, below
 		 * OS_VM's addresses (Kernel h.vm VM_BASE, 4 GB) or above 4 GB
-		 * (Kernel h.memmap SHARED_HIGH_BASE, where the Panfrost pool
-		 * has been since 25/11/2026): nothing was mapped, and the GPU
-		 * driver (V3D's or Panfrost's, whichever is there) says
-		 * whether it is a BO's. */
+		 * (Kernel h.memmap SHARED_HIGH_BASE, where a GPU module's pool
+		 * may be): nothing was mapped, and the
+		 * device's module (a GPU's, a V4L2 decoder's or camera's:
+		 * whichever the kernel lists, sys_device.c) says whether it
+		 * is one of its buffers. */
 		if ((unsigned long)a < 0x100000000ul || in_shared_high((unsigned long)a, 1)) {
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(V3D_DRM, r) == 0 && r[0] == 1) return 0;
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(PANFROST_DRM, r) == 0 && r[0] == 1) return 0;
-			/* A V4L2 buffer (VideoDecode's /dev/video10, mapped by
-			 * drm_map too): the module says. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(VDEC_V4L2, r) == 0 && r[0] == 1) return 0;
-			/* The Camera module's /dev/video0 buffers: the same. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(CAMERA_V4L2, r) == 0 && r[0] == 1) return 0;
-			/* VideoEncode's /dev/video11: the same question. */
-			__riscos_regs(r);
-			r[0] = 3; r[1] = a; r[2] = b;
-			if (__riscos_call(VENC_V4L2, r) == 0 && r[0] == 1) return 0;
+			if (riscos_device_unmap((unsigned long)a, (unsigned long)b)) return 0;
 		}
 		return vm(VM_RELEASE, a, b, 0, 0, 0, 0, NULL);
 	}
