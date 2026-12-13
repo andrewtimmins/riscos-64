@@ -202,6 +202,8 @@ TRYBOOT  := ../../Sources/Programmer/TryBoot
 # Notify (Doc.Plans.Notifications): the desktop's notifications, quick
 # settings and the volume display.
 NOTIFY   := ../../Sources/Desktop/Notify
+# The Bin (Doc.Interface.Discs "Keeping removed objects").
+BINMOD   := ../../Sources/Desktop/Bin
 DESKTOP  := ../../Sources/Desktop/Desktop
 WAYLAND  := ../../Sources/Desktop/WaylandServer
 # 23/11/2026 (tpbp3): PCI's memory SWIs (PCI_RAMAlloc, contiguous and
@@ -241,7 +243,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display $(PICKER)/$(WORK)/ColourPicker \
-            $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
+            $(NOTIFY)/$(WORK)/Notify $(BINMOD)/$(WORK)/Bin $(DESKTOP)/$(WORK)/Desktop $(WAYLAND)/$(WORK)/WaylandServer \
             $(DEBUGGER)/$(WORK)/Debugger $(REMOTEDBG)/$(WORK)/RemoteDebug \
             $(DRAWFILE)/$(WORK)/DrawFile $(PDRIVER)/$(WORK)/PDriver $(PDUMPSPT)/$(WORK)/PDumperSpt $(PRINTSPOOL)/$(WORK)/PrintSpool \
             $(INTERNET)/$(WORK)/Internet $(DHCP)/$(WORK)/DHCP $(RESOLVER)/$(WORK)/Resolver $(DNSSD)/$(WORK)/DNSSD $(MIMEMAP)/$(WORK)/MimeMap $(VNCSERVER)/$(WORK)/VNCServer $(SSHSERVER)/$(WORK)/SSHServer $(RDPSERVER)/$(WORK)/RDPServer $(KBFLASH)/$(WORK)/KBFlash $(SHAREFS)/$(WORK)/ShareFS $(NFS)/$(WORK)/NFS $(SMB)/$(WORK)/SMB $(NETPRINTERS)/$(WORK)/NetPrinters $(CAST)/$(WORK)/Cast \
@@ -260,7 +262,7 @@ COMPONENTS := $(TOOLS) $(KERNEL) $(KERNEL)/test $(FILESW) $(RESFS) $(MSGTRANS) $
               $(DRAGASPR) $(DRAGANOBJ) $(TASKWIN) $(FILER) $(FILERSWIS) $(FILEINDEX) $(FILERACT) $(RESFILER) \
               $(SWITCHER) $(PINBOARD) $(WINDOWSCROLL) $(SHELLCLI) $(DISPLAY) $(PICKER) $(DRAWFILE) $(PDRIVER) $(PDUMPSPT) $(PRINTSPOOL) \
               $(INTERNET) $(DHCP) $(RESOLVER) $(DNSSD) $(MIMEMAP) $(VNCSERVER) $(SSHSERVER) $(RDPSERVER) $(KBFLASH) $(SHAREFS) $(NFS) $(SMB) $(NETPRINTERS) $(CAST) $(ACORNSSL) $(WEBDAV) $(SFTPFS) $(MTPFS) $(PHONELINK) $(ADB) $(JOYSTICK) $(CLOUDFS) $(WIREGUARD) $(FatFS) $(NTFS) $(EXTFS) $(UFS) $(BTRFS) $(ADFS) $(ARCHIVEFS) $(RAID) $(DEBUGGER) \
-              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(DESKTOP) $(WAYLAND) \
+              $(REMOTEDBG) $(SDCARD) $(RKVIDEO) $(RKDP) $(RGA) $(PANFROST) $(VDEC) $(VENC) $(TRYBOOT) $(NOTIFY) $(BINMOD) $(DESKTOP) $(WAYLAND) \
               $(PCI) $(NVME) $(USB) $(CAMERA) $(WIFI) $(BLUETOOTH) $(PORTABLE) $(CPUPERF) $(foreach m,$(SOUNDLIST),$(SOUND)/$(m)) $(HAL)
 
 .PHONY: all components boot card clean

@@ -148,6 +148,9 @@ PICKER   := ../../Sources/Video/UserI/Picker
 # Notify (Doc.Plans.Notifications): the desktop's notifications, quick
 # settings and the volume display.
 NOTIFY   := ../../Sources/Desktop/Notify
+# The Bin (Doc.Interface.Discs "Keeping removed objects"): what any program
+# deletes, kept on its own disc until restored or emptied.
+BINMOD   := ../../Sources/Desktop/Bin
 DESKTOP  := ../../Sources/Desktop/Desktop
 DEMO     := ../../Sources/Desktop/Demo
 # The Wayland server (Doc.Plans.Wayland), idle until *WaylandServer Start.
@@ -310,7 +313,7 @@ MODULES  := $(FILESW)/$(WORK)/FileSwitch $(RESFS)/$(WORK)/ResourceFS \
             $(COLOURS)/$(WORK)/ColourTrans $(DRAW)/$(WORK)/Draw $(FONTS)/$(WORK)/FontManager \
             $(WIMP)/$(WORK)/Wimp $(DRAGASPR)/$(WORK)/DragASprite \
             $(DRAGANOBJ)/$(WORK)/DragAnObject $(TASKWIN)/$(WORK)/TaskWindow \
-            $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(RESFILER)/$(WORK)/ResFiler \
+            $(FILER)/$(WORK)/Filer $(FILERSWIS)/$(WORK)/FilerSWIs $(FILEINDEX)/$(WORK)/FileIndex $(FILERACT)/$(WORK)/FilerAct $(BINMOD)/$(WORK)/Bin $(RESFILER)/$(WORK)/ResFiler \
             $(SWITCHER)/$(WORK)/Switcher \
             $(PINBOARD)/$(WORK)/Pinboard $(WINDOWSCROLL)/$(WORK)/WindowScroll $(SHELLCLI)/$(WORK)/ShellCLI $(DISPLAY)/$(WORK)/Display $(PICKER)/$(WORK)/ColourPicker \
             $(NOTIFY)/$(WORK)/Notify $(DESKTOP)/$(WORK)/Desktop \
@@ -384,6 +387,7 @@ components:
 	@$(MAKE) -s -C $(DISPLAY)
 	@$(MAKE) -s -C $(PICKER)
 	@$(MAKE) -s -C $(NOTIFY)
+	@$(MAKE) -s -C $(BINMOD)
 	@$(MAKE) -s -C $(DESKTOP)
 	@$(MAKE) -s -C $(DEMO)
 	@$(MAKE) -s -C $(WAYLAND)
