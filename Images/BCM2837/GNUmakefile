@@ -74,11 +74,10 @@ BOARD    := BCM2837
 BOARD_DISPLAY := Video/HWSupport/BCMVideo:BCMVideo Video/HWSupport/VideoCore:VideoCore
 # VCHIQ, the VideoCore's message queues (5.30's BCM2835 ROM order: PCI,
 # VCHIQ), then V3D, the 3D block for programs (Linux's vc4 kernel side), and
-# VideoDecode and VideoEncode for the VideoCore (BOARD=bcm2837: MMAL behind
-# /dev/video10 and /dev/video11), each in its own work directory.
+# the VideoCore's decode and encode engines through MMAL, which VideoDecode
+# and VideoEncode (Common.mk) find (Doc.Plans.VideoEngines).
 BOARD_GPU := HWSupport/VCHIQ:VCHIQ Video/HWSupport/V3D:V3D \
-             Video/HWSupport/VideoDecode:VideoDecode:work-bcm2837:BOARD=bcm2837 \
-             Video/HWSupport/VideoEncode:VideoEncode:work-bcm2837:BOARD=bcm2837
+             Video/HWSupport/VDecMMAL:VDecMMAL Video/HWSupport/VEncMMAL:VEncMMAL
 # HDMIAudio (the monitor, through the HAL's HDMI encoder) first, then
 # BCMSound (the jack, VCHIQ's "AUDS" service): SoundDMA tries the oldest
 # first, so the monitor is used when it takes audio and the jack otherwise.

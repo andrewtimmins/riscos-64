@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# VideoEncode: video encoding by the video block (Doc.Plans.VideoEncode;
-# c.module the SWIs and *VEncTest, c.v4l2 /dev/video11, c.vcenc the Pi's
-# VideoCore through MMAL, c.noenc the RK3399 until its VEPU2 is driven),
+# VideoEncode: the video encoding front end (Doc.Plans.VideoEncode and
+# VideoEngines; c.module the SWIs and *VEncTest, c.v4l2 /dev/video11,
+# c.engines the encoder modules' engines: VEncMMAL on the Pi 3), one build
+# for every board,
 # built as any module is (cmhg, the C library, GNU ld with
 # Tools.mk.module/ld, then modlink).
 #
-#   gmake          build work/VideoEncode (BOARD=bcm2837: work-bcm2837)
+#   gmake          build work/VideoEncode
 #   gmake clean
 
 include ../../../../Tools/mk/aarch64.mk
@@ -26,20 +27,14 @@ include ../../../../Tools/mk/aarch64.mk
 TOOLS    := ../../../../Tools
 BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
+VDEC     := ../VideoDecode
 WORK     := work
-BOARD    ?= rk3399
-ifeq ($(BOARD),bcm2837)
-WORK     := work-bcm2837
-ENGINE   := vcenc
-else
-ENGINE   := noenc
-endif
 OBJ      := $(WORK)/o
-SOURCES  := module v4l2 rgbyuv $(ENGINE)
+SOURCES  := module v4l2 rgbyuv engines
 OBJECTS  := $(OBJ)/VideoEncodeHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/rgbyuv_neon.o \
             $(OBJ)/resources.s.o
 
-CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/work/inc
+CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(VDEC)/$(WORK)/inc -I$(KERNELLIB)/work/inc
 
 LIBRARIES := $(KERNELLIB)/work/libkernellib.a
 
@@ -50,6 +45,7 @@ all: $(WORK)/VideoEncode
 
 headers:
 	$(call link_headers,$(WORK)/inc)
+	@$(MAKE) -s -C $(VDEC) headers
 
 libraries: $(LIBRARIES)
 
@@ -68,7 +64,7 @@ $(OBJ)/VideoEncodeHdr.s $(OBJ)/VideoEncodeHdr.h &: cmhg/VideoEncodeHdr VersionNu
 $(OBJ)/VideoEncodeHdr.o: $(OBJ)/VideoEncodeHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/%.o: c/% h/venc h/mmalmsg $(OBJ)/VideoEncodeHdr.h | libraries headers
+$(OBJ)/%.o: c/% $(wildcard h/*) $(OBJ)/VideoEncodeHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The NEON conversion (c.rgbyuv), called only inside an OS_SIMD claim

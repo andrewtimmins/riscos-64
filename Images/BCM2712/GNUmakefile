@@ -59,13 +59,14 @@ BOARD    := BCM2712
 # taken it, which otherwise refuses to start with one line saying why.
 BOARD_DISPLAY := Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
                  Video/HWSupport/HDMI1Display:HDMI1Display
-# V3D, the V3D 7.1's driver when HAL_GPU says so (Doc.Plans.Pi5GPU 3.1);
-# VideoDecode for the BCM2712's HEVC block (BOARD=bcm2712, its own work
-# directory: 3.7); VideoEncode's default build, which says there is no
-# encoder (the Pi 5 has none), for Cast and the screen recorder.
-BOARD_GPU := Video/HWSupport/V3D:V3D \
-             Video/HWSupport/VideoDecode:VideoDecode:work-bcm2712:BOARD=bcm2712 \
-             Video/HWSupport/VideoEncode:VideoEncode
+# V3D, the V3D 7.1's driver when HAL_GPU says so (Doc.Plans.Pi5GPU 3.1).
+# VDecRPIVID, the HEVC block's engine (HAL_VideoCodec, Doc.Plans.
+# VideoEngines); H.264 decode and all encoding are Common.mk's software
+# engines (VDecSoft, VEncSoft), as the Pi 5 has no block for them.
+# RP1Camera, the CAM/DISP connectors' camera engine (HAL_Camera, Camera
+# h.camengine), refusing with a line in the log when no sensor answers.
+BOARD_GPU := Video/HWSupport/V3D:V3D Video/HWSupport/VDecRPIVID:VDecRPIVID \
+             HWSupport/RP1Camera:RP1Camera
 # HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), and
 # RP1Sound on the header's I2S where an overlay or a boot word names a codec
 # (HAL c.audio; without one it refuses to start, a line in the log).  No

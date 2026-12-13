@@ -40,7 +40,7 @@ endif
 INC      := work/inc
 
 C_SOURCES := boot init fdt uart serial entries exception gic timer smp random mailbox video rp1 rp1irq storage watchdog gpio bmu cpuperf wifi hdmiaudio brcmpcie pcieenum mip pcie audio dwiic iic camera bootdev \
-             dispcalc disp6 display gpu
+             dispcalc disp6 display gpu vcodec
 SHARED    := log cmos
 S_SOURCES := start entries
 

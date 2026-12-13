@@ -1,0 +1,1005 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* vcengine.c: the Pi's VideoCore H.264 decoder as a stateful VideoDecode
+ * engine (Doc.Plans.VideoDecode 5.1; since 13/12/2026 the VDecMMAL
+ * module's, c.module making it a vdec_engine_t, Doc.Plans.VideoEngines).  The
+ * MMAL protocol over VCHIQ is the MMAL module's (HWSupport.MMAL c.mmal,
+ * whose comment has the sources); this keeps one ril.video_decode
+ * component for as long as a V4L2 file streams:
+ *
+ *   - Input: four buffers of the engine's own (PCI_RAMAlloc), each an
+ *     access unit copied in by eng_feed in the caller's QBUF and sent by
+ *     the worker with BUFFER_FROM_HOST and a bulk transmit.
+ *   - Output: the V4L2 CAPTURE buffers themselves (the frame pool's),
+ *     given to the output port as they are queued; the VideoCore's frame
+ *     arrives by bulk receive straight into them, in display order, and
+ *     is handed to c.v4l2 (v4l2_frame) with its timestamp.  I420 at the
+ *     port's stride and slice height (V4L2's YU12).
+ *   - A format change (EFCH): the output port disabled, set, enabled,
+ *     and the buffers given again, as the MMAL module does.
+ *   - Everything that talks to the VideoCore runs on the engine's worker
+ *     (OS_Worker), woken by the VCHIQ callback and by c.v4l2's requests:
+ *     a caller's QBUF never waits for the VideoCore. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "mmalmsg.h"
+#include "mmalshim.h"
+
+#define VCHI_FLAGS_NONE                      0x0
+#define VCHI_FLAGS_CALLBACK_WHEN_OP_COMPLETE 0x2
+#define VCHI_FLAGS_BLOCK_UNTIL_QUEUED        0x4
+#define CB_MSG_AVAILABLE            1
+#define CB_BULK_RECEIVED            4
+#define CB_BULK_SENT                5
+#define CB_SERVICE_CLOSED           8
+#define CB_BULK_RECEIVE_ABORTED     18
+#define CB_BULK_TRANSMIT_ABORTED    19
+
+typedef struct {
+  struct { uint32_t version, version_min; } version;
+  int32_t  service_id;
+  void    *connection;
+  uint32_t rx_fifo_size, tx_fifo_size;
+  void   (*callback)(void *param, int reason, void *handle);
+  void    *callback_param;
+  int32_t  want_unaligned_bulk_rx, want_unaligned_bulk_tx, want_crc;
+} service_creation_t;
+
+#define INPUTS     4u
+#define INPUT_BYTES (512u * 1024u)
+#define CAPS       24u
+#define CTX_CAP    100u                 /* client_context of CAPTURE buffer i: 101 + i */
+/* Output buffers with the VideoCore at once.  Each one given is also a
+ * frame-sized buffer in the VideoCore's own memory (the gpu_mem split,
+ * 64 MB on our card) for as long as the port is enabled: seven at 1080p
+ * (22 MB) left it no room to decode, and it sent ERRO events (ENOMEM)
+ * instead of frames, 28/11.  The V4L2 CAPTURE buffers past these wait on
+ * the host side until one comes back. */
+#define VC_BUFS    3u
+static unsigned vc_bufs = VC_BUFS;        /* this session's: 2 for frames over 2 MB */
+/* The input port's buffer size, also taken from the VideoCore's memory for
+ * each of the four: VideoDecode$VCInputKB (64 to 512) for tests. */
+static uint32_t input_bytes = INPUT_BYTES;
+
+static unsigned var_number(const char *name, unsigned lo, unsigned hi)
+{
+  char v[12];
+  long n = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, v, (long)sizeof v - 1, 0L, 0L, &n) != NULL ||
+      n <= 0)
+    return 0;
+  v[n] = 0;
+  return atoi(v) >= (int)lo && atoi(v) <= (int)hi ? (unsigned)atoi(v) : 0u;
+}
+
+/* --- events from the VCHIQ callback --------------------------------------------- */
+
+enum { EV_MESSAGE, EV_BULK_RECEIVED, EV_BULK_SENT, EV_BULK_ABORTED, EV_CLOSED };
+typedef struct {
+  uint32_t   kind, length;
+  uintptr_t  bulk;
+  mmal_msg_t msg;
+} event_t;
+
+#define EVENTS 256u
+static event_t           ring[EVENTS];
+static volatile uint32_t ring_in, ring_out, events_ready;
+static unsigned long     ring_lost;
+static void             *service;
+static long              instance;
+static unsigned long     worker;
+
+static uint64_t ticks(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t us_of(uint64_t t)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return t * 1000000u / (f ? f : 19200000u);
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, (long)worker);
+}
+
+static void push(uint32_t kind, uintptr_t bulk)
+{
+  uint32_t in = ring_in;
+  event_t *e;
+  if (in - __atomic_load_n(&ring_out, __ATOMIC_ACQUIRE) >= EVENTS) {
+    /* Full: the message is still taken off VCHIQ's queue, or the
+     * VideoCore's slots fill and the service stops (as it did, 28/11). */
+    static mmal_msg_t scratch;
+    long size = 0;
+    ring_lost++;
+    if (kind == EV_MESSAGE)
+      (void)_swix(VCHIQ_MsgDequeue, _INR(0, 3) | _OUT(2), (long)(uintptr_t)service, &scratch,
+                  (long)sizeof scratch, (long)VCHI_FLAGS_NONE, &size);
+    wake_worker();
+    return;
+  }
+  e = &ring[in % EVENTS];
+  e->kind = kind;
+  e->bulk = bulk;
+  e->length = 0;
+  if (kind == EV_MESSAGE) {
+    long size = 0;
+    if (_swix(VCHIQ_MsgDequeue, _INR(0, 3) | _OUT(2), (long)(uintptr_t)service, &e->msg,
+              (long)sizeof e->msg, (long)VCHI_FLAGS_NONE, &size) != NULL)
+      return;
+    e->length = (uint32_t)size;
+  }
+  __atomic_store_n(&ring_in, in + 1, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&events_ready, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&events_ready, 1L);
+  wake_worker();
+}
+
+static void service_callback(void *param, int reason, void *handle)
+{
+  (void)param;
+  switch (reason) {
+    case CB_MSG_AVAILABLE: push(EV_MESSAGE, 0); break;
+    case CB_BULK_RECEIVED: push(EV_BULK_RECEIVED, (uintptr_t)handle); break;
+    case CB_BULK_SENT: push(EV_BULK_SENT, (uintptr_t)handle); break;
+    case CB_BULK_RECEIVE_ABORTED:
+    case CB_BULK_TRANSMIT_ABORTED: push(EV_BULK_ABORTED, (uintptr_t)handle); break;
+    case CB_SERVICE_CLOSED: push(EV_CLOSED, 0); break;
+    default: break;
+  }
+}
+
+static event_t *next_event(unsigned ms)
+{
+  uint64_t start = ticks();
+  for (;;) {
+    uint32_t out = ring_out, c;
+    if (out != __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE))
+      return &ring[out % EVENTS];
+    if (us_of(ticks() - start) >= (uint64_t)ms * 1000u)
+      return NULL;
+    c = __atomic_load_n(&events_ready, __ATOMIC_ACQUIRE);
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&events_ready, (long)c, 20000000L);
+  }
+}
+
+static void done_event(void)
+{
+  __atomic_store_n(&ring_out, ring_out + 1, __ATOMIC_RELEASE);
+}
+
+/* --- the session ------------------------------------------------------------------- */
+
+typedef struct {
+  vdec_dma_t mem;
+  bool       with_vc, receiving, filled;   /* filled: data copied in, not yet sent */
+  uint32_t   length, flags;
+  int64_t    pts;
+} inbuf_t;
+
+typedef struct {
+  vdec_dma_t mem;                          /* the CAPTURE buffer's */
+  bool       given, wanted, with_vc, receiving;
+  uint32_t   length, flags;
+  int64_t    pts;
+} capbuf_t;
+
+static struct vdec_mutex lock;            /* everything below */
+static void      *owner;                  /* the V4L2 file streaming, or NULL */
+static bool       want_start, started, want_stop, want_drain, drain_sent, failed;
+static uint32_t   width, height, cap_bytes;
+static unsigned   ncaps;
+static inbuf_t    inputs[INPUTS];
+static capbuf_t   caps[CAPS];
+static volatile uint32_t stop_done;
+static uint32_t   component, port_control, port_input, port_output, next_context = 1;
+static mmal_msg_t input_info, output_info;
+static uint64_t   n_frames, n_fed, n_given, n_empty, n_failed, n_changes, n_events, n_inputs_back;
+static uint32_t   last_w, last_h, last_min, last_space;
+static uint64_t   n_by_kind[5], n_other, n_stray, n_errors_vc;
+static bool       fail_told;
+
+/* The session has failed: the program is given an empty last frame in a
+ * CAPTURE buffer it queued, so a player sees the end of the stream (and
+ * its OUTPUT buffers come back with the error flag) instead of waiting
+ * for frames that will not come. */
+static void fail_owner(void)
+{
+  void    *who;
+  unsigned pick = CAPS;
+  vdec_mutex_lock(&lock);
+  who = owner;
+  if (!fail_told)
+    for (unsigned i = 0; i < ncaps && pick == CAPS; i++)
+      if (caps[i].wanted && !caps[i].receiving) {
+        pick = i;
+        caps[i].wanted = caps[i].with_vc = caps[i].given = false;
+      }
+  if (pick != CAPS)
+    fail_told = true;
+  vdec_mutex_unlock(&lock);
+  if (who != NULL && pick != CAPS)
+    v4l2_frame(who, pick, 0, 0, true);
+  if (who != NULL)
+    v4l2_engine_ready(who);
+}
+static const char *volatile phase = "idle"; /* what the worker is doing, for *VDecInfo */
+static bool       vc_silent;              /* a reply never came: the teardown asks nothing more */
+
+/* An event nothing expected: counted, and the first few logged. */
+static void note_other(const event_t *e)
+{
+  n_other++;
+  if (n_other <= 12) {
+    if (e->kind == EV_MESSAGE && e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST) {
+      char c[5];
+      memcpy(c, &e->msg.u.event.cmd, 4);
+      c[4] = 0;
+      vdec_log("VideoDecode: MMAL event %s on port type %u, %u bytes, status %u", c,
+               (unsigned)e->msg.u.event.port_type, (unsigned)e->msg.u.event.length,
+               (unsigned)e->msg.h.status);
+    } else
+      vdec_log("VideoDecode: MMAL %s %u, context %u, status %u, unexpected",
+               e->kind == EV_MESSAGE ? "message" : "bulk event",
+               e->kind == EV_MESSAGE ? (unsigned)e->msg.h.msgid : (unsigned)e->kind,
+               e->kind == EV_MESSAGE ? (unsigned)e->msg.h.context : (unsigned)e->bulk,
+               (unsigned)e->msg.h.status);
+  }
+}
+
+static _kernel_oserror *send(mmal_msg_t *m, uint32_t msgid, size_t payload)
+{
+  m->h.magic = MMAL_MAGIC;
+  m->h.msgid = msgid;
+  m->h.control_service = 0;
+  m->h.status = 0;
+  m->h.dummy = 0;
+  return _swix(VCHIQ_MsgQueue, _INR(0, 3), (long)(uintptr_t)service, m,
+               (long)(sizeof(mmal_msg_header_t) + payload), (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED);
+}
+
+static void handle_async(event_t *e);
+
+static bool request(mmal_msg_t *m, uint32_t msgid, size_t payload, mmal_msg_t *reply, const char *what)
+{
+  uint32_t context = next_context++;
+  uint64_t start;
+  m->h.context = context;
+  phase = what;
+  if (send(m, msgid, payload) != NULL) {
+    vdec_log("VideoDecode: MMAL %s: not sent", what);
+    return false;
+  }
+  if (vc_silent)
+    return false;
+  start = ticks();
+  for (;;) {
+    /* One deadline for the reply, however many other events arrive. */
+    uint64_t gone = us_of(ticks() - start) / 1000u;
+    event_t *e = gone < 5000u ? next_event(5000u - (unsigned)gone) : NULL;
+    if (e == NULL) {
+      vdec_log("VideoDecode: MMAL %s: no reply in 5 s", what);
+      vc_silent = true;                      /* until the next session */
+      return false;
+    }
+    if (e->kind == EV_MESSAGE && e->msg.h.msgid == msgid && e->msg.h.context == context) {
+      memcpy(reply, &e->msg, e->length < sizeof *reply ? e->length : sizeof *reply);
+      done_event();
+      if (reply->h.status != 0) {
+        vdec_log("VideoDecode: MMAL %s: status %u", what, (unsigned)reply->h.status);
+        return false;
+      }
+      return true;
+    }
+    handle_async(e);
+  }
+}
+
+static bool port_info_get(uint32_t type, mmal_msg_t *reply, const char *what)
+{
+  mmal_msg_t m;
+  memset(&m, 0, sizeof m);
+  m.u.port_info_get.component_handle = component;
+  m.u.port_info_get.port_type = type;
+  m.u.port_info_get.index = 0;
+  return request(&m, MMAL_MSG_PORT_INFO_GET, sizeof m.u.port_info_get, reply, what) &&
+         reply->u.port_info.status == 0;
+}
+
+static bool port_info_set(uint32_t type, mmal_msg_t *info, const char *what)
+{
+  mmal_msg_t m, reply;
+  memset(&m, 0, sizeof m);
+  m.u.port_info_set.component_handle = component;
+  m.u.port_info_set.port_type = type;
+  m.u.port_info_set.index = 0;
+  m.u.port_info_set.port = info->u.port_info.port;
+  m.u.port_info_set.format = info->u.port_info.format;
+  m.u.port_info_set.es = info->u.port_info.es;
+  return request(&m, MMAL_MSG_PORT_INFO_SET, sizeof m.u.port_info_set, &reply, what) &&
+         reply.u.port_info.status == 0;
+}
+
+static bool port_action(uint32_t port, mmal_msg_t *info, uint32_t action, const char *what)
+{
+  mmal_msg_t m, reply;
+  memset(&m, 0, sizeof m);
+  m.u.port_action.component_handle = component;
+  m.u.port_action.port_handle = port;
+  m.u.port_action.action = action;
+  if (info != NULL)
+    m.u.port_action.port = info->u.port_info.port;
+  return request(&m, MMAL_MSG_PORT_ACTION, sizeof m.u.port_action, &reply, what) &&
+         reply.u.reply.status == 0;
+}
+
+static bool send_buffer(uint32_t context, uint32_t port, const vdec_dma_t *mem, uint32_t length,
+                        uint32_t flags, int64_t pts)
+{
+  mmal_msg_t m;
+  memset(&m, 0, sizeof m);
+  m.u.buffer.drvbuf.magic = MMAL_MAGIC;
+  m.u.buffer.drvbuf.component_handle = component;
+  m.u.buffer.drvbuf.port_handle = port;
+  m.u.buffer.drvbuf.client_context = context;
+  m.u.buffer.buffer_header.data = mem->phys + 0xC0000000u;
+  m.u.buffer.buffer_header.alloc_size = mem->bytes;
+  m.u.buffer.buffer_header.length = length;
+  m.u.buffer.buffer_header.flags = flags;
+  m.u.buffer.buffer_header.pts = pts;
+  m.u.buffer.buffer_header.dts = MMAL_TIME_UNKNOWN;
+  phase = "buffer to the VideoCore";
+  if (send(&m, MMAL_MSG_BUFFER_FROM_HOST, sizeof m.u.buffer) != NULL)
+    return false;
+  phase = "bulk transmit";
+  if (length != 0 &&
+      _swix(VCHIQ_BulkQueueTransmit, _INR(0, 4), (long)(uintptr_t)service, mem->logical,
+            (long)((length + 3u) & ~3u), (long)VCHI_FLAGS_BLOCK_UNTIL_QUEUED, 0L) != NULL)
+    return false;
+  return true;
+}
+
+/* A BUFFER_TO_HOST: an input buffer free again, or an output buffer's
+ * frame to receive (or an empty one back). */
+static void buffer_back(event_t *e)
+{
+  mmal_msg_t *m = &e->msg;
+  uint32_t    ctx = m->u.buffer.drvbuf.client_context, len = m->u.buffer.buffer_header.length;
+  void       *who;
+
+  if (ctx >= 1 && ctx <= INPUTS) {
+    n_inputs_back++;
+    vdec_mutex_lock(&lock);
+    inputs[ctx - 1].with_vc = false;
+    who = owner;
+    vdec_mutex_unlock(&lock);
+    if (who != NULL)
+      v4l2_engine_ready(who);
+    return;
+  }
+  if (ctx > CTX_CAP && ctx <= CTX_CAP + ncaps) {
+    capbuf_t *c = &caps[ctx - CTX_CAP - 1];
+    c->length = len;
+    c->flags = m->u.buffer.buffer_header.flags;
+    c->pts = m->u.buffer.buffer_header.pts;
+    if (m->h.status == 0 && m->u.buffer.payload_in_message == 0 &&
+        (len != 0 || (c->flags & MMAL_BUFFER_HEADER_FLAG_EOS) != 0)) {
+      uint32_t rx = len != 0 ? (len + 3u) & ~3u : 8u;
+      if (rx > c->mem.bytes)
+        rx = c->mem.bytes;
+      c->receiving = true;
+      if (_swix(VCHIQ_BulkQueueReceive, _INR(0, 4), (long)(uintptr_t)service, c->mem.logical, (long)rx,
+                (long)(VCHI_FLAGS_CALLBACK_WHEN_OP_COMPLETE | VCHI_FLAGS_BLOCK_UNTIL_QUEUED),
+                (long)ctx) == NULL)
+        return;
+      c->receiving = false;
+    }
+    if (m->h.status != 0)
+      n_failed++;
+    else
+      n_empty++;
+    c->with_vc = false;                    /* empty (a disable) or failed: given again later */
+    c->given = false;
+    return;
+  }
+  n_stray++;
+  note_other(e);
+}
+
+static void frame_arrived(uint32_t ctx)
+{
+  capbuf_t *c;
+  void     *who;
+  bool      eos;
+  if (ctx <= CTX_CAP || ctx > CTX_CAP + ncaps)
+    return;
+  c = &caps[ctx - CTX_CAP - 1];
+  c->receiving = false;
+  c->with_vc = false;
+  c->given = false;
+  c->wanted = false;
+  eos = (c->flags & MMAL_BUFFER_HEADER_FLAG_EOS) != 0;
+  vdec_pool_after(&c->mem);
+  vdec_mutex_lock(&lock);
+  who = owner;
+  vdec_mutex_unlock(&lock);
+  if (c->length != 0)
+    n_frames++;
+  if (who != NULL)
+    v4l2_frame(who, ctx - CTX_CAP - 1, c->length, c->pts, eos);
+}
+
+static mmal_format_changed_t change;
+static bool                  change_pending;
+
+static void handle_async(event_t *e)
+{
+  n_events++;
+  if (e->kind < 5)
+    n_by_kind[e->kind]++;
+  switch (e->kind) {
+    case EV_MESSAGE:
+      if (e->msg.h.msgid == MMAL_MSG_BUFFER_TO_HOST)
+        buffer_back(e);
+      else if (e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST &&
+               e->msg.u.event.cmd == MMAL_EVENT_FORMAT_CHANGED &&
+               e->msg.u.event.port_type == MMAL_PORT_TYPE_OUTPUT) {
+        memcpy(&change, e->msg.u.event.data, sizeof change);
+        change_pending = true;
+        n_changes++;
+        last_w = change.es.video.width;
+        last_h = change.es.video.height;
+        last_min = change.buffer_size_min;
+        last_space = change.es.video.color_space;
+        vdec_log("VideoDecode: MMAL format change: %ux%u, colour space &%08X, buffers min %u of %u, "
+                 "recommended %u of %u",
+                 (unsigned)last_w, (unsigned)last_h, (unsigned)last_space, (unsigned)change.buffer_num_min,
+                 (unsigned)change.buffer_size_min, (unsigned)change.buffer_num_recommended,
+                 (unsigned)change.buffer_size_recommended);
+      } else if (e->msg.h.msgid == MMAL_MSG_EVENT_TO_HOST &&
+                 e->msg.u.event.cmd == MMAL_EVENT_ERROR) {
+        uint32_t status = 0;
+        if (e->msg.u.event.length >= 4)
+          memcpy(&status, e->msg.u.event.data, 4);
+        n_errors_vc++;
+        if (!failed)
+          vdec_log("VideoDecode: MMAL error event, status %u%s: the session fails", (unsigned)status,
+                   status == 1 ? " (ENOMEM: the VideoCore's memory, gpu_mem, is too small)" : "");
+        failed = true;
+        fail_owner();
+      } else
+        note_other(e);
+      break;
+    case EV_BULK_RECEIVED:
+      frame_arrived((uint32_t)e->bulk);
+      break;
+    case EV_BULK_ABORTED:
+      note_other(e);
+      if (e->bulk > CTX_CAP && e->bulk <= CTX_CAP + ncaps) {
+        caps[e->bulk - CTX_CAP - 1].receiving = false;
+        caps[e->bulk - CTX_CAP - 1].with_vc = false;
+        caps[e->bulk - CTX_CAP - 1].given = false;
+      }
+      break;
+    case EV_CLOSED:
+      failed = true;
+      break;
+    default:
+      break;
+  }
+  done_event();
+}
+
+/* CAPTURE buffers wanted and not with the VideoCore: given to it.  The
+ * lock is held only to choose them, never across VCHIQ. */
+static void give_outputs(void)
+{
+  unsigned   pick[CAPS], n = 0;
+  vdec_dma_t mem[CAPS];
+  unsigned   out = 0;
+  vdec_mutex_lock(&lock);
+  for (unsigned i = 0; i < ncaps; i++)
+    if (caps[i].with_vc)
+      out++;
+  for (unsigned i = 0; i < ncaps && out < vc_bufs; i++) {
+    capbuf_t *c = &caps[i];
+    if (c->wanted && !c->with_vc && !c->given) {
+      out++;
+      c->with_vc = c->given = true;
+      mem[n] = c->mem;
+      pick[n++] = i;
+    }
+  }
+  vdec_mutex_unlock(&lock);
+  for (unsigned k = 0; k < n; k++) {
+    vdec_pool_before(&mem[k]);
+    if (send_buffer(CTX_CAP + 1 + pick[k], port_output, &mem[k], 0, 0, MMAL_TIME_UNKNOWN))
+      n_given++;
+    else {
+      caps[pick[k]].with_vc = caps[pick[k]].given = false;
+      vdec_log("VideoDecode: MMAL: an output buffer was not sent");
+    }
+  }
+}
+
+static bool reconfigure(void)
+{
+  change_pending = false;
+  if (!port_action(port_output, &output_info, MMAL_PORT_ACTION_DISABLE, "output disable"))
+    return false;
+  output_info.u.port_info.format = change.format;
+  output_info.u.port_info.es = change.es;
+  output_info.u.port_info.port.buffer_num = ncaps < vc_bufs ? ncaps : vc_bufs;
+  output_info.u.port_info.port.buffer_size = cap_bytes;
+  if (change.buffer_size_min > cap_bytes) {
+    vdec_log("VideoDecode: MMAL wants frames of %u bytes, the buffers have %u",
+             (unsigned)change.buffer_size_min, (unsigned)cap_bytes);
+    return false;
+  }
+  if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output set again") ||
+      !port_action(port_output, &output_info, MMAL_PORT_ACTION_ENABLE, "output enable again"))
+    return false;
+  for (unsigned i = 0; i < ncaps; i++)
+    caps[i].given = false;
+  return true;
+}
+
+static bool setup(void)
+{
+  service_creation_t sc;
+  mmal_msg_t         m, reply;
+  long               handle = 0;
+
+  phase = "setup";
+  vc_silent = false;
+  __atomic_store_n(&ring_out, __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+  if (_swix(VCHIQ_Initialise, _IN(0) | _OUT(0), 0L, &instance) != NULL ||
+      _swix(VCHIQ_Connect, _INR(0, 2), 0L, 0L, instance) != NULL) {
+    vdec_log("VideoDecode: no VCHIQ instance");
+    return false;
+  }
+  memset(&sc, 0, sizeof sc);
+  sc.version.version = MMAL_SERVICE_VERSION;
+  sc.version.version_min = MMAL_SERVICE_MINIMUM;
+  sc.service_id = MMAL_SERVICE_FOURCC;
+  sc.callback = service_callback;
+  if (_swix(VCHIQ_ServiceOpen, _INR(0, 1) | _OUT(0), instance, &sc, &handle) != NULL) {
+    vdec_log("VideoDecode: the MMAL service would not open");
+    (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+    instance = 0;
+    return false;
+  }
+  service = (void *)handle;
+  memset(&m, 0, sizeof m);
+  m.u.component_create.client_component = 1;
+  strcpy(m.u.component_create.name, "ril.video_decode");
+  if (!request(&m, MMAL_MSG_COMPONENT_CREATE, sizeof m.u.component_create, &reply, "create") ||
+      reply.u.component_create_reply.status != 0)
+    return false;
+  component = reply.u.component_create_reply.component_handle;
+  if (!port_info_get(MMAL_PORT_TYPE_CONTROL, &reply, "control info"))
+    return false;
+  port_control = reply.u.port_info.port_handle;
+  if (!port_action(port_control, &reply, MMAL_PORT_ACTION_ENABLE, "control enable"))
+    return false;
+  if (!port_info_get(MMAL_PORT_TYPE_INPUT, &input_info, "input info"))
+    return false;
+  port_input = input_info.u.port_info.port_handle;
+  input_info.u.port_info.format.type = MMAL_ES_TYPE_VIDEO;
+  input_info.u.port_info.format.encoding = MMAL_ENCODING_H264;
+  input_info.u.port_info.format.encoding_variant = 0;
+  input_info.u.port_info.es.video.width = width;
+  input_info.u.port_info.es.video.height = height;
+  input_info.u.port_info.es.video.crop.width = (int32_t)width;
+  input_info.u.port_info.es.video.crop.height = (int32_t)height;
+  input_info.u.port_info.es.video.frame_rate.num = 30;
+  input_info.u.port_info.es.video.frame_rate.den = 1;
+  if (!port_info_set(MMAL_PORT_TYPE_INPUT, &input_info, "input set") ||
+      !port_info_get(MMAL_PORT_TYPE_INPUT, &input_info, "input info again"))
+    return false;
+  input_info.u.port_info.port.buffer_num = INPUTS;
+  input_info.u.port_info.port.buffer_size = input_bytes;
+  if (!port_info_set(MMAL_PORT_TYPE_INPUT, &input_info, "input buffers"))
+    return false;
+  if (!port_info_get(MMAL_PORT_TYPE_OUTPUT, &output_info, "output info"))
+    return false;
+  port_output = output_info.u.port_info.port_handle;
+  output_info.u.port_info.format.type = MMAL_ES_TYPE_VIDEO;
+  output_info.u.port_info.format.encoding = MMAL_ENCODING_I420;
+  output_info.u.port_info.format.encoding_variant = 0;
+  /* Small until the stream's format change, as the MMAL module does: the
+   * firmware then makes its reference frames before the frame-sized output
+   * buffers, not after them.  Set at the full size from the start, a 1080p
+   * stream failed at its first access unit with an ERRO event (status 2,
+   * ENOSPC) on gpu_mem=64, where the MMAL module's order decodes it. */
+  output_info.u.port_info.es.video.width = 320;
+  output_info.u.port_info.es.video.height = 240;
+  output_info.u.port_info.es.video.crop.width = 320;
+  output_info.u.port_info.es.video.crop.height = 240;
+  if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output set") ||
+      !port_info_get(MMAL_PORT_TYPE_OUTPUT, &output_info, "output info again"))
+    return false;
+  output_info.u.port_info.port.buffer_num = ncaps < vc_bufs ? ncaps : vc_bufs;
+  output_info.u.port_info.port.buffer_size = output_info.u.port_info.port.buffer_size_recommended;
+  if (!port_info_set(MMAL_PORT_TYPE_OUTPUT, &output_info, "output buffers") ||
+      !port_action(port_input, &input_info, MMAL_PORT_ACTION_ENABLE, "input enable") ||
+      !port_action(port_output, &output_info, MMAL_PORT_ACTION_ENABLE, "output enable"))
+    return false;
+  memset(&m, 0, sizeof m);
+  m.u.component.component_handle = component;
+  if (!request(&m, MMAL_MSG_COMPONENT_ENABLE, sizeof m.u.component, &reply, "enable"))
+    return false;
+  return true;
+}
+
+static void teardown(void)
+{
+  mmal_msg_t m, reply;
+  if (component != 0) {
+    memset(&m, 0, sizeof m);
+    m.u.component.component_handle = component;
+    (void)request(&m, MMAL_MSG_COMPONENT_DISABLE, sizeof m.u.component, &reply, "disable");
+    (void)port_action(port_input, &input_info, MMAL_PORT_ACTION_DISABLE, "input disable");
+    (void)port_action(port_output, &output_info, MMAL_PORT_ACTION_DISABLE, "output disable");
+    /* Whatever comes back meanwhile is taken (buffers return empty). */
+    phase = "teardown drain";
+    {
+      uint64_t start = ticks();
+      while (us_of(ticks() - start) < 1000000u) {   /* a second at most */
+        event_t *e = next_event(100);
+        if (e == NULL)
+          break;
+        handle_async(e);
+      }
+    }
+    memset(&m, 0, sizeof m);
+    m.u.component.component_handle = component;
+    (void)request(&m, MMAL_MSG_COMPONENT_DESTROY, sizeof m.u.component, &reply, "destroy");
+  }
+  if (service != NULL)
+    (void)_swix(VCHIQ_ServiceClose, _IN(0), (long)(uintptr_t)service);
+  if (instance != 0)
+    (void)_swix(VCHIQ_Disconnect, _IN(0), instance);
+  service = NULL;
+  instance = 0;
+  component = 0;
+  /* Whatever the closed service still sent (its close among it) belongs
+   * to no later session. */
+  __atomic_store_n(&ring_out, __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+  phase = "idle";
+  for (unsigned i = 0; i < INPUTS; i++)
+    inputs[i].with_vc = inputs[i].filled = false;
+  for (unsigned i = 0; i < ncaps; i++)
+    caps[i].with_vc = caps[i].given = caps[i].receiving = false;
+}
+
+/* The worker: events, then what c.v4l2 asked for. */
+_kernel_oserror *vdec_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vdec_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (want_start && !started && !failed && !want_stop) {
+    want_start = false;
+    if (setup())
+      started = true;
+    else {
+      failed = true;
+      teardown();                            /* the program told below */
+    }
+  }
+  if (started) {
+    phase = "events";
+    for (event_t *e; (e = next_event(0)) != NULL;)
+      handle_async(e);
+    if (change_pending && !reconfigure())
+      failed = true;
+    for (unsigned i = 0; i < INPUTS; i++) {
+      inbuf_t *b = &inputs[i];
+      bool     go;
+      vdec_mutex_lock(&lock);
+      go = b->filled && !b->with_vc;
+      if (go) {
+        b->filled = false;
+        b->with_vc = true;
+      }
+      vdec_mutex_unlock(&lock);
+      if (go) {
+        if (send_buffer(1 + i, port_input, &b->mem, b->length, b->flags, b->pts))
+          n_fed++;
+        else
+          b->with_vc = false;
+      }
+    }
+    give_outputs();
+    phase = "waiting";
+  }
+  /* A failed session told here, on the worker, never from a caller of
+   * eng_give: that caller holds the V4L2 file's lock, which v4l2_frame
+   * takes (a deadlock, 28/11). */
+  if (failed && !fail_told && owner != NULL && !want_stop)
+    fail_owner();
+  if (want_stop) {
+    if (started || service != NULL)
+      teardown();
+    started = false;
+    want_start = false;
+    want_stop = false;
+    failed = false;
+    __atomic_add_fetch(&stop_done, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&stop_done, 8L);
+  }
+  return NULL;
+}
+
+/* --- h.engine ------------------------------------------------------------------------- */
+
+int eng_start(void *who, uint32_t w, uint32_t h, unsigned capture_buffers, uint32_t capture_bytes)
+{
+  if (worker == 0)
+    return -ENODEV;
+  vdec_mutex_lock(&lock);
+  if (owner != NULL && owner != who) {
+    vdec_mutex_unlock(&lock);
+    return -EBUSY;
+  }
+  last_space = 0;                          /* this stream's, from its format change */
+  if (owner == who && (started || want_start)) {
+    vdec_mutex_unlock(&lock);
+    return 0;
+  }
+  if (started || want_stop) {
+    vdec_mutex_unlock(&lock);
+    vdec_log("VideoDecode: MMAL: the last session has not closed yet");
+    return -EBUSY;
+  }
+  for (unsigned i = 0; i < INPUTS; i++)
+    if (inputs[i].mem.logical == NULL && !vdec_dma_alloc(&inputs[i].mem, INPUT_BYTES)) {
+      vdec_mutex_unlock(&lock);
+      return -ENOMEM;
+    }
+  owner = who;
+  width = w;
+  height = h;
+  ncaps = capture_buffers < CAPS ? capture_buffers : CAPS;
+  cap_bytes = capture_bytes;
+  /* Fewer in the VideoCore's memory for large frames; VideoDecode$VCBuffers
+   * (1 to 8) overrides, for tests. */
+  vc_bufs = capture_bytes > 2u * 1024u * 1024u ? 2u : VC_BUFS;
+  if (var_number("VideoDecode$VCBuffers", 1, 8) != 0)
+    vc_bufs = var_number("VideoDecode$VCBuffers", 1, 8);
+  input_bytes = INPUT_BYTES;
+  if (var_number("VideoDecode$VCInputKB", 64, 512) != 0)
+    input_bytes = var_number("VideoDecode$VCInputKB", 64, 512) * 1024u;
+  failed = drain_sent = want_drain = fail_told = false;
+  want_start = true;
+  vdec_mutex_unlock(&lock);
+  wake_worker();
+  return 0;
+}
+
+int eng_feed(void *who, const uint8_t *data, uint32_t length, int64_t pts_us)
+{
+  int r = -EAGAIN;
+  if (length > input_bytes)
+    return -ENOSPC;
+  vdec_mutex_lock(&lock);
+  if (owner != who || failed)
+    r = -EIO;
+  else
+    for (unsigned i = 0; i < INPUTS && r == -EAGAIN; i++)
+      if (!inputs[i].with_vc && !inputs[i].filled) {
+        memcpy(inputs[i].mem.logical, data, length);
+        inputs[i].length = length;
+        inputs[i].flags = MMAL_BUFFER_HEADER_FLAG_FRAME_END;
+        inputs[i].pts = pts_us;
+        inputs[i].filled = true;
+        r = 0;
+      }
+  vdec_mutex_unlock(&lock);
+  if (r == 0)
+    wake_worker();
+  return r;
+}
+
+void eng_give(void *who, unsigned index, const vdec_dma_t *mem)
+{
+  vdec_mutex_lock(&lock);
+  if (owner == who && index < ncaps) {
+    caps[index].mem = *mem;
+    caps[index].wanted = true;
+  }
+  vdec_mutex_unlock(&lock);
+  wake_worker();                           /* a failed session tells it there (fail_owner) */
+}
+
+void eng_drain(void *who)
+{
+  bool sent = false;
+  vdec_mutex_lock(&lock);
+  if (owner == who && !drain_sent)
+    for (unsigned i = 0; i < INPUTS && !sent; i++)
+      if (!inputs[i].with_vc && !inputs[i].filled) {
+        inputs[i].length = 0;
+        inputs[i].flags = MMAL_BUFFER_HEADER_FLAG_EOS;
+        inputs[i].pts = MMAL_TIME_UNKNOWN;
+        inputs[i].filled = true;
+        sent = drain_sent = true;
+      }
+  vdec_mutex_unlock(&lock);
+  if (sent)
+    wake_worker();
+}
+
+/* Waits up to ms for stop_done to move from seen.  OS_Futex is for
+ * programs: in the kernel's own context (a descriptor released at a
+ * program's exit) it fails at once, so the wait is timed by the counter,
+ * not by the number of futex calls (the 100 calls of 100 ms each gave up
+ * at once there, 28/11). */
+static bool wait_stopped(uint32_t seen, unsigned ms)
+{
+  uint64_t start = ticks();
+  while (__atomic_load_n(&stop_done, __ATOMIC_ACQUIRE) == seen) {
+    if (us_of(ticks() - start) >= (uint64_t)ms * 1000u)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&stop_done, (long)seen, 100000000L);
+  }
+  return true;
+}
+
+void eng_stop(void *who)
+{
+  uint32_t seen;
+  vdec_mutex_lock(&lock);
+  if (owner != who) {
+    vdec_mutex_unlock(&lock);
+    return;
+  }
+  seen = __atomic_load_n(&stop_done, __ATOMIC_ACQUIRE);
+  want_stop = true;
+  vdec_mutex_unlock(&lock);
+  wake_worker();
+  (void)wait_stopped(seen, 10000u);
+  vdec_mutex_lock(&lock);
+  owner = NULL;
+  if (__atomic_load_n(&stop_done, __ATOMIC_ACQUIRE) != seen) {
+    memset(caps, 0, sizeof caps);
+    ncaps = 0;
+  } else
+    vdec_log("VideoDecode: MMAL: the worker did not stop in 10 s (%s)", phase);
+  vdec_mutex_unlock(&lock);
+}
+
+/* The stream's colours as the VideoCore's decoder reported them in its
+ * last format change (MMAL_ES_FORMAT_T's video.color_space, userland
+ * mmal_formats.h MMAL_COLOR_SPACE_*: fourccs), as ImportYUV's bits. */
+uint32_t eng_colour(void *who)
+{
+  (void)who;
+  switch (last_space) {
+    case MMAL_FOURCC('Y', '7', '0', '9'):          /* ITUR_BT709 */
+    case MMAL_FOURCC('Y', '2', '4', '0'):          /* SMPTE240M: BT.709's primaries */
+      return 1u;
+    case MMAL_FOURCC('Y', '6', '0', '1'):          /* ITUR_BT601 */
+    case MMAL_FOURCC('Y', '_', 'B', 'G'):          /* BT470_2_BG */
+    case MMAL_FOURCC('Y', '_', '_', 'M'):          /* BT470_2_M */
+    case MMAL_FOURCC('Y', 'F', 'C', 'C'):          /* FCC */
+      return 2u;
+    case MMAL_FOURCC('Y', 'J', 'F', 'I'):          /* JPEG_JFIF: BT.601, full range */
+    case MMAL_FOURCC('Y', 'Y', '1', '6'):          /* JFIF_Y16_255 */
+      return 2u | 4u;
+    default:
+      return 0;
+  }
+}
+
+bool eng_running(void *who)
+{
+  /* A failed session still counts (its feeds answer EIO), or c.v4l2's pump
+   * would start it again on every wake. */
+  return owner == who && (started || want_start || failed);
+}
+
+void vdec_engine_setup(void *pw);
+void vdec_engine_setup(void *pw)
+{
+  extern void vdec_work_entry(void);
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vdec_work_entry, pw, "VideoDecode", -1L, &worker) != NULL)
+    worker = 0;
+}
+
+/* Whether the module may not go yet: a session's teardown did not finish
+ * (module.c asks before finalising; the worker cannot be stopped while its
+ * routine runs, and VCHIQ still holds our callback until ServiceClose). */
+bool vdec_engine_busy(void);
+bool vdec_engine_busy(void)
+{
+  if (worker != 0 && (started || want_stop || want_start || service != NULL)) {
+    uint32_t seen = __atomic_load_n(&stop_done, __ATOMIC_ACQUIRE);
+    want_stop = true;
+    wake_worker();
+    if (!wait_stopped(seen, 15000u))
+      return true;
+  }
+  return service != NULL;
+}
+
+void vdec_engine_final(void);
+void vdec_engine_final(void)
+{
+  /* A session still closing (its program gone, the worker tearing the
+   * component down): finished first, or the VideoCore's MMAL service is
+   * left with a component nobody destroys and answers nothing more until
+   * a restart (seen 28/11). */
+  if (worker != 0 && (started || want_stop || service != NULL)) {
+    uint32_t seen = __atomic_load_n(&stop_done, __ATOMIC_ACQUIRE);
+    want_stop = true;
+    wake_worker();
+    (void)wait_stopped(seen, 15000u);
+  }
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, (long)worker);
+  worker = 0;
+  for (unsigned i = 0; i < INPUTS; i++)
+    vdec_dma_free(&inputs[i].mem);
+}
+
+void mmal_describe(void)
+{
+  printf("VideoDecode: BCM2837 VideoCore IV H.264 decoder (MMAL over VCHIQ): worker %s; %s\n",
+         worker != 0 ? "started" : "NOT started", started ? "a session open" : "idle");
+  /* MPEG-2 and VC-1 are decoded by the VideoCore only with a licence key
+   * bought for that board (the firmware's codec_enabled MPG2 / WVC1, which
+   * *VCHIQTest asks); none is assumed or worked around, so /dev/video10
+   * offers H.264 alone and FFmpeg's mpeg2_v4l2m2m finds no MPEG-2 format
+   * (players then decode MPEG-2 in software). */
+  printf("  formats: H.264 only; MPEG-2 and VC-1 not offered (licence keys; *VCHIQTest shows codec_enabled)\n");
+  printf("  %llu access units fed (%llu back), %llu frames back; %llu output buffers given, "
+         "%llu back empty, %llu failed; %llu events, %lu lost; %llu format changes (last %ux%u, "
+         "buffers of %u bytes at least, colour space &%08X)\n", (unsigned long long)n_fed, (unsigned long long)n_inputs_back,
+         (unsigned long long)n_frames, (unsigned long long)n_given, (unsigned long long)n_empty,
+         (unsigned long long)n_failed, (unsigned long long)n_events, ring_lost,
+         (unsigned long long)n_changes, (unsigned)last_w, (unsigned)last_h, (unsigned)last_min,
+         (unsigned)last_space);
+  printf("  state: owner %s, want_start %d, started %d, want_stop %d, failed %d, drain %d; worker: %s; "
+         "%u output buffers with the VideoCore at most\n", owner != NULL ? "set" : "none", want_start,
+         started, want_stop, failed, drain_sent, phase, vc_bufs);
+  printf("  events: %llu messages, %llu bulk received, %llu bulk sent, %llu aborted, %llu closed; "
+         "%llu unexpected (%llu stray buffers)\n", (unsigned long long)n_by_kind[EV_MESSAGE],
+         (unsigned long long)n_by_kind[EV_BULK_RECEIVED], (unsigned long long)n_by_kind[EV_BULK_SENT],
+         (unsigned long long)n_by_kind[EV_BULK_ABORTED], (unsigned long long)n_by_kind[EV_CLOSED],
+         (unsigned long long)n_other, (unsigned long long)n_stray);
+  if (n_errors_vc != 0)
+    printf("  %llu error events from the VideoCore\n", (unsigned long long)n_errors_vc);
+}

@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev
+C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev vcodec
 SHARED    := log cmos
 S_SOURCES := start entries
 

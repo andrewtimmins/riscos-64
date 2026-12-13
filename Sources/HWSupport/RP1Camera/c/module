@@ -1,0 +1,1177 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: RP1Camera, the Raspberry Pi RP1's camera front ends as a
+ * camera engine (Camera h.camengine; Doc.Plans.VideoEngines 6).  Each
+ * port HAL_Camera offers (Kernel h.halapi, entry 152) is a Synopsys
+ * DesignWare CSI-2 host and D-PHY, with RP1's CSI-2 DMA writing each
+ * frame's packed RAW10 straight to memory (no PiSP front end, no ISP).
+ * The sensor is started by c.camsensor over I2C (OS_IICOp); each raw
+ * frame is made into half-size YUYV by c.debayer in this module's worker,
+ * with its own auto exposure and grey-world white balance, straight into
+ * the Camera module's buffer (host->frame_done gives the next).  Until
+ * 13/12/2026 this was the Camera module's c.csi; it is a driver module of
+ * its own now, so that Camera names no board's hardware.
+ *
+ * Register facts from Linux (raspberrypi/linux rpi-6.12.y
+ * drivers/media/platform/raspberrypi/rp1_cfe: cfe.c, csi2.c, dphy.c),
+ * cited where used; no code copied.  The order of things is cfe.c's
+ * cfe_start_streaming: the channel and its first buffer, MIPICFG, the
+ * receiver (csi2_open_rx: D-PHY start, then CSI2_CTRL), the sensor last.
+ *
+ * Three things could not be checked without a board, so each is said in
+ * the log when it is relied on (Doc.Plans.RaspberryPi5 5.14):
+ *   (a) the CSI node lists an IOMMU (iommu@5280); it is taken to be
+ *       bypassed, so the DMA is given physical addresses (HAL dma_offset);
+ *       the first frame says whether it landed;
+ *   (b) the raw frames come from PCI_RAMAlloc's pool (uncached, 32 MB);
+ *   (c) the I2C is the HAL's, which runs each transfer with interrupts
+ *       masked; the chip ID read's time is said. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "simd.h"
+#include "threads.h"
+#include "time.h"
+
+#include "RP1CameraHdr.h"
+#include "camengine.h"
+#include "camsensor.h"
+#include "debayer.h"
+#include "modlog.h"
+
+/* Kernel h.halapi: HAL_Camera, and the interrupt entries. */
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_Camera     152
+#define HAL_CAMERA_INFO        0
+#define HAL_CAMERA_POWER       1
+#define HAL_CAMERA_CLOCKS      2
+
+typedef struct {
+  uint64_t csi2_base, dphy_base, mipicfg_base, fe_base, dma_offset;
+  uint32_t device, iic_bus, sensor, sensor_address, lanes, xclk_hz, cfg_hz, flags;
+} hal_camera_t;
+
+#define PORTS 2u
+
+/* csi2.c */
+#define CSI2_STATUS            0x000u
+#define CSI2_IRQ_MASK          0x020u
+#define CSI2_CTRL              0x024u
+#define CSI2_CTRL_EOP_IS_EOL   (1u << 0)
+#define CSI2_CH_CTRL           0x028u
+#define CSI2_CH_ADDR0          0x02Cu
+#define CSI2_CH_STRIDE         0x030u
+#define CSI2_CH_LENGTH         0x034u
+#define CSI2_CH_DEBUG          0x038u
+#define CSI2_CH_ADDR1          0x03Cu
+#define CSI2_CH_FRAME_SIZE     0x040u
+#define CH_DMA_EN              (1u << 0)
+#define CH_FORCE               (1u << 3)
+#define CH_IRQ_EN_FS           (1u << 13)
+#define CH_IRQ_EN_FE_ACK       (1u << 15)
+#define CH_PACK_LINE           (1u << 29)
+#define CH_VC_SHIFT            5u
+#define CH_DT_SHIFT            7u
+#define IRQ_FS0                (1u << 0)
+#define IRQ_FE0                (1u << 4)
+#define IRQ_FE_ACK0            (1u << 8)
+#define IRQ_LE0                (1u << 12)
+#define IRQ_LE_ACK0            (1u << 16)
+#define IRQ_CH0                (IRQ_FS0 | IRQ_FE0 | IRQ_FE_ACK0 | IRQ_LE0 | IRQ_LE_ACK0)
+#define IRQ_OVERFLOW           (1u << 20)
+#define DT_RAW10               0x2Bu          /* MIPI CSI-2 (cfe_fmts.h) */
+
+/* dphy.c */
+#define DPHY_N_LANES           0x004u
+#define DPHY_RESETN            0x008u
+#define DPHY_SHUTDOWNZ         0x040u
+#define DPHY_RSTZ              0x044u
+#define DPHY_TST_CTRL0         0x050u
+#define DPHY_TST_CTRL1         0x054u
+#define DPHY_HS_RX_CTRL_LANE0  0x44u
+
+/* cfe.c */
+#define MIPICFG_CFG            0x004u
+#define MIPICFG_CFG_SEL_CSI    (1u << 0)
+#define MIPICFG_INTE           0x02Cu
+#define MIPICFG_INTS           0x034u
+#define MIPICFG_INT_CSI_DMA    (1u << 0)
+
+#define RAW_BUFFERS 4u                        /* writing, armed, waiting, being made into YUYV */
+#define LANDED_MARK 0xA5u
+
+/* V4L2's ids (v4l2-controls.h), as Camera's c.uvc. */
+#define CID_EXPOSURE_AUTO      0x009A0901u
+#define CID_EXPOSURE_ABSOLUTE  0x009A0902u
+#define CID_GAIN               0x00980913u
+#define CID_AUTO_WHITE_BALANCE 0x0098090Cu
+#define AE_MANUAL              1
+#define AE_APERTURE_PRIORITY   3
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+static void cam_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void cam_log(const char *fmt, ...)
+{
+  char    line[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static uint64_t cam_now_ns(void)
+{
+  struct timespec t;
+  timespec_get(&t, TIME_UTC);
+  return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+typedef struct {
+  bool                found;
+  unsigned            port;
+  hal_camera_t        info;
+  const cs_sensor_t  *s;
+  /* Camera's camera and its buffers (h.camengine) while streaming. */
+  void               *cam;
+  const cam_engine_host_t *host;
+  uint8_t            *slot;             /* the buffer being written, NULL none */
+  cam_engine_mode_t   mode;
+  cam_engine_control_t control[4];
+  uint64_t            started_ns;
+  char                name[64];
+  volatile uint32_t  *csi2, *dphy, *cfg;
+  /* The raw frames: one block from PCI_RAMAlloc. */
+  uint8_t            *raw_block;
+  uint8_t            *copy;             /* a cached copy of the frame being made, */
+  void               *copy_block;       /* 64-byte aligned within this */
+  uint64_t            raw_phys;
+  uint32_t            raw_size, raw_stride;
+  /* Which raw buffer is where (-1 none): the receiver's two changed only
+   * in service(); the waiting one and the worker's one packed in rw (each
+   * plus one, ready in bits 0-7, work in 8-15), changed by compare and
+   * swap, so that the worker takes a frame without a lock. */
+  int                 hw_cur, hw_next;
+  volatile uint32_t   rw;
+  bool                in_frame, streaming, landed_said, irq_said;
+  volatile uint32_t   servicing, working;
+  /* Picture */
+  db_params_t         prm;
+  bool                ae, awb;
+  unsigned            exposure, gain;
+  uint32_t            frames_seen;
+  /* Counts, for *CameraInfo */
+  unsigned long       irqs, polls, frames, dropped, overflows, made, simd_copies;
+  uint64_t            make_ns, copy_ns;
+  bool                speed_said;
+} port_t;
+
+static port_t    port[PORTS];
+static void     *pw_saved;
+static long      worker;
+static bool      vector_claimed[PORTS], ticking;
+static mtx_t     iic_lock;
+static bool      iic_lock_made;
+
+/* --- the HAL and the hardware ------------------------------------------------------ */
+
+static long hal(long entry, long a0, long a1, long a2)
+{
+  long result = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), a0, a1, a2, 0L, entry, &result) !=
+      NULL)
+    return 0;
+  return result;
+}
+
+static volatile uint32_t *map(uint64_t phys, uint32_t size)
+{
+  uint64_t page = phys & ~(uint64_t)0xFFFu;
+  long     at = 0;
+
+  if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)page, (long)(size + (phys - page)),
+            &at) != NULL || at == 0)
+    return NULL;
+  return (volatile uint32_t *)(uintptr_t)(at + (long)(phys - page));
+}
+
+static inline uint32_t rd(volatile uint32_t *b, uint32_t off)
+{
+  return b[off / 4u];
+}
+
+static inline void wr(volatile uint32_t *b, uint32_t off, uint32_t v)
+{
+  b[off / 4u] = v;
+}
+
+static void sleep_us(unsigned us)
+{
+  struct timespec ts = { 0, (long)us * 1000L };
+  (void)thrd_sleep(&ts, NULL);
+}
+
+static void spin_us(unsigned us)
+{
+  uint64_t until = cam_now_ns() + (uint64_t)us * 1000u;
+  while (cam_now_ns() < until)
+    ;
+}
+
+/* --- the sensor's I2C (OS_IICOp) ------------------------------------------------------ */
+
+typedef struct {
+  unsigned bus, address;
+} iic_ctx_t;
+
+static bool iic_write(void *ctx, uint16_t reg, const uint8_t *data, unsigned n)
+{
+  static uint8_t buf[2 + 8];             /* below 4 GB: the module's own data */
+  iic_ctx_t     *i = ctx;
+  uint32_t       t[3];
+
+  if (n > 8u)
+    return false;
+  buf[0] = (uint8_t)(reg >> 8);
+  buf[1] = (uint8_t)reg;
+  memcpy(buf + 2, data, n);
+  t[0] = i->address << 1;
+  t[1] = (uint32_t)(uintptr_t)buf;
+  t[2] = 2u + n;
+  return _swix(OS_IICOp, _INR(0, 1), t, (long)(1u | (i->bus << 24))) == NULL;
+}
+
+static bool iic_read(void *ctx, uint16_t reg, uint8_t *data, unsigned n)
+{
+  static uint8_t r[2], v[8];
+  iic_ctx_t     *i = ctx;
+  uint32_t       t[6];
+
+  if (n > 8u)
+    return false;
+  r[0] = (uint8_t)(reg >> 8);
+  r[1] = (uint8_t)reg;
+  t[0] = i->address << 1;
+  t[1] = (uint32_t)(uintptr_t)r;
+  t[2] = 2;
+  t[3] = (i->address << 1) | 1u;
+  t[4] = (uint32_t)(uintptr_t)v;
+  t[5] = n;
+  if (_swix(OS_IICOp, _INR(0, 1), t, (long)(2u | (i->bus << 24))) != NULL)
+    return false;
+  memcpy(data, v, n);
+  return true;
+}
+
+static void iic_delay(void *ctx, unsigned us)
+{
+  (void)ctx;
+  sleep_us(us);
+}
+
+static void io_for(port_t *p, iic_ctx_t *ctx, cs_io_t *io, unsigned address)
+{
+  ctx->bus = p->info.iic_bus;
+  ctx->address = address;
+  io->write = iic_write;
+  io->read = iic_read;
+  io->delay_us = iic_delay;
+  io->ctx = ctx;
+}
+
+static bool sensor_io(port_t *p, bool (*fn)(const cs_io_t *, const cs_sensor_t *))
+{
+  iic_ctx_t ctx;
+  cs_io_t   io;
+  bool      ok;
+
+  io_for(p, &ctx, &io, p->s->address);
+  (void)mtx_lock(&iic_lock);
+  ok = fn(&io, p->s);
+  (void)mtx_unlock(&iic_lock);
+  return ok;
+}
+
+static bool sensor_exposure(port_t *p, unsigned lines, unsigned gain)
+{
+  iic_ctx_t ctx;
+  cs_io_t   io;
+  bool      ok;
+
+  io_for(p, &ctx, &io, p->s->address);
+  (void)mtx_lock(&iic_lock);
+  ok = cs_set_exposure(&io, p->s, lines) && cs_set_gain(&io, p->s, gain);
+  (void)mtx_unlock(&iic_lock);
+  return ok;
+}
+
+/* --- the receiver ------------------------------------------------------------------- */
+
+static uint64_t raw_phys(port_t *p, int i)
+{
+  return p->raw_phys + (uint64_t)i * p->raw_size + p->info.dma_offset;
+}
+
+/* csi2.c csi2_set_buffer: ADDR0 last, as writing it latches the rest. */
+static void arm(port_t *p, int i)
+{
+  uint64_t a = raw_phys(p, i) >> 4;
+
+  wr(p->csi2, CSI2_CH_LENGTH, p->raw_size >> 4);
+  wr(p->csi2, CSI2_CH_STRIDE, p->raw_stride >> 4);
+  wr(p->csi2, CSI2_CH_ADDR1, (uint32_t)(a >> 32));
+  wr(p->csi2, CSI2_CH_ADDR0, (uint32_t)a);
+  p->hw_next = i;
+}
+
+/* dphy.c dphy_set_hsfreqrange: the databook's table (Table 5-1), by the
+ * lane rate's upper bound. */
+static const uint16_t hsfreq[][2] = {
+  { 89, 0x00 },   { 99, 0x10 },   { 109, 0x20 },  { 129, 0x01 },  { 139, 0x11 },
+  { 149, 0x21 },  { 169, 0x02 },  { 179, 0x12 },  { 199, 0x22 },  { 219, 0x03 },
+  { 239, 0x13 },  { 249, 0x23 },  { 269, 0x04 },  { 299, 0x14 },  { 329, 0x05 },
+  { 359, 0x15 },  { 399, 0x25 },  { 449, 0x06 },  { 499, 0x16 },  { 549, 0x07 },
+  { 599, 0x17 },  { 649, 0x08 },  { 699, 0x18 },  { 749, 0x09 },  { 799, 0x19 },
+  { 849, 0x29 },  { 899, 0x39 },  { 949, 0x0A },  { 999, 0x1A },  { 1049, 0x2A },
+  { 1099, 0x3A }, { 1149, 0x0B }, { 1199, 0x1B }, { 1249, 0x2B }, { 1299, 0x3B },
+  { 1349, 0x0C }, { 1399, 0x1C }, { 1449, 0x2C }, { 1500, 0x3C },
+};
+
+static void tst_ctrl0(port_t *p, uint32_t mask, uint32_t v)
+{
+  wr(p->dphy, DPHY_TST_CTRL0, (rd(p->dphy, DPHY_TST_CTRL0) & ~mask) | v);
+}
+
+static void tst_ctrl1(port_t *p, uint32_t mask, uint32_t v)
+{
+  wr(p->dphy, DPHY_TST_CTRL1, (rd(p->dphy, DPHY_TST_CTRL1) & ~mask) | v);
+}
+
+/* dphy.c dphy_transaction: tstclk is CTRL0 bit 1, testen CTRL1 bit 16,
+ * testdin CTRL1 bits 0-7. */
+static void dphy_transaction(port_t *p, uint8_t code, uint8_t data)
+{
+  tst_ctrl0(p, 2u, 2u);
+  tst_ctrl1(p, 1u << 16, 0);
+  tst_ctrl1(p, 0xFFu, code);
+  tst_ctrl1(p, 1u << 16, 1u << 16);
+  tst_ctrl0(p, 2u, 0);
+  tst_ctrl1(p, 1u << 16, 0);
+  tst_ctrl1(p, 0xFFu, data);
+  tst_ctrl0(p, 2u, 2u);
+}
+
+static uint8_t hsfreqrange(unsigned mbps)
+{
+  unsigned i;
+
+  for (i = 0; i + 1u < sizeof hsfreq / sizeof hsfreq[0]; i++)
+    if (mbps <= hsfreq[i][0])
+      break;
+  return (uint8_t)hsfreq[i][1];
+}
+
+/* dphy.c dphy_start and dphy_init. */
+static void dphy_start(port_t *p)
+{
+  wr(p->dphy, DPHY_RESETN, 0);
+  wr(p->dphy, DPHY_N_LANES, p->info.lanes - 1u);
+  wr(p->dphy, DPHY_RSTZ, 0);
+  wr(p->dphy, DPHY_SHUTDOWNZ, 0);
+  tst_ctrl0(p, 2u, 2u);                  /* tstclk 1 */
+  tst_ctrl1(p, 1u << 16, 0);             /* testen 0 */
+  tst_ctrl0(p, 1u, 1u);                  /* tstclr 1 */
+  spin_us(20);
+  tst_ctrl0(p, 1u, 0);
+  spin_us(20);
+  dphy_transaction(p, DPHY_HS_RX_CTRL_LANE0, (uint8_t)(hsfreqrange(p->s->link_mbps) << 1));
+  spin_us(10);
+  wr(p->dphy, DPHY_SHUTDOWNZ, 1);
+  spin_us(10);
+  wr(p->dphy, DPHY_RSTZ, 1);
+  wr(p->dphy, DPHY_RESETN, 0xFFFFFFFFu);
+  spin_us(50);
+}
+
+/* csi2.c csi2_stop_channel: FORCE stops it mid-frame, latched by ADDR0,
+ * written twice ("the HW needs it"). */
+static void channel_stop(port_t *p)
+{
+  wr(p->csi2, CSI2_CH_CTRL, CH_FORCE);
+  wr(p->csi2, CSI2_CH_ADDR0, 0);
+  wr(p->csi2, CSI2_CH_ADDR0, 0);
+}
+
+/* --- frames ------------------------------------------------------------------------- */
+
+#define RW_READY(s) ((int)((s) & 0xFFu) - 1)
+#define RW_WORK(s)  ((int)((s) >> 8 & 0xFFu) - 1)
+#define RW(r, w)    ((uint32_t)((r) + 1) | (uint32_t)((w) + 1) << 8)
+
+static bool rw_swap(port_t *p, uint32_t was, uint32_t now)
+{
+  return __atomic_compare_exchange_n(&p->rw, &was, now, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE);
+}
+
+static int free_buffer(port_t *p, uint32_t s)
+{
+  for (int i = 0; i < (int)RAW_BUFFERS; i++)
+    if (i != p->hw_cur && i != p->hw_next && i != RW_READY(s) && i != RW_WORK(s))
+      return i;
+  return -1;
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void frame_start(port_t *p)
+{
+  int      f;
+  uint32_t s, now;
+
+  p->in_frame = true;
+  p->hw_cur = p->hw_next;
+  p->hw_next = -1;
+  do {
+    s = __atomic_load_n(&p->rw, __ATOMIC_ACQUIRE);
+    now = s;
+    f = free_buffer(p, s);
+    if (f < 0 && RW_READY(s) >= 0) {     /* the worker is behind: the waiting one goes */
+      f = RW_READY(s);
+      now = RW(-1, RW_WORK(s));
+    }
+  } while (now != s && !rw_swap(p, s, now));
+  if (now != s)
+    p->dropped++;
+  if (f >= 0)
+    arm(p, f);
+}
+
+static void frame_end(port_t *p)
+{
+  uint32_t s;
+
+  p->in_frame = false;
+  if (p->hw_cur < 0)
+    return;
+  do
+    s = __atomic_load_n(&p->rw, __ATOMIC_ACQUIRE);
+  while (!rw_swap(p, s, RW(p->hw_cur, RW_WORK(s))));
+  if (RW_READY(s) >= 0)
+    p->dropped++;                        /* replaced by a newer one */
+  p->hw_cur = -1;
+  p->frames++;
+  wake_worker();
+}
+
+/* The receiver's state, from the interrupt or the poll; one at a time.
+ * cfe.c cfe_isr's order when FS and FE_ACK come together: an FE for a
+ * frame whose FS was not yet seen is that frame's (FS first); else the FE
+ * ends the frame before, then the FS starts the next. */
+static bool service(port_t *p)
+{
+  uint32_t ints, st;
+
+  if (!p->streaming)
+    return false;
+  ints = rd(p->cfg, MIPICFG_INTS);
+  if ((ints & MIPICFG_INT_CSI_DMA) == 0)
+    return false;
+  if (__atomic_exchange_n(&p->servicing, 1u, __ATOMIC_ACQUIRE) != 0)
+    return true;
+  st = rd(p->csi2, CSI2_STATUS);
+  wr(p->csi2, CSI2_STATUS, st);
+  if ((st & IRQ_OVERFLOW) != 0)
+    p->overflows++;
+  if ((st & IRQ_FE_ACK0) != 0) {
+    if ((st & IRQ_FS0) != 0 && !p->in_frame) {
+      frame_start(p);
+      st &= ~IRQ_FS0;
+    }
+    frame_end(p);
+  }
+  if ((st & IRQ_FS0) != 0) {
+    if (p->in_frame)
+      frame_end(p);
+    frame_start(p);
+  }
+  __atomic_store_n(&p->servicing, 0u, __ATOMIC_RELEASE);
+  return true;
+}
+
+int csi_irq(_kernel_swi_regs *r, void *pw);
+int csi_irq(_kernel_swi_regs *r, void *pw)
+{
+  bool mine = false;
+
+  (void)r;
+  (void)pw;
+  for (unsigned i = 0; i < PORTS; i++)
+    if (port[i].streaming && service(&port[i])) {
+      mine = true;
+      port[i].irqs++;
+      (void)hal(EntryNo_HAL_IRQClear, (long)port[i].info.device, 0, 0);
+    }
+  return mine ? VECTOR_CLAIM : VECTOR_PASSON;
+}
+
+_kernel_oserror *csi_poll(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *csi_poll(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (unsigned i = 0; i < PORTS; i++)
+    if (port[i].streaming && service(&port[i]))
+      port[i].polls++;
+  return NULL;
+}
+
+/* Auto exposure: the mean of green (after black) brought to a sixth of
+ * full scale, exposure first, then analogue gain; half way each frame,
+ * nothing written for a change under 1/32. */
+static void auto_exposure(port_t *p, const db_stats_t *st)
+{
+  const cs_sensor_t *s = p->s;
+  uint64_t           span = 1023u - s->black, target = span / 6u, mean;
+  uint64_t           now, want, lines, g256;
+  unsigned           gain = p->gain;
+
+  if (st->cells == 0)
+    return;
+  mean = st->g / st->cells;
+  if (mean == 0)
+    mean = 1;
+  now = (uint64_t)p->exposure * cs_gain_x256(s, p->gain);
+  want = now * target / mean;
+  want = (now + want) / 2u;
+  lines = want / 256u;
+  if (lines > s->exposure_max)
+    lines = s->exposure_max;
+  if (lines < s->exposure_min)
+    lines = s->exposure_min;
+  g256 = want / lines;                  /* the gain still wanted, times 256 */
+  if (g256 <= 256u)
+    gain = s->gain_min;
+  else {
+    unsigned full = s == &cs_imx708 ? 1024u : 256u;
+    uint64_t code = full - (uint64_t)full * 256u / g256;
+    gain = (unsigned)(code < s->gain_min ? s->gain_min : code > s->gain_max ? s->gain_max : code);
+  }
+  if (lines * 32u / p->exposure == 32u && gain == p->gain)
+    return;
+  if (sensor_exposure(p, (unsigned)lines, gain)) {
+    p->exposure = (unsigned)lines;
+    p->gain = gain;
+  }
+}
+
+void raw_copy_simd(void *dst, const void *src, size_t n);
+
+/* The frame out of uncached memory in one pass of wide loads (c.rawcopy
+ * in an OS_SIMD claim, else two 64-bit loads at a time), rather than the
+ * debayer's byte reads each going to the bus. */
+static void raw_copy(port_t *p, uint8_t *dst, const uint8_t *src, size_t n)
+{
+  if (_kernel_simd_begin() == 0) {
+    raw_copy_simd(dst, src, n);
+    _kernel_simd_end();
+    p->simd_copies++;
+    return;
+  }
+  for (size_t i = 0; i < n; i += 64u) {
+    const volatile uint64_t *s = (const volatile uint64_t *)(const void *)(src + i);
+    uint64_t                *d = (uint64_t *)(void *)(dst + i);
+    uint64_t a = s[0], b = s[1], c2 = s[2], e = s[3], f = s[4], g = s[5], h = s[6], k = s[7];
+    d[0] = a; d[1] = b; d[2] = c2; d[3] = e; d[4] = f; d[5] = g; d[6] = h; d[7] = k;
+  }
+}
+
+static void make_frame(port_t *p, int i)
+{
+  const uint8_t *raw = p->raw_block + (size_t)i * p->raw_size;
+  unsigned       w = p->s->width, h = p->s->height;
+  db_stats_t     st;
+  uint64_t       t0 = cam_now_ns(), t1;
+
+  if (!p->landed_said) {
+    bool landed = false;
+    p->landed_said = true;
+    for (unsigned k = 0; k < 64u && !landed; k++)
+      landed = raw[k] != LANDED_MARK;
+    cam_log("RP1Camera: CSI-2 port %u: the first frame %s at physical &%llX (assumption (a), the "
+            "IOMMU bypassed: %s)", p->port, landed ? "landed" : "did not land",
+            (unsigned long long)raw_phys(p, i), landed ? "held" : "did NOT hold");
+  }
+  if (p->slot == NULL || p->copy == NULL)
+    return;
+  raw_copy(p, p->copy, raw, ((size_t)p->raw_stride * h + 63u) & ~(size_t)63u);
+  t1 = cam_now_ns();
+  db_half_yuyv(p->copy, p->raw_stride, w, h, p->s->order, &p->prm, p->slot, w, &st);
+  p->copy_ns += t1 - t0;
+  p->make_ns += cam_now_ns() - t1;
+  p->made++;
+  if (!p->speed_said && p->made == 30u) {
+    p->speed_said = true;
+    cam_log("RP1Camera: CSI-2 port %u: a frame takes %lu us to copy out of uncached memory "
+            "(%s) and %lu us to make into YUYV (%u fps wanted: %lu us a frame)", p->port,
+            (unsigned long)(p->copy_ns / p->made / 1000u),
+            p->simd_copies != 0 ? "128-bit loads" : "64-bit loads, no SIMD claim",
+            (unsigned long)(p->make_ns / p->made / 1000u), p->s->fps,
+            (unsigned long)(1000000u / p->s->fps));
+  }
+  p->slot = p->host->frame_done(p->cam, (w / 2u) * (h / 2u) * 2u);
+  if (p->awb)
+    db_balance(&p->prm, &st);
+  if (p->ae && (++p->frames_seen & 1u) == 0)
+    auto_exposure(p, &st);
+}
+
+/* The worker: each waiting raw frame made into YUYV. */
+_kernel_oserror *csi_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *csi_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (unsigned n = 0; n < PORTS; n++) {
+    port_t *p = &port[n];
+
+    __atomic_store_n(&p->working, 1u, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&p->streaming, __ATOMIC_SEQ_CST)) {
+      uint32_t s;
+      int      i;
+
+      do
+        s = __atomic_load_n(&p->rw, __ATOMIC_ACQUIRE);
+      while (RW_READY(s) >= 0 && !rw_swap(p, s, RW(-1, RW_READY(s))));
+      if ((i = RW_READY(s)) < 0)
+        break;
+      make_frame(p, i);
+      do
+        s = __atomic_load_n(&p->rw, __ATOMIC_ACQUIRE);
+      while (!rw_swap(p, s, RW(RW_READY(s), -1)));
+    }
+    __atomic_store_n(&p->working, 0u, __ATOMIC_SEQ_CST);
+  }
+  return NULL;
+}
+
+/* --- streaming ---------------------------------------------------------------------- */
+
+static void power(port_t *p, bool on)
+{
+  (void)hal(EntryNo_HAL_Camera, HAL_CAMERA_POWER, (long)p->port, on ? 1L : 0L);
+  if (on) {
+    (void)hal(EntryNo_HAL_Camera, HAL_CAMERA_CLOCKS, (long)p->port, 0L);
+    sleep_us(p->s != NULL ? p->s->power_up_us : 8000u);
+  }
+}
+
+static void raw_free(port_t *p)
+{
+  free(p->copy_block);
+  p->copy_block = NULL;
+  p->copy = NULL;
+  if (p->raw_block != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), p->raw_block);
+  p->raw_block = NULL;
+}
+
+/* The engine's camera n: the n-th port with a sensor. */
+static port_t *port_n(unsigned n)
+{
+  for (unsigned i = 0; i < PORTS; i++)
+    if (port[i].found && n-- == 0)
+      return &port[i];
+  return NULL;
+}
+
+static void stop(port_t *p)
+{
+  bool any = false;
+
+  if (!p->streaming && p->raw_block == NULL)
+    return;
+  if (p->streaming)
+    (void)sensor_io(p, cs_stop);
+  p->streaming = false;
+  channel_stop(p);
+  wr(p->csi2, CSI2_IRQ_MASK, 0);
+  wr(p->cfg, MIPICFG_INTE, 0);
+  for (unsigned i = 0; i < PORTS; i++)
+    any = any || port[i].streaming;
+  if (!any && ticking) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), csi_poll_entry, pw_saved);
+    ticking = false;
+  }
+  while (__atomic_load_n(&p->servicing, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&p->working, __ATOMIC_ACQUIRE) != 0)
+    sleep_us(1000);
+  power(p, false);
+  raw_free(p);
+  p->slot = NULL;
+  p->cam = NULL;
+  p->host = NULL;
+}
+
+static int e_start(cam_engine_t *e, unsigned n, const cam_engine_mode_t *m, void *cam,
+                   const cam_engine_host_t *host, uint8_t *first, const char **why)
+{
+  port_t          *p = port_n(n);
+  uint64_t         phys = 0;
+  void            *block = NULL;
+  _kernel_oserror *x;
+
+  (void)e;
+  if (p == NULL) {
+    *why = "that camera is not there";
+    return -ENODEV;
+  }
+  if (p->streaming) {
+    *why = "the camera is already streaming";
+    return -EBUSY;
+  }
+  if (m->fourcc != p->mode.fourcc || m->width != p->mode.width || m->height != p->mode.height) {
+    *why = "the camera has no such format";
+    return -EINVAL;
+  }
+  p->raw_stride = db_raw10_stride(p->s->width);
+  p->raw_size = (p->raw_stride * p->s->height + 4095u) & ~4095u;
+  if ((x = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)(p->raw_size * RAW_BUFFERS),
+                 4096L, 0L, &block, &phys)) != NULL || block == NULL) {
+    cam_log("RP1Camera: CSI-2 port %u: PCI_RAMAlloc gave no %u bytes for raw frames (%s): "
+            "assumption (b) did NOT hold", p->port, (unsigned)(p->raw_size * RAW_BUFFERS),
+            x != NULL ? x->errmess : "none");
+    *why = "no memory for the camera's raw frames";
+    return -ENOMEM;
+  }
+  p->raw_block = block;
+  p->raw_phys = phys;
+  cam_log("RP1Camera: CSI-2 port %u: %u raw frames of %u bytes from PCI_RAMAlloc at physical "
+          "&%llX (assumption (b), its shared uncached pool: held)", p->port, RAW_BUFFERS,
+          (unsigned)p->raw_size, (unsigned long long)phys);
+  for (unsigned i = 0; i < RAW_BUFFERS; i++)
+    memset(p->raw_block + (size_t)i * p->raw_size, LANDED_MARK, 64);
+  p->copy_block = malloc(p->raw_size + 64u);
+  p->copy = p->copy_block == NULL ? NULL
+          : (uint8_t *)(((uintptr_t)p->copy_block + 63u) & ~(uintptr_t)63u);
+  if (p->copy == NULL) {
+    raw_free(p);
+    *why = "no memory for the camera's frames";
+    return -ENOMEM;
+  }
+  p->cam = cam;
+  p->host = host;
+  p->slot = first;
+  p->started_ns = cam_now_ns();
+
+  power(p, true);
+  p->hw_cur = p->hw_next = -1;
+  p->rw = RW(-1, -1);
+  p->in_frame = false;
+  p->landed_said = false;
+  p->frames = p->dropped = p->overflows = p->made = p->simd_copies = 0;
+  p->make_ns = p->copy_ns = 0;
+  p->speed_said = false;
+  p->frames_seen = 0;
+  p->exposure = p->s->exposure_def;
+  p->gain = p->s->gain_def;
+
+  /* csi2_start_channel, channel 0, CSI2_MODE_NORMAL, no auto arm; then
+   * its first buffer (cfe_start_channel), MIPICFG, csi2_open_rx. */
+  wr(p->csi2, CSI2_CH_CTRL, 0);
+  wr(p->csi2, CSI2_CH_DEBUG, 0);
+  wr(p->csi2, CSI2_STATUS, IRQ_CH0);
+  wr(p->csi2, CSI2_CH_FRAME_SIZE, (uint32_t)p->s->height << 16 | p->s->width);
+  wr(p->csi2, CSI2_CH_CTRL, CH_DMA_EN | CH_IRQ_EN_FS | CH_IRQ_EN_FE_ACK | CH_PACK_LINE |
+                            0u << CH_VC_SHIFT | DT_RAW10 << CH_DT_SHIFT);
+  arm(p, 0);
+  wr(p->cfg, MIPICFG_CFG, MIPICFG_CFG_SEL_CSI);
+  wr(p->cfg, MIPICFG_INTE, MIPICFG_INT_CSI_DMA);
+  wr(p->csi2, CSI2_IRQ_MASK, 0);
+  dphy_start(p);
+  wr(p->csi2, CSI2_CTRL, CSI2_CTRL_EOP_IS_EOL);
+  p->streaming = true;
+  if (!vector_claimed[p->port] &&
+      _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)p->info.device, csi_irq_entry, pw_saved) ==
+      NULL) {
+    vector_claimed[p->port] = true;
+    (void)hal(EntryNo_HAL_IRQEnable, (long)p->info.device, 0, 0);
+  }
+  if (!ticking && _swix(OS_CallEvery, _INR(0, 2), 0L, csi_poll_entry, pw_saved) == NULL)
+    ticking = true;
+
+  if (!sensor_io(p, cs_start)) {
+    stop(p);
+    *why = "the camera's sensor would not start (I2C)";
+    return -EIO;
+  }
+  cam_log("RP1Camera: CSI-2 port %u (%s) streaming YUYV %ux%u from RAW10 %ux%u, %u fps, "
+          "%u Mbps a lane, interrupt %u%s", p->port, p->s->name, m->width, m->height,
+          p->s->width, p->s->height, p->s->fps, p->s->link_mbps, (unsigned)p->info.device,
+          vector_claimed[p->port] ? "" : " not claimed (polling)");
+  return 0;
+}
+
+static void e_stop(cam_engine_t *e, unsigned n)
+{
+  port_t *p = port_n(n);
+  (void)e;
+  if (p != NULL)
+    stop(p);
+}
+
+static bool e_streaming(cam_engine_t *e, unsigned n)
+{
+  port_t *p = port_n(n);
+  (void)e;
+  return p != NULL && p->streaming;
+}
+
+/* --- controls ----------------------------------------------------------------------- */
+
+static void controls_make(port_t *p)
+{
+  const cs_sensor_t    *s = p->s;
+  unsigned              line = cs_line_ns(s);
+  cam_engine_control_t *t = p->control;
+
+  /* V4L2's: exposure_auto (a menu: 1 manual, 3 aperture priority), the
+   * exposure in 100 us units, the gain as the sensor's analogue gain
+   * code, white_balance_automatic. */
+  memset(p->control, 0, sizeof p->control);
+  t[0] = (cam_engine_control_t){ CID_EXPOSURE_AUTO, "Auto Exposure", 1, false, false, true,
+                                 AE_MANUAL, AE_APERTURE_PRIORITY, 2, AE_APERTURE_PRIORITY };
+  t[1] = (cam_engine_control_t){ CID_EXPOSURE_ABSOLUTE, "Exposure Time, Absolute", 4, false,
+                                 false, false, (int32_t)((s->exposure_min * line + 99999u) / 100000u),
+                                 (int32_t)((uint64_t)s->exposure_max * line / 100000u), 1,
+                                 (int32_t)((uint64_t)s->exposure_def * line / 100000u) };
+  t[2] = (cam_engine_control_t){ CID_GAIN, "Gain", 2, false, false, false, (int32_t)s->gain_min,
+                                 (int32_t)s->gain_max, 1, (int32_t)s->gain_def };
+  t[3] = (cam_engine_control_t){ CID_AUTO_WHITE_BALANCE, "White Balance, Automatic", 1, false,
+                                 true, false, 0, 1, 1, 1 };
+  if (t[1].min < 1)
+    t[1].min = 1;
+}
+
+static const cam_engine_control_t *control_find(port_t *p, uint32_t id)
+{
+  for (unsigned k = 0; k < 4u; k++)
+    if (p->control[k].id == id)
+      return &p->control[k];
+  return NULL;
+}
+
+static int e_control_get(cam_engine_t *e, unsigned n, uint32_t id, int32_t *value)
+{
+  port_t *p = port_n(n);
+
+  (void)e;
+  if (p == NULL)
+    return -EINVAL;
+  switch (id) {
+  case CID_EXPOSURE_AUTO:
+    *value = p->ae ? AE_APERTURE_PRIORITY : AE_MANUAL;
+    return 0;
+  case CID_EXPOSURE_ABSOLUTE:
+    *value = (int32_t)((uint64_t)p->exposure * cs_line_ns(p->s) / 100000u);
+    return 0;
+  case CID_GAIN:
+    *value = (int32_t)p->gain;
+    return 0;
+  case CID_AUTO_WHITE_BALANCE:
+    *value = p->awb ? 1 : 0;
+    return 0;
+  default:
+    return -EINVAL;
+  }
+}
+
+static int e_control_set(cam_engine_t *e, unsigned n, uint32_t id, int32_t value)
+{
+  port_t                     *p = port_n(n);
+  const cam_engine_control_t *t;
+  unsigned                    lines = 0, gain = 0;
+
+  (void)e;
+  if (p == NULL || (t = control_find(p, id)) == NULL)
+    return -EINVAL;
+  if (value < t->min)
+    value = t->min;
+  if (value > t->max)
+    value = t->max;
+  switch (id) {
+  case CID_EXPOSURE_AUTO:
+    p->ae = value != AE_MANUAL;
+    return 0;
+  case CID_AUTO_WHITE_BALANCE:
+    p->awb = value != 0;
+    if (!p->awb)
+      p->prm.gain_r = p->prm.gain_b = 256;
+    return 0;
+  case CID_EXPOSURE_ABSOLUTE:
+    lines = (unsigned)((uint64_t)value * 100000u / cs_line_ns(p->s));
+    gain = p->gain;
+    break;
+  case CID_GAIN:
+    lines = p->exposure;
+    gain = (unsigned)value;
+    break;
+  default:
+    return -EINVAL;
+  }
+  p->ae = false;
+  if (p->streaming && !sensor_exposure(p, lines, gain))
+    return -EIO;
+  p->exposure = lines < p->s->exposure_min ? p->s->exposure_min
+              : lines > p->s->exposure_max ? p->s->exposure_max : lines;
+  p->gain = gain;
+  return 0;
+}
+
+/* --- what the engine says of its cameras --------------------------------------------- */
+
+static const char *e_name(cam_engine_t *e, unsigned n)
+{
+  port_t *p = port_n(n);
+  (void)e;
+  return p != NULL ? p->name : "";
+}
+
+static unsigned e_modes(cam_engine_t *e, unsigned n, cam_engine_mode_t *out, unsigned max)
+{
+  port_t *p = port_n(n);
+  (void)e;
+  if (p == NULL || max == 0)
+    return 0;
+  out[0] = p->mode;
+  return 1;
+}
+
+static unsigned e_controls(cam_engine_t *e, unsigned n, cam_engine_control_t *out, unsigned max)
+{
+  port_t  *p = port_n(n);
+  unsigned k;
+  (void)e;
+  if (p == NULL)
+    return 0;
+  for (k = 0; k < 4u && k < max; k++)
+    out[k] = p->control[k];
+  return k;
+}
+
+static void e_describe(cam_engine_t *e, unsigned n, void (*say)(const char *line))
+{
+  port_t *p = port_n(n);
+  char    line[256];
+
+  (void)e;
+  if (p == NULL)
+    return;
+  snprintf(line, sizeof line, "  CSI-2 port %u (RP1's camera front end at &%llX, interrupt %u), "
+           "I2C bus %u address &%02X", p->port, (unsigned long long)p->info.csi2_base,
+           (unsigned)p->info.device, (unsigned)p->info.iic_bus, p->s->address);
+  say(line);
+  snprintf(line, sizeof line, "  sensor %s RAW10 %ux%u, %u lanes at %u Mbps, %u fps; YUYV %ux%u "
+           "by half-size debayer", p->s->name, p->s->width, p->s->height, (unsigned)p->info.lanes,
+           p->s->link_mbps, p->s->fps, p->s->width / 2u, p->s->height / 2u);
+  say(line);
+  if (p->streaming) {
+    uint64_t secs = (cam_now_ns() - p->started_ns) / 1000000000ull;
+    snprintf(line, sizeof line, "  streaming: %lu frames in %lu s, %lu made, %lu dropped, %lu "
+             "overflows; %lu interrupts, %lu polls; %lu us a frame copied, %lu us made",
+             p->frames, (unsigned long)secs, p->made, p->dropped, p->overflows, p->irqs, p->polls,
+             p->made != 0 ? (unsigned long)(p->copy_ns / p->made / 1000u) : 0ul,
+             p->made != 0 ? (unsigned long)(p->make_ns / p->made / 1000u) : 0ul);
+    say(line);
+    snprintf(line, sizeof line, "  exposure %u lines, gain code %u, white balance %u/%u",
+             p->exposure, p->gain, p->prm.gain_r, p->prm.gain_b);
+    say(line);
+  }
+}
+
+/* --- start and end ------------------------------------------------------------------- */
+
+static bool find_sensor(port_t *p)
+{
+  iic_ctx_t ctx;
+  cs_io_t   io;
+  uint64_t  t0, t1;
+  uint8_t   id[2] = { 0, 0 };
+  unsigned  address = p->info.sensor_address;
+
+  power(p, true);
+  /* Assumption (c): the time of one register read says how long the
+   * HAL's I2C keeps interrupts masked. */
+  io_for(p, &ctx, &io, address != 0 ? address : (p->info.sensor == 708u ? 0x1Au : 0x10u));
+  t0 = cam_now_ns();
+  (void)iic_read(&ctx, p->info.sensor == 708u ? 0x0016u : 0x0000u, id, 2);
+  t1 = cam_now_ns();
+  cam_log("RP1Camera: CSI-2 port %u: I2C bus %u by OS_IICOp; a register read took %u us with "
+          "interrupts masked (assumption (c))", p->port, (unsigned)p->info.iic_bus,
+          (unsigned)((t1 - t0) / 1000u));
+  for (unsigned try = 0; try < 2 && p->s == NULL; try++) {
+    (void)mtx_lock(&iic_lock);
+    for (unsigned a = 0; a < 2 && p->s == NULL; a++) {
+      unsigned at = address != 0 ? address : (a == 0 ? 0x10u : 0x1Au);
+      io_for(p, &ctx, &io, at);
+      p->s = cs_probe(&io, p->info.sensor, at);
+      if (address != 0)
+        break;
+    }
+    (void)mtx_unlock(&iic_lock);
+  }
+  power(p, false);
+  return p->s != NULL;
+}
+
+static int  dev_activate(hal_device_t *d) { (void)d; return 1; }
+static void dev_deactivate(hal_device_t *d) { (void)d; }
+
+static cam_engine_t engine;
+static bool         added;
+
+_kernel_oserror *rp1c_init(const char *tail, int podule, void *pw);
+_kernel_oserror *rp1c_init(const char *tail, int podule, void *pw)
+{
+  static _kernel_oserror none = { 0x82600 + ENODEV, "RP1Camera: no camera on a CSI-2 port" };
+  _kernel_oserror       *x;
+  unsigned               cameras = 0;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  if (!iic_lock_made && mtx_init(&iic_lock, mtx_plain) == thrd_success)
+    iic_lock_made = true;
+  for (unsigned n = 0; n < PORTS; n++) {
+    port_t *p = &port[n];
+
+    memset(p, 0, sizeof *p);
+    p->port = n;
+    if (hal(EntryNo_HAL_Camera, HAL_CAMERA_INFO, (long)n, (long)(uintptr_t)&p->info) != 1)
+      continue;
+    p->csi2 = map(p->info.csi2_base, 0x1000u);
+    p->dphy = map(p->info.dphy_base, 0x1000u);
+    p->cfg = map(p->info.mipicfg_base, 0x1000u);
+    if (p->csi2 == NULL || p->dphy == NULL || p->cfg == NULL) {
+      cam_log("RP1Camera: CSI-2 port %u: its registers could not be mapped", n);
+      continue;
+    }
+    cam_log("RP1Camera: CSI-2 port %u: receiver at &%llX, DMA to physical addresses plus &%llX "
+            "(assumption (a): the IOMMU iommu@5280 the device tree lists is bypassed)", n,
+            (unsigned long long)p->info.csi2_base, (unsigned long long)p->info.dma_offset);
+    if (!iic_lock_made || !find_sensor(p)) {
+      cam_log("RP1Camera: CSI-2 port %u: no IMX219 or IMX708 answered on I2C bus %u", n,
+              (unsigned)p->info.iic_bus);
+      continue;
+    }
+    snprintf(p->name, sizeof p->name, "%s", p->s->product);
+    p->mode.fourcc = 0x56595559u;              /* YUYV */
+    p->mode.width = (uint16_t)(p->s->width / 2u);
+    p->mode.height = (uint16_t)(p->s->height / 2u);
+    p->mode.max_frame = (p->s->width / 2u) * (p->s->height / 2u) * 2u;
+    p->mode.interval = 10000000u / p->s->fps;
+    db_gamma(&p->prm);
+    p->prm.black = p->s->black;
+    p->prm.gain_r = p->prm.gain_b = 256;
+    p->ae = p->awb = true;
+    p->exposure = p->s->exposure_def;
+    p->gain = p->s->gain_def;
+    controls_make(p);
+    p->found = true;
+    cameras++;
+    if (worker == 0 && _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, csi_work_entry, pw,
+                             "RP1Camera", -1L, 30L, &worker) != NULL)
+      worker = 0;
+    cam_log("RP1Camera: %s on CSI-2 port %u (I2C bus %u address &%02X): YUYV %ux%u at %u fps%s",
+            p->name, n, (unsigned)p->info.iic_bus, p->s->address, p->s->width / 2u,
+            p->s->height / 2u, p->s->fps, worker == 0 ? "; no worker, so no frames" : "");
+  }
+  if (cameras == 0)
+    return &none;
+  memset(&engine, 0, sizeof engine);
+  engine.dev.type = HALDeviceType_Video + HALDeviceVideo_Camera;
+  engine.dev.id = HALDeviceID_Cam_RP1CFE;
+  engine.dev.location = 1u << 28;               /* HALDeviceBus_Sys */
+  engine.dev.version = CAM_ENGINE_VERSION << 16;
+  engine.dev.description = "Raspberry Pi RP1 camera front end";
+  engine.dev.activate = dev_activate;
+  engine.dev.deactivate = dev_deactivate;
+  engine.dev.device = -1;
+  engine.version = CAM_ENGINE_VERSION;
+  engine.cameras = cameras;
+  engine.name = e_name;
+  engine.modes = e_modes;
+  engine.controls = e_controls;
+  engine.start = e_start;
+  engine.stop = e_stop;
+  engine.streaming = e_streaming;
+  engine.control_get = e_control_get;
+  engine.control_set = e_control_set;
+  engine.describe = e_describe;
+  if ((x = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL)
+    return x;
+  added = true;
+  return NULL;
+}
+
+_kernel_oserror *rp1c_final(int fatal, int podule, void *pw);
+_kernel_oserror *rp1c_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* Camera stops this engine's streams at the Service_Hardware the
+   * removal makes; any still going are stopped here. */
+  if (added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove);
+  added = false;
+  for (unsigned n = 0; n < PORTS; n++) {
+    port_t *p = &port[n];
+    if (!p->found)
+      continue;
+    stop(p);
+    if (vector_claimed[n]) {
+      (void)hal(EntryNo_HAL_IRQDisable, (long)p->info.device, 0, 0);
+      (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)p->info.device, csi_irq_entry,
+                  pw_saved);
+      vector_claimed[n] = false;
+    }
+    p->found = false;
+  }
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  return NULL;
+}
