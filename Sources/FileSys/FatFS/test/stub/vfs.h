@@ -546,6 +546,8 @@ static inline void vfs_disc_name_clean(char *name)
  * all its discs dismounts those first: the directory they are mounted at
  * keeps the other disc in use. */
 #define VFS_MOUNT_DEVICE       8u
+#define VFS_MOUNT_NAME_BACK      1024u   /* KernelLib h.vfs */
+#define VFS_MOUNT_NAME_BACK_SIZE 24u
 #define VFS_MOUNT_AT_DIRECTORY 16u
 /* VFS_MOUNT_OWN_OPENS: the filing system keeps its own rule on objects
  * already open, and VFS_OPEN_EXCLUSIVE (FileCore's rule, below) is not

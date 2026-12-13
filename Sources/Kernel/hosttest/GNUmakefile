@@ -27,12 +27,14 @@
 #   lz4test     c.lz4: compressed memory's compressor, round trips of pages
 #   hyptest     c.hypdecode and c.stage2: the hypervisor's syndrome decoding and its tables
 #   lsesstest   h.loginrule: where a task's login session comes from, who sets it
+#   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
+#               drive when done (a power cut at once keeps them), each format's type
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -86,6 +88,16 @@ work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 ..
 work/lsesstest: lsesstest.c ../h/loginrule | work/inc
 	@ln -sf $(KH)/loginrule work/inc/loginrule.h
 	$(CC) $(CFLAGS) -o $@ lsesstest.c
+
+# c.parttable (its "string.h" the stub's), KernelLib h.vfs and h.parttypes
+# (a CLib kernel.h from stub/), c.formatdone.
+KLH := $(abspath ../../Lib/KernelLib/h)
+work/parttest: parttest.c ../c/parttable ../h/parttable ../c/formatdone ../h/formatdone $(KLH)/parttypes $(KLH)/vfs | work/inc
+	@ln -sf $(KH)/parttable work/inc/parttable.h
+	@ln -sf $(KH)/formatdone work/inc/formatdone.h
+	@ln -sf $(KLH)/parttypes work/inc/parttypes.h
+	@ln -sf $(KLH)/vfs work/inc/vfs.h
+	$(CC) $(CFLAGS) -iquote stub -o $@ parttest.c -x c ../c/parttable ../c/formatdone -x none
 
 clean:
 	rm -rf work

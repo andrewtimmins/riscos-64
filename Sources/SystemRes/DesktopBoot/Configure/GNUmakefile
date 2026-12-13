@@ -87,7 +87,13 @@ $(OBJ)/fsx.o: $(KERNELLIB_DIR)/c/fsx $(WORK)/inc/fsx.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(OBJ)/discmgr.o: $(WORK)/inc/fsx.h $(WORK)/inc/fsextend.h
+# The partition type each format wants (KernelLib h.parttypes), the
+# kernel's own table.
+$(WORK)/inc/parttypes.h: $(KERNELLIB_DIR)/h/parttypes
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/discmgr.o: $(WORK)/inc/fsx.h $(WORK)/inc/fsextend.h $(WORK)/inc/parttypes.h
 
 # The Theme page's files (c.themefiles), which test.themetest checks.
 $(WORK)/inc/themefiles.h: h/themefiles
