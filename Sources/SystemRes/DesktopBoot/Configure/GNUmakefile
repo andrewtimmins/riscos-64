@@ -106,9 +106,23 @@ $(WORK)/inc/uipage.h: h/uipage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(WORK)/inc/pinpage.h: h/pinpage
+$(WORK)/inc/pinpage.h: h/pinpage $(WORK)/inc/pinpanels.h $(WORK)/inc/panelfile.h
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+
+# The Widgets list (Doc.Interface.PinboardPanels): the panels' numbers
+# (KernelLib h.pinpanels) and the Pinboard's placement file (c.panelfile).
+$(WORK)/inc/pinpanels.h: ../../../Lib/KernelLib/h/pinpanels
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/panelfile.h: ../../../Desktop/Pinboard/h/panelfile
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/panelfile.o: ../../../Desktop/Pinboard/c/panelfile $(WORK)/inc/panelfile.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 # The Pinboard page says which place the weather card found for the name
 # typed, from the Pinboard's own reading of Choices:Pinboard.Weather
@@ -533,7 +547,7 @@ $(eval $(call page,FilerSetup,filersetup,FilrSetup))
 # Pinboard's place on 8.00, with 5.30 Pinboard's own icon, co_pinboard
 # (copied in iconsdone) and its Sprites (mkicons pin_sprites: the
 # pictures' thumbnails and the colour swatches, Doc.Plans.PinboardPage).
-EXTRA_PinSetup := $(OBJ)/pinlayout.o $(OBJ)/weather.o $(UI_OBJS)
+EXTRA_PinSetup := $(OBJ)/pinlayout.o $(OBJ)/weather.o $(OBJ)/panelfile.o $(UI_OBJS)
 $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # The Bin (c.binsetup, c.binlayout; Desktop.Filer h.bin), its own page
 # (Andy, 05/12/2026), its icon mkicons' co_bin.
