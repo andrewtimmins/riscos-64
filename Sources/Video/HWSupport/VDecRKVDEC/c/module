@@ -1,0 +1,333 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VDecRKVDEC: Rockchip's rkvdec (the RK3399's) as a VideoDecode engine
+ * (Doc.Plans.VideoEngines 2): stateless HEVC (Main and Main 10, P010 out)
+ * and VP9 profile 0.  The block is found through HAL_VideoCodec; the
+ * engine is a HAL device (HALDeviceType_Video + HALDeviceVideo_Decoder)
+ * whose record is VideoDecode's h.vdecengine vdec_engine_t. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "modlog.h"
+#include "dmacache.h"
+
+#include "VDecRKVDECHdr.h"
+#include "vdecengine.h"
+#include "rkvdec.h"
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+/* Contiguous, uncached memory below 4 GB (PCI_RAMAlloc), the block's. */
+typedef struct {
+  void    *logical;
+  uint32_t phys, bytes;
+} dma_t;
+
+static bool dma_alloc(dma_t *d, uint32_t bytes)
+{
+  void *log = NULL;
+  long  phys = 0;
+  memset(d, 0, sizeof *d);
+  if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)bytes, 4096L, 0L, &log, &phys) != NULL ||
+      log == NULL)
+    return false;
+  if ((uint64_t)phys + bytes > 0x100000000ull) {
+    (void)_swix(PCI_RAMFree, _IN(0), log);
+    return false;
+  }
+  d->logical = log;
+  d->phys = (uint32_t)phys;
+  d->bytes = bytes;
+  memset(log, 0, bytes);
+  return true;
+}
+
+static void dma_free(dma_t *d)
+{
+  if (d->logical != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  memset(d, 0, sizeof *d);
+}
+
+/* One block, one picture at a time. */
+static volatile uint32_t block_word;
+
+static void block_lock(void)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&block_word, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&block_word, 2L, 100000000L);
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void block_unlock(void)
+{
+  if (__atomic_fetch_sub(&block_word, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&block_word, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&block_word, 1L);
+  }
+}
+
+/* A stream's own: HEVC's table, or VP9's table, counts and last frame. */
+typedef struct {
+  uint32_t          codec;
+  dma_t             table, count;
+  rkvdec_vp9_last_t last;
+} session_t;
+
+static vdec_engine_t engine;
+static bool          added, opened;
+static const char   *open_failed;
+
+static int e_activate(hal_device_t *d)
+{
+  (void)d;
+  block_lock();
+  if (!opened) {
+    open_failed = rkvdec_open();
+    opened = open_failed == NULL;
+    if (!opened)
+      modlog_say(open_failed);
+  }
+  block_unlock();
+  return opened;
+}
+
+static void e_deactivate(hal_device_t *d)
+{
+  (void)d;
+  block_lock();
+  if (opened)
+    rkvdec_close();
+  opened = false;
+  block_unlock();
+}
+
+static void *e_open(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t height, uint32_t depth,
+                    const char **why)
+{
+  session_t *s;
+  (void)e;
+  (void)width;
+  (void)height;
+  if (depth > 10u || (depth > 8u && codec != VDEC_CODEC_HEVC)) {
+    *why = "rkvdec decodes 10 bits a sample for HEVC only";
+    return NULL;
+  }
+  if ((s = calloc(1, sizeof *s)) == NULL) {
+    *why = "no memory";
+    return NULL;
+  }
+  s->codec = codec;
+  if (codec == VDEC_CODEC_HEVC) {
+    if (!dma_alloc(&s->table, (RKVDEC_HEVC_TABLE_BYTES + 4095u) & ~4095u))
+      goto nomem;
+    rkvdec_hevc_table_init(s->table.logical);
+  } else if (codec == VDEC_CODEC_VP9) {
+    if (!dma_alloc(&s->table, (RKVDEC_VP9_TABLE_BYTES + 4095u) & ~4095u) ||
+        !dma_alloc(&s->count, (VP9_COUNT_BYTES + 4095u) & ~4095u))
+      goto nomem;
+  }
+  return s;
+nomem:
+  dma_free(&s->table);
+  dma_free(&s->count);
+  free(s);
+  *why = "no contiguous memory for rkvdec's tables (PCI_RAMAlloc)";
+  return NULL;
+}
+
+static void e_close(vdec_engine_t *e, void *session)
+{
+  session_t *s = session;
+  (void)e;
+  if (s == NULL)
+    return;
+  dma_free(&s->table);
+  dma_free(&s->count);
+  free(s);
+}
+
+static void e_coded(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t h, uint32_t *cw, uint32_t *ch)
+{
+  (void)e;
+  if (codec == VDEC_CODEC_VP9) {
+    *cw = RKVDEC_VP9_PITCH(w);
+    *ch = RKVDEC_VP9_HEIGHT(h);
+  } else {
+    *cw = RKVDEC_HEVC_STRIDE(w);
+    *ch = RKVDEC_HEVC_HEIGHT(h);
+  }
+}
+
+static uint32_t e_buffer_bytes(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t h, uint32_t depth)
+{
+  (void)e;
+  if (codec == VDEC_CODEC_VP9)
+    return RKVDEC_VP9_BUFFER_BYTES(w, h);
+  return RKVDEC_HEVC_BUFFER_BYTES(w, h, depth);
+}
+
+/* The program's picture: NV12 at the coded width, or P010 at twice it. */
+static uint32_t e_pitch(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t depth)
+{
+  (void)e;
+  if (codec == VDEC_CODEC_VP9)
+    return RKVDEC_VP9_PITCH(w);
+  return depth > 8u ? RKVDEC_HEVC_STRIDE(w) * 2u : RKVDEC_HEVC_STRIDE(w);
+}
+
+static int e_decode(vdec_engine_t *e, void *session, vdec_job_t *j)
+{
+  session_t *s = session;
+  uint32_t   status = 0, us = 0;
+  int        r = 1;
+
+  (void)e;
+  if (s == NULL || !opened)
+    return VDEC_NO_ENGINE;
+  if (j->stream.phys + j->length + 64u > 0x100000000ull || j->out.phys + j->out.bytes > 0x100000000ull)
+    return VDEC_ERROR;
+  if (j->codec == VDEC_CODEC_HEVC) {
+    /* At 10 bits the block decodes into (and predicts from) the NV15
+     * after the P010 the program reads (h.rkvdec); at 8 bits it is the
+     * start of the buffer. */
+    uint32_t at = RKVDEC_HEVC_DECODE_AT(j->width, j->height, j->depth), refs[HEVC_MAX_REFS];
+    for (unsigned i = 0; i < HEVC_MAX_REFS; i++)
+      refs[i] = j->refs[i].phys != 0 ? (uint32_t)j->refs[i].phys + at : 0u;
+    block_lock();
+    r = rkvdec_hevc_decode(j->u.hevc.pic, j->u.hevc.refs, j->n_slices, (uint32_t)j->stream.phys,
+                           j->length, (uint32_t)j->out.phys + at, refs, s->table.phys,
+                           s->table.logical, &status, &us);
+    block_unlock();
+    if (at != 0) {
+      /* The block's NV15 into the P010 the program reads, by the CPU:
+       * the lines it wrote cleaned to RAM, as the front end forgets
+       * the buffer's lines after the job. */
+      dmacache_range(DMACACHE_FROM_DONE, (uintptr_t)j->out.logical + at, j->out.bytes - at);
+      if (r == 0)
+        rkvdec_nv15_to_p010((const uint8_t *)j->out.logical + at,
+                            RKVDEC_HEVC_PITCH(j->width, j->depth), j->out.logical, j->width, j->height);
+      dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)j->out.logical, at);
+    }
+  } else if (j->codec == VDEC_CODEC_VP9) {
+    rkvdec_vp9_buf_t refs[3], out;
+    if ((j->flags & VDEC_JOB_DISCONTINUITY) != 0)
+      memset(&s->last, 0, sizeof s->last);
+    for (unsigned i = 0; i < 3; i++) {
+      refs[i].phys = (uint32_t)j->refs[i].phys;
+      refs[i].width = j->u.vp9.ref_w[i];
+      refs[i].height = j->u.vp9.ref_h[i];
+    }
+    out.phys = (uint32_t)j->out.phys;
+    out.width = j->u.vp9.frame->width;
+    out.height = j->u.vp9.frame->height;
+    block_lock();
+    r = rkvdec_vp9_decode(j->u.vp9.frame, j->u.vp9.state, &s->last, refs, &out,
+                          (uint32_t)j->stream.phys, j->length, s->table.phys, s->table.logical,
+                          s->count.phys, s->count.logical, &status, &us);
+    block_unlock();
+    j->u.vp9.counts = s->count.logical;
+  }
+  j->status = status;
+  j->us = us;
+  return r == 0 ? VDEC_DONE : r == 2 ? VDEC_TIMEOUT : VDEC_ERROR;
+}
+
+static void e_describe(vdec_engine_t *e, void (*say)(const char *line))
+{
+  (void)e;
+  (void)say;
+  rkvdec_describe();
+}
+
+static void device_set_up(void)
+{
+  memset(&engine, 0, sizeof engine);
+  engine.dev.type = HALDeviceType_Video + HALDeviceVideo_Decoder;
+  engine.dev.id = HALDeviceID_VDec_RKVDEC;
+  engine.dev.location = 1u << 28;               /* HALDeviceBus_Sys */
+  engine.dev.version = VDEC_ENGINE_VERSION << 16;
+  engine.dev.description = "Rockchip rkvdec video decoder";
+  engine.dev.activate = e_activate;
+  engine.dev.deactivate = e_deactivate;
+  engine.dev.device = -1;
+  engine.version = VDEC_ENGINE_VERSION;
+  engine.flags = VDEC_ENGINE_10BIT;
+  engine.codecs = VDEC_CODEC_HEVC | VDEC_CODEC_VP9;
+  engine.max_width = 4096;
+  engine.max_height = 2304;
+  engine.capture_fourcc = VDEC_NV12;
+  engine.name = "RK3399 rkvdec";
+  engine.open = e_open;
+  engine.close = e_close;
+  engine.buffer_bytes = e_buffer_bytes;
+  engine.pitch = e_pitch;
+  engine.decode = e_decode;
+  engine.describe = e_describe;
+  engine.coded = e_coded;
+}
+
+_kernel_oserror *vdr_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vdr_init(const char *tail, int podule, void *pw)
+{
+  static _kernel_oserror none = { 0x82213, "VDecRKVDEC: this machine has no rkvdec" };
+  _kernel_oserror       *e;
+  const char            *why;
+
+  (void)tail;
+  (void)podule;
+  if ((why = rkvdec_probe()) != NULL) {
+    modlog_say(why);
+    return &none;
+  }
+  rkvdec_irq_setup(pw);
+  device_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL)
+    return e;
+  added = true;
+  return NULL;
+}
+
+_kernel_oserror *vdr_final(int fatal, int podule, void *pw);
+_kernel_oserror *vdr_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (added && (e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove)) != NULL)
+    return e;
+  added = false;
+  e_deactivate(&engine.dev);
+  return NULL;
+}

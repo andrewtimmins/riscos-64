@@ -52,11 +52,12 @@ BOARD    := RK3399
 # RKDisplayPort, the USB-C DisplayPort link (Doc.Plans.Displays 6.4).
 BOARD_DISPLAY := Video/HWSupport/RKVideo:RKVideo Video/HWSupport/RKDisplayPort:RKDisplayPort
 # The RGA 2D engine (HAL_Graphics2D), the Mali-T860 as Mesa's DRM render
-# node (HAL_GPU; Doc.Plans.GPU), video decoding by the VPU (/dev/video10,
-# V4L2 M2M; Doc.Plans.VideoDecode) and VideoEncode, which says there is no
-# encoder until the VPU's VEPU2 is driven: their default (RK3399) builds.
+# node (HAL_GPU; Doc.Plans.GPU), and the decode engines VideoDecode (in
+# Common.mk) finds: the VPU's VDPU2 (H.264, MPEG-2, VP8) and rkvdec (HEVC,
+# VP9), each through HAL_VideoCodec (Doc.Plans.VideoEngines).  No encode
+# engine until the VPU's VEPU2 is driven.
 BOARD_GPU := Video/HWSupport/RGA:RGA Video/HWSupport/Panfrost:Panfrost \
-             Video/HWSupport/VideoDecode:VideoDecode Video/HWSupport/VideoEncode:VideoEncode
+             Video/HWSupport/VDecHantro:VDecHantro Video/HWSupport/VDecRKVDEC:VDecRKVDEC
 # RKSound: I2S1, the ES8316 and the PL330 (HAL_Audio).
 BOARD_SOUND := HWSupport/Sound/RKSound:RKSound
 BOARD_NET :=
