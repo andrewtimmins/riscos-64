@@ -24,6 +24,7 @@ entry).
 
 | # | Chapter | What it covers |
 |---|---------|----------------|
+| 0 | [How storage fits together](00-Storage-Architecture.md) | The map: layers, kernel against modules, the life of one request, mount discovery, naming, concurrency, where to plug in, differences from FileCore |
 | 1 | [The VFS core and the block layer](01-VFS.md) | OS_VFS (&80) all reasons 0-60, format drivers (`vfs_driver_t`), block drivers, mount flags, partitions, locks, errors |
 | 2 | [FileSwitch](02-FileSwitch.md) | FileSwitch on the file vectors, what changed from 5.30, filing-system modules and image filing systems on the VFS, OS_FSControl 64 (creation time) |
 | 3 | [POSIX files](03-POSIX-Files.md) | OS_Path (&88) and OS_Descriptor (&87), the `/FSNAME/Disc` name space, modes and RISC OS access, statx creation time, hard and symbolic links, extended attributes, FIFOs, locks |
@@ -32,9 +33,13 @@ entry).
 | 6 | [RAMFS and RAM discs](06-RAMFS.md) | Several RAM discs, the RAMFS SWIs (&81F40), tmpfs |
 | 7 | [Other filing systems](07-Other-Filing-Systems.md) | ResourceFS, PipeFS, ProcFS (`/proc`), ArchiveFS, MTPFS, PrintJob: |
 | 8 | [Remote filing systems](08-Remote-Filing-Systems.md) | CloudFS, SFTPFS, WebDAV, and the common `*_Client` SWI shape |
+| 9 | [Writing a filing system](09-Writing-a-Filing-System.md) | The recipe for a format driver: module, `vfs_driver_t`, probing, mounting, going away, disc operations |
 | 10 | [The HAL interface](10-HAL.md) | Kernel/HAL entry points, RiscOS-64's HAL entries 122-146 |
 | 11 | [Driver modules](11-Driver-Modules.md) | Rules for SMP-safe drivers (workers, locks, DMA memory), SDCard, NVMe, PCI, VCHIQ |
 | 12 | [USB](12-USB.md) | Controllers, class drivers, many input devices at once, Service_USB &80, USB SWIs for programs |
+| 13 | [Writing a block driver](13-Writing-a-Block-Driver.md) | `block_driver_t`, rules for read and write, the cache, adding and removing, partition and slice scans |
+| 14 | [ExtFS and UFS](14-ExtFS-UFS.md) | ext2/3/4 and UFS1/UFS2: what they accept, journal, read-only rules, Format, label containers |
+| 16 | [RAID](16-RAID.md) | Software RAID 0, 1, 5 and 10 as block devices, md v1.2 metadata, SWIs &831C0 to &831CA |
 | 20 | [Sound](20-Sound.md) | The sound architecture, drivers (BCMSound, HDMIAudio, RKSound/ES8316, USB Audio, A2DP), rates, latency, microphones, volume and !Volume, Configure pages, translated sound code, Linux audio, A/V sync |
 | 21 | [Sound streams (SoundStream)](21-SoundStream.md) | SoundStream SWIs &81EC0-&81EC8 in full |
 | 22 | [Video](22-Video.md) | GraphicsV drivers, multiple displays, DisplayLink, GPU drivers, VideoDecode and VideoEncode |
@@ -62,7 +67,47 @@ entry).
 | WiFi | 11 (DCI 4 listed) |
 | Bluetooth | 10 |
 | WebDAV, SFTP and CloudFS Client | 3 SWIs, all reasons |
+| RAID | 11 (&831C0 to &831CA) |
 
 Listed with pointers but not reproduced: the 5.30 sound SWIs, GPIO,
 PCI, VCHIQ, Portable, V3D, Panfrost, RGA, VideoCore, Joystick
 additions, ResourceFS.
+
+## Inconsistencies found in the source while writing this volume
+
+Recorded here for the owners of the code; each was read in the file named.
+The chapters describe the code as it is.
+
+1. **Error numbers &449, &44B, &44C and &44D are each used twice.** The block layer
+   defines BadBlockDriver &449, BadBlockRange &44B, BlockReadOnly &44C and
+   TooManyBlocks &44D (`Sources/Kernel/c/block`, lines 129 to 132) and none is in
+   `Sources/Kernel/SWIs`. `c/vfserror` and the SWIs file give &449 to NoLinks,
+   &44B to LinkDirectory, &44C to TooManyLinks, and `Sources/Kernel/SWIs` gives
+   &44D to OS_Path's IsLink and &449 again to ChangeOwner's NoOwners (three users of
+   &449). Callers cannot tell them apart by number.
+2. **SWI/message chunk &831C0 is allocated twice** in `Doc/Plans/Allocations`: to
+   the RAID module's SWIs (09/12/2026) and to !Studio's Wimp message numbers
+   (08/12/2026, "Studio"). SWI chunks and message chunks come from one registry in
+   RISC OS, so one of them should move.
+3. **Disc-name rules differ.** `OS_VFS 53` refuses a name with a control character
+   or any of space `.:$/&@^%\#*"|` (`bad_disc_char`, `c/vfscore`; the comment above
+   it omits `|`), but `OS_VFS 2` (Mount) applies no test and each driver cleans its
+   label by its own shorter rule (ADFS, FatFS and NTFS five characters; ExtFS and UFS
+   seven). A disc can mount under a name that NameDisc would refuse. ExtFS also
+   refuses `name_disc` over 16 bytes (`x_name_disc`) while the kernel allows 31.
+4. **`Sources/Lib/KernelLib/h/vfs` has two driver flags the earlier chapter 1 did
+   not list**, `VFS_DRIVER_FLUSH` 256 and `VFS_DRIVER_KEEPS_REMOVED` 512 (the latter
+   is commented as dated 12/12/2026, later than the 10/12/2026 tree); both are now
+   in chapter 1.
+5. **Stray errors with fixed storage.** `fail()` in `Sources/HWSupport/RAID/c/module`
+   returns one of four static error blocks in turn and VirtioBlk returns one static
+   `err_io` numbered `&81F310` (`c/module`), which is in no allocation list; the
+   RAID blocks are rewritten by any thread, so an error pointer is only good until
+   the next few errors.
+6. **The block layer finds no partitions on devices with sectors over 512 bytes**
+   (`block_scan`, `c/block`: the sector is read into 512 bytes and the scan gives up),
+   although `c/parttable` and `parttable.h` handle 4096-byte sectors for the Discs
+   page. Such a device is one volume to the format drivers.
+7. **RAMFS's header asks for its SWI chunk and errors (&81F40) to be registered with
+   RISC OS Open** (`Sources/FileSys/RAMFS/cmhg/RAMFSHdr`), but this project allocates
+   its own numbers (`Doc/Plans/Allocations`).
