@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -359,7 +360,26 @@ class Archive:
         if not os.path.exists(path) or sha256(path) != f["SHA256"]:
             say("fetching", os.path.basename(path))
             emit("FILE", "%s %s (%s KB)" % (name, f["Version"], int(f.get("Size", 0)) >> 10))
-            fetch(self.base[name] + "/" + f["Filename"], path)
+            try:
+                fetch(self.base[name] + "/" + f["Filename"], path)
+            except urllib.error.HTTPError as e:
+                # Gone from the mirror: the index is older than the archive
+                # (12/12/2026: a Pinebook's index of 25/11 named a Chromium
+                # the mirror no longer had, and the install failed with 404).
+                # Debian's index fetched again, once, and this package's
+                # file as it now names it.
+                if e.code != 404 or getattr(self, "refreshed", False):
+                    raise
+                progress("%s %s is no longer on the mirror: fetching Debian's index again" %
+                         (name, f["Version"]))
+                local = getattr(self, "local", None)
+                self.__init__(True)
+                self.refreshed = True
+                if local is not None:
+                    self.local = local
+                if name not in self.pk:
+                    die("%s is no longer in Debian 13" % name)
+                return self.deb(name)
             if sha256(path) != f["SHA256"]:
                 die("%s does not match the index's SHA256" % path)
         return path
