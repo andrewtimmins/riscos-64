@@ -156,6 +156,16 @@ static void test_settings(void)
   check(r.kind == SET_MODE && r.mode == GOV_CUSTOM, "Mode Custom");
   r = cpuspeed_parse("Mode");
   check(r.kind == SET_BAD, "Mode alone is wrong");
+  r = cpuspeed_parse("Fan Auto");
+  check(r.kind == SET_FAN && r.fan == -1, "Fan Auto");
+  r = cpuspeed_parse("fan 60");
+  check(r.kind == SET_FAN && r.fan == 60, "Fan 60 (any case)");
+  r = cpuspeed_parse("Fan 101");
+  check(r.kind == SET_BAD, "Fan over 100 is wrong");
+  r = cpuspeed_parse("Fan");
+  check(r.kind == SET_BAD, "Fan alone is wrong");
+  r = cpuspeed_parse("Fan 50 x");
+  check(r.kind == SET_BAD, "Fan with a word after is wrong");
   r = cpuspeed_parse("Auto extra");
   check(r.kind == SET_BAD, "a word after the mode is wrong");
   r = cpuspeed_parse("Cluster 0 Min 408 Max 1416");

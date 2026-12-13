@@ -45,6 +45,11 @@ SHARED    := log cmos
 S_SOURCES := start entries
 
 BUILD    := $(WORK)
+# NO_BOOT_WATCHDOG=1 (diagnostic builds only): the watchdog is not armed at
+# the HAL's entry, as for HAL_BCM2837.  Clean-build when switching it.
+ifneq ($(NO_BOOT_WATCHDOG),)
+  SMOKEFLAGS += -DHAL_NO_BOOT_WATCHDOG
+endif
 OBJ      := $(BUILD)/o
 OBJECTS  := $(addprefix $(OBJ)/,$(addsuffix .s.o,$(S_SOURCES)) $(addsuffix .o,$(C_SOURCES)) \
             $(addsuffix .shared.o,$(SHARED)))
