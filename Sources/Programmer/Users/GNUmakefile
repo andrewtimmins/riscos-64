@@ -26,7 +26,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile fusset remote
+SOURCES  := module accounts session sesstable environ worker selftest runas sudoers adminfile fusset remote homekeys homecrypt
 OBJECTS  := $(OBJ)/UsersHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
@@ -158,10 +158,22 @@ all: $(RES_SOURCES)
 
 # The sudoers parser on the host (test/sudoers): gmake test-host.
 HOSTCC ?= cc
-test-host: $(WORK)/host/sudoers $(WORK)/host/sesstable $(WORK)/host/remote
+test-host: $(WORK)/host/sudoers $(WORK)/host/sesstable $(WORK)/host/remote $(WORK)/host/homekeys
 	$(WORK)/host/sudoers
 	$(WORK)/host/sesstable
 	$(WORK)/host/remote
+	$(WORK)/host/homekeys
+
+# An encrypted home's key file (test/homekeys; Doc.Plans.FSFeatures 3.6 B5),
+# on KernelLib's own ciphers.
+KL_CIPHER := cipherutil sha256 sha512 blake2b argon2 aes xts chacha poly1305 adiantum fscrypt
+$(WORK)/host/homekeys: c/homekeys h/homekeys test/homekeys
+	@mkdir -p $(WORK)/host/inc
+	@ln -sf ../../../h/homekeys $(WORK)/host/inc/homekeys.h
+	@ln -sf ../../../$(KERNELLIB)/h/cipher $(WORK)/host/inc/cipher.h
+	@ln -sf ../../../$(KERNELLIB)/h/fscrypt $(WORK)/host/inc/fscrypt.h
+	$(HOSTCC) -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          $(addprefix -x c $(KERNELLIB)/c/,$(KL_CIPHER)) -x c c/homekeys -x c test/homekeys -o $@
 
 # Signing in from another computer (test/remote; Doc.Plans.RDPServer 7).
 $(WORK)/host/remote: c/remote h/remote test/remote

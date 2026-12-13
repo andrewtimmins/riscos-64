@@ -1,0 +1,723 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Encrypted directory trees on a G disc (h.adfs, "c.crypt"; Doc.Plans.
+ * FSFeatures 3.6, B1 to B4; Doc.Interface.Discs, "Encrypted homes"), as
+ * Linux's fscrypt v2 policies (KernelLib h.fscrypt):
+ *
+ *   B1 Each encrypted object keeps fscrypt's 40-byte context (the policy
+ *      and a nonce of its own) in its extended attribute "riscos.fscrypt";
+ *      a directory's is given by its owner (OS_VFS 82, which reaches the
+ *      driver as the attribute "riscos.policy") and copied, with a fresh
+ *      nonce, to every file, directory and link made below it.
+ *   B2 A file's contents are encrypted a data unit at a time, the unit
+ *      the disc's sector (recorded in the policy): a unit never reaches
+ *      past what the file has allocated.  The bytes past its length in
+ *      its last unit are zeros before encryption, so a file that grows
+ *      reads zeros there; its length is the length it always was.
+ *   B3 Names are encrypted with the directory's key (CBC-CTS or
+ *      Adiantum, padded as the policy says) and kept as base64url, a
+ *      legal G name.  A look-up decrypts the directory's names, kept here
+ *      while its key is held, and compares them as RISC OS does, without
+ *      regard to case, so nothing behaves differently.
+ *   B4 Without the key (the home's owner not logged in) a directory lists
+ *      the encrypted names, files cannot be read or written (&577, ENOKEY)
+ *      and nothing can be made inside; a name can still be removed.
+ *
+ * The keys are the kernel's (OS_VFS 74 KeyCrypt): this module never sees
+ * one.  Nothing here is reached for a disc without encrypted directories
+ * but the test of an entry's attribute flag, which every object without
+ * extended attributes answers at once. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "adfs.h"
+#include "fcntl.h"
+#include "fscrypt.h"
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+#include "unistd.h"
+#include "vfs.h"
+
+#define XATTR      "riscos.fscrypt"
+#define CONTEXTS   64u                  /* objects' contexts kept per disc */
+#define DIRS       4u                   /* directories' names kept per disc */
+#define NAMES_MOST (1024u * 1024u)      /* what one directory's names may take */
+#define BOUNCE     (64u * 1024u)        /* contents go through this much at a time */
+/* The longest encrypted name a G name holds: 255 characters of base64url. */
+#define CIPHER_MOST 191u
+
+static _kernel_oserror no_key = { 0x577, "This is in an encrypted home that is not open" };
+static _kernel_oserror no_room = { ADFS_ERROR(0xA5), "No room for buffer" };
+static _kernel_oserror too_long = { ADFS_ERROR(0xCC), "That name is too long for an encrypted directory" };
+static _kernel_oserror bad_policy = { 0x579, "Bad key, or a bad request to use one" };
+static _kernel_oserror other_key = { 0x57C, "That directory is already encrypted, with another key" };
+static _kernel_oserror not_empty = { 0x57D, "Only an empty directory can be encrypted" };
+static _kernel_oserror not_dir = { 0x57A, "That disc cannot encrypt a directory" };
+static _kernel_oserror moved_in = { 0x57E,
+    "Bad rename: an encrypted directory holds only what is encrypted with its key" };
+static _kernel_oserror no_random = { 0x4BE, "This machine has no source of random numbers" };
+static _kernel_oserror exists = { ADFS_ERROR(0xC4), "Already exists" };
+
+typedef struct {
+  uint32_t          address;            /* 0: free */
+  bool              on;
+  fscrypt_context_t c;
+} known_t;
+
+typedef struct {
+  uint32_t address;                     /* 0: free */
+  uint64_t handle;                      /* the key they were decrypted with */
+  uint8_t  identifier[16];              /* its name */
+  uint64_t used;
+  uint32_t count;
+  char    *names;                       /* count pairs: plain\0 disk\0 */
+  uint32_t bytes;
+} dirnames_t;
+
+typedef struct {
+  known_t    known[CONTEXTS];
+  unsigned   next;
+  dirnames_t dirs[DIRS];
+  uint64_t   clock;
+} state_t;
+
+static void *claim(size_t bytes)
+{
+  void *p = NULL;
+
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)bytes, &p) != NULL)
+    return NULL;
+  return p;
+}
+
+static void release(void *p)
+{
+  if (p != NULL)
+    (void)_swix(OS_Module, _IN(0) | _IN(2), 7L, p);
+}
+
+static state_t *state(adfs_disc_t *d)
+{
+  if (d->crypt == NULL && (d->crypt = claim(sizeof(state_t))) != NULL)
+    memset(d->crypt, 0, sizeof(state_t));
+  return d->crypt;
+}
+
+static void names_drop(dirnames_t *n)
+{
+  if (n->names != NULL)
+    cipher_wipe(n->names, n->bytes);
+  release(n->names);
+  memset(n, 0, sizeof *n);
+}
+
+void adfs_crypt_unmount(adfs_disc_t *d)
+{
+  state_t *s = d->crypt;
+
+  if (s == NULL)
+    return;
+  for (unsigned i = 0; i < DIRS; i++)
+    names_drop(&s->dirs[i]);
+  release(s);
+  d->crypt = NULL;
+}
+
+void adfs_crypt_forget(adfs_disc_t *d, uint32_t address)
+{
+  state_t *s = d->crypt;
+
+  if (s == NULL)
+    return;
+  for (unsigned i = 0; i < CONTEXTS; i++)
+    if (s->known[i].address == address)
+      s->known[i].address = 0;
+  for (unsigned i = 0; i < DIRS; i++)
+    if (s->dirs[i].address == address)
+      names_drop(&s->dirs[i]);
+}
+
+void adfs_crypt_dir_changed(adfs_disc_t *d, uint32_t dir)
+{
+  state_t *s = d->crypt;
+
+  if (s == NULL)
+    return;
+  for (unsigned i = 0; i < DIRS; i++)
+    if (s->dirs[i].address == dir)
+      names_drop(&s->dirs[i]);
+}
+
+/* The handle of the key a context names, or 0 if it is not held. */
+static uint64_t key_of(const fscrypt_context_t *c)
+{
+  uint64_t handle = 0;
+
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_KeyFind, c->identifier, (long)VFS_KEY_FSCRYPT,
+            &handle) != NULL)
+    return 0;
+  return handle;
+}
+
+_kernel_oserror *adfs_crypt_of(adfs_disc_t *d, uint64_t ino, uint32_t address, adfs_crypt_t *x)
+{
+  state_t         *s;
+  adfs_g_entry_t   g;
+  uint64_t         length = 0;
+  bool             found = false;
+  _kernel_oserror *e;
+
+  memset(x, 0, sizeof *x);
+  if (d->dir_format != ADFS_G_DIR || address == 0 || address == d->root)
+    return NULL;
+  if ((s = d->crypt) != NULL)
+    for (unsigned i = 0; i < CONTEXTS; i++)
+      if (s->known[i].address == address) {
+        x->on = s->known[i].on;
+        x->c = s->known[i].c;
+        goto found;
+      }
+  /* An object without extended attributes is not encrypted: the test
+   * every object on an unencrypted disc stops at. */
+  if ((e = adfs_g_object_of(d, ino, &g)) != NULL)
+    return e;
+  if ((g.flags & ADFS_G_XATTRS) == 0)
+    return NULL;
+  if ((e = adfs_g_xattr_get(d, ino, XATTR, &x->c, sizeof x->c, &length, &found)) != NULL)
+    return e;
+  x->on = found;
+  /* encrypted, but not as anything here knows: never opened */
+  x->broken = found && (length != sizeof x->c || !fscrypt_context_ok(&x->c));
+  if ((s = state(d)) != NULL && !x->broken) {
+    known_t *k = &s->known[s->next++ % CONTEXTS];
+
+    k->address = address;
+    k->on = x->on;
+    k->c = x->c;
+  }
+found:
+  if (x->on && !x->broken) {
+    x->handle = key_of(&x->c);
+    x->unit = x->c.log2_data_unit != 0 ? 1u << x->c.log2_data_unit : d->sector_size;
+    /* the home is locked: what was decrypted of its names while it was
+     * open is wiped (c.keystore forgot the kernel's at the same time) */
+    if (x->handle == 0 && (s = d->crypt) != NULL)
+      for (unsigned i = 0; i < DIRS; i++)
+        if (s->dirs[i].address != 0 && memcmp(s->dirs[i].identifier, x->c.identifier, 16) == 0)
+          names_drop(&s->dirs[i]);
+  }
+  return NULL;
+}
+
+bool adfs_crypt_same_policy(const adfs_crypt_t *a, const adfs_crypt_t *b)
+{
+  fscrypt_policy_t p, q;
+
+  if (!a->on || !b->on || a->broken || b->broken)
+    return a->on == b->on && !a->broken && !b->broken;
+  fscrypt_policy_of(&a->c, &p);
+  fscrypt_policy_of(&b->c, &q);
+  return memcmp(&p, &q, sizeof p) == 0;
+}
+
+/* One KeyCrypt of the object's own key. */
+static _kernel_oserror *key_crypt(const adfs_crypt_t *x, bool decrypt, bool name, uint32_t mode, uint64_t unit,
+                              void *buf, uint64_t length, uint64_t unit_size)
+{
+  uint32_t         flags = VFS_KEYCRYPT_MODE(mode) | (decrypt ? VFS_KEYCRYPT_DECRYPT : 0u) |
+                           (name ? VFS_KEYCRYPT_NAME : 0u) |
+                           ((x->c.flags & FSCRYPT_FLAG_DIRECT_KEY) != 0 ? VFS_KEYCRYPT_DIRECT_KEY : 0u);
+  _kernel_oserror *e;
+
+  if (x->handle == 0)
+    return &no_key;
+  e = _swix(OS_VFS, _INR(0, 7), (long)VFS_KeyCrypt, x->handle, (long)flags, unit, buf, length, unit_size,
+            x->c.nonce);
+  /* KeyNone: the home closed since its handle was found */
+  return e != NULL && e->errnum == 0x577 ? &no_key : e;
+}
+
+/* --- names ------------------------------------------------------------------ */
+
+/* plain encrypted as a name of the directory (or link) x, padded as its
+ * policy says, as base64url; most: the longest encryption that fits. */
+static _kernel_oserror *encode(const adfs_crypt_t *x, const char *plain, size_t most, char *disk, size_t size)
+{
+  uint8_t         *buf;
+  size_t           length = strlen(plain), n, pad = (size_t)4 << (x->c.flags & FSCRYPT_PAD_MASK);
+  _kernel_oserror *e;
+
+  if (x->broken || x->handle == 0)
+    return &no_key;
+  if (most <= CIPHER_MOST)
+    n = fscrypt_name_padded(x->c.flags, x->c.names_mode, length, most);
+  else                                  /* a link's target: as long as a path */
+    n = length == 0 || length > most ? 0
+        : (length + pad - 1) / pad * pad < FSCRYPT_NAME_MIN ? FSCRYPT_NAME_MIN
+        : (length + pad - 1) / pad * pad > most ? most : (length + pad - 1) / pad * pad;
+  if (n == 0 || fscrypt_b64_length(n) + 1 > size)
+    return &too_long;
+  if ((buf = claim(n)) == NULL)
+    return &no_room;
+  memset(buf, 0, n);
+  memcpy(buf, plain, length);
+  if ((e = key_crypt(x, false, true, x->c.names_mode, 0, buf, n, 0)) == NULL &&
+      fscrypt_b64_encode(buf, n, disk, size) == 0)
+    e = &too_long;
+  cipher_wipe(buf, n);
+  release(buf);
+  return e;
+}
+
+_kernel_oserror *adfs_crypt_name_new(const adfs_crypt_t *dir, const char *plain, char *disk, size_t size)
+{
+  return encode(dir, plain, CIPHER_MOST, disk, size);
+}
+
+/* A name as it is on the disc, decrypted; false if it is not one this
+ * key made (left as it is, as a locked directory shows it). */
+static bool name_show(const adfs_crypt_t *dir, const char *disk, char *plain, size_t size)
+{
+  size_t   chars = strlen(disk), room = fscrypt_b64_most(chars) + 1, n;
+  uint8_t *buf;
+  bool     ok = false;
+
+  if (dir->handle == 0 || dir->broken || chars < fscrypt_b64_length(FSCRYPT_NAME_MIN) || room > 4097 ||
+      (buf = claim(room)) == NULL)
+    return false;
+  n = fscrypt_b64_decode(disk, chars, buf, room - 1);
+  if (n != (size_t)-1 && n >= FSCRYPT_NAME_MIN &&
+      key_crypt(dir, true, true, dir->c.names_mode, 0, buf, n, 0) == NULL) {
+    buf[n] = 0;
+    /* zeros pad it; a name has none of its own */
+    n = strlen((const char *)buf);
+    if (n != 0 && n + 1 <= size) {
+      memcpy(plain, buf, n + 1);
+      ok = true;
+    }
+  }
+  cipher_wipe(buf, room);
+  release(buf);
+  return ok;
+}
+
+void adfs_crypt_name_show(const adfs_crypt_t *dir, const char *disk, char *plain, size_t size)
+{
+  if (!dir->on || dir->broken || !name_show(dir, disk, plain, size)) {
+    size_t n = strlen(disk);
+
+    if (n + 1 > size)
+      n = size - 1;
+    memcpy(plain, disk, n);
+    plain[n] = 0;
+  }
+}
+
+static bool same_name(const char *a, const char *b)
+{
+  return adfs_name_same(a, b);
+}
+
+/* The directory's names, decrypted once and kept while its key is. */
+static _kernel_oserror *names_of(adfs_disc_t *d, uint32_t dir, const adfs_crypt_t *x, dirnames_t **out)
+{
+  state_t         *s = state(d);
+  dirnames_t      *n = NULL;
+  adfs_entry_t     entry;
+  uint64_t         index = 0;
+  bool             end = false;
+  uint32_t         bytes = 0, room = 16384u;
+  char            *names;
+  _kernel_oserror *e;
+
+  *out = NULL;
+  if (s == NULL)
+    return &no_room;
+  for (unsigned i = 0; i < DIRS; i++)
+    if (s->dirs[i].address == dir) {
+      if (s->dirs[i].handle == x->handle) {
+        s->dirs[i].used = ++s->clock;
+        *out = &s->dirs[i];
+        return NULL;
+      }
+      names_drop(&s->dirs[i]);           /* another key since: decrypted afresh */
+    }
+  for (unsigned i = 0; i < DIRS; i++)
+    if (n == NULL || s->dirs[i].address == 0 || (n->address != 0 && s->dirs[i].used < n->used))
+      n = &s->dirs[i];
+  names_drop(n);
+  if ((names = claim(room)) == NULL)
+    return &no_room;
+  for (;;) {
+    char   plain[VFS_NAME_MAX + 1];
+    size_t pl, dl;
+
+    if ((e = adfs_dir_next(d, dir, &index, &entry, &end)) != NULL) {
+      release(names);
+      return e;
+    }
+    if (end)
+      break;
+    if (!name_show(x, entry.name, plain, sizeof plain))
+      continue;                          /* not one of its key's: found only as it is */
+    pl = strlen(plain) + 1;
+    dl = strlen(entry.name) + 1;
+    if (bytes + pl + dl > room) {
+      char *more;
+
+      if (room * 2u > NAMES_MOST || (more = claim(room * 2u)) == NULL) {
+        release(names);
+        return &no_room;
+      }
+      memcpy(more, names, bytes);
+      release(names);
+      names = more;
+      room *= 2u;
+    }
+    memcpy(names + bytes, plain, pl);
+    memcpy(names + bytes + pl, entry.name, dl);
+    bytes += (uint32_t)(pl + dl);
+    n->count++;
+  }
+  n->address = dir;
+  n->handle = x->handle;
+  memcpy(n->identifier, x->c.identifier, 16);
+  n->names = names;
+  n->bytes = bytes;
+  n->used = ++s->clock;
+  *out = n;
+  return NULL;
+}
+
+_kernel_oserror *adfs_crypt_name_find(adfs_disc_t *d, uint32_t dir, const adfs_crypt_t *x, const char *plain,
+                                      char *disk, size_t size, bool *found)
+{
+  dirnames_t      *n;
+  _kernel_oserror *e;
+
+  *found = false;
+  if (x->broken || x->handle == 0) {
+    /* locked: the name is the encrypted one, as the listing shows it */
+    if (strlen(plain) + 1 > size)
+      return NULL;
+    strcpy(disk, plain);
+    *found = true;
+    return NULL;
+  }
+  if ((e = names_of(d, dir, x, &n)) != NULL)
+    return e;
+  for (uint32_t at = 0, i = 0; i < n->count; i++) {
+    const char *p = n->names + at, *q = p + strlen(p) + 1;
+
+    if (same_name(p, plain)) {
+      if (strlen(q) + 1 <= size) {
+        strcpy(disk, q);
+        *found = true;
+      }
+      return NULL;
+    }
+    at += (uint32_t)(strlen(p) + strlen(q) + 2);
+  }
+  /* an encrypted name typed as the listing showed it before the home
+   * opened (a no-key name) */
+  for (uint32_t at = 0, i = 0; i < n->count; i++) {
+    const char *p = n->names + at, *q = p + strlen(p) + 1;
+
+    if (strcmp(q, plain) == 0 && strlen(q) + 1 <= size) {
+      strcpy(disk, q);
+      *found = true;
+      return NULL;
+    }
+    at += (uint32_t)(strlen(p) + strlen(q) + 2);
+  }
+  return NULL;
+}
+
+_kernel_oserror *adfs_crypt_name_free(adfs_disc_t *d, uint32_t dir, const adfs_crypt_t *x, const char *plain)
+{
+  char             disk[VFS_NAME_MAX + 1];
+  bool             found = false;
+  _kernel_oserror *e;
+
+  if (x->broken || x->handle == 0)
+    return &no_key;
+  if ((e = adfs_crypt_name_find(d, dir, x, plain, disk, sizeof disk, &found)) != NULL)
+    return e;
+  return found ? &exists : NULL;
+}
+
+/* --- symbolic links' targets --------------------------------------------- */
+
+_kernel_oserror *adfs_crypt_target_new(const adfs_crypt_t *link, const char *target, char *out, size_t size)
+{
+  return encode(link, target, 3072u, out, size);
+}
+
+void adfs_crypt_target_show(const adfs_crypt_t *link, const char *disk, char *plain, size_t size)
+{
+  adfs_crypt_name_show(link, disk, plain, size);
+}
+
+/* --- new objects ------------------------------------------------------------ */
+
+_kernel_oserror *adfs_crypt_nonce(uint8_t nonce[16])
+{
+  int    fd = open("/dev/urandom", O_RDONLY);
+  size_t got = 0;
+
+  if (fd < 0)
+    return &no_random;
+  while (got < 16) {
+    ssize_t r = read(fd, nonce + got, 16 - got);
+
+    if (r <= 0)
+      break;
+    got += (size_t)r;
+  }
+  close(fd);
+  return got == 16 ? NULL : &no_random;
+}
+
+_kernel_oserror *adfs_crypt_give(adfs_disc_t *d, const adfs_crypt_t *parent, uint64_t ino, uint32_t address,
+                                 const uint8_t nonce[16])
+{
+  fscrypt_context_t c;
+  fscrypt_policy_t  p;
+
+  fscrypt_policy_of(&parent->c, &p);
+  fscrypt_context_make(&p, nonce, &c);
+  adfs_crypt_forget(d, address);
+  return adfs_g_xattr_set(d, ino, XATTR, &c, sizeof c, false);
+}
+
+_kernel_oserror *adfs_crypt_policy_set(adfs_disc_t *d, uint64_t ino, uint32_t address, const void *value,
+                                       uint64_t length)
+{
+  fscrypt_policy_t p;
+  adfs_crypt_t     x;
+  adfs_entry_t     entry;
+  uint64_t         index = 0;
+  bool             end = false;
+  uint8_t          nonce[16];
+  _kernel_oserror *e;
+
+  if (length != sizeof p)
+    return &bad_policy;
+  memcpy(&p, value, sizeof p);
+  /* The data unit is the disc's sector (FSFeatures 3.6, B2): what the
+   * owner asks for is taken only if it is that. */
+  if (p.log2_data_unit == 0)
+    p.log2_data_unit = (uint8_t)d->log2_sector_size;
+  if (!fscrypt_policy_ok(&p) || p.log2_data_unit != d->log2_sector_size)
+    return &bad_policy;
+  if ((e = adfs_entry_at(d, ino, &entry)) != NULL)
+    return e;
+  if ((entry.attributes & ADFS_ATTR_DIRECTORY) == 0)
+    return &not_dir;
+  if ((e = adfs_crypt_of(d, ino, address, &x)) != NULL)
+    return e;
+  if (x.on) {
+    fscrypt_policy_t was;
+
+    if (x.broken)
+      return &other_key;
+    fscrypt_policy_of(&x.c, &was);
+    return memcmp(&was, &p, sizeof p) == 0 ? NULL : &other_key;
+  }
+  if ((e = adfs_dir_next(d, address, &index, &entry, &end)) != NULL)
+    return e;
+  if (!end)
+    return &not_empty;
+  if ((e = adfs_crypt_nonce(nonce)) != NULL)
+    return e;
+  {
+    adfs_crypt_t parent;
+
+    memset(&parent, 0, sizeof parent);
+    parent.on = true;
+    fscrypt_context_make(&p, nonce, &parent.c);
+    return adfs_crypt_give(d, &parent, ino, address, nonce);
+  }
+}
+
+_kernel_oserror *adfs_crypt_policy_get(adfs_disc_t *d, uint64_t ino, uint32_t address, void *buffer,
+                                       uint64_t size, uint64_t *length, bool *found)
+{
+  adfs_crypt_t     x;
+  fscrypt_policy_t p;
+  _kernel_oserror *e = adfs_crypt_of(d, ino, address, &x);
+
+  *found = false;
+  *length = 0;
+  if (e != NULL || !x.on || x.broken)
+    return e;
+  fscrypt_policy_of(&x.c, &p);
+  *found = true;
+  *length = sizeof p;
+  if (buffer != NULL && size != 0)
+    memcpy(buffer, &p, size < sizeof p ? (size_t)size : sizeof p);
+  return NULL;
+}
+
+/* --- contents ---------------------------------------------------------------- */
+
+_kernel_oserror *adfs_crypt_read(const adfs_disc_t *d, const adfs_crypt_t *x, uint32_t address,
+                                 uint64_t offset, void *buffer, uint64_t length, uint64_t *done)
+{
+  uint64_t         unit = x->unit, end = offset + length;
+  uint8_t         *bounce, *to = buffer;
+  _kernel_oserror *e = NULL;
+
+  *done = 0;
+  if (x->broken || x->handle == 0)
+    return &no_key;
+  if (length == 0)
+    return NULL;
+  if ((bounce = claim(BOUNCE)) == NULL)
+    return &no_room;
+  for (uint64_t at = offset / unit * unit; at < end && e == NULL;) {
+    uint64_t piece = (end - at + unit - 1) / unit * unit, got = 0;
+
+    if (piece > BOUNCE)
+      piece = BOUNCE;
+    if ((e = adfs_object_read(d, address, at, bounce, piece, &got)) != NULL)
+      break;
+    if (got != piece) {
+      e = &no_room;                     /* a unit not all there: not ours */
+      break;
+    }
+    if ((e = key_crypt(x, true, false, x->c.contents_mode, at / unit, bounce, piece, unit)) != NULL)
+      break;
+    {
+      uint64_t from = at < offset ? offset - at : 0, upto = at + piece > end ? end - at : piece;
+
+      memcpy(to, bounce + from, (size_t)(upto - from));
+      to += upto - from;
+      *done += upto - from;
+    }
+    at += piece;
+  }
+  cipher_wipe(bounce, BOUNCE);
+  release(bounce);
+  return e;
+}
+
+_kernel_oserror *adfs_crypt_write(const adfs_disc_t *d, const adfs_crypt_t *x, uint32_t address, uint64_t was,
+                                  uint64_t offset, const void *buffer, uint64_t length)
+{
+  uint64_t         unit = x->unit, from = was < offset ? was : offset, end = offset + length;
+  const uint8_t   *in = buffer;
+  uint8_t         *bounce;
+  _kernel_oserror *e = NULL;
+
+  if (x->broken || x->handle == 0)
+    return &no_key;
+  if (end <= from)
+    return NULL;
+  if ((bounce = claim(BOUNCE)) == NULL)
+    return &no_room;
+  /* From the old end (the gap reads as zeros) or the write, whichever is
+   * first, to the end of the write, a bounce at a time of whole units. */
+  for (uint64_t at = from / unit * unit; at < end && e == NULL;) {
+    uint64_t piece = (end - at + unit - 1) / unit * unit;
+
+    if (piece > BOUNCE)
+      piece = BOUNCE;
+    memset(bounce, 0, (size_t)piece);
+    /* The units the old contents reach into, partly kept: read back.
+     * Only the first and last of the piece can be (the rest is all new). */
+    for (int which = 0; which < 2; which++) {
+      uint64_t u = which == 0 ? at : at + piece - unit, got = 0;
+      bool     kept = u < was && (u < offset || u + unit > end);
+
+      if (which == 1 && u == at)
+        break;
+      if (kept) {
+        if ((e = adfs_object_read(d, address, u, bounce + (u - at), unit, &got)) != NULL ||
+            (got == unit && (e = key_crypt(x, true, false, x->c.contents_mode, u / unit, bounce + (u - at), unit,
+                                       unit)) != NULL))
+          break;
+        if (got != unit)
+          memset(bounce + (u - at), 0, (size_t)unit);
+        /* past the old end: zeros, whatever a unit cut short once held */
+        if (was < u + unit)
+          memset(bounce + (was - u) + (u - at), 0, (size_t)(u + unit - was));
+      }
+    }
+    if (e != NULL)
+      break;
+    {
+      uint64_t w0 = offset > at ? offset : at, w1 = end < at + piece ? end : at + piece;
+
+      if (w1 > w0) {
+        if (in != NULL)
+          memcpy(bounce + (w0 - at), in + (w0 - offset), (size_t)(w1 - w0));
+        else
+          memset(bounce + (w0 - at), 0, (size_t)(w1 - w0));
+      }
+      /* past the new end, in the last unit: zeros */
+      if (at + piece > end && end > was)
+        memset(bounce + (end - at), 0, (size_t)(at + piece - end));
+    }
+    if ((e = key_crypt(x, false, false, x->c.contents_mode, at / unit, bounce, piece, unit)) != NULL)
+      break;
+    e = adfs_object_write(d, address, at, bounce, piece);
+    at += piece;
+  }
+  cipher_wipe(bounce, BOUNCE);
+  release(bounce);
+  return e;
+}
+
+_kernel_oserror *adfs_crypt_cut(const adfs_disc_t *d, const adfs_crypt_t *x, uint32_t address, uint64_t size)
+{
+  uint64_t         unit = x->unit, at = size / unit * unit, got = 0;
+  uint8_t          buf[4096];
+  _kernel_oserror *e;
+
+  if (x->broken || x->handle == 0)
+    return &no_key;
+  if (size % unit == 0 || unit > sizeof buf)
+    return NULL;
+  if ((e = adfs_object_read(d, address, at, buf, unit, &got)) != NULL || got != unit)
+    return e;
+  if ((e = key_crypt(x, true, false, x->c.contents_mode, at / unit, buf, unit, unit)) == NULL) {
+    memset(buf + (size - at), 0, (size_t)(at + unit - size));
+    if ((e = key_crypt(x, false, false, x->c.contents_mode, at / unit, buf, unit, unit)) == NULL)
+      e = adfs_object_write(d, address, at, buf, unit);
+  }
+  cipher_wipe(buf, sizeof buf);
+  return e;
+}
+
+uint64_t adfs_crypt_extent(const adfs_crypt_t *x, uint64_t length)
+{
+  return x->on && !x->broken ? (length + x->unit - 1) / x->unit * x->unit : length;
+}
+
+_kernel_oserror *adfs_crypt_moved_in(void)
+{
+  return &moved_in;
+}
+
+_kernel_oserror *adfs_crypt_no_key(void)
+{
+  return &no_key;
+}

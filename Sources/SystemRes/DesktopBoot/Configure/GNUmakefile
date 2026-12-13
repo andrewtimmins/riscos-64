@@ -213,6 +213,10 @@ $(WORK)/inc/rows.h: h/rows
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+$(WORK)/inc/discenc.h: h/discenc
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 # The Board page's keyboard firmware (c.kbfiles, c.kbfetch) and KBFlash's
 # SWIs.
 $(WORK)/inc/kbfiles.h: h/kbfiles
@@ -322,7 +326,7 @@ $(WORK)/inc/scanout.h: ../../../Lib/KernelLib/h/scanout
 	cp $< $@
 
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
-             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h \
+             $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(WORK)/inc/discenc.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
              $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
@@ -382,7 +386,7 @@ $(eval $(call page,DisplaySetup,displaysetup,ScrnSetup))
 # Doc.Plans.DiscManager D2), with 5.30 Discs' own icon, co_discs (copied
 # in iconsdone).  The RAM discs page is its own, !RAMSetup, its icon
 # mkicons' co_ramdisc.
-EXTRA_DiscManager := $(OBJ)/rows.o $(OBJ)/fsx.o $(OBJ)/bin.o
+EXTRA_DiscManager := $(OBJ)/rows.o $(OBJ)/fsx.o $(OBJ)/bin.o $(OBJ)/discenc.o
 $(eval $(call page,DiscManager,discmgr,DiscSetup))
 $(eval $(call page,RAMSetup,ramsetup,RAMSetup))
 # Wayland (c.waylandsetup), its icon mkicons' co_wayland.

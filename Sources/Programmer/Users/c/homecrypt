@@ -1,0 +1,652 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Encrypted homes, the Users module's half (Doc.Plans.FSFeatures 3.2 to
+ * 3.4, 3.6 B5; Doc.Interface.Discs, "Encrypted homes").
+ *
+ * Each encrypted account has a key file (c.homekeys), root's and 0600, in
+ * $.Home.!Keys beside the homes (never in the home, which is encrypted
+ * with what the file holds).  This module alone sees passwords, so it:
+ *   - opens the home at each log-in with a password (KeyAdd, the account
+ *     the key's owner), before anything of the session reads the home;
+ *   - re-wraps the password slot when the person changes their password
+ *     with the old one (an administrator's reset cannot: the home stays
+ *     sealed with the old until the recovery key or the escrow slot is
+ *     used, Users_Encryption 2, as the Keyring does);
+ *   - evicts the account's keys when its last session ends (D4: the lock
+ *     screen keeps them, so background tasks go on);
+ *   - refuses encryption for an account that logs in automatically, and
+ *     automatic log-in for an encrypted one (D3);
+ *   - makes a recovery key whenever encryption is turned on (D5), and an
+ *     administrator's escrow slot only when asked (off by default).
+ * A session that starts without a password (SSH with a key, K2) finds the
+ * home locked unless the person is signed in already.
+ *
+ * A home that is not empty when encryption is turned on is encrypted at
+ * the next log-in, before the session starts: its files are copied into a
+ * new, encrypted home and the old one is removed (the key file's PENDING
+ * flag).  Turning encryption off again is not offered. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cipher.h"
+#include "fcntl.h"
+#include "fscrypt.h"
+#include "homekeys.h"
+#include "kernel.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "unistd.h"
+#include "users.h"
+#include "vfs.h"
+
+/* Argon2id's cost for a password slot: as the Crypt module's (64 MiB, 4
+ * passes, 4 lanes). */
+#define KDF_PASSES 4u
+#define KDF_KIB    65536u
+#define KDF_LANES  4u
+
+static mtx_t kdf_lock;               /* one derivation at a time: they are large */
+static bool  kdf_lock_made;
+
+/* --- the machine ------------------------------------------------------------ */
+
+static bool d_random(void *arg, void *out, size_t n)
+{
+  int    fd = open("/dev/urandom", O_RDONLY);
+  size_t got = 0;
+
+  (void)arg;
+  if (fd < 0)
+    return false;
+  while (got < n) {
+    ssize_t r = read(fd, (uint8_t *)out + got, n - got);
+
+    if (r <= 0)
+      break;
+    got += (size_t)r;
+  }
+  close(fd);
+  return got == n;
+}
+
+static struct {
+  long  area;
+  void *base;
+} kdf_area;
+
+static void *d_alloc(void *arg, size_t bytes)
+{
+  long  number = 0;
+  void *base = NULL;
+
+  (void)arg;
+  if (_swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)bytes, -1L, 0x80L, (long)bytes, 0L, 0L,
+            "Users key derivation", &number, &base) != NULL)
+    return NULL;
+  kdf_area.area = number;
+  kdf_area.base = base;
+  return base;
+}
+
+static void d_release(void *arg, void *p, size_t bytes)
+{
+  (void)arg;
+  (void)bytes;
+  if (p == kdf_area.base && kdf_area.area != 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, kdf_area.area);
+  kdf_area.area = 0;
+  kdf_area.base = NULL;
+}
+
+static const hk_io_t io = { NULL, d_random, d_alloc, d_release, KDF_PASSES, KDF_KIB, KDF_LANES };
+
+static void kdf_begin(void)
+{
+  if (!kdf_lock_made) {
+    (void)mtx_init(&kdf_lock, mtx_plain);
+    kdf_lock_made = true;
+  }
+  (void)mtx_lock(&kdf_lock);
+}
+
+static void kdf_end(void)
+{
+  (void)mtx_unlock(&kdf_lock);
+}
+
+/* --- the files ---------------------------------------------------------------- */
+
+/* $.Home.!Keys.<name>, from the home's own name: false for an account
+ * whose home is not under /home (root). */
+static bool keys_name(const account_t *a, char *out, size_t size, char *dir, size_t dsize)
+{
+  char  home[256], *dot;
+
+  if (a->uid == 0 || !account_home_riscos(a, home, sizeof home) || (dot = strrchr(home, '.')) == NULL)
+    return false;
+  *dot = 0;
+  if (dir != NULL)
+    snprintf(dir, dsize, "%s.!Keys", home);
+  return (size_t)snprintf(out, size, "%s.!Keys.%s", home, a->name) < size;
+}
+
+static bool load(const account_t *a, hk_file_t *f)
+{
+  char    name[300];
+  uint8_t bytes[HK_FILE_MAX];
+  long    type = 0, size = 0;
+
+  if (!keys_name(a, name, sizeof name, NULL, 0) ||
+      _swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, name, &type, &size) != NULL || type != 1 || size <= 0 ||
+      size > (long)sizeof bytes || _swix(OS_File, _INR(0, 3), 255L, name, bytes, 0L) != NULL)
+    return false;
+  return hk_read(f, bytes, (size_t)size);
+}
+
+static void set_mode(const char *riscos, long mode)
+{
+  char posix[512];
+
+  if (account_posix_name(riscos, posix, sizeof posix))
+    (void)_swix(OS_Path, _INR(0, 2) | _INR(6, 7), 14L, posix, mode, -1L, 0L);
+}
+
+/* Written whole to a new file and renamed over the old, root's, 0600. */
+static const _kernel_oserror *save(const account_t *a, const hk_file_t *f)
+{
+  char                   name[300], dir[300], fresh[320];
+  uint8_t                bytes[HK_FILE_MAX];
+  size_t                 n = hk_write(f, bytes);
+  long                   type = 0;
+  const _kernel_oserror *e;
+
+  if (!keys_name(a, name, sizeof name, dir, sizeof dir))
+    return users_error(ERR_NOT_PERM, "NoHome", a->name);
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, dir, &type) == NULL && type == 0) {
+    if ((e = _swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L)) != NULL)
+      return e;
+    set_mode(dir, 0700);
+  }
+  snprintf(fresh, sizeof fresh, "%s-new", name);
+  if ((e = _swix(OS_File, _INR(0, 5), 10L, fresh, 0xFFDL, 0L, bytes, bytes + n)) != NULL)
+    return e;
+  set_mode(fresh, 0600);
+  cipher_wipe(bytes, sizeof bytes);
+  (void)_swix(OS_File, _INR(0, 1), 6L, name);
+  return _swix(OS_FSControl, _INR(0, 2), 25L, fresh, name);
+}
+
+bool home_encrypted(const account_t *a)
+{
+  hk_file_t f;
+  bool      on = load(a, &f);
+
+  cipher_wipe(&f, sizeof f);
+  return on;
+}
+
+/* --- the key store ------------------------------------------------------------ */
+
+static const _kernel_oserror *key_add(const account_t *a, const hk_file_t *f, const uint8_t master[64])
+{
+  char     label[48];
+  uint64_t handle = 0;
+
+  snprintf(label, sizeof label, "Home: %s", a->name);
+  return _swix(OS_VFS, _INR(0, 6) | _OUT(0), (long)VFS_KeyAdd, master, 64L, (long)VFS_KEY_FSCRYPT, (long)a->uid,
+               f->identifier, label, &handle);
+}
+
+static bool key_held(const hk_file_t *f)
+{
+  uint64_t handle = 0;
+
+  return _swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_KeyFind, f->identifier, (long)VFS_KEY_FSCRYPT, &handle) ==
+             NULL &&
+         handle != 0;
+}
+
+/* The home directory given its policy: it must be empty (or not there,
+ * when it is made empty, the account's and 0700). */
+static const _kernel_oserror *policy_on(const account_t *a, const hk_file_t *f, const char *home)
+{
+  char posix[512];
+  long type = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, home, &type) == NULL && type == 0) {
+    const _kernel_oserror *e = _swix(OS_File, _INR(0, 1) | _IN(4), 8L, home, 0L);
+
+    if (e != NULL)
+      return e;
+    account_chown_tree(home, a->uid, a->gid);
+    set_mode(home, 0700);
+  }
+  if (!account_posix_name(home, posix, sizeof posix))
+    return users_error(ERR_NOT_PERM, "NoHome", a->name);
+  return _swix(OS_VFS, _INR(0, 2), (long)VFS_PolicySet, posix, &f->policy);
+}
+
+/* Whether a directory holds nothing (or is not there). */
+static bool empty(const char *dir)
+{
+  char name[256];
+  long read = 0, next = 0;
+
+  if (_swix(OS_GBPB, _INR(0, 6) | _OUT(3) | _OUT(4), 9L, dir, name, 1L, 0L, (long)sizeof name, "*", &read, &next) !=
+      NULL)
+    return true;                        /* not there */
+  return read == 0 && next == -1;
+}
+
+/* The home's files copied into an encrypted home (PENDING): the old one
+ * renamed aside, a new one made and encrypted, everything copied in
+ * through the new home's key, the old one removed.  Anything going wrong
+ * puts the old one back, the key file still pending. */
+typedef struct {
+  const account_t *a;
+  hk_file_t       *f;
+} migrate_t;
+
+static const _kernel_oserror *do_migrate(void *p)
+{
+  migrate_t             *m = p;
+  char                   home[256], aside[280], from[300];
+  const _kernel_oserror *e;
+
+  if (!account_home_riscos(m->a, home, sizeof home))
+    return users_error(ERR_NOT_PERM, "NoHome", m->a->name);
+  if (empty(home))
+    e = policy_on(m->a, m->f, home);
+  else {
+    snprintf(aside, sizeof aside, "%s-unencrypted", home);
+    if ((e = _swix(OS_FSControl, _INR(0, 2), 25L, home, aside)) != NULL)
+      return e;
+    if ((e = policy_on(m->a, m->f, home)) == NULL) {
+      /* Copy: recursive (1), forced (2), keeping the stamps' (no
+       * newer-only); everything in the old home, into the new. */
+      snprintf(from, sizeof from, "%s.*", aside);
+      e = _swix(OS_FSControl, _INR(0, 3), 26L, from, home, 0x3L);
+    }
+    if (e != NULL) {
+      users_log("users: %s's home could not be encrypted: %s; left as it was", m->a->name, e->errmess);
+      (void)_swix(OS_FSControl, _INR(0, 3), 27L, home, 0L, 0x3L);   /* the partial copy */
+      (void)_swix(OS_FSControl, _INR(0, 2), 25L, aside, home);
+      return e;
+    }
+    account_chown_tree(home, m->a->uid, m->a->gid);
+    (void)_swix(OS_FSControl, _INR(0, 3), 27L, aside, 0L, 0x3L);    /* wiped, recursively */
+  }
+  if (e == NULL) {
+    m->f->flags &= ~HK_FLAG_PENDING;
+    e = save(m->a, m->f);
+    users_log("users: %s's home is encrypted now", m->a->name);
+  }
+  return e;
+}
+
+/* --- at log-in and log-off ------------------------------------------------------ */
+
+typedef struct {
+  const account_t *a;
+  const char      *password;
+} opening_t;
+
+static const _kernel_oserror *do_open(void *p)
+{
+  opening_t             *o = p;
+  hk_file_t              f;
+  uint8_t                master[64];
+  const char            *why;
+  const _kernel_oserror *e = NULL;
+
+  if (!load(o->a, &f))
+    return NULL;                        /* not encrypted */
+  if (key_held(&f) && (f.flags & HK_FLAG_PENDING) == 0) {
+    cipher_wipe(&f, sizeof f);
+    return NULL;                        /* open already (another session) */
+  }
+  kdf_begin();
+  why = hk_open(&io, &f, HK_ROLE_PASSWORD, ~0u, o->password, master, NULL);
+  kdf_end();
+  if (why != NULL) {
+    /* A password reset by an administrator: the home stays sealed with the
+     * old one until the recovery key opens it (3.4, R3). */
+    users_log("users: %s's home stays locked: %s", o->a->name, why);
+  } else if ((e = key_add(o->a, &f, master)) == NULL) {
+    users_log("users: %s's home is open", o->a->name);
+    if ((f.flags & HK_FLAG_PENDING) != 0) {
+      migrate_t m = { o->a, &f };
+
+      e = do_migrate(&m);
+    }
+  }
+  cipher_wipe(master, sizeof master);
+  cipher_wipe(&f, sizeof f);
+  return e;
+}
+
+void home_open(const account_t *a, const char *password)
+{
+  opening_t o = { a, password != NULL ? password : "" };
+
+  if (a->uid != 0)
+    (void)as_root(do_open, &o);
+}
+
+bool home_locked(const account_t *a)
+{
+  hk_file_t f;
+  bool      locked = false;
+
+  if (load(a, &f))
+    locked = !key_held(&f);
+  cipher_wipe(&f, sizeof f);
+  return locked;
+}
+
+static const _kernel_oserror *do_close(void *p)
+{
+  const account_t *a = p;
+  long             n = 0;
+
+  (void)_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_KeyEvict, (long)a->uid, &n);
+  if (n > 0)
+    users_log("users: %s's last session has ended: their home is locked again", a->name);
+  return NULL;
+}
+
+void home_close(const account_t *a)
+{
+  if (a->uid != 0)
+    (void)as_root(do_close, (void *)a);
+}
+
+/* --- passwords ---------------------------------------------------------------- */
+
+typedef struct {
+  const account_t *a;
+  const char      *old, *new_;
+} change_t;
+
+static const _kernel_oserror *do_password(void *p)
+{
+  change_t              *c = p;
+  hk_file_t              f;
+  uint8_t                master[64];
+  const char            *why;
+  const _kernel_oserror *e = NULL;
+
+  if (!load(c->a, &f))
+    return NULL;
+  kdf_begin();
+  if ((why = hk_open(&io, &f, HK_ROLE_PASSWORD, ~0u, c->old, master, NULL)) == NULL)
+    why = hk_set_slot(&io, &f, HK_ROLE_PASSWORD, c->a->uid, c->new_, master);
+  kdf_end();
+  if (why == NULL)
+    e = save(c->a, &f);
+  else
+    users_log("users: %s's home key was not re-wrapped: %s", c->a->name, why);
+  cipher_wipe(master, sizeof master);
+  cipher_wipe(&f, sizeof f);
+  return e;
+}
+
+void home_password_changed(const account_t *a, const char *old, const char *new_)
+{
+  change_t c = { a, old != NULL ? old : "", new_ != NULL ? new_ : "" };
+
+  (void)as_root(do_password, &c);
+}
+
+/* --- Users_Encryption --------------------------------------------------------- */
+
+typedef struct {
+  unsigned         reason;
+  const account_t *a;
+  const char      *secret, *other;
+  uint32_t         flags, escrow_uid;
+  const char      *escrow_password;
+  char            *recovery;
+  uint32_t         status;
+} enc_t;
+
+static const _kernel_oserror *fail(const char *why)
+{
+  static struct {
+    uint32_t errnum;
+    char     errmess[200];
+  } error;
+
+  error.errnum = ERR_NOT_PERM;
+  snprintf(error.errmess, sizeof error.errmess, "%s", why);
+  return (const _kernel_oserror *)&error;
+}
+
+static const _kernel_oserror *do_encryption(void *p)
+{
+  enc_t                 *x = p;
+  hk_file_t              f;
+  uint8_t                master[64];
+  char                   digits[64], home[256];
+  const char            *why = NULL;
+  const _kernel_oserror *e = NULL;
+  bool                   have = load(x->a, &f);
+
+  memset(master, 0, sizeof master);
+  switch (x->reason) {
+  case 0:                               /* status */
+    x->status = 0;
+    if (have)
+      x->status = 1u | (key_held(&f) ? 2u : 0u) | (hk_has(&f, HK_ROLE_RECOVERY) ? 4u : 0u) |
+                  (hk_has(&f, HK_ROLE_ESCROW) ? 8u : 0u) | ((f.flags & HK_FLAG_PENDING) != 0 ? 16u : 0u);
+    break;
+  case 1: {                             /* turn on */
+    fscrypt_policy_t policy;
+    char             autologin[64];
+
+    if (have) {
+      e = fail("That account's home is encrypted already");
+      break;
+    }
+    account_autologin(autologin, sizeof autologin);
+    if (strcmp(autologin, x->a->name) == 0) {
+      e = fail("An account that logs in automatically cannot have an encrypted home: there is no password to open "
+               "it with.  Turn automatic log-in off first");
+      break;
+    }
+    if (!account_verify(x->a->name, x->secret, true)) {
+      users_sleep_ms(2000);
+      e = users_error(ERR_BAD_PASS, "BadPass", NULL);
+      break;
+    }
+    if (!account_home_riscos(x->a, home, sizeof home)) {
+      e = users_error(ERR_NOT_PERM, "NoHome", x->a->name);
+      break;
+    }
+    /* AES where every processor has the AES instructions, else Adiantum
+     * (D2), chosen by the processor and never by the board's name */
+    memset(&policy, 0, sizeof policy);
+    if ((_kernel_simd_features() & SIMD_AES) != 0) {
+      policy.contents_mode = FSCRYPT_MODE_AES_256_XTS;
+      policy.names_mode = FSCRYPT_MODE_AES_256_CTS;
+      policy.flags = FSCRYPT_PAD_32;
+    } else {
+      policy.contents_mode = FSCRYPT_MODE_ADIANTUM;
+      policy.names_mode = FSCRYPT_MODE_ADIANTUM;
+      policy.flags = FSCRYPT_PAD_32 | FSCRYPT_FLAG_DIRECT_KEY;
+    }
+    kdf_begin();
+    why = hk_make(&io, &f, &policy, x->a->uid, x->secret, master);
+    if (why == NULL && (!hk_recovery_make(&io, x->recovery) ||
+                        hk_recovery_normal(x->recovery, digits, sizeof digits) == 0))
+      why = "there are no random numbers for the recovery key";
+    if (why == NULL)
+      why = hk_set_slot(&io, &f, HK_ROLE_RECOVERY, 0, digits, master);
+    if (why == NULL && (x->flags & 1u) != 0)
+      why = hk_set_slot(&io, &f, HK_ROLE_ESCROW, x->escrow_uid, x->escrow_password, master);
+    kdf_end();
+    if (why != NULL)
+      break;
+    f.flags = empty(home) ? 0u : HK_FLAG_PENDING;
+    if ((e = save(x->a, &f)) != NULL)
+      break;
+    /* An empty home (or none yet) is encrypted now, the key added for it;
+     * one with files in it at the next log-in. */
+    if ((f.flags & HK_FLAG_PENDING) == 0 && (e = key_add(x->a, &f, master)) == NULL)
+      e = policy_on(x->a, &f, home);
+    users_log("users: encryption turned on for %s's home%s", x->a->name,
+              (f.flags & HK_FLAG_PENDING) != 0 ? " (its files are encrypted at the next log-in)" : "");
+    break;
+  }
+  case 2: {                             /* a new password slot from the recovery key or escrow */
+    uint32_t opened = 0;
+
+    if (!have) {
+      e = fail("That account's home is not encrypted");
+      break;
+    }
+    kdf_begin();
+    if ((x->flags & 1u) != 0)
+      why = hk_open(&io, &f, HK_ROLE_ESCROW, x->escrow_uid, x->secret, master, &opened);
+    else if (hk_recovery_normal(x->secret, digits, sizeof digits) == 0)
+      why = "A recovery key is 48 digits";
+    else
+      why = hk_open(&io, &f, HK_ROLE_RECOVERY, ~0u, digits, master, &opened);
+    if (why == NULL)
+      why = hk_set_slot(&io, &f, HK_ROLE_PASSWORD, x->a->uid, x->other, master);
+    kdf_end();
+    if (why == NULL && (e = save(x->a, &f)) == NULL)
+      users_log("users: %s's home key was re-wrapped for a new password (by the %s)", x->a->name,
+                opened == HK_ROLE_ESCROW ? "escrow slot" : "recovery key");
+    break;
+  }
+  case 3:                               /* a new recovery key */
+  case 4: {                             /* escrow on (flags bit 0) or off */
+    if (!have) {
+      e = fail("That account's home is not encrypted");
+      break;
+    }
+    kdf_begin();
+    why = hk_open(&io, &f, HK_ROLE_PASSWORD, ~0u, x->secret, master, NULL);
+    if (why == NULL && x->reason == 3) {
+      if (!hk_recovery_make(&io, x->recovery) || hk_recovery_normal(x->recovery, digits, sizeof digits) == 0)
+        why = "there are no random numbers for the recovery key";
+      else
+        why = hk_set_slot(&io, &f, HK_ROLE_RECOVERY, 0, digits, master);
+    } else if (why == NULL) {
+      hk_drop_role(&f, HK_ROLE_ESCROW, ~0u);
+      if ((x->flags & 1u) != 0)
+        why = hk_set_slot(&io, &f, HK_ROLE_ESCROW, x->escrow_uid, x->escrow_password, master);
+    }
+    kdf_end();
+    if (why == NULL)
+      e = save(x->a, &f);
+    break;
+  }
+  default:
+    e = users_error(ERR_NOT_PERM, "BadReason", NULL);
+  }
+  if (why != NULL && e == NULL)
+    e = strcmp(why, "the password is not right") == 0 ? users_error(ERR_BAD_PASS, "BadPass", NULL) : fail(why);
+  cipher_wipe(master, sizeof master);
+  cipher_wipe(digits, sizeof digits);
+  cipher_wipe(&f, sizeof f);
+  return e;
+}
+
+const _kernel_oserror *home_encryption(unsigned reason, const account_t *a, const char *secret, const char *other,
+                                       uint32_t flags, const account_t *escrow, const char *escrow_password,
+                                       char *recovery, uint32_t *status)
+{
+  enc_t                  x;
+  const _kernel_oserror *e;
+
+  memset(&x, 0, sizeof x);
+  x.reason = reason;
+  x.a = a;
+  x.secret = secret != NULL ? secret : "";
+  x.other = other != NULL ? other : "";
+  x.flags = flags;
+  x.escrow_uid = escrow != NULL ? escrow->uid : 0;
+  x.escrow_password = escrow_password != NULL ? escrow_password : "";
+  x.recovery = recovery;
+  e = as_root(do_encryption, &x);
+  if (status != NULL)
+    *status = x.status;
+  return e;
+}
+
+/* The account's key file gone with it (Users_Delete), or renamed with it. */
+static const _kernel_oserror *do_forget(void *p)
+{
+  const account_t *a = p;
+  char             name[300];
+
+  if (keys_name(a, name, sizeof name, NULL, 0))
+    (void)_swix(OS_File, _INR(0, 1), 6L, name);
+  return NULL;
+}
+
+void home_keys_forget(const account_t *a)
+{
+  (void)as_root(do_forget, (void *)a);
+}
+
+typedef struct {
+  const account_t *was, *now;
+} renaming_t;
+
+static const _kernel_oserror *do_rename(void *p)
+{
+  renaming_t *r = p;
+  char        from[300], to[300];
+
+  if (keys_name(r->was, from, sizeof from, NULL, 0) && keys_name(r->now, to, sizeof to, NULL, 0))
+    (void)_swix(OS_FSControl, _INR(0, 2), 25L, from, to);
+  return NULL;
+}
+
+void home_keys_rename(const account_t *was, const account_t *now)
+{
+  renaming_t r = { was, now };
+
+  (void)as_root(do_rename, &r);
+}
+
+const _kernel_oserror *home_made(const account_t *a, const char *riscos)
+{
+  hk_file_t              f;
+  const _kernel_oserror *e = NULL;
+
+  if (!load(a, &f))
+    return NULL;
+  if ((f.flags & HK_FLAG_PENDING) != 0) {
+    /* turned on before there was a home: encrypted now, as it is empty */
+    f.flags &= ~HK_FLAG_PENDING;
+    e = save(a, &f);
+  }
+  if (e == NULL)
+    e = policy_on(a, &f, riscos);
+  cipher_wipe(&f, sizeof f);
+  return e;
+}

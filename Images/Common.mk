@@ -129,7 +129,7 @@ COMMON_LATE := \
   Networking/CloudFS:CloudFS Networking/WireGuard:WireGuard \
   HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe HWSupport/AHCI:AHCI FileSys/FatFS:FatFS FileSys/NTFS:NTFS \
   FileSys/ExtFS:ExtFS FileSys/UFS:UFS FileSys/Btrfs:Btrfs FileSys/ADFS:ADFS FileSys/ArchiveFS:ArchiveFS \
-  HWSupport/RAID:RAID HWSupport/BlockDevices:BlockDevices Kernel/test:TestLegacy Kernel/test:TestSMP \
+  HWSupport/RAID:RAID HWSupport/BlockDevices:BlockDevices HWSupport/Crypt:Crypt Kernel/test:TestLegacy Kernel/test:TestSMP \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf HWSupport/Portable:Portable
 
 # Built for the card, not in the ROM: NetTime (loaded by !Boot's TimeSetup,

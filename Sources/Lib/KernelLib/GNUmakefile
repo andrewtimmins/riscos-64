@@ -36,12 +36,20 @@ OS_SOURCES := swi kernel swix modbadswi modstart resourcefiles messages simd
 OS_OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(OS_SOURCES)))
 OS_ALLOWED := main
 
+# Disc encryption's cryptography (h.cipher, Doc.Plans.FSFeatures 3).
+CIPHER   := cipherutil sha256 sha512 blake2b argon2 aes xts chacha poly1305 adiantum
+# Per-home encryption's records (h.fscrypt), on those.
+FSCRYPT  := fscrypt
+# aesce: the Cryptography Extension's (h.cipher), built with CRYPTO_CFLAGS.
+CIPHER_CE := aesce
+
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands userdb shares ntlm drives machname fsx fsxformat
+            bands userdb shares ntlm drives machname fsx fsxformat \
+            $(CIPHER) $(FSCRYPT)
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
-            $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o
+            $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/aesce.o
 
 # sha512-crypt: musl's own source, unchanged (h.crypt; Doc.Plans.Users2, 4.2).
 MUSL_CRYPT := ../CLib/upstream/src/crypt/crypt_sha512.c
@@ -71,6 +79,10 @@ $(INC)/swinums_os.h: $(OS_SWIS) $(SWIGEN)
 $(OBJ)/%.o: c/% | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/aesce.o: c/aesce h/cipher | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(filter-out -Wshadow,$(CRYPTO_CFLAGS)) -I$(INC) -x c -c -o $@ $<
 
 $(OBJ)/%.s.o: s/% | headers
 	@mkdir -p $(OBJ)
@@ -134,9 +146,43 @@ $(HOST)/t_fsx: c/fsx h/fsx test/c/t_fsx
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	          -fno-sanitize-recover=all -I$(HOST)/fsxinc -x c c/fsx -x c test/c/t_fsx -o $@
 
-test: all $(HOST)/t_clib $(HOST)/t_fsx
+# Disc encryption's cryptography (h.cipher): published test vectors, and
+# test/cipher.py, which checks XTS and HKDF against Python's cryptography.
+$(HOST)/t_cipher: $(addprefix c/,$(CIPHER)) h/cipher test/c/t_cipher
+	@mkdir -p $(HOST)/cipherinc
+	@ln -sf ../../../h/cipher $(HOST)/cipherinc/cipher.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -I$(HOST)/cipherinc $(addprefix -x c c/,$(CIPHER)) \
+	          -x c test/c/t_cipher -o $@
+
+# The Cryptography Extension's AES (c.aesce) against the portable code, built
+# for AArch64 Linux and run under qemu-aarch64 (which has the instructions).
+CE_CC := $(shell command -v aarch64-linux-gnu-gcc)
+CE_RUN := $(shell command -v qemu-aarch64-static || command -v qemu-aarch64)
+$(HOST)/t_cipher_ce: $(addprefix c/,$(CIPHER) $(CIPHER_CE)) h/cipher test/c/t_cipher
+	@mkdir -p $(HOST)/cipherinc
+	@ln -sf ../../../h/cipher $(HOST)/cipherinc/cipher.h
+	$(CE_CC) -std=c11 -O1 -static -march=armv8-a+crypto -Wall -Wextra -Werror -DCIPHER_CE -I$(HOST)/cipherinc \
+	          $(addprefix -x c c/,$(CIPHER) $(CIPHER_CE)) -x c test/c/t_cipher -o $@
+
+# Per-home encryption (h.fscrypt): test/fscrypt.py works the same names and
+# contents out as Linux's fscrypt does.
+$(HOST)/t_fscrypt: $(addprefix c/,$(CIPHER) $(FSCRYPT)) h/cipher h/fscrypt test/c/t_fscrypt
+	@mkdir -p $(HOST)/cipherinc
+	@ln -sf ../../../h/cipher $(HOST)/cipherinc/cipher.h
+	@ln -sf ../../../h/fscrypt $(HOST)/cipherinc/fscrypt.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -I$(HOST)/cipherinc $(addprefix -x c c/,$(CIPHER) $(FSCRYPT)) \
+	          -x c test/c/t_fscrypt -o $@
+
+test-ce: $(HOST)/t_cipher_ce
+	$(CE_RUN) -cpu max $(HOST)/t_cipher_ce | python3 -I test/cipher.py
+
+test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher $(HOST)/t_fscrypt
 	$(HOST)/t_clib
 	$(HOST)/t_fsx
+	$(HOST)/t_cipher | python3 -I test/cipher.py
+	$(HOST)/t_fscrypt | python3 -I test/fscrypt.py
 
 -include $(DEPENDENCIES)
 
