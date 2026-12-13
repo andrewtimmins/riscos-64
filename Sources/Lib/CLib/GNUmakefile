@@ -93,11 +93,11 @@ UPSTREAM := $(shell find upstream -type f)
 # on musl's headers unchanged, and there is one kernel.h in the tree.
 KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs gfxengine fsx pinpanels
 KERNELLIB_SOURCES := swi kernel swix messages fsx
-OWN_HEADERS  := appspace asmport filenames filetypes ioring oserror osthread
+OWN_HEADERS  := appspace asmport filenames filetypes inotifyname ioring oserror osthread
 # Linux UAPI headers a port includes by name (include/linux/): constants
 # only, none of the kernel's calls.
 LINUX_HEADERS := input-event-codes.h
-OWN_SOURCES  := appspace filenames filetypes ioring oserror osthread
+OWN_SOURCES  := appspace filenames filetypes inotifyname ioring oserror osthread
 LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 
@@ -112,7 +112,7 @@ CFLAGS   := $(USE_SDK) -MMD -MP -std=c11 -O2 -g -Wall -Wextra -Werror -Wshadow \
 comma    := ,
 POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_time t_socket \
                t_posix t_poll t_poll20 t_pollmix t_creds t_users t_unix t_statvfs t_fallocate t_ctty t_mkdirx \
-               t_ptyout t_jobctl t_locks t_dlself t_realpath t_sigthreads t_typed t_wsl1 t_inotify t_procfd t_epollnest t_wakestress t_mapfork t_forkpty t_dotdot t_orphan
+               t_ptyout t_jobctl t_locks t_dlself t_realpath t_sigthreads t_typed t_wsl1 t_inotify t_procfd t_epollnest t_wakestress t_mapfork t_forkpty t_dotdot t_orphan t_fschange
 
 .PHONY: all sdk tests ports clean install cxx glibctest cxxrttest hosttest FORCE
 .SECONDARY:
