@@ -104,6 +104,14 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
     else if (r[0] == 7)
       free((void *)r[2]);
     break;
+  case OS_Clock:
+    /* A clock that is set, so that objects made keep when they were made
+     * (c.gdir, entry_new) and a creation time's record is in every heap
+     * the harnesses check (13/12/2026: a link left it behind, unseen
+     * while this answered 0). */
+    if (r[0] == 0)
+      r[0] = 1700000000L * 1000000000L;
+    break;
   case OS_Write0:
     fputs((const char *)r[0], stdout);
     break;
