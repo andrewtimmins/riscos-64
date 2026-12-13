@@ -595,6 +595,16 @@ static void test_sequences(bool c0)
   EQ(list_at(lp + 5), 0x027D7400u);
   EQ(list_at(lp + 6), 0x3E000000u);
   EQ(list_at(lp + 8), DISP_CTL0_END);
+  /* Every word a head claimed reads taken, so a second head's claim
+   * cannot land inside it (HDMI 1 on the board, 13/12/2026). */
+  {
+    unsigned free_in = 0;
+
+    for (uint32_t w = h->slot[0]; w < h->slot[DISP_SLOTS - 1] + h->slot_words; w++)
+      if (list_at(w) == DISP_LIST_FREE)
+        free_in++;
+    EQ(free_in, 0u);
+  }
   CHECK(find_write(0, P0->pv + 0, 0, true) == ~0u, "take does not touch the pixel valve");
   CHECK(find_write(0, P0->phy + 0x2C, 0, true) == ~0u, "nor the PHY");
 
@@ -607,13 +617,30 @@ static void test_sequences(bool c0)
   EQ(list_at(lp + 11), (28u << 16) | 29u);
   EQ(list_at(lp + 14), 0x40000000u + 3u * 128u + 2u * 4u);
   EQ(list_at(lp + 16), DISP_CTL0_END);
-  /* Moves one after another: never write the slot being shown. */
+  /* Moves one after another: written into the list in force, in place
+   * (POS0, POS2, PTR0, PTR1 only), never a list swapped for each (the
+   * display jumped on the 13/12/2026 trial). */
   for (int i = 0; i < 10; i++) {
-    uint32_t shown = peek(chreg(0, DISP_CH_LPTRS));
+    uint32_t shown = peek(chreg(0, DISP_CH_LPTRS)), before = h->in_place;
 
     m_delay(NULL, 16667);
     CHECK(disp_pointer_at(h, &io, 100 + i, 100, true), "move %d", i);
-    CHECK(peek(chreg(0, DISP_CH_LPTRS)) != shown, "move %d used another slot", i);
+    CHECK(peek(chreg(0, DISP_CH_LPTRS)) == shown, "move %d kept the list", i);
+    EQ(h->in_place, before + 1u);
+    EQ(list_at(shown + 9), (uint32_t)(97 << 16 | (98 + i)));   /* hot spot 2, 3 */
+    EQ(list_at(shown + 11), (31u << 16) | 31u);
+    EQ(list_at(shown + 14), 0x40000000u);
+  }
+  /* A new shape of another width is not a move: a new list. */
+  {
+    uint32_t shown = peek(chreg(0, DISP_CH_LPTRS));
+
+    m_delay(NULL, 16667);
+    CHECK(disp_pointer_shape(h, &io, 0x40001000ull, 16, 32, 2, 3), "narrower shape");
+    CHECK(peek(chreg(0, DISP_CH_LPTRS)) != shown, "narrower shape: another list");
+    m_delay(NULL, 16667);
+    CHECK(disp_pointer_shape(h, &io, 0x40000000ull, 32, 32, 2, 3), "shape back");
+    m_delay(NULL, 16667);
   }
 
   /* A flip: the next list has the new bank. */
@@ -694,6 +721,35 @@ static void test_sequences(bool c0)
   poke(P0->pv + 0x28, 0x80u);
   CHECK(disp_vblank(h, &io), "vblank");
   EQ(peek(P0->pv + 0x28), 0);
+  /* While it is served a change that needs a new list waits for it: one
+   * list a frame, given in the blanking. */
+  {
+    uint32_t shown, lists;
+
+    m_delay(NULL, 40000);
+    (void)disp_vblank(h, &io);
+    shown = peek(chreg(0, DISP_CH_LPTRS));
+    lists = h->lists;
+    CHECK(disp_blank(h, &io, true), "blank at the vblank");
+    CHECK(h->dirty && h->lists == lists, "blank waits for the vblank");
+    poke(P0->pv + 0x28, 0x80u);
+    CHECK(disp_vblank(h, &io), "vblank makes it");
+    CHECK(!h->dirty && h->lists == lists + 1u, "made, one list");
+    CHECK(peek(chreg(0, DISP_CH_LPTRS)) != shown, "in another slot");
+    EQ(list_at(peek(chreg(0, DISP_CH_LPTRS))), DISP_CTL0_END);
+    /* Undone before the next: the list in force is already it. */
+    m_delay(NULL, 40000);
+    (void)disp_vblank(h, &io);
+    lists = h->lists;
+    CHECK(disp_blank(h, &io, false), "unblank at the vblank");
+    CHECK(disp_blank(h, &io, true), "blank again");
+    poke(P0->pv + 0x28, 0x80u);
+    CHECK(disp_vblank(h, &io), "vblank");
+    CHECK(!h->dirty && h->lists == lists, "nothing new written");
+    CHECK(disp_blank(h, &io, false), "unblank");
+    poke(P0->pv + 0x28, 0x80u);
+    CHECK(disp_vblank(h, &io), "vblank");
+  }
   disp_vblank_enable(h, &io, false);
 
   /* Vet and refuse. */
