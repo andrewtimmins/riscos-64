@@ -51,8 +51,8 @@ SMOKEARGS := -M virt,gic-version=2,virtualization=on -cpu cortex-a76 -smp 4 -m 2
 # and their order are Common.mk's, the same on every board).
 BOARD    := BCM2712
 # BCMVideo built for the Pi 5 (Video.HWSupport.BCM2712Video, Doc.Plans.
-# Pi5Display 5.2): with the HAL's own display ("display=hvs" in
-# cmdline5.txt) it changes modes; otherwise it drives the firmware's
+# Pi5Display 5.2): with the HAL's own display (the default; "display=fw" in
+# cmdline5.txt keeps the firmware's) it changes modes; with the firmware's
 # framestore at the firmware's one mode.  VideoCore for *HVS and its
 # reports (each asks the HAL, and says so when the firmware has the
 # display).  HDMI1Display, HDMI 1 as a further display when the HAL has
