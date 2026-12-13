@@ -1,0 +1,36 @@
+# Copyright 2026 RISC OS Developments Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# The scaled sprite rows' host test (scaletest.c): c.putscaled's column
+# map and plain rows, and c.putscalev's NEON rows, against row_scaled's
+# stepping, built for AArch64 Linux and run under QEMU's user mode.
+#
+#   gmake          build and run
+#   gmake clean
+
+CC     := aarch64-linux-gnu-gcc
+QEMU   := qemu-aarch64-static
+CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Iwork/inc -static
+
+.PHONY: all clean
+all: work/scaletest
+	$(QEMU) -cpu cortex-a53 work/scaletest time
+
+work/scaletest: scaletest.c ../c/putscalev ../h/putscalev
+	@mkdir -p work/inc
+	@ln -sf "$$(cd .. && pwd)/h/putscalev" work/inc/putscalev.h
+	$(CC) $(CFLAGS) -o $@ scaletest.c -x c ../c/putscalev -x none
+
+clean:
+	rm -rf work

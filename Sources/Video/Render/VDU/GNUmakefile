@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled modes legacymodes shown present swis driver engines banks output splash splashlook seat
+SOURCES  := vdu vdu5 font vars palette plot ecf hline blockcopy tile pointer sprite ttr putscaled putscalev modes legacymodes shown present swis driver engines banks output splash splashlook seat
 OBJECTS  := $(OBJ)/VDUHdr.o $(OBJ)/vector.s.o $(OBJ)/splashart.o $(OBJ)/splashlogo.o $(OBJ)/splashback.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
@@ -66,6 +66,11 @@ $(OBJ)/vector.s.o: s/vector
 
 $(OBJ)/%.o: c/% $(OBJ)/VDUHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+# The scaled sprite rows by NEON (c.putscalev), only inside an FP/SIMD
+# claim: the one file built to use the unit (Tools.mk aarch64.mk).
+$(OBJ)/putscalev.o: c/putscalev h/putscalev | libraries headers
+	$(CC) $(SIMD_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -x c -c -o $@ $<
 
 # --- the boot splash's art (c.splashlook, mksplash) ----------------------
 #
