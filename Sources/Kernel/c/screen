@@ -30,7 +30,11 @@
 #include "memmap.h"
 #include "mmu.h"
 #include "mousebuf.h"
+#include "mutex.h"
 #include "pages.h"
+#include "sched.h"
+#include "screendamage.h"
+#include "simd.h"
 #include "bootscreen.h"
 #include "console.h"
 #include "screen.h"
@@ -74,7 +78,7 @@ static void shown_map(const hal_video_t *v)
     return;
   shown_bytes = ((uint64_t)v->shown_size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
   mmu_map_screen("the 32 bpp buffer an 8 bpp mode is shown through", SCREEN_SHOWN_BASE,
-                 v->shown_base & ~((uint64_t)PAGE_SIZE - 1), shown_bytes);
+                 v->shown_base & ~((uint64_t)PAGE_SIZE - 1), shown_bytes, true);
   shown_pitch = v->shown_pitch;
   klog("screen: an 8 bpp mode on a display with no palette format: shown through a 32 bpp "
        "buffer of &%lX bytes at &%09lX, filled from the bank on show through the palette "
@@ -141,7 +145,7 @@ static void screen32_follow(uint64_t offset)
 
   if (!the_screen.present || offset >= the_screen.size) {
     screen32_bytes = 0;
-    mmu_screen32_set(0, 0);
+    mmu_screen32_set(0, 0, false);
     return;
   }
   if (one == 0 || one > the_screen.size - offset)
@@ -152,7 +156,317 @@ static void screen32_follow(uint64_t offset)
   if (screen32_bytes > SCREEN32_SIZE)
     screen32_bytes = SCREEN32_SIZE;
   mmu_screen32_set((the_screen.physical + offset) & ~(uint64_t)(PAGE_SIZE - 1),
-                   screen32_bytes);
+                   screen32_bytes, the_screen.backed);
+}
+
+/* --- the back store ---------------------------------------------------------
+ *
+ * A framestore that holds one screen and that the HAL says is not cached
+ * (HAL_VIDEO_NOT_CACHED: the Pi 5's firmware one, 12/12/2026) is not where
+ * anything draws.  Every read-modify-write there (a blend, a shadow, a
+ * menu's highlight, a sprite's mask) read memory that is not cached, which
+ * is slow, and with one bank the Window Manager composed on the page being
+ * shown, so the monitor saw each frame being built (Andy at the board,
+ * 12/12/2026: "glitching everywhere").  So the screen is a store in RAM
+ * instead, cached, two banks of it, mapped at SCREEN_BASE where the
+ * framestore would have been: OS_Screen 0, ScreenStart, the screen dynamic
+ * area, the translated tasks' screen, a sprite grab and OS_ReadPoint all
+ * see the store.  The framestore is mapped at SCREEN_FRONT_BASE, and the
+ * present copies to it what changed in the bank on show:
+ *
+ *   - what writers mark in the damage table (KernelLib h.screendamage):
+ *     the VDU driver everything it draws, the Window Manager each frame it
+ *     composes, which then asks for a present at once (OS_Screen 25, 1);
+ *   - and what nobody marked (a program writing the screen memory itself),
+ *     found by comparing the store with a shadow of what the framestore
+ *     holds, a band of rows at each present, the whole screen six times a
+ *     second;
+ *
+ * by this module's presenter thread every 1/60 s, and by OS_Screen 25.
+ * Only the changed part of each row is written to the framestore, through
+ * Q registers where the CPU has ASIMD (s.screencopy), else memcpy.
+ *
+ * Decided from the HAL's facts alone (one bank, not cached), never from
+ * the board; cmdline.txt "backstore=off" draws on the framestore as before. */
+
+/* A test kernel built with -DBACKSTORE_FORCE=1 (KERNEL_DEFINES) forces it,
+ * where the firmware passes no boot arguments (QEMU's raspi3b). */
+#ifndef BACKSTORE_FORCE
+#define BACKSTORE_FORCE 0
+#endif
+#define BACKSTORE_PERIOD_NS 16666667ull   /* 60 times a second */
+#define BACKSTORE_SCAN_PARTS 6u           /* the comparison's bands */
+#define DAMAGE_ROWS_MOST    16384u        /* two banks of 8192 rows */
+
+static struct {
+  bool             on;
+  uint64_t         pa, bytes;             /* the store: two banks, whole pages */
+  uint64_t         shadow_pa, shadow_bytes;
+  uint8_t         *shadow;                /* what the framestore holds, cached */
+  uint64_t         front_mapped;
+  uint8_t         *front;                 /* the framestore, not cached */
+  uint64_t         bank;                  /* pitch * height */
+  uint32_t         pitch, height;
+  uint64_t         shown;                 /* the bank presented last, its offset */
+  uint32_t         scan_row;              /* the comparison's next band */
+  screen_damage_t *damage;                /* kept for good once made: writers hold it */
+  bool             thread;                /* the presenter started */
+} bs;
+static mutex_t  bs_lock = MUTEX_INIT;
+static uint64_t bs_presents, bs_copied, bs_ns_last, bs_ns_most, bs_ns_all, bs_found,
+                bs_full;
+
+extern void screen_copy2_simd(void *to, void *shadow, const void *from, uint64_t n);
+
+static uint64_t whole_pages(uint64_t n)
+{
+  return (n + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+}
+
+/* The damage table, made once, for the largest screen: modules keep its
+ * address (OS_Screen 25, 0), so it is never given back. */
+static bool damage_table(void)
+{
+  uint64_t bytes = whole_pages(sizeof(screen_damage_t) + DAMAGE_ROWS_MOST * 4ull), pa;
+
+  if (bs.damage != NULL)
+    return true;
+  if ((pa = pages_alloc((unsigned)(bytes / PAGE_SIZE))) == 0)
+    return false;
+  bs.damage = phys_to_virt(pa);
+  memset(bs.damage, 0, bytes);
+  bs.damage->size = sizeof(screen_damage_t);
+  return true;
+}
+
+/* The store and the shadow let go, and the framestore's mapping; the
+ * caller unmaps SCREEN_BASE (mapped_bytes).  No present is under way after
+ * this: the presenter and OS_Screen 25 take bs_lock. */
+static void backstore_give_back(bool locking)
+{
+  if (!bs.on)
+    return;
+  if (locking)
+    mutex_lock(&bs_lock);
+  __atomic_store_n(&bs.on, false, __ATOMIC_RELEASE);
+  if (bs.damage != NULL) {
+    __atomic_store_n(&bs.damage->bytes, 0, __ATOMIC_RELEASE);   /* writers mark nothing */
+    bs.damage->rows = 0;
+  }
+  if (locking)
+    mutex_unlock(&bs_lock);
+  if (bs.front_mapped != 0)
+    mmu_unmap(SCREEN_FRONT_BASE, bs.front_mapped);
+  bs.front_mapped = 0;
+  bs.front = NULL;
+  pages_free(bs.pa, (unsigned)(bs.bytes / PAGE_SIZE));
+  pages_free(bs.shadow_pa, (unsigned)(bs.shadow_bytes / PAGE_SIZE));
+  bs.pa = bs.shadow_pa = 0;
+  bs.bytes = bs.shadow_bytes = 0;
+  bs.shadow = NULL;
+}
+
+/* Whether v's framestore is to be presented from a back store, and if so
+ * the store made and mapped at SCREEN_BASE (true), the framestore at
+ * SCREEN_FRONT_BASE.  False: the caller maps the framestore at SCREEN_BASE
+ * as before. */
+static bool backstore_take(const hal_video_t *v)
+{
+  uint64_t bank = (uint64_t)v->pitch * v->height, front;
+  /* "backstore=force": on any display, for testing the present where the
+   * framestore has two banks and is cached (QEMU's Pi 3); the store's
+   * first bank is presented to the framestore's first. */
+  bool     force = BACKSTORE_FORCE || hal_bootarg("backstore=force");
+
+  if (v->shown_base != 0 || bank == 0 || v->size < bank ||
+      (!force && ((v->flags & HAL_VIDEO_NOT_CACHED) == 0 || v->size >= 2u * bank)))
+    return false;
+  if (hal_bootarg("backstore=off")) {
+    klog("screen: one bank, not cached, and cmdline.txt says backstore=off: everything "
+         "draws on the framestore itself");
+    return false;
+  }
+  if (v->pitch > 0xFFFFu * 4u || 2u * v->height > DAMAGE_ROWS_MOST || !damage_table()) {
+    klog("screen: one bank, not cached, but no back store for a screen this shape "
+         "(%u rows of %u bytes): everything draws on the framestore itself",
+         (unsigned)v->height, (unsigned)v->pitch);
+    return false;
+  }
+  bs.bytes = whole_pages(2u * bank);
+  bs.shadow_bytes = whole_pages(bank);
+  bs.pa = pages_alloc((unsigned)(bs.bytes / PAGE_SIZE));
+  bs.shadow_pa = bs.pa != 0 ? pages_alloc((unsigned)(bs.shadow_bytes / PAGE_SIZE)) : 0;
+  if (bs.shadow_pa == 0) {
+    if (bs.pa != 0)
+      pages_free(bs.pa, (unsigned)(bs.bytes / PAGE_SIZE));
+    bs.pa = 0;
+    klog("screen: one bank, not cached, and no %lu KB of RAM for a back store: everything "
+         "draws on the framestore itself", (unsigned long)((bs.bytes + bs.shadow_bytes) / 1024u));
+    return false;
+  }
+  front = whole_pages((v->base & (PAGE_SIZE - 1)) + v->size);
+  mmu_map_screen("the screen's back store", SCREEN_BASE, bs.pa, bs.bytes, true);
+  mmu_map_screen("the framestore, presented from the back store", SCREEN_FRONT_BASE,
+                 v->base & ~((uint64_t)PAGE_SIZE - 1), front, false);
+  bs.front_mapped = front;
+  bs.front = (uint8_t *)(uintptr_t)SCREEN_FRONT_BASE + (v->base & (PAGE_SIZE - 1));
+  bs.shadow = phys_to_virt(bs.shadow_pa);
+  bs.bank = bank;
+  bs.pitch = v->pitch;
+  bs.height = v->height;
+  bs.shown = 0;
+  bs.scan_row = 0;
+  /* All three the same, black. */
+  memset((void *)(uintptr_t)SCREEN_BASE, 0, bs.bytes);
+  memset(bs.shadow, 0, bank);
+  memset(bs.front, 0, bank);
+  __asm__ volatile("dsb sy" : : : "memory");
+  for (uint32_t r = 0; r < DAMAGE_ROWS_MOST; r++)
+    bs.damage->span[r] = SCREEN_DAMAGE_NONE;
+  bs.damage->rows = 2u * v->height;
+  bs.damage->pitch = v->pitch;
+  bs.damage->words = (v->pitch + 3u) / 4u;
+  bs.damage->base = SCREEN_BASE;
+  __atomic_store_n(&bs.damage->bytes, 2u * bank, __ATOMIC_RELEASE);
+  __atomic_store_n(&bs.on, true, __ATOMIC_RELEASE);
+  klog("screen: one bank, not cached: the screen is a back store of %lu KB in RAM at "
+       "&%09lX, two banks, cached, presented to the framestore 60 times a second and at "
+       "each desktop frame (OS_Screen 25)", (unsigned long)(bs.bytes / 1024u),
+       (unsigned long)bs.pa);
+  return true;
+}
+
+static void copy2(uint8_t *to, uint8_t *shadow, const uint8_t *from, uint64_t n, bool simd)
+{
+  if (simd) {
+    screen_copy2_simd(to, shadow, from, n);
+    return;
+  }
+  memcpy(shadow, from, n);
+  memcpy(to, from, n);
+}
+
+/* One row compared with the shadow: the part that differs, copied. */
+static uint64_t scan_one(const uint8_t *from, uint32_t y, bool simd)
+{
+  const uint64_t *a = (const uint64_t *)(const void *)from;
+  const uint64_t *b = (const uint64_t *)(const void *)(bs.shadow + (uint64_t)y * bs.pitch);
+  uint32_t        n = bs.pitch / 8u, first, last;
+
+  for (first = 0; first < n && a[first] == b[first]; first++)
+    ;
+  if (first == n)
+    return 0;
+  for (last = n - 1u; last > first && a[last] == b[last]; last--)
+    ;
+  copy2(bs.front + (uint64_t)y * bs.pitch + first * 8u,
+        bs.shadow + (uint64_t)y * bs.pitch + first * 8u, from + first * 8u,
+        (uint64_t)(last + 1u - first) * 8u, simd);
+  return (uint64_t)(last + 1u - first) * 8u;
+}
+
+uint64_t screen_present(bool scan)
+{
+  uint64_t start, copied = 0, offset, took;
+  bool     simd;
+
+  if (!__atomic_load_n(&bs.on, __ATOMIC_ACQUIRE))
+    return 0;
+  mutex_lock(&bs_lock);
+  if (!bs.on) {
+    mutex_unlock(&bs_lock);
+    return 0;
+  }
+  start = clock_monotonic_ns();
+  offset = __atomic_load_n(&vinit_offset, __ATOMIC_RELAXED);
+  if (offset % bs.pitch != 0 || offset + bs.bank > 2u * bs.bank)
+    offset = 0;
+  simd = (simd_hwcaps() & HWCAP_ASIMD) != 0 && simd_begin() == 0;
+  if (offset != bs.shown) {
+    /* Another bank on show (OS_Byte 113): all of it, and every mark. */
+    copy2(bs.front, bs.shadow, the_screen.base + offset, bs.bank, simd);
+    for (uint32_t r = 0; r < bs.damage->rows; r++)
+      __atomic_store_n(&bs.damage->span[r], SCREEN_DAMAGE_NONE, __ATOMIC_RELAXED);
+    bs.shown = offset;
+    copied = bs.bank;
+    bs_full++;
+  } else {
+    uint32_t       r0 = (uint32_t)(offset / bs.pitch);
+    const uint8_t *src = the_screen.base + offset;
+
+    for (uint32_t y = 0; y < bs.height; y++) {
+      uint32_t w = __atomic_exchange_n(&bs.damage->span[r0 + y], SCREEN_DAMAGE_NONE,
+                                       __ATOMIC_ACQUIRE);
+      uint64_t s, e, row = (uint64_t)y * bs.pitch;
+
+      if (w == SCREEN_DAMAGE_NONE)
+        continue;
+      s = (uint64_t)(w & 0xFFFFu) * 4u;
+      e = (uint64_t)(w >> 16) * 4u;
+      if (e > bs.pitch)
+        e = bs.pitch;
+      if (s >= e)
+        continue;
+      copy2(bs.front + row + s, bs.shadow + row + s, src + row + s, e - s, simd);
+      copied += e - s;
+    }
+    if (scan) {
+      uint32_t band = (bs.height + BACKSTORE_SCAN_PARTS - 1u) / BACKSTORE_SCAN_PARTS;
+      uint32_t y = bs.scan_row, end = y + band > bs.height ? bs.height : y + band;
+      uint64_t found = 0;
+
+      for (; y < end; y++)
+        found += scan_one(src + (uint64_t)y * bs.pitch, y, simd);
+      bs.scan_row = end >= bs.height ? 0 : end;
+      bs_found += found;
+      copied += found;
+    }
+  }
+  if (simd)
+    simd_end();
+  __asm__ volatile("dsb sy" : : : "memory");
+  took = clock_monotonic_ns() - start;
+  bs_presents++;
+  bs_copied += copied;
+  bs_ns_last = took;
+  bs_ns_all += took;
+  if (took > bs_ns_most)
+    bs_ns_most = took;
+  mutex_unlock(&bs_lock);
+  return copied;
+}
+
+/* The presenter: 60 times a second, whatever was marked and a band of the
+ * comparison. */
+static void presenter(void *arg)
+{
+  uint64_t next = clock_monotonic_ns();
+
+  (void)arg;
+  for (;;) {
+    uint64_t now;
+
+    next += BACKSTORE_PERIOD_NS;
+    now = clock_monotonic_ns();
+    if (next < now)
+      next = now + BACKSTORE_PERIOD_NS / 2u;
+    sched_sleep(next);
+    if (__atomic_load_n(&bs.on, __ATOMIC_ACQUIRE))
+      (void)screen_present(true);
+  }
+}
+
+static void presenter_start(void)
+{
+  if (!bs.on || bs.thread)
+    return;
+  if (thread_create("screen presenter", presenter, NULL, 2, THREAD_ANY_CPU) == NULL) {
+    klog("screen: no thread to present the back store: only the desktop's frames reach "
+         "the display");
+    return;
+  }
+  bs.thread = true;
+  klog("screen: the screen presenter thread presents the back store 60 times a second");
 }
 
 /* The soft copy of MEMC1's control register (OS_UpdateMEMC), which 5.30
@@ -226,6 +540,15 @@ bool screen_startup_mode(uint64_t *mode)
   return true;
 }
 
+/* OS_Screen 0's R7: bit 0 nothing written is cleaned (the framestore is
+ * not cached, or the screen is the back store, which only the CPU reads),
+ * bit 1 the screen is the back store (OS_Screen 25). */
+static uint64_t screen_flags(void)
+{
+  return (the_screen.not_cached || the_screen.backed ? 1u : 0u) |
+         (the_screen.backed ? 2u : 0u);
+}
+
 const screen_t *screen(void)
 {
   return &the_screen;
@@ -249,14 +572,25 @@ void screen_start(void)
 
   /* Mapped a whole number of pages, from the page the framestore starts
    * in: the VideoCore aligns it, but the kernel does not depend on that. */
-  rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
-  mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1), rounded);
-  mapped_bytes = rounded;
-
+  (void)damage_table();                  /* every machine: writers ask for it once */
+  the_screen.backed = backstore_take(&v);
+  if (the_screen.backed) {
+    mapped_bytes = bs.bytes;
+    the_screen.not_cached = false;
+    the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE;
+    the_screen.physical = bs.pa;
+    the_screen.size = (uint32_t)(2u * bs.bank);
+  } else {
+    rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+    mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1), rounded,
+                   (v.flags & HAL_VIDEO_NOT_CACHED) == 0);
+    mapped_bytes = rounded;
+    the_screen.not_cached = (v.flags & HAL_VIDEO_NOT_CACHED) != 0;
+    the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
+    the_screen.physical = v.base;
+    the_screen.size = v.size;
+  }
   the_screen.present = true;
-  the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
-  the_screen.physical = v.base;
-  the_screen.size = v.size;
   the_screen.width = v.width;
   the_screen.height = v.height;
   the_screen.pitch = v.pitch;
@@ -266,10 +600,16 @@ void screen_start(void)
   klog("screen: %u by %u, %u bits for each pixel, %s first, %u bytes for each row",
        (unsigned)v.width, (unsigned)v.height, (unsigned)v.depth,
        v.order != 0 ? "red" : "blue", (unsigned)v.pitch);
-  klog("screen: the framestore is &%lX bytes at &%09lX, mapped at &%lX, normal cached "
-       "memory; a VDU driver cleans what it writes, since the VideoCore only reads it",
+  klog("screen: the framestore is &%lX bytes at &%09lX, mapped at &%lX, %s",
        (unsigned long)v.size, (unsigned long)v.base,
-       (unsigned long)(uintptr_t)the_screen.base);
+       the_screen.backed ? (unsigned long)(uintptr_t)bs.front
+                         : (unsigned long)(uintptr_t)the_screen.base,
+       the_screen.backed
+           ? "normal memory not cached, presented from the back store at SCREEN_BASE"
+           : the_screen.not_cached
+           ? "normal memory not cached, as the HAL asks: nothing is cleaned for it"
+           : "normal cached memory; a VDU driver cleans what it writes, since the VideoCore "
+             "only reads it");
   __atomic_or_fetch(&memc_soft_copy, MEMC_VIDEO_DMA, __ATOMIC_RELAXED);
   screen32_follow(0);
   klog("screen: translated tasks see the bank on show at &%08lX, &%lX bytes, not cached "
@@ -318,18 +658,28 @@ const os_error_t *screen_set_mode(unsigned width, unsigned height, unsigned dept
     goto out;
   }
 
+  backstore_give_back(true);             /* the old store, if there was one */
   if (mapped_bytes != 0)
     mmu_unmap(SCREEN_BASE, mapped_bytes);
-  mmu_screen32_set(0, 0);                /* the old framestore goes */
+  mmu_screen32_set(0, 0, false);         /* the old framestore goes */
   shown_map(NULL);                       /* and the buffer an 8 bpp one was shown through */
-  rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
-  mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1),
-                 rounded);
-  mapped_bytes = rounded;
-
-  the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
-  the_screen.physical = v.base;
-  the_screen.size = v.size;
+  the_screen.backed = backstore_take(&v);
+  if (the_screen.backed) {
+    mapped_bytes = bs.bytes;
+    the_screen.not_cached = false;
+    the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE;
+    the_screen.physical = bs.pa;
+    the_screen.size = (uint32_t)(2u * bs.bank);
+  } else {
+    rounded = ((uint64_t)v.size + PAGE_SIZE - 1) & ~((uint64_t)PAGE_SIZE - 1);
+    mmu_map_screen("the screen", SCREEN_BASE, v.base & ~((uint64_t)PAGE_SIZE - 1),
+                   rounded, (v.flags & HAL_VIDEO_NOT_CACHED) == 0);
+    mapped_bytes = rounded;
+    the_screen.not_cached = (v.flags & HAL_VIDEO_NOT_CACHED) != 0;
+    the_screen.base = (uint8_t *)(uintptr_t)SCREEN_BASE + (v.base & (PAGE_SIZE - 1));
+    the_screen.physical = v.base;
+    the_screen.size = v.size;
+  }
   the_screen.width = v.width;
   the_screen.height = v.height;
   the_screen.pitch = v.pitch;
@@ -340,6 +690,7 @@ const os_error_t *screen_set_mode(unsigned width, unsigned height, unsigned dept
   __atomic_or_fetch(&memc_soft_copy, MEMC_VIDEO_DMA, __ATOMIC_RELAXED);
   screen32_follow(0);
 
+  presenter_start();
   klog("screen: the mode is now %u by %u, %u bits for each pixel, %u bytes for each "
        "row; the framestore is &%lX bytes at &%09lX",
        (unsigned)v.width, (unsigned)v.height, (unsigned)v.depth, (unsigned)v.pitch,
@@ -380,6 +731,7 @@ const os_error_t *screen_register(const screen_driver_t *d)
     return kernel_error(0x4A2, "InUse:There is a VDU driver already");
   klog("screen: %s is the VDU driver; what is written to the console is written to the "
        "screen from here on", d->name != NULL ? d->name : "a module");
+  presenter_start();
   return NULL;
 }
 
@@ -510,6 +862,29 @@ const os_error_t *swi_screen(swi_t *s)
     if ((int64_t)s->r[1] >= 0)
       console_program_text(s->r[1] != 0 ? 1 : 0);
     s->r[0] = was;
+    return NULL;
+  }
+  if (s->r[0] == 25) {
+    /* The back store (screen_present): R1 0 to describe it, 1 to present
+     * now.  RiscOS-64's own. */
+    if (s->r[1] == 1) {
+      uint64_t began = clock_monotonic_ns();
+
+      s->r[0] = screen_present(false);
+      s->r[1] = clock_monotonic_ns() - began;
+      return NULL;
+    }
+    if (s->r[1] != 0)
+      return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
+    s->r[0] = the_screen.backed ? 1u : 0u;
+    s->r[1] = (uint64_t)(uintptr_t)bs.damage;   /* made at the start; marks nothing unbacked */
+    s->r[2] = __atomic_load_n(&bs_presents, __ATOMIC_RELAXED);
+    s->r[3] = __atomic_load_n(&bs_copied, __ATOMIC_RELAXED);
+    s->r[4] = __atomic_load_n(&bs_ns_last, __ATOMIC_RELAXED);
+    s->r[5] = __atomic_load_n(&bs_ns_most, __ATOMIC_RELAXED);
+    s->r[6] = __atomic_load_n(&bs_ns_all, __ATOMIC_RELAXED);
+    s->r[7] = __atomic_load_n(&bs_found, __ATOMIC_RELAXED);
+    s->r[8] = __atomic_load_n(&bs_full, __ATOMIC_RELAXED);
     return NULL;
   }
   if (s->r[0] == 23) {
@@ -678,8 +1053,11 @@ const os_error_t *swi_screen(swi_t *s)
       return kernel_error(0x4D8, "NoScreen:This machine has no display");
     if (s->r[1] > 3 || s->r[2] >= the_screen.size)
       return kernel_error(0x4D9, "BadScreenReason:Bad OS_Screen call");
-    s->r[0] = (uint64_t)(unsigned)hal_video_set_dag((unsigned)s->r[1],
-                                                    the_screen.physical + s->r[2]);
+    /* The back store: the display stays on the framestore, and the bank
+     * on show is the one the present copies from (screen_present). */
+    s->r[0] = the_screen.backed ? 1u
+                                : (uint64_t)(unsigned)hal_video_set_dag(
+                                      (unsigned)s->r[1], the_screen.physical + s->r[2]);
     if (s->r[0] != 0 && s->r[1] == 0) {
       if (__atomic_exchange_n(&vinit_offset, s->r[2], __ATOMIC_RELAXED) != s->r[2])
         screen32_follow(s->r[2]);         /* the bank on show moved */
@@ -777,6 +1155,7 @@ const os_error_t *swi_screen(swi_t *s)
     s->r[4] = the_screen.pitch;
     s->r[5] = the_screen.depth;
     s->r[6] = the_screen.order;
+    s->r[7] = screen_flags();
     return NULL;
   }
   if (s->r[0] == 17) {
@@ -809,6 +1188,7 @@ const os_error_t *swi_screen(swi_t *s)
     s->r[4] = the_screen.pitch;
     s->r[5] = the_screen.depth;
     s->r[6] = the_screen.order;
+    s->r[7] = screen_flags();
     return NULL;
   }
   if (s->r[0] != 0)
@@ -822,5 +1202,6 @@ const os_error_t *swi_screen(swi_t *s)
   s->r[4] = the_screen.pitch;
   s->r[5] = the_screen.depth;
   s->r[6] = the_screen.order;
+  s->r[7] = screen_flags();
   return NULL;
 }
