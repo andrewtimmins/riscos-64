@@ -16,8 +16,12 @@ all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest
 work/inc:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
-work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc
-	$(CC) $(CFLAGS) -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
+# KernelLib h.machname (c.gatt, c.bcm): machine_name is stubs.c's.
+work/kinc/machname.h:
+	@mkdir -p work/kinc
+	@ln -s "$$(cd ../../../Lib/KernelLib && pwd)/h/machname" $@
+work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc work/kinc/machname.h
+	$(CC) $(CFLAGS) -Iwork/kinc -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
 # c.keyboard with the OS's calls recorded (kbdtest.c, kbdinc) and the USB
 # driver's key map it shares: every key along KeyV.
 VOICE   := at sbc msbc sco hfp sppmap

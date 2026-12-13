@@ -115,6 +115,7 @@ $(WORK)/inc/.made:
 	@mkdir -p $(WORK)/inc
 	ln -sf $(abspath ../h/netprint) $(WORK)/inc/netprint.h
 	ln -sf $(abspath ../h/pdfint) $(WORK)/inc/pdfint.h
+	ln -sf $(abspath ../../../Lib/KernelLib/h/machname) $(WORK)/inc/machname.h
 	touch $@
 
 $(WORK)/np-host: $(SOURCES) ../h/netprint ../h/pdfint $(WORK)/libft.a | $(WORK)/inc/.made
