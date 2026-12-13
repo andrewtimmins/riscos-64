@@ -38,8 +38,9 @@
 # it, with the hardware reason, in Images/Parity.exceptions, and only there:
 # it is filtered out below and Tools/parity checks every board against this
 # list on each build (Andy, 12/12/2026: "all boards need parity").  Every
-# module here starts on any board, or refuses quietly with one line in the
-# boot log when its hardware is absent.
+# module here starts on any board: where its hardware is absent it starts
+# all the same with nothing to drive, says so in one line in the boot log,
+# and finds the hardware later where it can come (never a boot error).
 
 # A board's bare "gmake" is its "all", whatever Common.mk defines first.
 .DEFAULT_GOAL := all
