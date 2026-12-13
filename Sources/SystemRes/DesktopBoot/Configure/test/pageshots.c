@@ -883,6 +883,8 @@ static void bin(void)
   s.max_mb = 0;
   bp_file(&s, text, sizeof text);
   CHECK(strstr(text, "Set Bin$Enabled On\nSet Bin$Days 7\nSet Bin$MaxMB 0\nSet Bin$Off ,Card,\n") != NULL);
+  CHECK(strstr(text, "Set Bin$Programs On\nSet Bin$Services Off\nSet Bin$MinAge 60\nSet Bin$Space On\n") != NULL);
+  CHECK(strstr(text, "Unset Bin$Never\nUnset Bin$ForGood\n") != NULL);
   bp_defaults(&r, false);
   CHECK(r.enabled);                    /* on by default in Classic too */
   r.enabled = false;
@@ -891,6 +893,31 @@ static void bin(void)
   bp_set_disc(&s, "Card", true);
   bp_file(&s, text, sizeof text);
   CHECK(strstr(text, "Unset Bin$Off\n") != NULL);
+  /* The lists: the Bin's defaults until changed, then explicit. */
+  {
+    char items[BP_ITEMS][32];
+    int  n = bp_list(s.forgood, BP_FORGOOD_DEFAULT, items, BP_ITEMS);
+
+    CHECK(n == 16 && strcmp(items[0], "pkg") == 0 && strcmp(items[15], "ninja") == 0);
+    bp_list_change(s.forgood, sizeof s.forgood, BP_FORGOOD_DEFAULT, "*!MyBackup*", false);
+    CHECK(bp_list(s.forgood, BP_FORGOOD_DEFAULT, items, BP_ITEMS) == 17 && strcmp(items[16], "*!MyBackup*") == 0);
+    bp_list_change(s.forgood, sizeof s.forgood, BP_FORGOOD_DEFAULT, "PKG", true);
+    CHECK(bp_list(s.forgood, BP_FORGOOD_DEFAULT, items, BP_ITEMS) == 16 && strcmp(items[0], "dpkg*") == 0);
+    for (int i = 0; i < 16; i++) {
+      char one[32];
+
+      memcpy(one, items[i], sizeof one);
+      one[sizeof one - 1] = 0;
+      bp_list_change(s.forgood, sizeof s.forgood, BP_FORGOOD_DEFAULT, one, true);
+    }
+    CHECK(strcmp(s.forgood, ",") == 0 && bp_list(s.forgood, BP_FORGOOD_DEFAULT, items, BP_ITEMS) == 0);
+    s.young = false;
+    s.programs = false;
+    bp_file(&s, text, sizeof text);
+    bp_defaults(&r, true);
+    bp_read(text, &r);
+    CHECK(!r.programs && !r.young && strcmp(r.forgood, ",") == 0 && r.space && r.headroom == 5);
+  }
 
   bp_defaults(&m.now, true);
   m.page = m.now;
@@ -911,11 +938,29 @@ static void bin(void)
   snprintf(m.disc[2].name, 40, "Office");
   snprintf(m.disc[2].root, 96, "ShareFS::Office.$");
   m.disc[2].kind = 1;
+  m.disc[0].present = m.disc[1].present = m.disc[2].present = true;
+  snprintf(m.disc[0].what, 48, "fixed disc, boot disc");
+  snprintf(m.disc[1].what, 48, "removable");
+  m.disc[1].removable = true;
+  snprintf(m.disc[2].what, 48, "on another computer");
+  m.admin = true;
+  snprintf(m.age_text, sizeof m.age_text, "60");
+  snprintf(m.room_text, sizeof m.room_text, "5");
+  m.never_sel = -1;
+  m.prog_sel = 2;
   shot("bin-general", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
-  CHECK(showed("Use the Bin: deleted items go to it, and its icon is on the icon bar") && showed("5 items, 14.1 MB") && showed("Empty now"));
+  CHECK(showed("Use the Bin: what you and your programs delete goes to it") && showed("5 items, 14.1 MB") && showed("Empty now"));
   m.section = BP_SEC_DISCS;
   shot("bin-discs", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
-  CHECK(showed("FatFS::Stick.$") && showed("No Bin (network: deleted for good)") && showed("Empty what came from this disc"));
+  CHECK(showed("FatFS::Stick.$") && showed("No Bin (network)") && showed("Empty what came from this disc"));
+  CHECK(showed("removable") && showed("Ask to empty them when the disc is removed"));
+  m.section = BP_SEC_PROGRAMS;
+  shot("bin-programs", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
+  CHECK(showed("Keep what programs delete, as well as what you delete in the Filer") && showed("*/tmp") &&
+        showed("pkg") && showed("Remove"));
+  m.section = BP_SEC_GENERAL;
+  shot("bin-general2", BP_WIDTH, bp_toolbar_v, bp_layout_v, &m);
+  CHECK(showed("Count the Bin as free space, and clear the oldest items when a disc is full"));
 }
 
 /* --- Phone ----------------------------------------------------------------------- */
