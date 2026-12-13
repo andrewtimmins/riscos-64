@@ -46,10 +46,13 @@
 #include "threads.h"
 
 #include "FSExtendHdr.h"
+#include "fsxevents.h"
 #include "fsxint.h"
 
 const void *Resources(void);
 extern void fsx_worker_entry(void);
+extern void fsx_events_entry(void);
+extern void fsx_upcall_entry(void);
 
 mtx_t      fsx_lock;
 messages_t fsx_messages = MESSAGES_INIT("Resources:$.Resources.FSExtend.Messages");
@@ -1058,17 +1061,21 @@ static _kernel_oserror *job_swi(_kernel_swi_regs *r)
 /* --- events ------------------------------------------------------------- */
 
 #define SUB_QUEUE 64
+#define OBJECT_MAX 232
 
 typedef struct {
   char key[24];
-  char object[232];
+  char object[OBJECT_MAX];
+  bool whole;                 /* a filing system or disc: everything on it */
+  bool contents;              /* a directory standing for changes in it */
 } event_t;
 
 typedef struct sub {
   struct sub       *next;
   uint32_t          id;
   unsigned          flags;
-  uint32_t          task;
+  uint32_t          task;     /* the OS task, whose end removes it */
+  uint32_t          wimp;     /* its Wimp task handle, 0 if not one: told by Wimp_SendMessage */
   char              prefix[256];
   char              keys[256];
   volatile uint32_t poll;
@@ -1080,11 +1087,25 @@ typedef struct sub {
 static sub_t   *subs;
 static uint32_t next_sub = 1;
 
+#define UpCallV                0x1D      /* Kernel h.vectors */
+#define UpCall_ModifyingFile   3
+#define Wimp_EPollWord         13
+
 static uint32_t current_task(void)
 {
   long id = 0;
   (void)_swix(OS_Process, _IN(0) | _OUT(0), 1L << 8 | 0L, &id);
   return (uint32_t)id;
+}
+
+/* The caller's Wimp task handle, 0 if it is not a Wimp task. */
+static uint32_t current_wimp_task(void)
+{
+  long handle = 0;
+
+  if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 5L, &handle) != NULL)
+    return 0;
+  return (uint32_t)handle;
 }
 
 static bool key_wanted(const char *keys, const char *key)
@@ -1106,46 +1127,261 @@ static bool key_wanted(const char *keys, const char *key)
   return false;
 }
 
-static void post_event(const char *key, const char *object, const void *details)
+/* With fsx_lock: the event queued for s, unless the same waits already.
+ * Past half full, a file event is queued as "changed" on its directory
+ * (contents), so that a recursive subscription's queue lasts; past full,
+ * "overflow". */
+static void queue_event(sub_t *s, const char *key, const char *object, bool whole)
 {
-  uint32_t mods[32];
-  unsigned nmods = 0;
+  char     parent[OBJECT_MAX];
+  bool     contents = false;
+
+  if (s->count >= SUB_QUEUE / 2 && !whole && fsx_file_key(key)) {
+    fsx_parent(object, parent, sizeof parent);
+    key = "changed";
+    object = parent;
+    contents = true;
+  }
+  for (unsigned i = 0; i < s->count; i++) {
+    event_t *q = &s->queue[(s->head + i) % SUB_QUEUE];
+    if (strcmp(q->key, key) == 0 && strcmp(q->object, object) == 0 && q->contents == contents)
+      return;
+  }
+  if (s->count == SUB_QUEUE) {
+    s->overflow = true;
+    return;
+  }
+  {
+    event_t *q = &s->queue[(s->head + s->count++) % SUB_QUEUE];
+    snprintf(q->key, sizeof q->key, "%s", key);
+    snprintf(q->object, sizeof q->object, "%s", object);
+    q->whole = whole;
+    q->contents = contents;
+  }
+}
+
+/* A Wimp task's poll word has gone from 0 to something: the event
+ * Wimp_Poll gives for that, R1+0 the word's address and R1+4 what it
+ * holds (PRM 3-128), posted to it as the Filer and Free post theirs.
+ * Without this the Wimp looks at a native task's word only once a
+ * second. */
+static void wake_wimp_task(uint32_t task, volatile uint32_t *word)
+{
+  uint32_t block[64];
+
+  memset(block, 0, sizeof block);
+  block[0] = (uint32_t)(uintptr_t)word;
+  block[1] = 1;
+  (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)Wimp_EPollWord, block, (long)task);
+}
+
+static void post_event_to(const char *key, const char *object, const void *details, bool whole)
+{
+  uint32_t           mods[32], wimps[32];
+  volatile uint32_t *words[32];
+  unsigned           nmods = 0, nwimps = 0;
 
   if (object == NULL)
     object = "";
   mtx_lock(&fsx_lock);
   for (sub_t *s = subs; s != NULL; s = s->next) {
-    size_t plen = strlen(s->prefix);
     if (!key_wanted(s->keys, key))
       continue;
-    if (plen > 0 && object[0] != 0 && strncasecmp(object, s->prefix, plen) != 0)
+    if (object[0] != 0 &&
+        !fsx_prefix_hears(s->prefix, object, (s->flags & FSX_SUB_EXACT) != 0, whole))
       continue;
     if ((s->flags & FSX_SUB_MODULE) != 0) {
       if (nmods < 32)
         mods[nmods++] = s->id;
       continue;
     }
-    /* Coalesced: the same key and object already waiting is enough. */
-    bool there = false;
-    for (unsigned i = 0; i < s->count && !there; i++) {
-      event_t *q = &s->queue[(s->head + i) % SUB_QUEUE];
-      there = strcmp(q->key, key) == 0 && strcmp(q->object, object) == 0;
+    queue_event(s, key, object, whole);
+    if (__atomic_exchange_n(&s->poll, 1u, __ATOMIC_ACQ_REL) == 0 && s->wimp != 0 &&
+        nwimps < 32) {
+      wimps[nwimps] = s->wimp;
+      words[nwimps++] = &s->poll;
     }
-    if (!there) {
-      if (s->count == SUB_QUEUE)
-        s->overflow = true;
-      else {
-        event_t *q = &s->queue[(s->head + s->count++) % SUB_QUEUE];
-        snprintf(q->key, sizeof q->key, "%s", key);
-        snprintf(q->object, sizeof q->object, "%s", object);
-      }
-    }
-    __atomic_store_n(&s->poll, 1u, __ATOMIC_RELEASE);
   }
   mtx_unlock(&fsx_lock);
+  for (unsigned i = 0; i < nwimps; i++)
+    wake_wimp_task(wimps[i], words[i]);
   for (unsigned i = 0; i < nmods; i++)
     (void)_swix(OS_ServiceCall, _INR(1, 5), (long)Service_FSExtensionEvent, (long)mods[i], key,
                 object, details);
+}
+
+static void post_event(const char *key, const char *object, const void *details)
+{
+  post_event_to(key, object, details, false);
+}
+
+/* --- UpCall 3: file events ---------------------------------------------- *
+ *
+ * The handler runs on the thread that made the change, any CPU, often
+ * inside FileSwitch: it copies what it was told into a ring, naming a
+ * closed file by its handle while the handle is still good (OS_Args 7,
+ * as the Filer's UpCallNeedsPathname does), and wakes the events worker,
+ * which turns numbers into names and does the matching off that thread. */
+
+#define UPRING 128
+
+typedef struct {
+  unsigned reason, number;
+  bool     full;               /* name is already the whole name */
+  char     name[OBJECT_MAX];
+  char     to[OBJECT_MAX];
+} uprec_t;
+
+static mtx_t    ring_lock;
+static uprec_t  ring[UPRING];
+static unsigned ring_head, ring_count;
+static bool     ring_lost;
+static long     events_worker;
+static bool     claimed_upcallv;
+
+static void copy_name(char *to, size_t size, uint64_t from)
+{
+  const char *p = (const char *)(uintptr_t)from;
+
+  to[0] = 0;
+  if (p != NULL)
+    snprintf(to, size, "%s", p);
+}
+
+int fsx_upcall(_kernel_swi_regs *r, void *pw)
+{
+  uprec_t     rec;
+  const char *key;
+
+  (void)pw;
+  if (r->r[0] != UpCall_ModifyingFile)
+    return 1;                              /* passed on */
+  rec.reason = (unsigned)r->r[9];
+  if ((key = fsx_upcall_key(rec.reason)) == NULL)
+    return 1;
+  rec.number = (unsigned)r->r[8] & 0xFFu;
+  rec.full = false;
+  rec.to[0] = 0;
+  if (rec.reason == 0x103) {               /* a close: by handle */
+    long spare = 0;
+
+    if (_swix(OS_Args, _INR(0, 2) | _IN(5) | _OUT(5), 7L, r->r[1], rec.name,
+              (long)sizeof rec.name, &spare) != NULL || spare <= 0)
+      return 1;
+    rec.full = true;
+  } else {
+    copy_name(rec.name, sizeof rec.name, (uint64_t)r->r[1]);
+    if (rec.reason == 0x208)
+      copy_name(rec.to, sizeof rec.to, (uint64_t)r->r[2]);
+  }
+  mtx_lock(&ring_lock);
+  if (ring_count == UPRING)
+    ring_lost = true;
+  else
+    ring[(ring_head + ring_count++) % UPRING] = rec;
+  mtx_unlock(&ring_lock);
+  if (events_worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, events_worker);
+  return 1;
+}
+
+/* "SDFS::Card.$.a" from filing system number and ":Card.$.a" (or
+ * "$.a"), as FileSwitch gave it; "SDFS:" for everything on it (the empty
+ * name).  False if the filing system is not known. */
+static bool full_name(unsigned number, const char *name, char *out, size_t size)
+{
+  char fs[32];
+
+  if (_swix(OS_FSControl, _INR(0, 3), 33L, (long)number, fs, (long)sizeof fs) != NULL || fs[0] == 0)
+    return false;
+  if (name[0] == 0)
+    snprintf(out, size, "%s:", fs);
+  else
+    snprintf(out, size, "%s:%s", fs, name);
+  return true;
+}
+
+static void file_event(const uprec_t *rec)
+{
+  const char *key = fsx_upcall_key(rec->reason);
+  char        object[OBJECT_MAX], to[OBJECT_MAX];
+
+  if (key == NULL)
+    return;
+  if (rec->full)
+    snprintf(object, sizeof object, "%s", rec->name);
+  else if (!full_name(rec->number, rec->name, object, sizeof object))
+    return;
+  /* A special field ("Net#Server:") is not part of an object's name here. */
+  {
+    char *hash = strchr(object, '#'), *colon = strchr(object, ':');
+    if (hash != NULL && colon != NULL && hash < colon)
+      memmove(hash, colon, strlen(colon) + 1);
+  }
+  post_event_to(key, object, NULL, rec->name[0] == 0 && !rec->full);
+  if (rec->reason == 0x208 && rec->to[0] != 0 && full_name(rec->number, rec->to, to, sizeof to))
+    post_event_to(key, to, NULL, false);
+}
+
+_kernel_oserror *fsx_events_handler(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  for (;;) {
+    uprec_t rec;
+    bool    lost, got;
+
+    mtx_lock(&ring_lock);
+    lost = ring_lost;
+    ring_lost = false;
+    got = ring_count != 0;
+    if (got) {
+      rec = ring[ring_head];
+      ring_head = (ring_head + 1) % UPRING;
+      ring_count--;
+    }
+    mtx_unlock(&ring_lock);
+    if (lost) {                            /* every subscriber reads everything again */
+      mtx_lock(&fsx_lock);
+      for (sub_t *s = subs; s != NULL; s = s->next)
+        if ((s->flags & FSX_SUB_MODULE) == 0) {
+          s->overflow = true;
+          __atomic_store_n(&s->poll, 1u, __ATOMIC_RELEASE);
+        }
+      mtx_unlock(&fsx_lock);
+    }
+    if (!got)
+      break;
+    file_event(&rec);
+  }
+  return NULL;
+}
+
+/* --- the reader's filter ------------------------------------------------- */
+
+/* Whether the calling task may search the directory posix_dir, by its
+ * effective ids: only "permission denied" says no; a directory that has
+ * gone, or anything else, leaves the event to be read. */
+static bool may_search(const char *posix_dir, void *context)
+{
+  _kernel_oserror *e;
+
+  (void)context;
+  e = _swix(OS_Path, _INR(0, 2) | _INR(6, 7), 18L, posix_dir, 1L, -1L, 0x200L);
+  return e == NULL || (e->errnum & 0xFFFFFF) != 0x46E;
+}
+
+/* Whether the calling task may read the object prefix names, as Add
+ * asks of a prefix: the same rule. */
+static bool may_read(const char *prefix)
+{
+  char             posix[300];
+  _kernel_oserror *e;
+
+  if (!fsx_posix_name(prefix, posix, sizeof posix))
+    return true;                           /* a filing system or disc: anyone's */
+  e = _swix(OS_Path, _INR(0, 2) | _INR(6, 7), 18L, posix, 4L, -1L, 0x200L);
+  return e == NULL || (e->errnum & 0xFFFFFF) != 0x46E;
 }
 
 static _kernel_oserror *subscribe_swi(_kernel_swi_regs *r)
@@ -1153,15 +1389,33 @@ static _kernel_oserror *subscribe_swi(_kernel_swi_regs *r)
   sub_t *s, **p;
 
   switch (r->r[0]) {
-  case FSX_SUB_ADD:
+  case FSX_SUB_ADD: {
+    char canon[256];
+
     if ((s = calloc(1, sizeof *s)) == NULL)
       return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
     s->flags = (unsigned)r->r[1];
-    if (r->r[2] != 0)
-      snprintf(s->prefix, sizeof s->prefix, "%s", (const char *)(uintptr_t)r->r[2]);
+    if (r->r[2] != 0) {
+      const char *given = (const char *)(uintptr_t)r->r[2];
+      /* As FileSwitch names it ("$.Work" gives "SDFS::Card.$.Work"), if
+       * it is there; a filing system or disc alone as given. */
+      if (strchr(given, '$') != NULL && fsx_canonical(given, canon, sizeof canon))
+        given = canon;
+      snprintf(s->prefix, sizeof s->prefix, "%s", given);
+    }
     if (r->r[3] != 0)
       snprintf(s->keys, sizeof s->keys, "%s", (const char *)(uintptr_t)r->r[3]);
-    s->task = (s->flags & FSX_SUB_MODULE) != 0 ? 0 : current_task();
+    if ((s->flags & FSX_SUB_MODULE) == 0) {
+      /* A program hears only what it may read (Doc.Interface.FSExtensions,
+       * "Events"): a prefix it may not read is refused here, and each
+       * event is looked at again as it reads (FSX_SUB_READ). */
+      if (s->prefix[0] != 0 && !may_read(s->prefix)) {
+        free(s);
+        return fsx_error(ERR_NOREAD, "NoRead:You may not read %0", (const char *)(uintptr_t)r->r[2]);
+      }
+      s->task = current_task();
+      s->wimp = current_wimp_task();
+    }
     mtx_lock(&fsx_lock);
     s->id = next_sub++;
     s->next = subs;
@@ -1170,6 +1424,7 @@ static _kernel_oserror *subscribe_swi(_kernel_swi_regs *r)
     r->r[0] = (long)s->id;
     r->r[1] = (long)(uintptr_t)&s->poll;
     return NULL;
+  }
 
   case FSX_SUB_REMOVE:
     mtx_lock(&fsx_lock);
@@ -1185,37 +1440,95 @@ static _kernel_oserror *subscribe_swi(_kernel_swi_regs *r)
     return fsx_error(ERR_NOSUB, "NoSub:There is no such subscription", NULL);
 
   case FSX_SUB_READ: {
-    fsx_writer_t w;
-    size_t       need;
+    fsx_writer_t  w;
+    size_t        need;
+    event_t      *copy;
+    const char  **objects;
+    bool         *keep, overflow;
+    unsigned      n;
 
+    /* What waits, copied out: the filter asks the kernel about the
+     * reader's rights, which is not done with fsx_lock held. */
+    if ((copy = malloc(sizeof *copy * SUB_QUEUE)) == NULL ||
+        (objects = malloc(sizeof *objects * SUB_QUEUE)) == NULL ||
+        (keep = malloc(sizeof *keep * SUB_QUEUE)) == NULL) {
+      free(copy);
+      if (copy != NULL)
+        free(objects);
+      return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
+    }
     mtx_lock(&fsx_lock);
     for (s = subs; s != NULL && s->id != (uint32_t)r->r[1]; s = s->next)
       ;
     if (s == NULL) {
       mtx_unlock(&fsx_lock);
+      free(copy);
+      free(objects);
+      free(keep);
       return fsx_error(ERR_NOSUB, "NoSub:There is no such subscription", NULL);
     }
+    n = s->count;
+    overflow = s->overflow;
+    for (unsigned i = 0; i < n; i++) {
+      copy[i] = s->queue[(s->head + i) % SUB_QUEUE];
+      objects[i] = copy[i].object;
+      keep[i] = true;
+    }
+    mtx_unlock(&fsx_lock);
+    /* Only the file events name objects in people's homes. */
+    {
+      const char *files[SUB_QUEUE];
+      unsigned    at[SUB_QUEUE], nf = 0;
+      bool        fkeep[SUB_QUEUE];
+
+      for (unsigned i = 0; i < n; i++)
+        if (fsx_file_key(copy[i].key) && !copy[i].whole) {
+          files[nf] = objects[i];
+          at[nf++] = i;
+        }
+      if (nf != 0) {
+        fsx_filter(files, nf, fkeep, may_search, NULL);
+        for (unsigned i = 0; i < nf; i++)
+          keep[at[i]] = fkeep[i];
+      }
+    }
     fsx_begin(&w, (void *)(uintptr_t)r->r[2], (size_t)r->r[3]);
-    if (s->overflow) {
+    if (overflow) {
       fsx_open(&w, "event", 0);
       fsx_put_key(&w, "key", 0, "overflow");
       fsx_close(&w);
     }
-    for (unsigned i = 0; i < s->count; i++) {
-      event_t *q = &s->queue[(s->head + i) % SUB_QUEUE];
+    for (unsigned i = 0; i < n; i++) {
+      if (!keep[i])
+        continue;
       fsx_open(&w, "event", 0);
-      fsx_put_key(&w, "key", 0, q->key);
-      fsx_put_text(&w, "object", 0, q->object);
+      fsx_put_key(&w, "key", 0, copy[i].key);
+      fsx_put_text(&w, "object", 0, copy[i].object);
+      if (copy[i].contents)
+        fsx_put_bool(&w, "contents", 0, true);
       fsx_close(&w);
     }
     need = fsx_end(&w);
     if (need <= (size_t)r->r[3]) {
-      s->head = s->count = 0;
-      s->overflow = false;
-      __atomic_store_n(&s->poll, 0u, __ATOMIC_RELEASE);
+      /* Those read go; any that came meanwhile stay, and keep the word. */
+      mtx_lock(&fsx_lock);
+      for (s = subs; s != NULL && s->id != (uint32_t)r->r[1]; s = s->next)
+        ;
+      if (s != NULL) {
+        unsigned taken = n <= s->count ? n : s->count;
+        s->head = (s->head + taken) % SUB_QUEUE;
+        s->count -= taken;
+        if (overflow)
+          s->overflow = false;
+        if (s->count == 0 && !s->overflow)
+          __atomic_store_n(&s->poll, 0u, __ATOMIC_RELEASE);
+      }
+      mtx_unlock(&fsx_lock);
     }
     r->r[3] = (long)need;
-    mtx_unlock(&fsx_lock);
+    free(copy);
+    free(objects);
+    free(keep);
     return NULL;
   }
   }
@@ -2029,7 +2342,8 @@ _kernel_oserror *fsx_init(const char *tail, int podule, void *pw)
   (void)tail;
   (void)podule;
   private_word = pw;
-  if (mtx_init(&fsx_lock, mtx_plain) != thrd_success || cnd_init(&job_changed) != thrd_success)
+  if (mtx_init(&fsx_lock, mtx_plain) != thrd_success || cnd_init(&job_changed) != thrd_success ||
+      mtx_init(&ring_lock, mtx_plain) != thrd_success)
     return fsx_error(ERR_NOMEM, "NoMem:Not enough memory for FSExtend", NULL);
   resourcefiles_register(Resources());
   for (unsigned i = 0; i < WORKERS; i++) {
@@ -2039,6 +2353,12 @@ _kernel_oserror *fsx_init(const char *tail, int podule, void *pw)
     if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, fsx_worker_entry, pw, name, -1L, &handle) == NULL)
       workers[i] = handle;
   }
+  /* File events: UpCall 3 heard, matched on a worker of its own. */
+  if (_swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, fsx_events_entry, pw, "FSExtend events", -1L,
+            &events_worker) != NULL)
+    events_worker = 0;
+  if (_swix(OS_Claim, _INR(0, 2), (long)UpCallV, fsx_upcall_entry, pw) == NULL)
+    claimed_upcallv = true;
   klog("FSExtend: started; asking extensions to register");
   /* Extensions that started first register once it has (a callback). */
   if (_swix(OS_AddCallBack, _INR(0, 1), started_callback, 0L) != NULL)
@@ -2050,7 +2370,14 @@ _kernel_oserror *fsx_final(int fatal, int podule, void *pw)
 {
   (void)fatal;
   (void)podule;
-  (void)pw;
+  if (claimed_upcallv)
+    (void)_swix(OS_Release, _INR(0, 2), (long)UpCallV, fsx_upcall_entry, pw);
+  claimed_upcallv = false;
+  if (events_worker != 0) {
+    long w = events_worker;
+    events_worker = 0;
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, w);
+  }
   for (unsigned i = 0; i < WORKERS; i++)
     if (workers[i] != 0) {
       (void)_swix(OS_Worker, _INR(0, 1), 2L, workers[i]);

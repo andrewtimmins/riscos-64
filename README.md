@@ -208,6 +208,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 ### Storage
 
 - **One VFS.** The kernel has a VFS core (`OS_VFS`). FileSwitch gives the RISC OS filing SWIs on top of it, and `OS_Descriptor`/`OS_Path` give POSIX files on the same tree, so `/FSNAME/DiscName` and `ADFS::HardDisc.$` name the same files. Mode bits and RISC OS access are derived from each other, not duplicated.
+- **File change notifications.** Every change is told to the Filer and to anything listening, whoever made it: a Linux program's save appears in an open Filer window at once, as a RISC OS program's always has. Programs subscribe through FSExtend (`changed`, `created`, `deleted`, `renamed`, `info`, for one object or a whole tree, filtered by what the reader may see) or use inotify. Plumbing only: there is nothing to set, so no Configure page.
 - **Filing systems, each a module:**
   - **ADFS**: RISC OS's L, D, E, F, E+ and F+ formats, and **G**, RiscOS-64's own format (see [`Doc/Interface/Discs`](Doc/Interface/Discs)), which keeps creation dates, permissions and owners.
   - **FatFS**: FAT12, FAT16, FAT32 and exFAT.
