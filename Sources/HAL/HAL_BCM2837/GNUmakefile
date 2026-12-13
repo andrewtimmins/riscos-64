@@ -29,7 +29,7 @@ KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := boot init board mailbox uart log crumb entries exception irq serial timer smp video cmos iic watchdog storage gpio hvs hdmi videocore ddc edid fwclk crtc vc4mode random bootdev
+C_SOURCES := boot init board mailbox uart log crumb entries exception irq serial timer smp video cmos iic watchdog storage gpio hvs hdmi videocore ddc edid fwclk crtc vc4mode random bootdev audio
 S_SOURCES := start entries
 
 # A test build: its own objects and ELF, and c.testfault.

@@ -1,0 +1,593 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* AHCI: Serial ATA drives behind an AHCI host bus adapter on the PCI
+ * module's bus (Doc.Plans.AHCI): a PCIe SATA card in the Pi 5's or the
+ * Pinebook Pro's slot, or QEMU's ich9-ahci.  Every controller of class
+ * &010601 (PCI_FindByClass) is started; each drive on it is a block device
+ * (OS_VFS 32, block_driver_t version 4: NCQ commands from several threads
+ * at once, the block cache's buffers straight to the drive, describe, and
+ * SMART health and self-tests through control), SATA0, SATA1..., whose
+ * partitions FatFS, ADFS, ExtFS, Btrfs and the rest mount unchanged.
+ *
+ * It looks when it starts and again on Service_PCIBusReady; Service_
+ * ShutDown flushes each drive's cache and stops its port. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "swis.h"
+#include "modlog.h"
+#include "vfs.h"
+#include "dmacache.h"
+
+#include "AHCIHdr.h"
+#include "ahci.h"
+
+#define CLASS_AHCI    0x010601u
+#define CFG_COMMAND   0x04u
+#define HBAS          4u
+#define DRIVES        (HBAS * 8u)
+
+typedef struct {
+  ahci_t            hba;
+  uint32_t          handle;              /* its PCI function */
+  volatile uint32_t *regs;
+  bool              running;
+  uint16_t          vendor, device;
+  uint64_t          dma_offset;
+  void             *mem[AHCI_PORTS];
+  uint64_t          mem_phys[AHCI_PORTS];
+  volatile uint32_t queue_word[AHCI_PORTS];
+} hba_t;
+
+typedef struct {
+  hba_t            *h;
+  unsigned          port;
+  block_driver_t    driver;
+  void             *device;              /* the block layer's */
+  volatile uint32_t bounce_word, admin_word;
+  char              name[8];
+} drive_t;
+
+static hba_t          hbas[HBAS];
+static unsigned       nhbas;
+static drive_t        drives[DRIVES];
+static unsigned       ndrives;
+static char           last_why[96];
+
+static _kernel_oserror err_io = { 0x832C0, "" };          /* ours (Doc.Plans.Allocations) */
+static _kernel_oserror err_no_op = { 0x566, "AHCI: the drive cannot do that" };
+
+/* --- saying ----------------------------------------------------------------- */
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+/* --- the platform c.ahci is given --------------------------------------------- */
+
+static uint32_t p_rd32(void *ctx, unsigned off)
+{
+  return ((hba_t *)ctx)->regs[off / 4u];
+}
+
+static void p_wr32(void *ctx, unsigned off, uint32_t v)
+{
+  ((hba_t *)ctx)->regs[off / 4u] = v;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static uint64_t p_now(void *ctx)
+{
+  uint64_t t, f;
+  (void)ctx;
+  __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f == 0 ? 0 : (uint64_t)((__uint128_t)t * 1000000000u / f);
+}
+
+static void p_sleep(void *ctx, unsigned us)
+{
+  (void)ctx;
+  (void)_swix(OS_Clock, _INR(0, 3), 3L, 1L, 0L, (long)us * 1000L);
+}
+
+static void take(volatile uint32_t *w)
+{
+  uint32_t c = 0;
+
+  if (__atomic_compare_exchange_n(w, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)w, 2L, 1000000000L);
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void give(volatile uint32_t *w)
+{
+  if (__atomic_fetch_sub(w, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(w, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)w, 1L);
+  }
+}
+
+static void p_lock(void *ctx, unsigned port) { take(&((hba_t *)ctx)->queue_word[port]); }
+static void p_unlock(void *ctx, unsigned port) { give(&((hba_t *)ctx)->queue_word[port]); }
+
+static const void *as_error(const char *why)
+{
+  if (why == NULL)
+    return NULL;
+  snprintf(err_io.errmess, sizeof err_io.errmess, "%s", why);
+  return &err_io;
+}
+
+/* --- what the block layer calls ---------------------------------------------- */
+
+static const void *b_read(void *handle, uint64_t sector, uint32_t count, void *to)
+{
+  drive_t    *d = handle;
+  const char *e;
+  take(&d->bounce_word);
+  e = ahci_read(&d->h->hba, d->port, sector, count, to);
+  give(&d->bounce_word);
+  return as_error(e);
+}
+
+static const void *b_write(void *handle, uint64_t sector, uint32_t count, const void *from)
+{
+  drive_t    *d = handle;
+  const char *e;
+  take(&d->bounce_word);
+  e = ahci_write(&d->h->hba, d->port, sector, count, from);
+  give(&d->bounce_word);
+  return as_error(e);
+}
+
+static const void *b_flush(void *handle)
+{
+  drive_t *d = handle;
+  return as_error(ahci_flush(&d->h->hba, d->port));
+}
+
+static const void *b_discard(void *handle, uint64_t sector, uint64_t count)
+{
+  drive_t    *d = handle;
+  const char *e;
+  take(&d->admin_word);
+  e = ahci_discard(&d->h->hba, d->port, sector, count);
+  give(&d->admin_word);
+  return as_error(e);
+}
+
+/* The block cache's own buffers (version 4): cached memory, and a PCIe
+ * host is not coherent with the CPUs' caches here (the RK3399's, the Pi
+ * 5's), so they are cleaned before the drive reads them and cleaned and
+ * invalidated around its writing them (h.dmacache). */
+static const void *b_vec(drive_t *d, bool write, uint64_t sector, const block_segment_t *seg,
+                         uint32_t count)
+{
+  ahci_seg_t  s[AHCI_PRDS] = { { 0, 0 } };
+  uint32_t    bytes = 0;
+  const char *e;
+
+  if (count > AHCI_PRDS)
+    return as_error("AHCI: too many pieces in one command");
+  for (uint32_t i = 0; i < count; i++) {
+    s[i].phys = seg[i].phys + d->h->dma_offset;
+    s[i].bytes = seg[i].bytes;
+    bytes += seg[i].bytes;
+    dmacache_range(write ? DMACACHE_TO_DEVICE : DMACACHE_FROM_DEVICE, (uintptr_t)seg[i].addr,
+                   seg[i].bytes);
+  }
+  e = write ? ahci_write_segments(&d->h->hba, d->port, sector, bytes / d->driver.sector_size, s, count)
+            : ahci_read_segments(&d->h->hba, d->port, sector, bytes / d->driver.sector_size, s, count);
+  if (!write)
+    for (uint32_t i = 0; i < count; i++)
+      dmacache_range(DMACACHE_FROM_DONE, (uintptr_t)seg[i].addr, seg[i].bytes);
+  return as_error(e);
+}
+
+static const void *b_readv(void *handle, uint64_t sector, const block_segment_t *seg, uint32_t count)
+{
+  return b_vec(handle, false, sector, seg, count);
+}
+
+static const void *b_writev(void *handle, uint64_t sector, const block_segment_t *seg, uint32_t count)
+{
+  return b_vec(handle, true, sector, seg, count);
+}
+
+static bool b_describe(void *handle, block_description_t *to)
+{
+  drive_t           *d = handle;
+  const ahci_port_t *pt = &d->h->hba.port[d->port];
+
+  to->interface = BLOCK_INTERFACE_SATA;
+  to->connection = BLOCK_CONNECTION_PCI;
+  to->media = pt->rpm == 1 ? BLOCK_MEDIA_SSD : pt->rpm > 1 ? BLOCK_MEDIA_HARD_DISC : BLOCK_MEDIA_UNKNOWN;
+  to->physical_sector = pt->physical_sector;
+  to->rpm = pt->rpm;
+  to->flags = (pt->rpm > 1 ? BLOCK_DESC_ROTATIONAL : 0u) |
+              (pt->smart ? BLOCK_DESC_HEALTH : 0u) | (pt->self_test ? BLOCK_DESC_SELF_TEST : 0u) |
+              (pt->trim ? BLOCK_DESC_TRIM : 0u) | (pt->write_cache ? BLOCK_DESC_WRITE_CACHE : 0u);
+  snprintf(to->controller, sizeof to->controller, "AHCI %u.%u, PCI function %u, port %u",
+           (unsigned)(d->h->hba.version >> 16), (unsigned)((d->h->hba.version >> 8) & 0xFFu),
+           (unsigned)d->h->handle, d->port);
+  /* On the board's PCIe connector (HAL_PCIe's root complex 0, the one the
+   * PCI module drives: Doc.Interface.BootDevices 1). */
+  to->route = BLOCK_ROUTE(BLOCK_ROUTE_PCIE, 0);
+  return true;
+}
+
+static bool b_identify(void *handle, block_identity_t *to)
+{
+  drive_t           *d = handle;
+  const ahci_port_t *pt = &d->h->hba.port[d->port];
+  static const char *const gen[] = { "unknown", "1.5", "3", "6" };
+
+  /* ATA has no maker field: the model names it ("WDC ...", "Samsung SSD"). */
+  snprintf(to->maker, sizeof to->maker, "%.*s", (int)strcspn(pt->model, " "), pt->model);
+  snprintf(to->model, sizeof to->model, "%s", pt->model);
+  snprintf(to->revision, sizeof to->revision, "%s", pt->firmware);
+  snprintf(to->serial, sizeof to->serial, "%s", pt->serial);
+  snprintf(to->details, sizeof to->details,
+           "Bus\tSerial ATA, %s Gbit/s, AHCI %u.%u port %u\nSector size\t%u bytes%s\n"
+           "Command queuing\t%s\nWrite cache\t%s\nTRIM\t%s\nSMART\t%s\n",
+           gen[pt->sata_gen < 4 ? pt->sata_gen : 0], (unsigned)(d->h->hba.version >> 16),
+           (unsigned)((d->h->hba.version >> 8) & 0xFFu), d->port, (unsigned)pt->sector_size,
+           pt->physical_sector != 0 ? " (4 KB physical)" : "",
+           pt->ncq ? "NCQ" : "none (one command at a time)",
+           pt->write_cache ? "on (flushed on sync)" : "off", pt->trim ? "yes" : "no",
+           pt->smart ? (pt->smart_enabled ? "yes" : "yes, but turned off") : "no");
+  return true;
+}
+
+static const void *b_control(void *handle, uint32_t op, void *block, size_t size)
+{
+  drive_t           *d = handle;
+  const ahci_port_t *pt = &d->h->hba.port[d->port];
+  static uint8_t     data[512], thr[512], page[512];
+  const char        *e = NULL;
+
+  switch (op) {
+  case BLOCK_OP_HEALTH: {
+    block_health_t *o = block;
+    ahci_smart_t    sm;
+    bool            failing = false;
+    if (!pt->smart)
+      return &err_no_op;
+    if (block == NULL || size < sizeof *o)
+      return as_error("AHCI: the health block is too small");
+    take(&d->admin_word);
+    e = ahci_smart_read(&d->h->hba, d->port, ATA_SMART_READ_DATA, 0, data);
+    if (e == NULL) {
+      bool have_thr = ahci_smart_read(&d->h->hba, d->port, ATA_SMART_READ_THRESH, 0, thr) == NULL;
+      (void)ahci_smart_status(&d->h->hba, d->port, &failing);
+      ahci_smart_parse(data, have_thr ? thr : NULL, &sm);
+      memset(o, 0, sizeof *o);
+      o->overall = failing || sm.failing ? BLOCK_HEALTH_FAILING : BLOCK_HEALTH_PASSED;
+      o->temperature = sm.temperature_c > -1000 ? sm.temperature_c + 273 : 0;
+      o->used = sm.life_left <= 100u ? 100u - sm.life_left : 255u;
+      o->spare = o->spare_threshold = 255;
+      o->power_on_hours = sm.power_on_hours;
+      o->power_cycles = sm.power_cycles;
+      o->unsafe_shutdowns = sm.unsafe_shutdowns;
+      o->media_errors = sm.reallocated;
+      /* NVMe's units (thousands of 512-byte units) from the LBA counts. */
+      o->written_units = sm.lbas_written != ~(uint64_t)0 ? sm.lbas_written / 1000u : BLOCK_UNKNOWN64;
+      o->read_units = sm.lbas_read != ~(uint64_t)0 ? sm.lbas_read / 1000u : BLOCK_UNKNOWN64;
+      o->raw_bytes = 512;
+      memcpy(o->raw, data, 512);
+    }
+    give(&d->admin_word);
+    return as_error(e);
+  }
+  case BLOCK_OP_SELF_TEST: {
+    int32_t kind;
+    if (!pt->self_test)
+      return &err_no_op;
+    if (block == NULL || size < sizeof kind)
+      return as_error("AHCI: no self-test kind given");
+    memcpy(&kind, block, sizeof kind);
+    take(&d->admin_word);
+    /* SMART EXECUTE OFF-LINE IMMEDIATE: 1 short, 2 extended, 127 abort. */
+    e = ahci_smart_execute(&d->h->hba, d->port, kind == BLOCK_SELF_TEST_ABORT ? 127u
+                                                : kind == BLOCK_SELF_TEST_EXTENDED ? 2u : 1u);
+    give(&d->admin_word);
+    return as_error(e);
+  }
+  case BLOCK_OP_SELF_TEST_LOG: {
+    block_self_test_log_t *o = block;
+    ahci_test_entry_t      t[BLOCK_SELF_TESTS];
+    ahci_smart_t           sm;
+    unsigned               n;
+    if (!pt->self_test)
+      return &err_no_op;
+    if (block == NULL || size < sizeof *o)
+      return as_error("AHCI: the self-test log block is too small");
+    take(&d->admin_word);
+    e = ahci_smart_read(&d->h->hba, d->port, ATA_SMART_READ_DATA, 0, data);
+    if (e == NULL)
+      e = ahci_smart_read(&d->h->hba, d->port, ATA_SMART_READ_LOG, 6, page);
+    if (e == NULL) {
+      ahci_smart_parse(data, NULL, &sm);
+      memset(o, 0, sizeof *o);
+      if (sm.running) {
+        o->running = BLOCK_SELF_TEST_SHORT;
+        o->percent = 100u - sm.percent_left;
+      }
+      n = ahci_test_log_parse(page, t, BLOCK_SELF_TESTS);
+      for (unsigned i = 0; i < n; i++) {
+        block_self_test_t *r = &o->result[o->count++];
+        r->code = t[i].status;
+        r->kind = (t[i].test & 0x7Fu) == 2 ? BLOCK_SELF_TEST_EXTENDED : BLOCK_SELF_TEST_SHORT;
+        r->status = t[i].status == 0 ? BLOCK_TEST_COMPLETED
+                  : t[i].status == 15 ? BLOCK_TEST_RUNNING
+                  : t[i].status >= 3 && t[i].status <= 8 ? BLOCK_TEST_FAILED : BLOCK_TEST_ABORTED;
+        r->power_on_hours = t[i].hours;
+        r->failing_sector = r->status == BLOCK_TEST_FAILED ? t[i].failing_lba : BLOCK_UNKNOWN64;
+      }
+    }
+    give(&d->admin_word);
+    return as_error(e);
+  }
+  default:
+    return &err_no_op;
+  }
+}
+
+/* --- finding the controllers and drives ------------------------------------------ */
+
+static void add_drive(hba_t *h, unsigned port)
+{
+  ahci_port_t     *pt = &h->hba.port[port];
+  drive_t         *d;
+  _kernel_oserror *e;
+  long             dev = 0;
+
+  if (ndrives == DRIVES)
+    return;
+  d = &drives[ndrives];
+  memset(d, 0, sizeof *d);
+  d->h = h;
+  d->port = port;
+  d->driver = (block_driver_t){
+    BLOCK_DRIVER_VERSION, 0, "SATA", d, pt->sectors, pt->sector_size, 0, b_read, b_write,
+    b_identify, b_flush, b_discard,
+    /* Version 4: as many commands at once as the drive queues, straight
+     * from the block cache. */
+    pt->slots, AHCI_MAX_DIRECT / pt->sector_size, AHCI_PRDS, 0, b_readv, b_writev, b_describe,
+    b_control
+  };
+  if (!pt->lba48 && !pt->ncq)
+    d->driver.max_sectors = 256;
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &d->driver, &dev)) != NULL) {
+    say("AHCI: the block layer refused the drive on port %u: %s", port, e->errmess);
+    return;
+  }
+  d->device = (void *)(uintptr_t)dev;
+  ndrives++;
+}
+
+static void start_hba(uint32_t handle)
+{
+  hba_t           *h;
+  long             flags = 0, pciaddr = 0, size = 0, logical = 0, cmd = 0, id = 0, used = 0;
+  _kernel_oserror *e;
+  const char      *why;
+  ahci_platform_t *plat;
+  static ahci_platform_t platforms[HBAS];
+
+  for (unsigned i = 0; i < nhbas; i++)
+    if (hbas[i].handle == handle)
+      return;                                    /* already started */
+  if (nhbas == HBAS)
+    return;
+  h = &hbas[nhbas];
+  memset(h, 0, sizeof *h);
+  h->handle = handle;
+  (void)_swix(PCI_ReadID, _IN(3) | _OUT(0), (long)handle, &id);
+  h->vendor = (uint16_t)id;
+  h->device = (uint16_t)(id >> 16);
+  say("AHCI: a SATA controller %04X:%04X at PCI function %u", h->vendor, h->device, (unsigned)handle);
+  /* ABAR is BAR 5 (AHCI 1.3.1, 2.1.11). */
+  if ((e = _swix(PCI_HardwareAddress, _INR(0, 1) | _IN(3) | _OUT(0) | _OUTR(1, 2) | _OUT(4), 0L, 5L,
+                 (long)handle, &flags, &pciaddr, &size, &logical)) != NULL) {
+    snprintf(last_why, sizeof last_why, "its registers (BAR 5) could not be mapped: %s", e->errmess);
+    say("AHCI: %s", last_why);
+    return;
+  }
+  h->regs = (volatile uint32_t *)(uintptr_t)logical;
+  /* Memory space and bus mastering on, its INTx off: every wait is polled. */
+  (void)_swix(PCI_ConfigurationRead, _INR(0, 3) | _OUT(1), (long)CFG_COMMAND, 0L, 2L, (long)handle, &cmd);
+  (void)_swix(PCI_ConfigurationWrite, _INR(0, 3), (long)CFG_COMMAND, (cmd | 6L) | 0x400L, 2L, (long)handle);
+  /* Where RAM is on the bus (PCI_ReadInfo bit 18, Doc.Plans.Pi5PCIe 5.3). */
+  if (_swix(PCI_ReadInfo, _INR(0, 3) | _OUT(2), 1L << 18, (long)(uintptr_t)&h->dma_offset, 8L,
+            (long)handle, &used) != NULL || used != 8)
+    h->dma_offset = 0;
+  plat = &platforms[nhbas];
+  *plat = (ahci_platform_t){ p_rd32, p_wr32, p_now, p_sleep, h, p_lock, p_unlock };
+  if ((why = ahci_start(&h->hba, plat, true)) != NULL) {
+    snprintf(last_why, sizeof last_why, "%s", why);
+    say("%s", why);
+    return;
+  }
+  nhbas++;
+  h->running = true;
+  say("AHCI %u.%u: %u command slots, ports &%08X%s%s", (unsigned)(h->hba.version >> 16),
+      (unsigned)((h->hba.version >> 8) & 0xFFu), h->hba.slots, (unsigned)h->hba.pi,
+      h->hba.sncq ? ", NCQ" : "", h->hba.s64a ? ", 64-bit" : "");
+  for (unsigned p = 0; p < AHCI_PORTS; p++) {
+    long          log = 0, phys = 0;
+    ahci_memory_t m;
+    if ((h->hba.pi & (1u << p)) == 0)
+      continue;
+    if (h->mem[p] == NULL) {
+      if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)AHCI_PORT_MEMORY, 4096L, 0L, &log,
+                &phys) != NULL) {
+        say("AHCI: no memory for port %u", p);
+        continue;
+      }
+      h->mem[p] = (void *)(uintptr_t)log;
+      h->mem_phys[p] = (uint64_t)phys;
+    }
+    m = (ahci_memory_t){ h->mem[p], h->mem_phys[p] + h->dma_offset };
+    if ((why = ahci_port_start(&h->hba, p, &m)) != NULL) {
+      if (strcmp(why, "no drive") != 0)
+        say("AHCI: port %u: %s", p, why);
+      (void)_swix(PCI_RAMFree, _IN(0), h->mem[p]);
+      h->mem[p] = NULL;
+      continue;
+    }
+    {
+      const ahci_port_t *pt = &h->hba.port[p];
+      say("AHCI: port %u: %s, firmware %s, serial %s: %llu sectors of %u bytes (%llu MB)%s%s%s", p,
+          pt->model, pt->firmware, pt->serial, (unsigned long long)pt->sectors,
+          (unsigned)pt->sector_size, (unsigned long long)(pt->sectors * pt->sector_size / 1048576u),
+          pt->ncq ? ", NCQ" : "", pt->trim ? ", TRIM" : "", pt->smart ? ", SMART" : "");
+    }
+    add_drive(h, p);
+  }
+}
+
+static void probe(void)
+{
+  long h = 0;
+
+  for (;;) {
+    long next = 0;
+    if (_swix(PCI_FindByClass, _INR(0, 1) | _IN(3) | _OUT(3), (long)CLASS_AHCI, 0xFFFFFFL, h, &next) !=
+            NULL || next == 0)
+      return;                                    /* no bus yet, or no more */
+    start_hba((uint32_t)next);
+    h = next;
+  }
+}
+
+static void stop_all(void)
+{
+  for (unsigned i = 0; i < nhbas; i++)
+    for (unsigned p = 0; p < AHCI_PORTS; p++)
+      if (hbas[i].hba.port[p].present)
+        ahci_port_stop(&hbas[i].hba, p);
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+void ahci_service(int service, _kernel_swi_regs *r, void *pw);
+void ahci_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service == Service_PCIBusReady) {
+    probe();
+    return;
+  }
+  if (service == 0x7E) {                         /* Service_ShutDown */
+    stop_all();
+    say("AHCI: drives flushed and stopped");
+  }
+}
+
+_kernel_oserror *ahci_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *ahci_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  (void)arg;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  if (nhbas == 0) {
+    modlog_say(last_why[0] != 0 ? last_why : "No AHCI controller (the PCI bus is not up, or has none)");
+    return NULL;
+  }
+  for (unsigned i = 0; i < nhbas; i++) {
+    hba_t *h = &hbas[i];
+    char   line[200];
+    snprintf(line, sizeof line, "AHCI %u.%u at PCI function %u (%04X:%04X): %u slots, ports &%08X%s",
+             (unsigned)(h->hba.version >> 16), (unsigned)((h->hba.version >> 8) & 0xFFu),
+             (unsigned)h->handle, h->vendor, h->device, h->hba.slots, (unsigned)h->hba.pi,
+             h->hba.sncq ? ", NCQ" : "");
+    modlog_say(line);
+    for (unsigned d = 0; d < ndrives; d++) {
+      const ahci_port_t *pt;
+      block_info_t       info;
+      if (drives[d].h != h)
+        continue;
+      pt = &h->hba.port[drives[d].port];
+      memset(&info, 0, sizeof info);
+      (void)_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, drives[d].device, &info);
+      snprintf(line, sizeof line, "  %s, port %u: %s, firmware %s, serial %s; %llu MB", info.name,
+               drives[d].port, pt->model, pt->firmware, pt->serial,
+               (unsigned long long)(pt->sectors * pt->sector_size / 1048576u));
+      modlog_say(line);
+      snprintf(line, sizeof line, "    %s; queue %u (most at once %u); commands %llu, errors %llu, "
+               "timed out %llu%s%s", pt->ncq ? "NCQ" : "one at a time", pt->slots, pt->most_in_flight,
+               (unsigned long long)pt->commands, (unsigned long long)pt->errors,
+               (unsigned long long)pt->timeouts, pt->dead ? "; no longer used: " : "",
+               pt->dead ? pt->why : "");
+      modlog_say(line);
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *ahci_init(const char *tail, int podule, void *pw);
+_kernel_oserror *ahci_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  probe();
+  return NULL;
+}
+
+_kernel_oserror *ahci_final(int fatal, int podule, void *pw);
+_kernel_oserror *ahci_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  for (unsigned d = 0; d < ndrives; d++)
+    if (drives[d].device != NULL)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, drives[d].device);
+  ndrives = 0;
+  stop_all();
+  for (unsigned i = 0; i < nhbas; i++)
+    for (unsigned p = 0; p < AHCI_PORTS; p++)
+      if (hbas[i].mem[p] != NULL)
+        (void)_swix(PCI_RAMFree, _IN(0), hbas[i].mem[p]);
+  nhbas = 0;
+  return NULL;
+}

@@ -1,0 +1,1018 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* BlockDevices: RISC OS 10's BlockDevices SWI interface (Chris Johns's
+ * design, MIT; h.blockdevices has its published numbers and blocks) on
+ * our block layer (Doc.Plans.BlockDevicesCompat), so that drivers and
+ * filing systems written for it work here.  Our code, from the interface
+ * as published; none of the original module's.
+ *
+ * Both ways:
+ *
+ *   - Every block device the kernel has (OS_VFS: whole devices and their
+ *     partitions, from any of our drivers) is a BlockDevices device:
+ *     Enumerate, EnumerateChildren and Info list it with its type,
+ *     interface, connection and media (VFS_DeviceDescribe: the same
+ *     numbers), Read, Write and Verify go through the block layer and its
+ *     cache (VFS_BlockRead, VFS_BlockWrite), DeviceOp gives the serial
+ *     number, model and firmware (VFS_DeviceIdentity), SMART (an NVMe
+ *     drive's health page), self-tests and their log (VFS_DeviceControl),
+ *     a partition's scheme and type, and the physical sector size;
+ *     MediaOp Flush writes the cache back (VFS_BlockFlush) and SectorOp
+ *     TRIM is VFS_Discard.  Service_BlockDevices_DeviceAdded and _Removed
+ *     are issued as they come and go (Service_BlockDeviceAdded/Removed).
+ *
+ *   - A driver written for BlockDevices registers its drive with
+ *     BlockDevice_Register (an information block and its entry); a drive
+ *     at the top (no parent, or a controller's) is added to the block
+ *     layer as one of ours (OS_VFS 32), its reads and writes calling the
+ *     driver's entry through a bounce buffer in the RMA, so the kernel
+ *     finds its partitions and our filing systems mount them.  A
+ *     partition a BlockDevices partition module registers is listed but
+ *     not added: the kernel finds partitions itself. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "services.h"
+#include "swis.h"
+#include "modlog.h"
+#include "vfs.h"
+
+#include "BlockDevicesHdr.h"
+#include "blockdevices.h"
+
+uint64_t bd_call(uint64_t entry, uint64_t regs[13]);
+
+#define BOUNCE   (64u * 1024u)
+#define NAME_MAX 32u
+
+typedef struct bdev {
+  struct bdev     *next;
+  uint32_t         id;
+  device_info_t    info;
+  char             name[NAME_MAX], desc[96];
+  bool             foreign, seen;
+  /* Ours (a device of the kernel's): */
+  char             vfs_name[16];
+  void            *vfs_dev;
+  uint32_t         physical, scheme, mbr_type;
+  int32_t          interface;
+  uint8_t          type_guid[16], unique_guid[16];
+  char             serial[40], model[48], firmware[16];
+  block_health_t  *health;
+  /* Foreign (registered by a BlockDevices driver): */
+  uint64_t         code, ws, ref;
+  block_driver_t   drv;
+  void            *added;              /* the kernel's device for it */
+  uint8_t         *bounce;
+  volatile uint32_t bounce_word;
+  volatile uint32_t active;
+} bdev_t;
+
+static bdev_t           *devices;
+static uint32_t          next_id = 1;
+static volatile uint32_t list_word;
+static void             *pw_saved;
+static bool              running, sync_pending;
+static volatile uint32_t adding;            /* foreign drives being added to the block layer */
+
+/* --- errors (the published numbers, ErrorBase_BlockDevices + n) ------------ */
+
+static _kernel_oserror e_bad_device = { ErrorBase_BlockDevices + 2, "Bad device identifier to BlockDevices" };
+static _kernel_oserror e_register = { ErrorBase_BlockDevices + 4, "Device registration failed" };
+static _kernel_oserror e_register_flags = { ErrorBase_BlockDevices + 5, "Device registration failed (flags not supported)" };
+static _kernel_oserror e_read_only = { ErrorBase_BlockDevices + 6, "Device cannot be written to (device is read only)" };
+static _kernel_oserror e_outside = { ErrorBase_BlockDevices + 7, "Block transfer is beyond device end" };
+static _kernel_oserror e_bad_op = { ErrorBase_BlockDevices + 8, "BlockDevice does not support MiscOp operation" };
+static _kernel_oserror e_bad_param = { ErrorBase_BlockDevices + 9, "Bad parameter" };
+static _kernel_oserror e_busy = { 0x111, "Module is in use" };
+static _kernel_oserror e_bad_swi = { 0x1E6, "SWI not known" };
+
+/* --- the list's lock ---------------------------------------------------------- */
+
+static void take(volatile uint32_t *w)
+{
+  uint32_t c = 0;
+
+  if (__atomic_compare_exchange_n(w, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)w, 2L, 1000000000L);
+    c = __atomic_exchange_n(w, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void give(volatile uint32_t *w)
+{
+  if (__atomic_fetch_sub(w, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(w, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)w, 1L);
+  }
+}
+
+static bdev_t *find(uint32_t id)
+{
+  for (bdev_t *d = devices; d != NULL; d = d->next)
+    if (d->id == id)
+      return d;
+  return NULL;
+}
+
+/* A device found and held (active counted) for a call outside the lock. */
+static bdev_t *hold(uint32_t id)
+{
+  bdev_t *d;
+  take(&list_word);
+  d = find(id);
+  if (d != NULL)
+    __atomic_add_fetch(&d->active, 1u, __ATOMIC_ACQ_REL);
+  give(&list_word);
+  return d;
+}
+
+static void release(bdev_t *d)
+{
+  __atomic_sub_fetch(&d->active, 1u, __ATOMIC_ACQ_REL);
+}
+
+static void announce(bdev_t *d, bool added)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 2), (long)d->id,
+              added ? (long)Service_BlockDevices_DeviceAdded : (long)Service_BlockDevices_DeviceRemoved,
+              (long)(uintptr_t)&d->info);
+}
+
+/* --- a driver's entry ------------------------------------------------------------- */
+
+static _kernel_oserror *call_driver(bdev_t *d, uint32_t reason, uint64_t r[10])
+{
+  uint64_t regs[13] = { 0 };
+  uint64_t nzcv;
+
+  for (unsigned i = 0; i < 8; i++)
+    regs[i] = r[i];
+  regs[8] = reason;
+  regs[9] = d->ref;
+  regs[12] = d->ws;
+  nzcv = bd_call(d->code, regs);
+  for (unsigned i = 0; i < 8; i++)
+    r[i] = regs[i];
+  return (nzcv & (1u << 28)) != 0 ? (_kernel_oserror *)(uintptr_t)regs[0] : NULL;
+}
+
+static _kernel_oserror *driver_transfer(bdev_t *d, uint32_t reason, uint64_t lba, uint32_t count,
+                                        void *data)
+{
+  transfer_block_t t = { lba, BD_WORD(data), count };
+  uint64_t         r[10] = { d->id, 0, BD_WORD(&t) };
+  return call_driver(d, reason, r);
+}
+
+/* --- foreign drives as our block devices ---------------------------------------- */
+
+static const void *f_read(void *handle, uint64_t sector, uint32_t count, void *to)
+{
+  bdev_t          *d = handle;
+  uint32_t         per = BOUNCE / d->info.block_size;
+  _kernel_oserror *e = NULL;
+
+  take(&d->bounce_word);
+  while (count > 0 && e == NULL) {
+    uint32_t k = count < per ? count : per;
+    if ((e = driver_transfer(d, BlockDevices_Reason_Read, sector, k, d->bounce)) == NULL)
+      memcpy(to, d->bounce, (size_t)k * d->info.block_size);
+    to = (uint8_t *)to + (size_t)k * d->info.block_size;
+    sector += k;
+    count -= k;
+  }
+  give(&d->bounce_word);
+  return e;
+}
+
+static const void *f_write(void *handle, uint64_t sector, uint32_t count, const void *from)
+{
+  bdev_t          *d = handle;
+  uint32_t         per = BOUNCE / d->info.block_size;
+  _kernel_oserror *e = NULL;
+
+  take(&d->bounce_word);
+  while (count > 0 && e == NULL) {
+    uint32_t k = count < per ? count : per;
+    memcpy(d->bounce, from, (size_t)k * d->info.block_size);
+    e = driver_transfer(d, BlockDevices_Reason_Write, sector, k, d->bounce);
+    from = (const uint8_t *)from + (size_t)k * d->info.block_size;
+    sector += k;
+    count -= k;
+  }
+  give(&d->bounce_word);
+  return e;
+}
+
+static void text_op(bdev_t *d, uint32_t op, char *out, size_t size)
+{
+  uint64_t r[10] = { d->id, op };
+  out[0] = 0;
+  if (call_driver(d, BlockDevices_Reason_DeviceOp, r) == NULL && r[0] != 0)
+    snprintf(out, size, "%s", (const char *)BD_PTR(r[0]));
+}
+
+static bool f_identify(void *handle, block_identity_t *to)
+{
+  bdev_t *d = handle;
+  text_op(d, BlockDevice_DeviceOp_ModelName, to->model, sizeof to->model);
+  text_op(d, BlockDevice_DeviceOp_SerialNumber, to->serial, sizeof to->serial);
+  text_op(d, BlockDevice_DeviceOp_Firmware, to->revision, sizeof to->revision);
+  snprintf(to->details, sizeof to->details, "Driver\tBlockDevices (RISC OS 10's interface)\n"
+           "Device\t%s\n", d->name);
+  return true;
+}
+
+static const void *f_flush(void *handle)
+{
+  bdev_t  *d = handle;
+  uint64_t r[10] = { d->id, BlockDevice_MediaOp_Flush };
+  _kernel_oserror *e = call_driver(d, BlockDevices_Reason_MediaOp, r);
+  /* A driver without the operation writes through: nothing to do. */
+  return e != NULL && e->errnum == (int)(ErrorBase_BlockDevices + 8) ? NULL : e;
+}
+
+static const void *f_discard(void *handle, uint64_t sector, uint64_t count)
+{
+  bdev_t      *d = handle;
+  trim_range_t range[1];
+  uint64_t     r[10] = { d->id, BlockDevice_SectorOp_TRIM, 0, 1 };
+
+  while (count > 0) {
+    _kernel_oserror *e;
+    uint32_t         k = count < 0xFFFF0000u ? (uint32_t)count : 0xFFFF0000u;
+    range[0] = (trim_range_t){ sector, k, 0 };
+    r[2] = BD_WORD(range);
+    r[3] = 1;
+    if ((e = call_driver(d, BlockDevices_Reason_SectorOp, r)) != NULL)
+      return e;
+    sector += k;
+    count -= k;
+  }
+  return NULL;
+}
+
+static int32_t ours_interface(int32_t i)
+{
+  return i >= 0 && i <= 8 ? i : BLOCK_INTERFACE_UNKNOWN;
+}
+
+static bool f_describe(void *handle, block_description_t *to)
+{
+  bdev_t *d = handle;
+  to->interface = ours_interface(d->info.interface_type);
+  to->connection = d->info.connection_type >= 0 && d->info.connection_type <= 6
+                       ? d->info.connection_type : BLOCK_CONNECTION_UNKNOWN;
+  to->media = d->info.media_type >= 0 && d->info.media_type <= 7 ? d->info.media_type
+                                                                  : BLOCK_MEDIA_UNKNOWN;
+  to->flags = (d->info.flags & DeviceFlag_CanEject) != 0 ? BLOCK_DESC_CAN_EJECT : 0u;
+  if (d->info.media_type == BlockDevice_MediaType_HardDisc)
+    to->flags |= BLOCK_DESC_ROTATIONAL;
+  snprintf(to->controller, sizeof to->controller, "BlockDevices driver (%s)", d->name);
+  return true;
+}
+
+static void add_to_block_layer(bdev_t *d)
+{
+  _kernel_oserror *e;
+  long             dev = 0;
+  static char      kinds[8][12];
+  static unsigned  nkinds;
+  const char      *kind = "BD";
+
+  if ((d->bounce = malloc(BOUNCE)) == NULL)
+    return;
+  /* The kernel names the device from the driver's name: the
+   * information block's, cut to fit (kept, as the kernel keeps the
+   * pointer). */
+  if (nkinds < 8u) {
+    snprintf(kinds[nkinds], sizeof kinds[0], "%.11s", (const char *)BD_PTR(d->info.name));
+    kind = kinds[nkinds++];
+  }
+  d->drv = (block_driver_t){
+    BLOCK_DRIVER_VERSION, (d->info.flags & DeviceFlag_ReadOnly) ? BLOCK_READ_ONLY : 0u, kind, d,
+    d->info.block_count, d->info.block_size, 0, f_read,
+    (d->info.flags & DeviceFlag_ReadOnly) ? NULL : f_write, f_identify, f_flush, f_discard,
+    1, BOUNCE / d->info.block_size, 0, 0, NULL, NULL, f_describe, NULL
+  };
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &d->drv, &dev)) != NULL) {
+    modlog_say(e->errmess);
+    return;
+  }
+  d->added = (void *)(uintptr_t)dev;
+}
+
+/* --- the kernel's devices as BlockDevices devices --------------------------------- */
+
+static bool is_foreign_added(void *dev)
+{
+  for (bdev_t *d = devices; d != NULL; d = d->next)
+    if (d->foreign && d->added != NULL && d->added == dev)
+      return true;
+  return false;
+}
+
+static bdev_t *ours_by_name(const char *name)
+{
+  for (bdev_t *d = devices; d != NULL; d = d->next)
+    if (!d->foreign && strcmp(d->vfs_name, name) == 0)
+      return d;
+  return NULL;
+}
+
+static int32_t bd_interface(int32_t i)
+{
+  if (i >= 0 && i <= 8)
+    return i;
+  if (i == BLOCK_INTERFACE_USB_BOT || i == BLOCK_INTERFACE_UAS)
+    return BlockDevice_InterfaceType_SCSI;
+  return BlockDevice_InterfaceType_Unknown;
+}
+
+static int32_t bd_media(int32_t m)
+{
+  if (m >= 0 && m <= 7)
+    return m;
+  if (m == BLOCK_MEDIA_FLASH_CARD || m == BLOCK_MEDIA_USB_STICK)
+    return BlockDevice_MediaType_SSD;          /* as RISC OS 10 calls an SD card */
+  return BlockDevice_MediaType_Unknown;
+}
+
+/* With the lock held: a new device of the kernel's. */
+static bdev_t *mirror(const char *name, const block_info_t *bi, uint32_t parent)
+{
+  vfs_device_node_t node;
+  block_identity_t  id;
+  bdev_t           *d = calloc(1, sizeof *d);
+  long              size = 0, said = 0;
+
+  if (d == NULL)
+    return NULL;
+  snprintf(d->vfs_name, sizeof d->vfs_name, "%s", name);
+  snprintf(d->name, sizeof d->name, "%s", name);
+  (void)_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_FindBlock, d->vfs_name, &d->vfs_dev);
+  memset(&node, 0, sizeof node);
+  node.version = 1;
+  if (_swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_DeviceDescribe, d->vfs_name, &node,
+            (long)sizeof node, &size) != NULL)
+    size = 0;
+  memset(&id, 0, sizeof id);
+  if (_swix(OS_VFS, _INR(0, 2) | _OUT(0), (long)VFS_DeviceIdentity, d->vfs_name, &id, &said) == NULL &&
+      said != 0) {
+    snprintf(d->serial, sizeof d->serial, "%s", id.serial);
+    snprintf(d->model, sizeof d->model, "%s%s%s", id.maker, id.maker[0] && id.model[0] ? " " : "",
+             id.model);
+    snprintf(d->firmware, sizeof d->firmware, "%s", id.revision);
+  }
+  d->id = next_id++;
+  d->seen = true;
+  d->info.name = BD_WORD(d->name);
+  d->info.flags = ((bi->flags & BLOCK_READ_ONLY) ? DeviceFlag_ReadOnly : 0u) |
+                  (size != 0 && (node.desc.flags & BLOCK_DESC_CAN_EJECT) ? DeviceFlag_CanEject : 0u);
+  d->info.parent_device = parent;
+  d->info.device_index = bi->partition;
+  d->info.block_count = bi->sectors;
+  d->info.block_size = bi->sector_size;
+  d->info.device_type = bi->partition != 0 ? BlockDevice_DeviceType_Partition
+                                           : BlockDevice_DeviceType_Drive;
+  d->interface = size != 0 ? bd_interface(node.desc.interface) : BlockDevice_InterfaceType_Unknown;
+  d->info.interface_type = bi->partition != 0 ? BlockDevice_InterfaceType_Parent : d->interface;
+  d->info.connection_type = bi->partition != 0 ? BlockDevice_ConnectionType_Parent
+                          : size != 0 && node.desc.connection >= 0 && node.desc.connection <= 6
+                              ? node.desc.connection : BlockDevice_ConnectionType_Unknown;
+  d->info.media_type = bi->partition != 0 ? BlockDevice_MediaType_Parent
+                     : size != 0 ? bd_media(node.desc.media) : BlockDevice_MediaType_Unknown;
+  d->physical = size != 0 && node.desc.physical_sector != 0 ? node.desc.physical_sector : bi->sector_size;
+  d->scheme = size != 0 ? node.scheme : 0u;
+  d->mbr_type = size != 0 ? node.mbr_type : 0u;
+  memcpy(d->type_guid, node.type_guid, 16);
+  memcpy(d->unique_guid, node.unique_guid, 16);
+  if (bi->partition != 0)
+    snprintf(d->desc, sizeof d->desc, "Partition %u of %.*s", (unsigned)bi->partition,
+             (int)strcspn(name, "/"), name);
+  else
+    snprintf(d->desc, sizeof d->desc, "%s%s%s", d->model[0] != 0 ? d->model : bi->kind,
+             size != 0 && node.desc.controller[0] != 0 ? " on " : "",
+             size != 0 ? node.desc.controller : "");
+  d->info.description = BD_WORD(d->desc);
+  d->next = devices;
+  devices = d;
+  return d;
+}
+
+/* The list made to match the kernel's devices: each new one added (whole
+ * devices before their partitions, as the kernel lists them), each gone
+ * one removed; the services issued after, outside the lock. */
+static void sync_devices(void)
+{
+  bdev_t *added[64], *gone[64];
+  unsigned nadded = 0, ngone = 0;
+  long     at = 0;
+
+  /* While a driver's drive is being added, its device cannot yet be told
+   * from the kernel's own: looked at again after (do_register). */
+  if (__atomic_load_n(&adding, __ATOMIC_ACQUIRE) != 0) {
+    sync_pending = true;
+    return;
+  }
+  take(&list_word);
+  for (bdev_t *d = devices; d != NULL; d = d->next)
+    if (!d->foreign)
+      d->seen = false;
+  for (;;) {
+    block_info_t bi;
+    long         next = 0, dev = 0;
+    bdev_t      *d;
+    memset(&bi, 0, sizeof bi);
+    if (_swix(OS_VFS, _INR(0, 3) | _OUT(0), (long)VFS_DeviceNames, at, &bi, 0L, &next) != NULL)
+      break;
+    if (bi.name[0] != 0) {
+      (void)_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_FindBlock, bi.name, &dev);
+      if ((d = ours_by_name(bi.name)) != NULL)
+        d->seen = true;
+      else if (!is_foreign_added((void *)(uintptr_t)dev)) {
+        uint32_t parent = 0;
+        if (bi.partition != 0) {
+          char    whole[16];
+          long    wdev = 0;
+          bdev_t *p;
+          snprintf(whole, sizeof whole, "%.*s", (int)strcspn(bi.name, "/"), bi.name);
+          (void)_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_FindBlock, whole, &wdev);
+          for (p = devices; p != NULL; p = p->next)
+            if ((p->foreign && p->added == (void *)(uintptr_t)wdev) ||
+                (!p->foreign && strcmp(p->vfs_name, whole) == 0))
+              break;
+          parent = p != NULL ? p->id : 0u;
+        }
+        if ((d = mirror(bi.name, &bi, parent)) != NULL && nadded < 64u)
+          added[nadded++] = d;
+      }
+    }
+    if (next == 0)
+      break;
+    at = next;
+  }
+  for (bdev_t **pp = &devices; *pp != NULL;) {
+    bdev_t *d = *pp;
+    if (!d->foreign && !d->seen && d->active == 0 && ngone < 64u) {
+      *pp = d->next;
+      gone[ngone++] = d;
+    } else
+      pp = &d->next;
+  }
+  give(&list_word);
+  for (unsigned i = 0; i < ngone; i++) {
+    announce(gone[i], false);
+    free(gone[i]->health);
+    free(gone[i]);
+  }
+  /* Oldest first: the list is newest first, so a drive comes before its
+   * partitions when they arrive together. */
+  for (unsigned i = nadded; i-- > 0;)
+    announce(added[i], true);
+}
+
+_kernel_oserror *bd_sync(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *bd_sync(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  sync_pending = false;
+  if (running)
+    sync_devices();
+  return NULL;
+}
+
+static void sync_later(void)
+{
+  if (sync_pending)
+    return;
+  sync_pending = true;
+  if (_swix(OS_AddCallBack, _INR(0, 1), bd_sync_entry, pw_saved) != NULL)
+    sync_pending = false;
+}
+
+/* --- the SWIs ------------------------------------------------------------------------ */
+
+static _kernel_oserror *ours_transfer(bdev_t *d, uint32_t reason, const transfer_block_t *t)
+{
+  uint32_t         bs = d->info.block_size;
+  _kernel_oserror *e = NULL;
+
+  if (reason == BlockDevices_Reason_Verify) {
+    uint8_t *buf = malloc(BOUNCE);
+    uint64_t lba = t->lba;
+    uint32_t count = t->count, per = BOUNCE / bs;
+    if (buf == NULL)
+      return &e_bad_param;
+    while (count > 0 && e == NULL) {
+      uint32_t k = count < per ? count : per;
+      e = _swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, d->vfs_dev, (long)lba, (long)k, buf);
+      lba += k;
+      count -= k;
+    }
+    free(buf);
+    return e;
+  }
+  return _swix(OS_VFS, _INR(0, 4), reason == BlockDevices_Reason_Read ? (long)VFS_BlockRead
+                                                                       : (long)VFS_BlockWrite,
+               d->vfs_dev, (long)t->lba, (long)t->count, BD_PTR(t->address));
+}
+
+static _kernel_oserror *transfer(uint32_t reason, _kernel_swi_regs *r)
+{
+  const transfer_block_t *t = BD_PTR(r->r[2]);
+  bdev_t                 *d;
+  _kernel_oserror        *e;
+
+  if (t == NULL)
+    return &e_bad_param;
+  if ((d = hold((uint32_t)r->r[0])) == NULL)
+    return &e_bad_device;
+  if (t->lba + t->count < t->lba || t->lba + t->count > d->info.block_count)
+    e = &e_outside;
+  else if (reason == BlockDevices_Reason_Write && (d->info.flags & DeviceFlag_ReadOnly) != 0)
+    e = &e_read_only;
+  else if (d->foreign) {
+    uint64_t regs[10] = { d->id, (uint64_t)r->r[1], (uint64_t)r->r[2] };
+    e = call_driver(d, reason, regs);
+  } else
+    e = ours_transfer(d, reason, t);
+  release(d);
+  return e;
+}
+
+static _kernel_oserror *control(bdev_t *d, uint32_t op, void *block, size_t size)
+{
+  return _swix(OS_VFS, _INR(0, 4), (long)VFS_DeviceControl, d->vfs_name, (long)op, block, (long)size);
+}
+
+static _kernel_oserror *ours_deviceop(bdev_t *d, _kernel_swi_regs *r)
+{
+  switch ((uint32_t)r->r[1]) {
+  case BlockDevice_DeviceOp_SerialNumber:
+    r->r[0] = (long)BD_WORD(d->serial);
+    return NULL;
+  case BlockDevice_DeviceOp_ModelName:
+    r->r[0] = (long)BD_WORD(d->model);
+    return NULL;
+  case BlockDevice_DeviceOp_Firmware:
+    r->r[0] = (long)BD_WORD(d->firmware);
+    return NULL;
+  case BlockDevice_DeviceOp_PhysicalSectorSize:
+    r->r[0] = (long)d->physical;
+    return NULL;
+  case BlockDevice_DeviceOp_SMART: {
+    _kernel_oserror *e;
+    /* The published layout is NVMe's page: only an NVMe drive answers. */
+    if (d->interface != BlockDevice_InterfaceType_NVMe || d->info.parent_device != 0)
+      return &e_bad_op;
+    if (d->health == NULL && (d->health = calloc(1, sizeof *d->health)) == NULL)
+      return &e_bad_param;
+    if ((e = control(d, BLOCK_OP_HEALTH, d->health, sizeof *d->health)) != NULL)
+      return e;
+    r->r[0] = (long)BD_WORD(d->health->raw);
+    return NULL;
+  }
+  case BlockDevice_DeviceOp_SelfTest: {
+    int32_t kind;
+    switch ((int32_t)r->r[2]) {
+    case BlockDevice_SelfTest_Short:    kind = BLOCK_SELF_TEST_SHORT; break;
+    case BlockDevice_SelfTest_Long:
+    case BlockDevice_SelfTest_Extended: kind = BLOCK_SELF_TEST_EXTENDED; break;
+    case BlockDevice_SelfTest_Abort:    kind = BLOCK_SELF_TEST_ABORT; break;
+    default:                            return &e_bad_param;
+    }
+    return control(d, BLOCK_OP_SELF_TEST, &kind, sizeof kind);
+  }
+  case BlockDevice_DeviceOp_SelfTestLog: {
+    block_self_test_log_t *log = calloc(1, sizeof *log);
+    self_test_t           *out = BD_PTR(r->r[2]);
+    uint32_t               room = (uint32_t)r->r[3], n = 0;
+    _kernel_oserror       *e;
+    if (log == NULL)
+      return &e_bad_param;
+    if (out == NULL && room != 0) {
+      free(log);
+      return &e_bad_param;
+    }
+    if ((e = control(d, BLOCK_OP_SELF_TEST_LOG, log, sizeof *log)) == NULL) {
+      if (log->running != 0 && n < room) {
+        memset(&out[n], 0, sizeof out[n]);
+        out[n].status = BlockDevice_SelfTest_Status_Running;
+        out[n].percentage = log->percent;
+        out[n].test_type = log->running;
+        out[n].interface_type = d->interface;
+        out[n].test_time = ~(uint64_t)0;
+        out[n].fail_lba = ~(uint64_t)0;
+        n++;
+      }
+      for (uint32_t i = 0; i < log->count && n < room; i++, n++) {
+        const block_self_test_t *t = &log->result[i];
+        memset(&out[n], 0, sizeof out[n]);
+        out[n].status = t->status;                /* the same numbers */
+        out[n].reason = t->code;
+        out[n].percentage = 100;
+        out[n].segment = t->segment;
+        out[n].test_type = t->kind == BLOCK_SELF_TEST_EXTENDED ? BlockDevice_SelfTest_Extended
+                                                               : BlockDevice_SelfTest_Short;
+        out[n].interface_type = d->interface;
+        out[n].test_time = t->power_on_hours;
+        out[n].fail_lba = t->failing_sector;
+      }
+      r->r[3] = (long)n;
+    }
+    free(log);
+    return e;
+  }
+  case BlockDevice_DeviceOp_PartitionInfo:
+    if (d->info.device_type != BlockDevice_DeviceType_Partition)
+      return &e_bad_op;
+    if (d->scheme == VFS_TABLE_MBR) {
+      r->r[0] = BlockDevice_PartitionScheme_MBR;
+      r->r[1] = (long)d->mbr_type;
+      r->r[2] = 0;
+      return NULL;
+    }
+    if (d->scheme == VFS_TABLE_GPT) {
+      r->r[0] = BlockDevice_PartitionScheme_GPT;
+      r->r[1] = (long)BD_WORD(d->type_guid);
+      r->r[2] = (long)BD_WORD(d->unique_guid);
+      return NULL;
+    }
+    return &e_bad_op;
+  default:
+    return &e_bad_op;
+  }
+}
+
+static _kernel_oserror *ours_mediaop(bdev_t *d, _kernel_swi_regs *r)
+{
+  switch ((uint32_t)r->r[1]) {
+  case BlockDevice_MediaOp_Flush:
+    return _swix(OS_VFS, _INR(0, 1), (long)VFS_BlockFlush, d->vfs_dev);
+  case BlockDevice_MediaOp_BlockSizes: {
+    block_size_t *out = BD_PTR(r->r[2]);
+    if (r->r[3] == 0 && r->r[4] >= 1 && out != NULL) {
+      out[0] = (block_size_t){ d->info.block_size, BlockDevice_BlockSize_Current, 0, 0 };
+      r->r[3] = 1;
+      r->r[4] = 1;
+    } else {
+      r->r[3] = 0;
+      r->r[4] = 0;
+    }
+    return NULL;
+  }
+  default:
+    return &e_bad_op;
+  }
+}
+
+static _kernel_oserror *ours_sectorop(bdev_t *d, _kernel_swi_regs *r)
+{
+  const trim_range_t *range = BD_PTR(r->r[2]);
+  uint32_t            n = (uint32_t)r->r[3];
+
+  if ((uint32_t)r->r[1] != BlockDevice_SectorOp_TRIM)
+    return &e_bad_op;
+  if (range == NULL && n != 0)
+    return &e_bad_param;
+  for (uint32_t i = 0; i < n; i++) {
+    _kernel_oserror *e;
+    if (range[i].start_lba + range[i].count > d->info.block_count)
+      return &e_outside;
+    if ((e = _swix(OS_VFS, _INR(0, 3), (long)VFS_Discard, d->vfs_dev, (long)range[i].start_lba,
+                   (long)range[i].count)) != NULL)
+      return e;
+  }
+  return NULL;
+}
+
+static _kernel_oserror *miscop(uint32_t reason, _kernel_swi_regs *r)
+{
+  bdev_t          *d;
+  _kernel_oserror *e;
+
+  if ((d = hold((uint32_t)r->r[0])) == NULL)
+    return &e_bad_device;
+  if (reason == BlockDevices_Reason_SectorOp && (uint32_t)r->r[1] == BlockDevice_SectorOp_TRIM &&
+      (d->info.flags & DeviceFlag_ReadOnly) != 0)
+    e = &e_read_only;
+  else if (d->foreign) {
+    uint64_t regs[10];
+    for (unsigned i = 0; i < 8; i++)
+      regs[i] = (uint64_t)r->r[i];
+    e = call_driver(d, reason, regs);
+    for (unsigned i = 0; i < 8; i++)
+      r->r[i] = (long)regs[i];
+  } else if (reason == BlockDevices_Reason_DeviceOp)
+    e = ours_deviceop(d, r);
+  else if (reason == BlockDevices_Reason_MediaOp)
+    e = ours_mediaop(d, r);
+  else if (reason == BlockDevices_Reason_SectorOp)
+    e = ours_sectorop(d, r);
+  else
+    e = &e_bad_op;
+  release(d);
+  return e;
+}
+
+static bool text_ok(uint32_t w)
+{
+  const char *s = BD_PTR(w);
+  if (s == NULL)
+    return false;
+  for (unsigned i = 0; i < 256u; i++) {
+    if (s[i] == 0)
+      return i > 0;
+    if ((unsigned char)s[i] < ' ')
+      return false;
+  }
+  return false;
+}
+
+static _kernel_oserror *do_register(_kernel_swi_regs *r)
+{
+  const device_info_t *in = BD_PTR(r->r[1]);
+  bdev_t              *d, *parent = NULL;
+  bool                 top;
+
+  if (in == NULL || !text_ok(in->name) || (in->description != 0 && !text_ok(in->description)))
+    return &e_register;
+  if ((in->flags & ~DeviceFlag_Valid) != 0)
+    return &e_register_flags;
+  if (in->block_size == 0 || (in->block_size & (in->block_size - 1u)) != 0 || r->r[2] == 0)
+    return &e_register;
+  take(&list_word);
+  if (in->parent_device != 0 && (parent = find(in->parent_device)) == NULL) {
+    give(&list_word);
+    return &e_register;
+  }
+  if ((d = calloc(1, sizeof *d)) == NULL) {
+    give(&list_word);
+    return &e_register;
+  }
+  d->foreign = true;
+  d->info = *in;
+  if (in->device_index != 0)
+    snprintf(d->name, sizeof d->name, "%s-%u", (const char *)BD_PTR(in->name), (unsigned)in->device_index);
+  else
+    snprintf(d->name, sizeof d->name, "%s-%u", (const char *)BD_PTR(in->name), (unsigned)next_id);
+  snprintf(d->desc, sizeof d->desc, "%s", in->description != 0 ? (const char *)BD_PTR(in->description) : "");
+  d->info.name = BD_WORD(d->name);
+  d->info.description = BD_WORD(d->desc);
+  d->code = (uint64_t)r->r[2];
+  d->ws = (uint64_t)r->r[3];
+  d->ref = (uint64_t)r->r[4];
+  d->id = next_id++;
+  d->next = devices;
+  devices = d;
+  top = (parent == NULL || parent->info.device_type == BlockDevice_DeviceType_Controller) &&
+        in->device_type != BlockDevice_DeviceType_Controller &&
+        in->device_type != BlockDevice_DeviceType_Partition && in->block_count != 0;
+  give(&list_word);
+  r->r[0] = (long)d->id;
+  announce(d, true);
+  /* Added to the block layer after: its service makes this module look
+   * again (a callback), by when d->added says the device is the driver's. */
+  if (top) {
+    __atomic_add_fetch(&adding, 1u, __ATOMIC_ACQ_REL);
+    add_to_block_layer(d);
+    __atomic_sub_fetch(&adding, 1u, __ATOMIC_ACQ_REL);
+    sync_later();
+  }
+  return NULL;
+}
+
+static _kernel_oserror *do_deregister(uint32_t id)
+{
+  bdev_t **pp, *d = NULL;
+
+  take(&list_word);
+  for (pp = &devices; *pp != NULL; pp = &(*pp)->next)
+    if ((*pp)->id == id && (*pp)->foreign) {
+      d = *pp;
+      break;
+    }
+  if (d == NULL) {
+    give(&list_word);
+    return &e_bad_device;
+  }
+  if (d->active != 0) {
+    give(&list_word);
+    return &e_busy;
+  }
+  *pp = d->next;
+  give(&list_word);
+  if (d->added != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, d->added);
+  announce(d, false);
+  free(d->bounce);
+  free(d);
+  return NULL;
+}
+
+/* Enumerate (R0 0 or the last id -> R0 the next or 0, R1 -> its block),
+ * oldest first; EnumerateChildren the same among R1's children. */
+static void enumerate(_kernel_swi_regs *r, bool children, uint32_t parent)
+{
+  bdev_t  *list[256];
+  unsigned n = 0, k = 0;
+  uint32_t after = (uint32_t)r->r[0];
+
+  take(&list_word);
+  for (bdev_t *d = devices; d != NULL && n < 256u; d = d->next)
+    list[n++] = d;
+  /* Oldest first: by id. */
+  r->r[0] = 0;
+  {
+    bdev_t *best = NULL;
+    for (k = 0; k < n; k++) {
+      bdev_t *d = list[k];
+      if (d->id <= after || (children && d->info.parent_device != parent))
+        continue;
+      if (best == NULL || d->id < best->id)
+        best = d;
+    }
+    if (best != NULL) {
+      r->r[0] = (long)best->id;
+      r->r[1] = (long)BD_WORD(&best->info);
+      r->r[2] = (long)BD_WORD(&best->info);
+    }
+  }
+  give(&list_word);
+}
+
+_kernel_oserror *bd_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *bd_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (sync_pending)
+    sync_devices();
+  switch (swi_offset) {
+  case 0: {                                          /* Info */
+    bdev_t *d;
+    take(&list_word);
+    d = find((uint32_t)r->r[0]);
+    if (d != NULL)
+      r->r[1] = (long)BD_WORD(&d->info);
+    give(&list_word);
+    return d != NULL ? NULL : &e_bad_device;
+  }
+  case 1: return transfer(BlockDevices_Reason_Read, r);
+  case 2: return transfer(BlockDevices_Reason_Write, r);
+  case 3: return transfer(BlockDevices_Reason_Verify, r);
+  case 4: return miscop(BlockDevices_Reason_DeviceOp, r);
+  case 5: return miscop(BlockDevices_Reason_MediaOp, r);
+  case 6: return miscop(BlockDevices_Reason_SecurityOp, r);
+  case 7: return miscop(BlockDevices_Reason_SectorOp, r);
+  case 8: return miscop(BlockDevices_Reason_DriverOp, r);
+  case 16: return do_register(r);
+  case 17: return do_deregister((uint32_t)r->r[0]);
+  case 18: {                                         /* Rescan */
+    bdev_t *d = hold((uint32_t)r->r[0]);
+    if (d == NULL)
+      return &e_bad_device;
+    if (!d->foreign && d->info.parent_device == 0)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockScan, d->vfs_dev);
+    else if (d->foreign && d->added != NULL)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_BlockScan, d->added);
+    release(d);
+    sync_later();
+    return NULL;
+  }
+  case 19: enumerate(r, false, 0); return NULL;
+  case 20: enumerate(r, true, (uint32_t)r->r[1]); return NULL;
+  default:
+    return &e_bad_swi;
+  }
+}
+
+/* --- the commands ----------------------------------------------------------------- */
+
+static const char *type_name(int32_t t)
+{
+  static const char *const n[] = { "Unknown", "Controller", "Drive", "Disc", "Partition", "Track" };
+  return t >= 0 && t <= 5 ? n[t] : "Parent's";
+}
+
+_kernel_oserror *bd_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *bd_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  char line[200];
+
+  (void)arg;
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  sync_devices();
+  take(&list_word);
+  if (devices == NULL)
+    modlog_say("No block devices found");
+  for (uint32_t id = 1; id < next_id; id++) {
+    bdev_t *d = find(id);
+    if (d == NULL)
+      continue;
+    snprintf(line, sizeof line, "%3u %-12s %-10s parent %-3u %10llu x %-5u %s%s%s", (unsigned)d->id,
+             d->name, type_name(d->info.device_type), (unsigned)d->info.parent_device,
+             (unsigned long long)d->info.block_count, (unsigned)d->info.block_size,
+             d->foreign ? "[driver] " : "", (d->info.flags & DeviceFlag_ReadOnly) ? "read only " : "",
+             d->desc);
+    modlog_say(line);
+  }
+  give(&list_word);
+  return NULL;
+}
+
+/* --- the module ------------------------------------------------------------------- */
+
+void bd_service(int service, _kernel_swi_regs *r, void *pw);
+void bd_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (service == Service_BlockDeviceAdded || service == Service_BlockDeviceRemoved)
+    sync_later();
+}
+
+_kernel_oserror *bd_started(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *bd_started(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (running)
+    return NULL;
+  running = true;
+  (void)_swix(OS_ServiceCall, _IN(1), (long)Service_BlockDevices_Started);
+  sync_devices();
+  return NULL;
+}
+
+_kernel_oserror *bd_init(const char *tail, int podule, void *pw);
+_kernel_oserror *bd_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  /* Started (announced, the kernel's devices listed) once the module is
+   * in, as the original announces on a callback. */
+  if (_swix(OS_AddCallBack, _INR(0, 1), bd_started_entry, pw) != NULL)
+    (void)bd_started(NULL, pw);
+  return NULL;
+}
+
+_kernel_oserror *bd_final(int fatal, int podule, void *pw);
+_kernel_oserror *bd_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  take(&list_word);
+  for (bdev_t *d = devices; d != NULL; d = d->next)
+    if (d->active != 0) {
+      give(&list_word);
+      return &e_busy;
+    }
+  give(&list_word);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), bd_started_entry, pw);
+  (void)_swix(OS_RemoveCallBack, _INR(0, 1), bd_sync_entry, pw);
+  while (devices != NULL) {
+    bdev_t *d = devices;
+    devices = d->next;
+    if (d->foreign && d->added != NULL)
+      (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, d->added);
+    announce(d, false);
+    free(d->health);
+    free(d->bounce);
+    free(d);
+  }
+  if (running)
+    (void)_swix(OS_ServiceCall, _IN(1), (long)Service_BlockDevices_Dying);
+  running = false;
+  return NULL;
+}

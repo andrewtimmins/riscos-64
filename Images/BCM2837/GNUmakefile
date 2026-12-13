@@ -79,9 +79,12 @@ BOARD_DISPLAY := Video/HWSupport/BCMVideo:BCMVideo Video/HWSupport/VideoCore:Vid
 BOARD_GPU := HWSupport/VCHIQ:VCHIQ Video/HWSupport/V3D:V3D \
              Video/HWSupport/VDecMMAL:VDecMMAL Video/HWSupport/VEncMMAL:VEncMMAL
 # HDMIAudio (the monitor, through the HAL's HDMI encoder) first, then
-# BCMSound (the jack, VCHIQ's "AUDS" service): SoundDMA tries the oldest
-# first, so the monitor is used when it takes audio and the jack otherwise.
-BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/BCMSound:BCMSound
+# PCMSound (a DAC on the header's I2S, where cmdline.txt names one: as
+# RP1Sound on the Pi 5), then BCMSound (the jack, VCHIQ's "AUDS" service):
+# SoundDMA tries the oldest first, so the monitor is used when it takes
+# audio, a DAC when one is fitted, and the jack otherwise.
+BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/PCMSound:PCMSound \
+               HWSupport/Sound/BCMSound:BCMSound
 BOARD_NET :=
 # The start-up order (OS_BootOrder, Doc.Interface.BootDevices 3).
 BOARD_LATE := HWSupport/StartOrder:BCM2837Start
