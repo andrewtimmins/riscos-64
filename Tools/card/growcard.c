@@ -139,6 +139,7 @@ int main(int argc, char **argv)
   io.read = pt_rd;
   io.write = pt_wr;
   io.random = pt_rand;
+  io.sync = NULL;                         /* an image file: fclose writes it */
   scratch = malloc(PARTTABLE_SCRATCH);
 
   why = growdisc_table(&io, !force, scratch, &r);
