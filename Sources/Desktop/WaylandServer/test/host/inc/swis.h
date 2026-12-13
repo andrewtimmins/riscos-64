@@ -8,4 +8,5 @@
 #define _OUTR(a, b) 0u
 #define OS_ReadVarVal 0x23
 #define Wimp_Extend   0x400FB
+#define OS_Descriptor 0x87
 #endif

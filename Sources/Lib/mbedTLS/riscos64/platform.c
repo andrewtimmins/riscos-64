@@ -21,7 +21,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fcntl.h"
 #include "kernel.h"
+#include "unistd.h"
 #include "swis.h"
 #include "string.h"
 #include "threads.h"
@@ -37,24 +39,58 @@
 
 #define HAL_RANDOM 135L                /* EntryNo_HAL_Random (h.halapi) */
 
+/* The HAL's generator first, taking what it gives (an RNG200 hands over
+ * what its FIFO holds, often fewer than asked: 12/12/2026 on the Pi 5,
+ * AcornSSL would not start, "no random source", because a short answer
+ * was taken as none), asked again while it keeps giving.  What it cannot
+ * give comes from the kernel's /dev/urandom (Kernel c.random: ChaCha20
+ * seeded from the HAL where there is one, from timing jitter where there
+ * is not), so every board has a source. */
+static bool from_urandom(unsigned char *out, size_t length)
+{
+  int    fd = open("/dev/urandom", O_RDONLY);
+  size_t done = 0;
+
+  if (fd < 0)
+    return false;
+  while (done < length) {
+    ssize_t n = read(fd, out + done, length - done);
+    if (n <= 0)
+      break;
+    done += (size_t)n;
+  }
+  (void)close(fd);
+  return done == length;
+}
+
 bool mbedtls_riscos64_random(unsigned char *out, size_t length)
 {
   uint32_t words[8];
   size_t   done = 0;
+  unsigned dry = 0;
 
-  while (done < length) {
+  while (done < length && dry < 20u) {
     long   got = 0;
-    size_t take;
+    size_t want = (length - done + 3u) / 4u, take;
 
-    if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), words, 8L, 0L, HAL_RANDOM, &got) !=
-            NULL || got != 8)
-      return false;
-    take = length - done < sizeof words ? length - done : sizeof words;
+    if (want > 8u)
+      want = 8u;
+    if (_swix(OS_Hardware, _INR(0, 1) | _INR(8, 9) | _OUT(0), words, (long)want, 0L, HAL_RANDOM,
+              &got) != NULL || got <= 0) {
+      dry++;
+      continue;
+    }
+    if ((size_t)got > want)
+      got = (long)want;
+    take = (size_t)got * 4u;
+    if (take > length - done)
+      take = length - done;
     memcpy(out + done, words, take);
     done += take;
+    dry = 0;
   }
   memset(words, 0, sizeof words);
-  return true;
+  return done == length || from_urandom(out + done, length - done);
 }
 
 /* MBEDTLS_ENTROPY_HARDWARE_ALT: the HAL's generator, a strong source. */

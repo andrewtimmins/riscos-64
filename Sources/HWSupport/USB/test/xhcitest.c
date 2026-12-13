@@ -611,8 +611,8 @@ void xhci_model_write(unsigned at, uint32_t v)
 
 /* --- the test ------------------------------------------------------------ */
 
-usb_hc_t *xhci_start(volatile uint8_t *regs, unsigned number, unsigned device, char *why,
-                     unsigned why_size);
+usb_hc_t *xhci_start(volatile uint8_t *regs, unsigned number, unsigned device, bool dwc3_as_left,
+                     char *why, unsigned why_size);
 
 static usbd_device_t *hub_dev, *hub_dev2;
 
@@ -681,7 +681,7 @@ int main(void)
   model_tick = tick;
   before_units = pool_used_units();
 
-  hc = xhci_start(NULL, 4, 137, why, sizeof why);
+  hc = xhci_start(NULL, 4, 137, false, why, sizeof why);
   check(hc != NULL, why);
   if (hc == NULL)
     return 1;

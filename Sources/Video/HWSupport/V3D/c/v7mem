@@ -1,0 +1,416 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v7mem.c: the V3D 7.1's memory (Doc.Plans.Pi5GPU 3.3), as the Panfrost
+ * module's c.mem keeps the Mali's (Video.HWSupport.Panfrost, our own code,
+ * reshaped):
+ *
+ *   - One pool of physically contiguous RAM (OS_Memory 12, "DMA-able",
+ *     16 MB aligned; the most from POOL_MOST down to POOL_LEAST that can be
+ *     had), reserved (OS_Memory 23), shown as an uncached dynamic area above
+ *     4 GB in the shared space (the handler names the run's pages and
+ *     answers RESV), and divided with OS_Heap 8.  A task maps a BO by its
+ *     address there (c.v7drm, V3D_DRM 1); munmap asks V3D_DRM 3.
+ *   - The GPU sees the whole pool at V7_VA_POOL (16 MB) in 4 KB pages, so a
+ *     BO's GPU address is fixed by where it is in the pool, and nothing is
+ *     mapped or unmapped after the start.  GPU address 0 is never a BO's
+ *     (Linux's v3d_gem_init: some units treat 0 as "none").
+ *   - The page table (one level, 1M words, 4 MB) and the scratch page
+ *     faulting accesses are sent to are reserved RAM reached only through
+ *     the kernel's linear map, so no task can change what the GPU reaches;
+ *     the linear map is cached and the MMU's walks are not coherent, so the
+ *     table is cleaned to the point of coherency once filled.
+ *
+ * As with the Pi 3's V3D and the Mali, the GPU reaches every BO: one
+ * address space for every DRM file. */
+
+#include "dmacache.h"
+#include "kernel.h"
+#include "swis.h"
+
+#include "linuxbits.h"
+#include "v3d7.h"
+
+#define PAGE_SIZE         4096u
+#define HEAP_GET_SKEW     8L
+#define HEAP_INIT         0L
+#define HEAP_FREE         3L
+#define DA_NOT_CACHEABLE  (1u << 5)
+#define DA_SPECIFIC_PAGES (1u << 8)
+#define DA_HIGH           (1ull << 32)       /* RiscOS-64: native only, above 4 GB */
+#define DA_RESV           0x56534552u        /* "RESV" */
+#define MEM_RECOMMEND_DMA (12L + 256L)
+#define MEM_RESERVE       23L
+#define MEM_UNRESERVE     (23L + 256L)
+/* As the Panfrost module's pool (its c.mem says why 384 MB and not more:
+ * the Wimp's window buffers share the space). */
+#define POOL_MOST         (384u * 1024u * 1024u)
+#define POOL_LEAST        (32u * 1024u * 1024u)
+#define PT_PAGES          (V7_PT_BYTES / PAGE_SIZE)
+#define NAMES             1024u
+
+static uint8_t     *pool_log;
+static uint64_t     pool_phys, pool_ppn, pool_size;
+static long         da_number;
+static bool         reserved;
+static struct mutex pool_lock;
+static uint64_t     pool_used, bo_count;
+
+static uint32_t    *pt_log;
+static uint64_t     pt_phys, scratch_phys;
+
+static struct v7_bo *names[NAMES];
+static struct mutex  names_lock;
+
+static _kernel_oserror unknown_handler = { 0x1C9, "Unknown dynamic area handler call" };
+
+extern void v3d_area_entry(void);
+
+/* --- the pool's dynamic area ------------------------------------------------------- */
+
+_kernel_oserror *v3d_area(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *v3d_area(_kernel_swi_regs *r, void *pw)
+{
+	(void)pw;
+	switch (r->r[0]) {
+	case 0: {                                /* PreGrow: the run's next pages */
+		uint64_t *block = (uint64_t *)(uintptr_t)r->r[1];
+		uint64_t  page = pool_ppn + (uint64_t)r->r[4] / PAGE_SIZE;
+
+		for (long i = 0; i < r->r[2]; i++)
+			block[i] = page + (uint64_t)i;
+		r->r[0] = reserved ? (long)DA_RESV : 0;
+		return NULL;
+	}
+	case 1:                                  /* PostGrow */
+	case 3:                                  /* PostShrink */
+		return NULL;
+	case 2:                                  /* PreShrink: never */
+		r->r[3] = 0;
+		return NULL;
+	default:
+		return &unknown_handler;
+	}
+}
+
+/* A page's physical address and linear map address (OS_Memory 64). */
+static bool page_addresses(uint64_t ppn, uint64_t *phys, uint64_t *log)
+{
+	uint64_t entry[3] = { ppn, 0, 0 };
+
+	if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 8) | (1L << 12) | (1L << 13), entry, 1L) !=
+	    NULL)
+		return false;
+	*phys = entry[2];
+	*log = entry[1];
+	return true;
+}
+
+/* n reserved, contiguous, kernel-only pages: their linear map address. */
+static void *kernel_pages(unsigned n, uint64_t *phys)
+{
+	long     ppn = 0;
+	uint64_t log = 0;
+
+	if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), MEM_RECOMMEND_DMA, (long)n * (long)PAGE_SIZE, 12L,
+		  &ppn) != NULL)
+		return NULL;
+	if (_swix(OS_Memory, _INR(0, 2), MEM_RESERVE, ppn, (long)n) != NULL)
+		return NULL;
+	if (!page_addresses((uint64_t)ppn, phys, &log) || log == 0) {
+		(void)_swix(OS_Memory, _INR(0, 2), MEM_UNRESERVE, ppn, (long)n);
+		return NULL;
+	}
+	return (void *)(uintptr_t)log;
+}
+
+static int pool_try(long size)
+{
+	_kernel_oserror *e;
+	long             ppn = 0, number = 0, base = 0;
+	uint64_t         log = 0;
+
+	e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), MEM_RECOMMEND_DMA, size, 24L, &ppn);
+	if (e != NULL)
+		return 0;
+	pool_ppn = (uint64_t)ppn;
+	pool_size = (uint64_t)size;
+	reserved = _swix(OS_Memory, _INR(0, 2), MEM_RESERVE, ppn, size / (long)PAGE_SIZE) == NULL;
+	if (!page_addresses(pool_ppn, &pool_phys, &log)) {
+		v3d_log("V3D 7.1: the pool's physical address (OS_Memory 64) not read");
+		goto fail;
+	}
+	e = _swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, size, -1L,
+		  (long)(DA_NOT_CACHEABLE | DA_SPECIFIC_PAGES | DA_HIGH), size, v3d_area_entry,
+		  v7_private_word, "GPU buffers (V3D)", &number, &base);
+	if (e != NULL) {
+		v3d_log("V3D 7.1: no %ld MB dynamic area for the pool (OS_DynamicArea 0): %s",
+			size >> 20, e->errmess);
+		goto fail;
+	}
+	da_number = number;
+	e = _swix(OS_Heap, _INR(0, 1) | _IN(3), HEAP_INIT, base, size);
+	if (e != NULL) {
+		v3d_log("V3D 7.1: the pool's heap (OS_Heap 0): %s", e->errmess);
+		goto fail;
+	}
+	pool_log = (uint8_t *)(uintptr_t)base;
+	v3d_log("V3D 7.1: GPU pool %lu MB at physical &%lX, shared space &%lX, GPU &%08X%s",
+		(unsigned long)(pool_size >> 20), (unsigned long)pool_phys, (unsigned long)base,
+		(unsigned)V7_VA_POOL, reserved ? "" : " (not reserved)");
+	return 1;
+
+fail:
+	if (da_number != 0)
+		(void)_swix(OS_DynamicArea, _INR(0, 1), 1L, da_number);
+	da_number = 0;
+	if (reserved)
+		(void)_swix(OS_Memory, _INR(0, 2), MEM_UNRESERVE, (long)pool_ppn,
+			    (long)(pool_size / PAGE_SIZE));
+	reserved = false;
+	pool_size = 0;
+	return 0;
+}
+
+static bool pool_init(void)
+{
+	for (long size = POOL_MOST; size >= (long)POOL_LEAST;
+	     size = size > (256L << 20) ? size - (128L << 20) : size >> 1)
+		if (pool_try(size))
+			return true;
+	v3d_log("V3D 7.1: no pool for the GPU of even %lu MB", (unsigned long)(POOL_LEAST >> 20));
+	return false;
+}
+
+static void *pool_alloc(uint64_t size)
+{
+	long             block = 0;
+	_kernel_oserror *e;
+
+	if (pool_log == NULL || size == 0 || size > pool_size)
+		return NULL;
+	mutex_lock(&pool_lock);
+	e = _swix(OS_Heap, _INR(0, 5) | _OUT(2), HEAP_GET_SKEW, (long)(uintptr_t)pool_log,
+		  (long)PAGE_SIZE, (long)size, 0L, (long)pool_phys, &block);
+	if (e == NULL && block != 0) {
+		pool_used += size;
+		bo_count++;
+	}
+	mutex_unlock(&pool_lock);
+	if (e != NULL || block == 0) {
+		v3d_log("V3D 7.1: the pool has no %lu KB free (%lu of %lu MB used)",
+			(unsigned long)(size >> 10), (unsigned long)(pool_used >> 20),
+			(unsigned long)(pool_size >> 20));
+		return NULL;
+	}
+	return (void *)(uintptr_t)block;
+}
+
+static void pool_free(void *p, uint64_t size)
+{
+	mutex_lock(&pool_lock);
+	(void)_swix(OS_Heap, _INR(0, 2), HEAP_FREE, (long)(uintptr_t)pool_log, (long)(uintptr_t)p);
+	pool_used -= size;
+	bo_count--;
+	mutex_unlock(&pool_lock);
+}
+
+bool v7_bo_in_pool(uint64_t address, uint64_t length)
+{
+	uint64_t base = (uint64_t)(uintptr_t)pool_log;
+
+	return pool_log != NULL && length != 0 && address >= base && address + length >= address &&
+	       address + length <= base + pool_size;
+}
+
+uint64_t v7_pt_phys(void)
+{
+	return pt_phys;
+}
+
+uint64_t v7_scratch_phys(void)
+{
+	return scratch_phys;
+}
+
+/* --- buffer objects ---------------------------------------------------------------- */
+
+struct v7_bo *v7_bo_create(uint64_t size)
+{
+	struct v7_bo *bo;
+
+	if (size == 0 || size > pool_size)
+		return NULL;
+	if ((bo = calloc(1, sizeof *bo)) == NULL)
+		return NULL;
+	size = (size + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+	if ((bo->cpu = pool_alloc(size)) == NULL) {
+		free(bo);
+		return NULL;
+	}
+	memset(bo->cpu, 0, size);
+	__asm__ volatile("dsb sy" ::: "memory");
+	bo->refs = 1;
+	bo->size = size;
+	bo->phys = pool_phys + (uint64_t)(bo->cpu - pool_log);
+	bo->gpu_va = V7_VA_POOL + (uint32_t)(bo->cpu - pool_log);
+	return bo;
+}
+
+void v7_bo_get(struct v7_bo *bo)
+{
+	__atomic_add_fetch(&bo->refs, 1u, __ATOMIC_ACQ_REL);
+}
+
+void v7_bo_put(struct v7_bo *bo)
+{
+	if (bo == NULL || __atomic_sub_fetch(&bo->refs, 1u, __ATOMIC_ACQ_REL) != 0)
+		return;
+	if (bo->name != 0) {
+		mutex_lock(&names_lock);
+		if (bo->name <= NAMES && names[bo->name - 1] == bo)
+			names[bo->name - 1] = NULL;
+		mutex_unlock(&names_lock);
+	}
+	pool_free(bo->cpu, bo->size);
+	free(bo);
+}
+
+int v7_bo_name(struct v7_bo *bo, uint32_t *name)
+{
+	int ret = -ENOSPC;
+
+	mutex_lock(&names_lock);
+	if (bo->name != 0)
+		ret = 0;
+	else
+		for (unsigned i = 0; i < NAMES; i++)
+			if (names[i] == NULL) {
+				names[i] = bo;
+				bo->name = i + 1;
+				ret = 0;
+				break;
+			}
+	*name = bo->name;
+	mutex_unlock(&names_lock);
+	return ret;
+}
+
+struct v7_bo *v7_bo_by_name(uint32_t name)
+{
+	struct v7_bo *bo = NULL;
+
+	mutex_lock(&names_lock);
+	if (name != 0 && name <= NAMES && names[name - 1] != NULL) {
+		uint32_t refs = __atomic_load_n(&names[name - 1]->refs, __ATOMIC_ACQUIRE);
+
+		/* Never raised from 0: a BO on its way out is not found. */
+		while (refs != 0 &&
+		       !__atomic_compare_exchange_n(&names[name - 1]->refs, &refs, refs + 1, false,
+						    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			;
+		if (refs != 0)
+			bo = names[name - 1];
+	}
+	mutex_unlock(&names_lock);
+	return bo;
+}
+
+/* --- memory outside the pool (the 2D engine's surfaces, c.v7engine) ---------------- */
+
+/* pages 4 KB pages at GPU address va, page i at phys[i]; the table's lines
+ * cleaned and the MMU's caches flushed. */
+int v7_mem_map(uint32_t va, const uint64_t *phys, uint32_t pages, bool writeable)
+{
+	uint32_t first = va >> V7_PAGE_SHIFT;
+
+	if (pt_log == NULL || (va & (PAGE_SIZE - 1)) != 0 || pages == 0 ||
+	    first + (uint64_t)pages > V7_PT_ENTRIES || va < V7_VA_POOL + pool_size)
+		return -EINVAL;
+	for (uint32_t i = 0; i < pages; i++) {
+		if ((phys[i] & (PAGE_SIZE - 1)) != 0 ||
+		    (phys[i] >> V7_PAGE_SHIFT) > V7_PTE_PFN_MASK)
+			return -EINVAL;
+	}
+	for (uint32_t i = 0; i < pages; i++)
+		pt_log[first + i] = v7_pte(phys[i], writeable);
+	dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)&pt_log[first], (uint64_t)pages * 4u);
+	return v7_mmu_flush() ? 0 : -EIO;
+}
+
+void v7_mem_unmap(uint32_t va, uint32_t pages)
+{
+	uint32_t first = va >> V7_PAGE_SHIFT;
+
+	if (pt_log == NULL || first + (uint64_t)pages > V7_PT_ENTRIES || va < V7_VA_POOL + pool_size)
+		return;
+	memset(&pt_log[first], 0, (size_t)pages * 4u);
+	dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)&pt_log[first], (uint64_t)pages * 4u);
+	(void)v7_mmu_flush();
+}
+
+/* A BO's GPU address for an address inside the pool, or 0. */
+uint32_t v7_pool_gpu(uint64_t address)
+{
+	return v7_bo_in_pool(address, 1) ? V7_VA_POOL + (uint32_t)(address - (uint64_t)(uintptr_t)pool_log)
+					 : 0;
+}
+
+/* --- starting and stopping --------------------------------------------------------- */
+
+bool v7_mem_init(void)
+{
+	void *scratch;
+
+	if ((pt_log = kernel_pages(PT_PAGES, &pt_phys)) == NULL) {
+		v3d_log("V3D 7.1: no 4 MB of contiguous pages for the MMU's table (OS_Memory 12, 23, "
+			"64)");
+		return false;
+	}
+	if ((scratch = kernel_pages(1, &scratch_phys)) == NULL) {
+		v3d_log("V3D 7.1: no page for the MMU's scratch page");
+		return false;
+	}
+	memset(scratch, 0, PAGE_SIZE);
+	dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)scratch, PAGE_SIZE);
+	memset(pt_log, 0, V7_PT_BYTES);
+	if (!pool_init())
+		return false;
+	if (v7_pt_map(pt_log, V7_VA_POOL, pool_phys, pool_size, true) != 0) {
+		v3d_log("V3D 7.1: the pool (physical &%lX, %lu MB) cannot be mapped for the GPU",
+			(unsigned long)pool_phys, (unsigned long)(pool_size >> 20));
+		return false;
+	}
+	dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)pt_log, V7_PT_BYTES);
+	v3d_log("V3D 7.1: MMU table at physical &%lX, scratch page &%lX", (unsigned long)pt_phys,
+		(unsigned long)scratch_phys);
+	return true;
+}
+
+void v7_mem_final(void)
+{
+	/* The pool stays, as the Panfrost module's: tasks may still hold
+	 * addresses in its dynamic area. */
+}
+
+void v7_mem_info(char *out, size_t size)
+{
+	mutex_lock(&pool_lock);
+	snprintf(out, size, "pool %lu of %lu MB used, %lu buffer objects",
+		 (unsigned long)(pool_used >> 20), (unsigned long)(pool_size >> 20),
+		 (unsigned long)bo_count);
+	mutex_unlock(&pool_lock);
+}

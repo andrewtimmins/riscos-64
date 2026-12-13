@@ -1,0 +1,851 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v7engine.c: V3D_Engine (&81C8D) on the V3D 7.1, the Wimp's 2D engine
+ * (Doc.Interface.Graphics2DEngines), with the reasons and block the
+ * VideoCore IV's c.engine answers:
+ *
+ *   0 Info    -> R0 bit 0 ready, bit 1 chains, bit 2 COPY; R1 the generation
+ *   1 Attach  R1 logical, R2 bytes, R3 stride, R4 width, R5 height -> R0 handle
+ *   2 Detach  R1 the handle
+ *   3 Draw    R1 a v3d_draw_t -> waited for, job_us set
+ *   4 Add     R1 a v3d_draw_t: onto the open chain
+ *   5 Submit  -> R0 the chain's fence
+ *   6 Wait    R1 the fence, R2 a timeout in us (0: 50 ms) -> R0 the job's us
+ *
+ * The work is compute: each operation's pieces (one a clip) are CSD jobs
+ * of Mesa's compiled shaders (h.v7shaders, c.v7eng; proved on the board
+ * by test/v7etest against the CPU), each followed by the cache clean that
+ * puts the TMU's writes in memory (c.v7enc).  The shaders' code is in one
+ * pool BO; each piece's uniform stream takes a 128-byte slot of a ring in
+ * another, reused only once the job that read it has ended.
+ *
+ * Surfaces: only memory a program may already write, as c.engine: a
+ * framestore bank (OS_Screen 23), the Wimp's "Window buffers" dynamic
+ * area, or a BO in the pool a module holds (the Wimp's ImportBO).  A
+ * framestore or window buffer is mapped page by page into the GPU's
+ * address space above the pool (its own MMU, so no contiguity and no
+ * 1 GB limit); a pool BO already is.  Framestore and window buffers are
+ * cacheable to the CPU and the GPU does not snoop: each piece's rows are
+ * cleaned (source) or cleaned and invalidated (destination) before the
+ * jobs, and the destination's invalidated again once they have ended. */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "dmacache.h"
+#include "kernel.h"
+#include "swis.h"
+
+#include "linuxbits.h"
+#include "engine.h"
+#include "v3d7.h"
+#include "v3d_drm.h"
+#include "v7eng.h"
+
+#define SURFACES    64u
+#define VA_FIRST    0x40000000u             /* surfaces' GPU addresses: 1 GB up */
+#define VA_END      0xFFF00000u
+#define SLOTS       2048u                   /* uniform stream slots of 128 bytes */
+#define SLOT_BYTES  128u
+#define CHAIN_MAX   512u                    /* pieces in a chain */
+#define TIMEOUT_US  50000u
+
+typedef struct {
+	bool      used, cached, mapped;
+	uint8_t  *logical;
+	uint32_t  bytes, stride, width, height;
+	uint32_t  va, va_pages;                 /* va of the page the surface starts in */
+	uint32_t  offset;                       /* of the surface in that page */
+} surface_t;
+
+typedef struct {
+	v7_work_t w;
+	unsigned  dst, src;
+	int32_t   rect[4];                       /* the piece, for its rows */
+	uint64_t  seqno;                         /* once submitted */
+} piece_t;
+
+static struct mutex  lock;
+static bool          ready;
+static uint64_t      generation;
+static surface_t     surfaces[SURFACES];
+static struct v7_bo *code_bo, *unif_bo;
+static uint32_t      code_va[V7E_SHADERS];
+static uint64_t      slot_seqno[SLOTS];
+static unsigned      slot_next;
+static piece_t       chain[CHAIN_MAX];
+static unsigned      chain_n;
+static piece_t       sent[CHAIN_MAX];       /* the last chain submitted, for Wait */
+static unsigned      sent_n;
+static uint64_t      sent_fence, sent_t0;
+static unsigned long jobs, failures, timeouts;
+
+bool v7_engine_start(void)
+{
+	uint32_t at = 0;
+
+	mutex_lock(&lock);
+	if (ready) {
+		mutex_unlock(&lock);
+		return true;
+	}
+	code_bo = v7_bo_create(65536);
+	unif_bo = v7_bo_create((uint64_t)SLOTS * SLOT_BYTES);
+	if (code_bo == NULL || unif_bo == NULL) {
+		v7_bo_put(code_bo);
+		v7_bo_put(unif_bo);
+		code_bo = unif_bo = NULL;
+		mutex_unlock(&lock);
+		v3d_log("V3D 7.1 engine: no memory in the pool for its shaders");
+		return false;
+	}
+	for (unsigned i = 0; i < V7E_SHADERS; i++) {
+		const v7e_shader_t *s = v7e_shader(i);
+
+		memcpy(code_bo->cpu + at, s->code, s->instructions * 8u);
+		code_va[i] = code_bo->gpu_va + at;
+		at = (at + s->instructions * 8u + 255u) & ~255u;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");      /* the pool is uncached */
+	memset(slot_seqno, 0, sizeof slot_seqno);
+	slot_next = 0;
+	chain_n = sent_n = 0;
+	generation++;
+	ready = true;
+	mutex_unlock(&lock);
+	v3d_log("V3D 7.1 engine: started, shaders fill, blend, copy, scale and shadow (Mesa's, "
+		"h.v7shaders), %u bytes of code", (unsigned)at);
+	return true;
+}
+
+static void unmap(surface_t *s)
+{
+	if (s->mapped)
+		v7_mem_unmap(s->va, s->va_pages);
+	s->mapped = false;
+}
+
+void v7_engine_final(void)
+{
+	mutex_lock(&lock);
+	if (sent_fence != 0)
+		(void)v7_wait_seqno(sent_fence, (int64_t)v3d_now_ns() + 2000000000LL);
+	for (unsigned h = 1; h < SURFACES; h++)
+		if (surfaces[h].used)
+			unmap(&surfaces[h]);
+	memset(surfaces, 0, sizeof surfaces);
+	v7_bo_put(code_bo);
+	v7_bo_put(unif_bo);
+	code_bo = unif_bo = NULL;
+	ready = false;
+	mutex_unlock(&lock);
+}
+
+/* --- surfaces ------------------------------------------------------------------------ */
+
+/* Where [at, at + bytes) may be taken from: a framestore bank, the
+ * Window buffers area (cached), or a pool BO (uncached).  For the
+ * framestore, *fs_phys is the physical address of at: the framestore is
+ * one contiguous run OS_Screen 23 gives, and it is not in the RAM the
+ * kernel's page tables translate (OS_Memory 64 does not know it; the
+ * first trial, kernel c10ef210, sent every window body's copy to
+ * whatever that answered: the frames showed, the bodies did not). */
+static int allowed(uint64_t at, uint32_t bytes, bool *cached, bool *in_pool, uint64_t *fs_phys)
+{
+	long base = 0, size = 0, phys = 0, kind = 0, number = 0;
+
+	*in_pool = false;
+	*cached = true;
+	*fs_phys = 0;
+	if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &phys) == NULL &&
+	    at >= (uint64_t)base && at + bytes <= (uint64_t)base + (uint64_t)size) {
+		if (phys == 0)
+			return -EFAULT;
+		*fs_phys = (uint64_t)phys + (at - (uint64_t)base);
+		return 0;
+	}
+	if (v7_bo_in_pool(at, bytes)) {
+		*cached = false;
+		*in_pool = true;
+		return 0;
+	}
+	if (_swix(OS_DynamicArea, _INR(0, 1) | _OUTR(0, 1), 20L, (long)at, &kind, &number) != NULL ||
+	    kind != 0)
+		return -EPERM;
+	{
+		const char *name = NULL;
+		long        da_base = 0, da_size = 0;
+
+		if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, number,
+			  &da_size, &da_base, &name) != NULL || name == NULL ||
+		    strcmp(name, "Window buffers") != 0 ||
+		    at + bytes > (uint64_t)da_base + (uint64_t)da_size)
+			return -EPERM;
+	}
+	return 0;
+}
+
+/* A GPU address range of pages pages not used by another surface. */
+static uint32_t va_find(uint32_t pages)
+{
+	uint32_t va = VA_FIRST;
+
+	for (;;) {
+		bool moved = false;
+
+		if ((uint64_t)va + (uint64_t)pages * 4096u > VA_END)
+			return 0;
+		for (unsigned h = 1; h < SURFACES; h++) {
+			const surface_t *s = &surfaces[h];
+
+			if (!s->used || !s->mapped)
+				continue;
+			if (va < s->va + s->va_pages * 4096u && s->va < va + pages * 4096u) {
+				va = s->va + s->va_pages * 4096u;
+				moved = true;
+			}
+		}
+		if (!moved)
+			return va;
+	}
+}
+
+/* pages pages from logical first: physically from fs_first if it is not
+ * 0 (the framestore's contiguous run), else each page's own (OS_Memory
+ * 64, the Window buffers' RAM), refused if any is not RAM it knows. */
+static int map_pages(surface_t *s, uint64_t first, uint32_t pages, uint64_t fs_first)
+{
+	static uint64_t entries[64][3], phys[64];
+	uint32_t        done = 0;
+
+	while (done < pages) {
+		uint32_t n = pages - done > 64u ? 64u : pages - done;
+		int      ret;
+
+		if (fs_first != 0) {
+			for (uint32_t i = 0; i < n; i++)
+				phys[i] = fs_first + (uint64_t)(done + i) * 4096u;
+		} else {
+			for (uint32_t i = 0; i < n; i++) {
+				entries[i][0] = 0;
+				entries[i][1] = first + (uint64_t)(done + i) * 4096u;
+				entries[i][2] = 0;
+			}
+			/* Logical given (bit 9), physical wanted (bit 13), 64-bit
+			 * entries (reason 64; Kernel c.memory). */
+			if (_swix(OS_Memory, _INR(0, 2), 64L | (1L << 9) | (1L << 13), entries, (long)n) !=
+			    NULL)
+				return -EFAULT;
+			for (uint32_t i = 0; i < n; i++) {
+				phys[i] = entries[i][2];
+				if (phys[i] == 0 || (phys[i] & 4095u) != 0) {
+					v3d_log("V3D 7.1 engine: attach: page &%llX has no RAM address "
+						"(&%llX)", (unsigned long long)entries[i][1],
+						(unsigned long long)phys[i]);
+					return -EFAULT;
+				}
+			}
+		}
+		if ((ret = v7_mem_map(s->va + done * 4096u, phys, n, true)) != 0)
+			return ret;
+		done += n;
+	}
+	return 0;
+}
+
+/* The engine's own test (v7_engine_test) attaches its RAM, which no
+ * caller may: cached, mapped page by page as the Window buffers are. */
+static bool test_attach;
+
+static int attach(uint8_t *logical, uint32_t bytes, uint32_t stride, uint32_t width,
+		  uint32_t height, uint32_t *handle)
+{
+	uint64_t at = (uint64_t)(uintptr_t)logical, first = at & ~4095ull, fs_phys = 0;
+	bool     cached, in_pool;
+	int      ret;
+
+	if (width == 0 || height == 0 || width > 8192u || height > 8192u || stride < width * 4u ||
+	    (stride & 3u) != 0 || (uint64_t)stride * height > bytes || (at & 3u) != 0)
+		return -EINVAL;
+	if (test_attach) {
+		cached = true;
+		in_pool = false;
+	} else if ((ret = allowed(at, bytes, &cached, &in_pool, &fs_phys)) != 0)
+		return ret;
+	for (uint32_t h = 1; h < SURFACES; h++) {
+		surface_t *s = &surfaces[h];
+
+		if (s->used)
+			continue;
+		*s = (surface_t){ .used = true, .cached = cached, .logical = logical, .bytes = bytes,
+				  .stride = stride, .width = width, .height = height };
+		if (in_pool) {
+			s->va = v7_pool_gpu(at);
+			s->offset = 0;
+		} else {
+			s->va_pages = (uint32_t)(((at + bytes + 4095u) & ~4095ull) - first) / 4096u;
+			s->offset = (uint32_t)(at - first);
+			if ((s->va = va_find(s->va_pages)) == 0) {
+				s->used = false;
+				return -ENOSPC;
+			}
+			s->mapped = true;
+			if ((ret = map_pages(s, first, s->va_pages,
+					     fs_phys != 0 ? fs_phys - s->offset : 0)) != 0) {
+				unmap(s);
+				s->used = false;
+				return ret;
+			}
+		}
+		*handle = h;
+		return 0;
+	}
+	return -ENOSPC;
+}
+
+static v7e_surface_t gpu_view(const surface_t *s)
+{
+	return (v7e_surface_t){ s->va + s->offset, s->stride, s->width, s->height };
+}
+
+/* --- jobs ------------------------------------------------------------------------------ */
+
+static bool ended(uint64_t seqno)
+{
+	return seqno == 0 || v7_completed() >= seqno;
+}
+
+/* The next uniform slot, once the job that last read it has ended. */
+static int slot_take(unsigned *slot)
+{
+	unsigned s = slot_next;
+
+	if (!ended(slot_seqno[s]) &&
+	    v7_wait_seqno(slot_seqno[s], (int64_t)v3d_now_ns() + 200000000LL) != 0)
+		return -EBUSY;
+	slot_next = (s + 1u) % SLOTS;
+	*slot = s;
+	return 0;
+}
+
+static int add(const v3d_draw_t *d)
+{
+	int32_t        pieces[V3DE_CLIPS + 1][4];
+	const surface_t *ds, *ss = NULL;
+	v7e_surface_t  dv, sv;
+	unsigned       n;
+
+	if (d->dst == 0 || d->dst >= SURFACES || !surfaces[d->dst].used)
+		return -EINVAL;
+	ds = &surfaces[d->dst];
+	dv = gpu_view(ds);
+	if (d->op == V3DE_BLEND || d->op == V3DE_SCALE) {
+		if (d->src == 0 || d->src >= SURFACES || !surfaces[d->src].used)
+			return -EINVAL;
+		ss = &surfaces[d->src];
+		sv = gpu_view(ss);
+	}
+	if (v7e_check(d, &dv, ss != NULL ? &sv : NULL) != 0)
+		return -EINVAL;
+	n = v7e_pieces(d, &dv, pieces);
+	if (chain_n + n > CHAIN_MAX)
+		return -ENOSPC;
+	for (unsigned k = 0; k < n; k++) {
+		struct drm_v3d_submit_csd a;
+		uint32_t                  cfg[7], va, *u;
+		unsigned                  slot, which;
+		int                       ret;
+
+		if ((ret = slot_take(&slot)) != 0)
+			return ret;
+		u = (uint32_t *)(void *)(unif_bo->cpu + slot * SLOT_BYTES);
+		va = unif_bo->gpu_va + slot * SLOT_BYTES;
+		which = v7e_piece(d, &dv, ss != NULL ? &sv : NULL, pieces[k], u, cfg, 0, va);
+		if (which == 0)
+			return -EINVAL;
+		(void)v7e_piece(d, &dv, ss != NULL ? &sv : NULL, pieces[k], u, cfg, code_va[which - 1],
+				va);
+		memset(&a, 0, sizeof a);
+		memcpy(a.cfg, cfg, sizeof cfg);
+		if (v7_work_csd(&chain[chain_n].w, &a) != 0)
+			return -EINVAL;
+		chain[chain_n].dst = d->dst;
+		chain[chain_n].src = ss != NULL ? d->src : 0;
+		memcpy(chain[chain_n].rect, pieces[k], sizeof pieces[k]);
+		slot_seqno[slot] = UINT64_MAX;          /* in use until submitted */
+		chain[chain_n].seqno = 0;
+		chain_n++;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	return 0;
+}
+
+/* Slots taken for pieces never submitted (a failure): free again. */
+static void slots_release(void)
+{
+	for (unsigned s = 0; s < SLOTS; s++)
+		if (slot_seqno[s] == UINT64_MAX)
+			slot_seqno[s] = 0;
+}
+
+/* The rows of rect in surface h: cleaned (source), or cleaned and
+ * invalidated (destination, before) or invalidated (after). */
+static void rows(unsigned h, const int32_t *r, unsigned op)
+{
+	const surface_t *s = &surfaces[h];
+	int32_t          x0 = 0, x1 = (int32_t)s->width, y0 = r[1], y1 = r[3];
+
+	if (h == 0 || !s->used || !s->cached)
+		return;
+	if (op != DMACACHE_TO_DEVICE) {
+		x0 = r[0];
+		x1 = r[2];
+	} else
+		y0 = 0, y1 = (int32_t)s->height;         /* a source's rows: all it may read */
+	for (int32_t y = y0; y < y1; y++)
+		dmacache_range(op, (uintptr_t)(s->logical + (uint32_t)y * s->stride + (uint32_t)x0 * 4u),
+			       (uint64_t)(x1 - x0) * 4u);
+}
+
+static int submit(uint64_t *fence)
+{
+	uint64_t last = 0;
+	int      err = 0;
+
+	if (chain_n == 0) {
+		*fence = v7_completed();
+		return 0;
+	}
+	if (sent_fence != 0 && !ended(sent_fence))
+		(void)v7_wait_seqno(sent_fence, (int64_t)v3d_now_ns() + 200000000LL);
+	for (unsigned k = 0; k < chain_n; k++) {
+		if (chain[k].src != 0)
+			rows(chain[k].src, chain[k].rect, DMACACHE_TO_DEVICE);
+		rows(chain[k].dst, chain[k].rect, DMACACHE_FROM_DEVICE);
+	}
+	sent_t0 = v3d_now_ns();
+	for (unsigned k = 0; k < chain_n; k++) {
+		struct v7_bo **bos = calloc(2, sizeof *bos);
+		uint64_t       seqno;
+		unsigned       slot = (chain[k].w.cfg[6] - unif_bo->gpu_va) / SLOT_BYTES;
+
+		if (bos == NULL) {
+			err = -ENOMEM;
+			break;
+		}
+		bos[0] = code_bo;
+		bos[1] = unif_bo;
+		v7_bo_get(code_bo);
+		v7_bo_get(unif_bo);
+		seqno = v7_submit(&chain[k].w, bos, 2, &err);
+		if (seqno == 0) {
+			v7_bo_put(code_bo);
+			v7_bo_put(unif_bo);
+			free(bos);
+			break;
+		}
+		slot_seqno[slot] = seqno;
+		chain[k].seqno = seqno;
+		last = seqno;
+		jobs++;
+	}
+	slots_release();
+	memcpy(sent, chain, chain_n * sizeof chain[0]);
+	sent_n = chain_n;
+	chain_n = 0;
+	sent_fence = last;
+	*fence = last;
+	return last == 0 ? (err != 0 ? err : -EIO) : 0;
+}
+
+static int wait(uint64_t fence, uint32_t timeout_us, uint32_t *job_us)
+{
+	int ret;
+
+	if (timeout_us == 0)
+		timeout_us = TIMEOUT_US;
+	ret = v7_wait_seqno(fence, (int64_t)v3d_now_ns() + (int64_t)timeout_us * 1000);
+	if (ret != 0) {
+		timeouts++;
+		return -ETIME;
+	}
+	if (fence == sent_fence) {
+		for (unsigned k = 0; k < sent_n; k++)
+			rows(sent[k].dst, sent[k].rect, DMACACHE_FROM_DONE);
+		*job_us = (uint32_t)((v3d_now_ns() - sent_t0) / 1000u);
+		for (unsigned k = 0; k < sent_n; k++)
+			if (v7_job_failed(sent[k].seqno)) {
+				failures++;
+				return -EIO;
+			}
+	} else
+		*job_us = 0;
+	return 0;
+}
+
+/* --- V3D_Engine ------------------------------------------------------------------------- */
+
+int v7_engine_swi(long *r)
+{
+	int ret = 0;
+
+	if (r[0] == 0) {                               /* Info */
+		r[0] = ready ? 7 : 0;                   /* ready, chains, COPY */
+		r[1] = (long)generation;
+		return 0;
+	}
+	if (!ready)
+		return -ENODEV;
+	mutex_lock(&lock);
+	switch (r[0]) {
+	case 1: {                                      /* Attach */
+		uint32_t h = 0;
+
+		ret = attach((uint8_t *)(uintptr_t)r[1], (uint32_t)r[2], (uint32_t)r[3],
+			     (uint32_t)r[4], (uint32_t)r[5], &h);
+		if (ret == 0)
+			r[0] = (long)h;
+		break;
+	}
+	case 2: {                                      /* Detach */
+		unsigned long h = (unsigned long)r[1];
+
+		if (h == 0 || h >= SURFACES || !surfaces[h].used) {
+			ret = -EINVAL;
+			break;
+		}
+		if (sent_fence != 0 && !ended(sent_fence))
+			(void)v7_wait_seqno(sent_fence, (int64_t)v3d_now_ns() + 2000000000LL);
+		unmap(&surfaces[h]);
+		surfaces[h].used = false;
+		break;
+	}
+	case 3: {                                      /* Draw */
+		v3d_draw_t *d = (v3d_draw_t *)(uintptr_t)r[1];
+		uint64_t    fence = 0;
+		uint32_t    us = 0;
+
+		if (chain_n != 0 || (sent_fence != 0 && !ended(sent_fence))) {
+			ret = -EBUSY;
+			break;
+		}
+		if ((ret = add(d)) == 0 && (ret = submit(&fence)) == 0 &&
+		    (ret = wait(fence, d->timeout_us, &us)) == 0)
+			d->job_us = us;
+		chain_n = 0;
+		slots_release();
+		break;
+	}
+	case 4:                                        /* Add */
+		ret = add((const v3d_draw_t *)(uintptr_t)r[1]);
+		break;
+	case 5: {                                      /* Submit */
+		uint64_t fence = 0;
+
+		if ((ret = submit(&fence)) == 0)
+			r[0] = (long)fence;
+		break;
+	}
+	case 6: {                                      /* Wait */
+		uint32_t us = 0;
+
+		if ((ret = wait((uint64_t)r[1], (uint32_t)r[2], &us)) == 0)
+			r[0] = (long)us;
+		break;
+	}
+	default:
+		ret = -EINVAL;
+		break;
+	}
+	mutex_unlock(&lock);
+	return ret;
+}
+
+void v7_engine_info(void (*out)(const char *line))
+{
+	char     line[160];
+	unsigned n = 0;
+
+	for (unsigned h = 1; h < SURFACES; h++)
+		n += surfaces[h].used;
+	snprintf(line, sizeof line,
+		 "V3D 7.1 engine: %s; %lu jobs, %lu failed, %lu timed out; %u surfaces attached",
+		 ready ? "ready" : "not started", jobs, failures, timeouts, n);
+	out(line);
+}
+
+/* --- the self-test (c.v7module's, at boot and *V3DDriverTest) -------------------------------- */
+
+static uint32_t t_muld(uint32_t a, uint32_t b)
+{
+	return (a * b + 127u) / 255u;
+}
+
+static uint32_t t_over(uint32_t s, uint32_t d, uint32_t a)
+{
+	uint32_t o = 0;
+
+	for (unsigned sh = 0; sh < 32; sh += 8) {
+		uint32_t v = t_muld(s >> sh & 0xFFu, a) + t_muld(d >> sh & 0xFFu, 255u - a);
+
+		o |= (v > 255u ? 255u : v) << sh;
+	}
+	return o;
+}
+
+/* Through V3D_Engine as the Wimp calls it, on two 64 by 64 surfaces in
+ * pool BOs: a fill at &C0 in two clips, a chained blend at 50% (Add,
+ * Submit, Wait), both against the CPU, exact. */
+bool v7_engine_selftest(void)
+{
+	enum { TW = 64, TH = 64 };
+	struct v7_bo *a = v7_bo_create(TW * TH * 4), *b = v7_bo_create(TW * TH * 4);
+	static v3d_draw_t d;
+	uint32_t     *t, *s, ha = 0, hb = 0, bad = 0, fx = 0, fy = 0, got = 0, want = 0;
+	long          r[10];
+	bool          ok = false;
+
+	if (a == NULL || b == NULL || !ready)
+		goto out;
+	t = (uint32_t *)(void *)a->cpu;
+	s = (uint32_t *)(void *)b->cpu;
+	for (uint32_t i = 0; i < TW * TH; i++) {
+		t[i] = 0xFF000000u | (i * 2654435761u >> 8);
+		s[i] = (i * 40503u) ^ 0x5A5A5A5Au;
+	}
+	r[0] = 1; r[1] = (long)(uintptr_t)t; r[2] = TW * TH * 4; r[3] = TW * 4; r[4] = TW; r[5] = TH;
+	if (v7_engine_swi(r) != 0)
+		goto out;
+	ha = (uint32_t)r[0];
+	r[0] = 1; r[1] = (long)(uintptr_t)s;
+	if (v7_engine_swi(r) != 0)
+		goto out;
+	hb = (uint32_t)r[0];
+	{
+		static uint32_t ref[TW * TH];
+
+		memcpy(ref, t, sizeof ref);
+		memset(&d, 0, sizeof d);
+		d.op = V3DE_FILL; d.dst = ha; d.colour = 0xFF3060C0u; d.alpha = 0xC0u;
+		d.rect[0] = 4; d.rect[1] = 4; d.rect[2] = 60; d.rect[3] = 60;
+		d.clip_count = 2;
+		d.clips[0][0] = 0; d.clips[0][1] = 0; d.clips[0][2] = 30; d.clips[0][3] = 30;
+		d.clips[1][0] = 34; d.clips[1][1] = 20; d.clips[1][2] = 64; d.clips[1][3] = 64;
+		r[0] = 3; r[1] = (long)(uintptr_t)&d;
+		if (v7_engine_swi(r) != 0) {
+			v3d_log("V3D 7.1 engine self-test: Draw (fill) refused");
+			goto out;
+		}
+		for (int32_t y = 0; y < TH; y++)
+			for (int32_t x = 0; x < TW; x++) {
+				bool in = x >= 4 && x < 60 && y >= 4 && y < 60 &&
+					  ((x < 30 && y < 30) || (x >= 34 && y >= 20));
+
+				if (in)
+					ref[y * TW + x] = t_over(d.colour, ref[y * TW + x], d.alpha);
+			}
+		memset(&d, 0, sizeof d);
+		d.op = V3DE_BLEND; d.dst = ha; d.src = hb; d.alpha = 0x80u; d.sx = 3; d.sy = 5;
+		d.rect[0] = 10; d.rect[1] = 12; d.rect[2] = 50; d.rect[3] = 40;
+		r[0] = 4; r[1] = (long)(uintptr_t)&d;
+		if (v7_engine_swi(r) != 0) {
+			v3d_log("V3D 7.1 engine self-test: Add (blend) refused");
+			goto out;
+		}
+		r[0] = 5;
+		if (v7_engine_swi(r) != 0) {
+			v3d_log("V3D 7.1 engine self-test: Submit refused");
+			goto out;
+		}
+		r[1] = r[0]; r[0] = 6; r[2] = 200000;
+		if (v7_engine_swi(r) != 0) {
+			v3d_log("V3D 7.1 engine self-test: Wait failed");
+			goto out;
+		}
+		for (int32_t y = 12; y < 40; y++)
+			for (int32_t x = 10; x < 50; x++)
+				ref[y * TW + x] = t_over(s[(y - 12 + 5) * TW + x - 10 + 3], ref[y * TW + x],
+							 0x80u);
+		for (uint32_t i = 0; i < TW * TH; i++)
+			if (t[i] != ref[i] && bad++ == 0) {
+				fx = i % TW;
+				fy = i / TW;
+				got = t[i];
+				want = ref[i];
+			}
+		v3d_log("V3D 7.1 engine self-test: fill in two clips and a chained blend, %u pixels "
+			"differ from the CPU's%s (first (%u, %u) &%08X, wanted &%08X)", (unsigned)bad,
+			bad == 0 ? "" : "", (unsigned)fx, (unsigned)fy, (unsigned)got, (unsigned)want);
+		ok = bad == 0;
+	}
+out:
+	if (hb != 0) {
+		r[0] = 2; r[1] = hb;
+		(void)v7_engine_swi(r);
+	}
+	if (ha != 0) {
+		r[0] = 2; r[1] = ha;
+		(void)v7_engine_swi(r);
+	}
+	v7_bo_put(a);
+	v7_bo_put(b);
+	return ok;
+}
+
+/* --- *V3DEngine Test: the memory the Wimp gives, read by the GPU ---------------------------- */
+
+/* A copy (BLEND at 255) of w by h pixels at (sx, sy) of the surface over
+ * [logical, +bytes) (stride, width, height) into a pool BO, compared with
+ * the CPU's reading of the same memory; nothing outside the pool is
+ * written.  0 differences is a pass. */
+static bool copy_check(const char *what, uint8_t *logical, uint32_t bytes, uint32_t stride,
+		       uint32_t width, uint32_t height, uint32_t sx, uint32_t sy, uint32_t w,
+		       uint32_t h, bool test, void (*out)(const char *line))
+{
+	struct v7_bo *bo = v7_bo_create((uint64_t)w * h * 4u);
+	static v3d_draw_t d;
+	uint32_t      hs = 0, hd = 0, bad = 0, fx = 0, fy = 0, got = 0, want = 0, *t;
+	long          r[10];
+	char          line[200];
+	int           ret = 0;
+
+	if (bo == NULL) {
+		out("V3D 7.1 engine test: no pool memory");
+		return false;
+	}
+	t = (uint32_t *)(void *)bo->cpu;
+	memset(t, 0x5A, (size_t)w * h * 4u);
+	mutex_lock(&lock);
+	test_attach = test;
+	ret = attach(logical, bytes, stride, width, height, &hs);
+	test_attach = false;
+	if (ret == 0)
+		ret = attach(bo->cpu, w * h * 4u, w * 4u, w, h, &hd);
+	mutex_unlock(&lock);
+	if (ret == 0) {
+		memset(&d, 0, sizeof d);
+		d.op = V3DE_BLEND; d.dst = hd; d.src = hs; d.alpha = 255u;
+		d.sx = (int32_t)sx; d.sy = (int32_t)sy;
+		d.rect[2] = (int32_t)w; d.rect[3] = (int32_t)h;
+		r[0] = 3; r[1] = (long)(uintptr_t)&d;
+		ret = v7_engine_swi(r);
+	}
+	if (ret == 0)
+		for (uint32_t y = 0; y < h; y++)
+			for (uint32_t x = 0; x < w; x++) {
+				uint32_t p;
+
+				memcpy(&p, logical + (sy + y) * stride + (sx + x) * 4u, 4);
+				if (t[y * w + x] != p && bad++ == 0) {
+					fx = x;
+					fy = y;
+					got = t[y * w + x];
+					want = p;
+				}
+			}
+	snprintf(line, sizeof line,
+		 "V3D 7.1 engine test: %s (&%lX, %u by %u, stride %u): copy %u by %u at (%u, %u): %s; "
+		 "%u pixels differ (first (%u, %u) GPU &%08X CPU &%08X) in %u us",
+		 what, (unsigned long)(uintptr_t)logical, (unsigned)width, (unsigned)height,
+		 (unsigned)stride, (unsigned)w, (unsigned)h, (unsigned)sx, (unsigned)sy,
+		 ret == 0 ? "done" : "REFUSED", (unsigned)bad, (unsigned)fx, (unsigned)fy,
+		 (unsigned)got, (unsigned)want, (unsigned)d.job_us);
+	out(line);
+	if (ret != 0) {
+		snprintf(line, sizeof line, "  (error %d)", ret);
+		out(line);
+	}
+	mutex_lock(&lock);
+	if (hd != 0) {
+		unmap(&surfaces[hd]);
+		surfaces[hd].used = false;
+	}
+	if (hs != 0) {
+		unmap(&surfaces[hs]);
+		surfaces[hs].used = false;
+	}
+	mutex_unlock(&lock);
+	v7_bo_put(bo);
+	return ret == 0 && bad == 0;
+}
+
+/* The three kinds of memory a caller gives: RAM of the module's own
+ * (cached, page by page: the Window buffers' path), the framestore
+ * (OS_Screen 23's run) and the Window buffers area itself if there is
+ * one; each read by the GPU into the pool and compared. */
+void v7_engine_test(void (*out)(const char *line))
+{
+	long  base = 0, size = 0, phys = 0;
+	char  line[160];
+	unsigned pass = 0, fail = 0;
+
+	if (!ready) {
+		out("V3D 7.1 engine test: the engine has not started");
+		return;
+	}
+	{
+		uint32_t *ram = malloc(256u * 200u * 4u + 64u);
+
+		if (ram != NULL) {
+			uint32_t *p = (uint32_t *)(void *)((uint8_t *)ram + 36);   /* not page aligned */
+
+			for (uint32_t i = 0; i < 256u * 200u; i++)
+				p[i] = i * 2654435761u;
+			if (copy_check("module RAM, cached", (uint8_t *)p, 256u * 200u * 4u, 1024u, 256u,
+				    200u, 17u, 9u, 200u, 150u, true, out)) pass++; else fail++;
+			free(ram);
+		}
+	}
+	if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &phys) == NULL && size > 0) {
+		long w = 0, h = 0, l2bpp = 0, stride = 0;
+
+		(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 11L, &w);
+		(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 12L, &h);
+		(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 9L, &l2bpp);
+		(void)_swix(OS_ReadModeVariable, _INR(0, 1) | _OUT(2), -1L, 6L, &stride);
+		snprintf(line, sizeof line, "V3D 7.1 engine test: framestore &%lX, %ld bytes, physical "
+			 "&%lX; mode %ld by %ld, log2 bpp %ld, %ld bytes a row", (unsigned long)base,
+			 size, (unsigned long)phys, w + 1, h + 1, l2bpp, stride);
+		out(line);
+		if (l2bpp == 5 && w >= 255 && h >= 199) {
+			if (copy_check("framestore", (uint8_t *)(uintptr_t)base, (uint32_t)size,
+				       (uint32_t)stride, (uint32_t)(w + 1), (uint32_t)(h + 1), 100u, 80u,
+				       256u, 200u, false, out))
+				pass++;
+			else
+				fail++;
+		}
+	}
+	{
+		long n = -1, da_size = 0, da_base = 0;
+		const char *name = NULL;
+
+		while (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(1), 3L, n, &n) == NULL && n != -1)
+			if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, n,
+				  &da_size, &da_base, &name) == NULL && name != NULL &&
+			    strcmp(name, "Window buffers") == 0)
+				break;
+		if (n != -1 && da_size >= 256 * 64 * 4)
+			if (copy_check("Window buffers", (uint8_t *)(uintptr_t)da_base, (uint32_t)da_size,
+				    1024u, 256u, (uint32_t)(da_size / 1024), 0u, 0u, 256u, 64u, false,
+				    out)) pass++; else fail++;
+		else
+			out("V3D 7.1 engine test: no Window buffers area (or under 64 KB) to read");
+	}
+	snprintf(line, sizeof line, "V3D 7.1 engine test: %u passed, %u failed", pass, fail);
+	out(line);
+}

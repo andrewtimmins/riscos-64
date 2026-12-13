@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""soak: the network and device reliability suite (Tools/reliable/ReadMe).
+
+  soak --qemu N [options]            against rq instance N (Tools/qemu/rq), which
+                                     this starts, restarts and drives through its
+                                     monitor (link pulls, USB hot-plug)
+  soak --board HOST [options]        against a real board through RemoteDebug
+                                     (Tools/pi/rd); read-only apart from files
+                                     under $.Scratch.treliable; never reboots,
+                                     never takes an interface down
+
+Options:
+  --tests a,b,...     which tests (default: all that the target can run);
+                      --list shows them
+  --quick             fewer iterations and shorter runs (a smoke pass)
+  --host-ip ADDR      this machine's address as the board sees it (board only;
+                      the HTTP server and the TCP peers are here)
+  --disc PATH         where the disc tests write (default <boot disc>.$.Scratch.treliable)
+  --disc-mb N         size of the write-read-verify file (default 1024; QEMU 256)
+  --dir-files N       files in the large-directory test (default 10000)
+  --bulk-minutes M    length of the 4-stream TCP test (default 10)
+  --allow-reboot      the reboot loop on a board (the coordinator only)
+  --kernel IMG        QEMU: the kernel8.img to boot (rq's default otherwise)
+  --report FILE       the report (default Backups/reliable/<board>-<DD-MM-YYYY>.md)
+
+Every test prints PASS, FAIL or SKIP with numbers, and the report holds the
+table and each test's notes.  Exit status 0 if nothing failed.
+"""
+import argparse
+import datetime
+import hashlib
+import http.server
+import importlib.machinery
+import importlib.util
+import os
+import random
+import re
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TREE = os.path.realpath(os.path.join(HERE, "..", ".."))
+RQ = os.path.join(TREE, "Tools", "qemu", "rq")
+RD = os.path.join(TREE, "Tools", "pi", "rd")
+
+_l = importlib.machinery.SourceFileLoader("rdmod", RD)
+_s = importlib.util.spec_from_loader("rdmod", _l)
+rdmod = importlib.util.module_from_spec(_s)
+_l.exec_module(rdmod)
+
+
+class Skip(Exception):
+    pass
+
+
+# --- the target ---------------------------------------------------------------
+
+class Target:
+    """What a test needs from the machine: run a command, move files, and,
+    on QEMU only, the monitor and the serial log."""
+
+    def __init__(self, a):
+        self.a = a
+        self.qemu = a.qemu is not None
+        if self.qemu:
+            self.n = a.qemu
+            self.host = "127.0.0.1:%d" % (24000 + 10 * self.n)
+            self.peer = "10.0.2.2"           # this machine, from the guest (slirp)
+            self.rq_home = os.environ.get("RQ_HOME", "/projects/riscos-64/qemu")
+            self.name = "qemu-pi3"
+        else:
+            self.host = a.board
+            self.peer = a.host_ip
+            self.name = a.name or ("board-" + a.board.split(":")[0])
+        self.fwd = {}
+
+    # RemoteDebug
+    def cmd(self, line, timeout=110, check=False):
+        """The command's output; with check, an error raises."""
+        old = rdmod.TIMEOUT
+        rdmod.TIMEOUT = timeout
+        try:
+            c = rdmod.Conn(self.host)
+            try:
+                return rdmod.run(c, line, echo=False).decode("latin-1").replace("\r", "")
+            finally:
+                c.close()
+        except (rdmod.Fail, OSError) as e:
+            if check:
+                raise
+            return "ERROR: %s" % e
+        finally:
+            rdmod.TIMEOUT = old
+
+    def alive(self, timeout=15):
+        t0 = time.time()
+        out = self.cmd("Echo alive", timeout=timeout)
+        return out.strip().startswith("alive"), time.time() - t0
+
+    def rd(self, *args, timeout=900):
+        return subprocess.run([RD, self.host] + list(args), capture_output=True, text=True,
+                              timeout=timeout)
+
+    # QEMU
+    def need_qemu(self):
+        if not self.qemu:
+            raise Skip("needs QEMU's monitor (a board's cable or USB is pulled by hand)")
+
+    def mon(self, line):
+        self.need_qemu()
+        r = subprocess.run([RQ, "mon", str(self.n), line], capture_output=True, text=True,
+                           timeout=30)
+        return r.stdout + r.stderr
+
+    def log_path(self):
+        return os.path.join(self.rq_home, "run", str(self.n), "serial.log")
+
+    def log(self):
+        try:
+            with open(self.log_path(), "rb") as f:
+                return f.read().decode("latin-1")
+        except OSError:
+            return ""
+
+    def forward(self, proto, guest_port):
+        """A host port that reaches guest_port (QEMU adds a forward; a board is direct)."""
+        if not self.qemu:
+            return self.host.split(":")[0], guest_port
+        key = (proto, guest_port)
+        if key not in self.fwd:
+            hp = 25000 + 100 * self.n + len(self.fwd)
+            self.mon("hostfwd_add n0 %s:127.0.0.1:%d-:%d" % (proto, hp, guest_port))
+            self.fwd[key] = hp
+        return "127.0.0.1", self.fwd[key]
+
+    def qemu_died(self, r, what, cycle):
+        """QEMU itself gone (not the guest): restart it and end the test as a SKIP.
+        QEMU 11.1.2's raspi3b asserts on a USB unplug after a few cycles
+        ("hw/usb/core.c:751: usb_ep_get: Assertion `dev != NULL' failed",
+        reproduced 12/12/2026 with three usb-net plugs and no guest log after)."""
+        st = subprocess.run([RQ, "list"], capture_output=True, text=True).stdout
+        if re.search(r"^%d\s+running" % self.n, st, re.M):
+            return
+        r.note("QEMU itself stopped at %s %d (its USB host emulation asserts on unplug: "
+               "usb_ep_get dev != NULL); restarted" % (what, cycle))
+        self.rq("start", str(self.n), "--wait", *self.kernel_args())
+        raise Skip("QEMU's USB hot-unplug fails after %d cycles: needs a board, by hand" % cycle)
+
+    def kernel_args(self):
+        return ["-k", self.a.kernel] if self.a.kernel else []
+
+    def rq(self, *args, timeout=1200):
+        return subprocess.run([RQ] + list(args), capture_output=True, text=True, timeout=timeout)
+
+
+# --- the host's side: an HTTP server of pattern files ----------------------------
+
+def pattern(n, seed=0):
+    r = random.Random(seed)
+    return r.randbytes(n)
+
+
+class Files:
+    def __init__(self, root):
+        self.root = root
+        self.crc = {}
+
+    def make(self, name, n, seed):
+        p = os.path.join(self.root, name)
+        if not os.path.exists(p):
+            with open(p, "wb") as f:
+                left, s = n, seed
+                while left > 0:
+                    k = min(left, 1 << 22)
+                    f.write(pattern(k, s))
+                    left -= k
+                    s += 1
+        with open(p, "rb") as f:
+            c = 0
+            while True:
+                b = f.read(1 << 22)
+                if not b:
+                    break
+                c = zlib.crc32(b, c)
+        self.crc[name] = (n, c & 0xFFFFFFFF)
+        return p
+
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+def http_server(root):
+    h = lambda *a, **k: Quiet(*a, directory=root, **k)
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    s = socketserver.ThreadingTCPServer(("0.0.0.0", 0), h)
+    s.daemon_threads = True
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, s.server_address[1]
+
+
+# --- results --------------------------------------------------------------------
+
+class Result:
+    def __init__(self, name):
+        self.name = name
+        self.status = "PASS"
+        self.numbers = []
+        self.notes = []
+        self.t0 = time.time()
+
+    def num(self, label, value):
+        self.numbers.append("%s %s" % (label, value))
+
+    def note(self, text):
+        self.notes.append(text)
+        print("    " + text, flush=True)
+
+    def fail(self, why):
+        self.status = "FAIL"
+        self.note("FAIL: " + why)
+
+
+def ifaces_from_dhcpinfo(out):
+    """{name: {state, link, ip}} from *DHCPInfo."""
+    d, cur = {}, None
+    for line in out.splitlines():
+        m = re.match(r"(\w[\w ]*?)\s*[:@]\s*(.*)", line.strip())
+        if not m:
+            continue
+        k, v = m.group(1).strip(), m.group(2).strip()
+        if k == "Interface":
+            cur = d.setdefault(v, {})
+        elif cur is not None:
+            cur[k] = v
+    return d
+
+
+def serial_times(log, pattern_re):
+    """(seconds, line) of each serial line matching, from the DHCP lines'
+    "at N.NN s" or the kernel's "[   N.NNN]" stamp."""
+    out = []
+    for line in log.splitlines():
+        if re.search(pattern_re, line):
+            m = re.search(r"at (\d+)\.(\d\d) s", line) or re.search(r"\[\s*(\d+)\.(\d+)\]", line)
+            out.append((float("%s.%s" % m.groups()) if m else None, line.strip()))
+    return out
+
+
+# --- the tests --------------------------------------------------------------------
+
+def t_boot_dhcp(t, a, r):
+    """DHCP at boot on every interface with no configuration of its own."""
+    if t.qemu:
+        # A cold boot, then a second USB adaptor that the card's Startup does
+        # not name (it names ej0 and wl0): the board-independent case of the
+        # Pi 5's ge0.  It must come under DHCP with no command.
+        t.rq("stop", str(t.n))
+        t0 = time.time()
+        p = t.rq("start", str(t.n), *t.kernel_args())
+        p = t.rq("wait", str(t.n), "900")
+        # The second adaptor, which nothing names, plugged as soon as rd
+        # answers.  Given on QEMU's command line it took the earlier hub
+        # port and became ej0 (rq's own, the forwarded one, became ej1:
+        # names follow the order of enumeration); plugged before the guest
+        # had started USB, QEMU 11.1.2 stopped on its usb_ep_get assertion.
+        t.mon("netdev_add user,id=nb1,net=10.0.3.0/24")
+        t.mon("device_add usb-net,netdev=nb1,id=nic1")
+        r.note(p.stdout.strip().splitlines()[-1] if p.stdout.strip() else p.stderr.strip())
+        r.num("boot to rd s", "%.0f" % (time.time() - t0))
+        time.sleep(30)                          # "within about 30 s of the desktop"
+        log = t.log()
+        if not re.search(r"EtherUSB: ej1 is ", log):
+            r.fail("the second adaptor never appeared as ej1")
+        for name in ("ej0", "ej1"):
+            b = serial_times(log, r"DHCP: %s: bound to" % name)
+            if b:
+                r.num("%s bound at s" % name, b[0][0])
+                if name == "ej0" and b[0][0] is not None and b[0][0] > a.dhcp_limit:
+                    r.fail("%s bound at %.1f s, after %d s" % (name, b[0][0], a.dhcp_limit))
+            else:
+                r.fail("%s never bound (no 'DHCP: %s: bound to' line)" % (name, name))
+        info = ifaces_from_dhcpinfo(t.cmd("DHCPInfo"))
+        r.note("DHCPInfo: " + ", ".join("%s %s" % (k, v.get("State", "?")) for k, v in info.items()))
+    else:
+        out = t.cmd("DHCPInfo")
+        info = ifaces_from_dhcpinfo(out)
+        ifc = t.cmd("IfConfig -a")
+        names = sorted(set(re.findall(r"^(\w+\d+):", ifc, re.M)) - {"lo0"})
+        r.note("interfaces: %s" % ", ".join(names))
+        for nm in names:
+            st = info.get(nm, {}).get("State")
+            link = info.get(nm, {}).get("Link", "")
+            if st is None:
+                r.fail("%s is not under DHCP (not in *DHCPInfo)" % nm)
+            elif st != "BOUND" and "up" in link:
+                r.fail("%s link up but DHCP %s" % (nm, st))
+            r.num(nm, st or "none")
+
+
+def t_link_flap(t, a, r):
+    """Cable pulled and put back (QEMU set_link), N times: lease kept, renewed, rd back."""
+    t.need_qemu()
+    n = 3 if a.quick else 10
+    worst = 0.0
+    for i in range(n):
+        # The adaptor's side (the guest's driver sees its link go), and the
+        # network's (nothing gets through meanwhile either way).
+        t.mon("set_link usb-net.0 off")
+        t.mon("set_link n0 off")
+        time.sleep(5)
+        t.mon("set_link n0 on")
+        t.mon("set_link usb-net.0 on")
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            ok, _ = t.alive(10)
+            if ok:
+                break
+            time.sleep(1)
+        else:
+            r.fail("cycle %d: rd did not answer within 60 s of the link coming back" % (i + 1))
+            return
+        worst = max(worst, time.time() - t0)
+    log = t.log()
+    r.num("cycles", n)
+    r.num("worst rd back s", "%.1f" % worst)
+    downs = len(re.findall(r"DHCP: ej0: the link is down", log))
+    renews = len(re.findall(r"DHCP: ej0: back; renewing", log))
+    r.num("link-down lines", downs)
+    r.num("renewals", renews)
+    if downs == 0 and not re.search(r"cdce: device \d+ notification, 8 bytes: A1 00 00", log):
+        # QEMU 11.1's usb-net only ever says "connected" (NETWORK_CONNECTION 1),
+        # whatever set_link does: the guest cannot see the cable go.  What is
+        # tested here is that traffic comes back; the link's going is a
+        # board's test (a cable pulled by hand).
+        r.note("QEMU's usb-net sent no NETWORK_CONNECTION 0: link detection not testable here")
+        return
+    if downs < n:
+        r.fail("DHCP saw %d of %d link drops (the driver's link status, DCI4Stats)" % (downs, n))
+    if renews < min(downs, n):
+        r.fail("only %d renewals after %d drops" % (renews, downs))
+
+
+def t_usb_eth_hotplug(t, a, r):
+    """A USB Ethernet adaptor plugged and pulled N times: comes up, gets a lease, leaves cleanly."""
+    t.need_qemu()
+    n = 5 if a.quick else 50
+    t.mon("netdev_add user,id=hp0,net=10.0.4.0/24")
+    seen = bound = 0
+    worst_bind = 0.0
+    for i in range(n):
+        before = len(t.log())
+        t.mon("device_add usb-net,netdev=hp0,id=hpnic")
+        t0 = time.time()
+        got = False
+        # 40 s for a lease; 10 s once three plugs in a row have had none
+        while time.time() - t0 < (10 if i >= 3 and bound == 0 else 40):
+            new = t.log()[before:]
+            if re.search(r"DHCP: ej\d+: bound to 10\.0\.4\.", new):
+                got = True
+                worst_bind = max(worst_bind, time.time() - t0)
+                break
+            time.sleep(0.5)
+        if re.search(r"EtherUSB: ej\d+ is ", t.log()[before:]):
+            seen += 1
+        bound += got
+        t.mon("device_del hpnic")
+        time.sleep(3)
+        t.qemu_died(r, "unplug", i + 1)
+        ok, _ = t.alive(15)
+        if not ok:
+            r.fail("cycle %d: rd stopped answering after the unplug" % (i + 1))
+            break
+    r.num("cycles", n)
+    r.num("seen", seen)
+    r.num("bound", bound)
+    r.num("worst bind s", "%.1f" % worst_bind)
+    if bound < n:
+        r.fail("the plugged adaptor got a lease %d times in %d (nothing named it in Startup)" % (bound, n))
+
+
+def t_dns(t, a, r):
+    """Name lookups through the Resolver, N times."""
+    n = 100 if a.quick else 1000
+    names = ["www.bbc.co.uk", "www.gov.uk", "www.google.com", "github.com", "www.raspberrypi.com",
+             "www.wikipedia.org", "riscosopen.org", "www.debian.org"]
+    fails, times = 0, []
+    for i in range(n):
+        nm = names[i % len(names)]
+        t0 = time.time()
+        out = t.cmd("Ping -c 1 %s" % nm, timeout=30)
+        times.append(time.time() - t0)
+        if not re.search(r"PING %s \(\d+\.\d+\.\d+\.\d+\)" % re.escape(nm), out):
+            fails += 1
+            if fails <= 5:
+                r.note("lookup %d (%s): %s" % (i + 1, nm, out.strip()[:120]))
+    times.sort()
+    r.num("lookups", n)
+    r.num("failed", fails)
+    r.num("median s", "%.2f" % times[len(times) // 2])
+    r.num("worst s", "%.2f" % times[-1])
+    if fails:
+        r.fail("%d of %d lookups failed" % (fails, n))
+
+
+def t_tcp_short(t, a, r):
+    """Short TCP connections: each an rd connection in and an HTTP fetch out."""
+    n = 100 if a.quick else 1000
+    name = "small.bin"
+    size, crc = a.files.crc[name]
+    url = "http://%s:%d/%s" % (t.peer, a.http_port, name)
+    fails, times = 0, []
+    for i in range(n):
+        t0 = time.time()
+        out = t.cmd("InetFetch -crc %s" % url, timeout=30)
+        times.append(time.time() - t0)
+        m = re.search(r"InetFetch: (\d+) (?:body )?bytes[^,]*, CRC-32 &([0-9A-F]{8})", out)
+        if not m or int(m.group(1)) != size or int(m.group(2), 16) != crc:
+            fails += 1
+            if fails <= 5:
+                r.note("connection %d: %s" % (i + 1, out.strip()[:160]))
+    times.sort()
+    r.num("connections", n)
+    r.num("failed", fails)
+    r.num("median s", "%.2f" % times[len(times) // 2])
+    r.num("worst s", "%.2f" % times[-1])
+    if fails:
+        r.fail("%d of %d fetches failed or came back wrong" % (fails, n))
+
+
+def upload_once(t, port, nbytes, timeout):
+    """*InetFetch -listen port nbytes on the machine; this end connects and reads.
+    (bytes, crc ok, seconds)."""
+    box = {}
+
+    def remote():
+        box["out"] = t.cmd("InetFetch -listen %d %d" % (port, nbytes), timeout=timeout)
+    th = threading.Thread(target=remote, daemon=True)
+    th.start()
+    host, hp = t.forward("tcp", port)
+    s = None
+    for _ in range(40):
+        time.sleep(0.5)
+        try:
+            s = socket.create_connection((host, hp), timeout=30)
+            s.settimeout(timeout)
+            first = s.recv(65536)
+            if not first:                      # QEMU's forward accepts before the guest does
+                s.close()
+                s = None
+                continue
+            break
+        except OSError:
+            s = None
+    if s is None:
+        th.join(timeout)
+        return 0, False, 0.0, box.get("out", "")
+    t0 = time.time()
+    got, crc = len(first), zlib.crc32(first)
+    want = 0
+    ok = True
+    # the machine's pattern: byte i is i*7 + i/256
+    def pat(off, n):
+        return bytes(((off + i) * 7 + ((off + i) >> 8)) & 0xFF for i in range(n))
+    if first != pat(0, len(first)):
+        ok = False
+    try:
+        while True:
+            b = s.recv(1 << 20)
+            if not b:
+                break
+            if ok and got < (1 << 20) and b != pat(got, len(b)):
+                ok = False                       # the first MB checked byte for byte
+            crc = zlib.crc32(b, crc)
+            got += len(b)
+    except OSError:
+        pass
+    dt = time.time() - t0
+    s.close()
+    th.join(timeout)
+    out = box.get("out", "")
+    m = re.search(r"InetFetch: (\d+) bytes sent, CRC-32 &([0-9A-F]{8})", out)
+    if not m or int(m.group(1)) != got or int(m.group(2), 16) != (crc & 0xFFFFFFFF) or got != nbytes:
+        ok = False
+    return got, ok, dt, out
+
+
+def echo_once(t, port, data, timeout):
+    box = {}
+
+    def remote():
+        box["out"] = t.cmd("InetFetch -listen %d" % port, timeout=timeout)
+    th = threading.Thread(target=remote, daemon=True)
+    th.start()
+    host, hp = t.forward("tcp", port)
+    back = bytearray()
+    t0 = time.time()
+    for _ in range(40):
+        time.sleep(0.5)
+        try:
+            s = socket.create_connection((host, hp), timeout=30)
+        except OSError:
+            continue
+        s.settimeout(timeout)
+        try:
+            def reader():
+                try:
+                    while True:
+                        b = s.recv(1 << 20)
+                        if not b:
+                            break
+                        back.extend(b)
+                except OSError:
+                    pass
+            rt = threading.Thread(target=reader, daemon=True)
+            rt.start()
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            rt.join(timeout)
+        except OSError:
+            pass
+        s.close()
+        if back:
+            break
+    th.join(timeout)
+    return bytes(back) == data, len(back), time.time() - t0, box.get("out", "")
+
+
+def t_tcp_bulk(t, a, r):
+    """Four long TCP streams at once, two each way, checksummed, for M minutes."""
+    minutes = 1 if a.quick else a.bulk_minutes
+    end = time.time() + minutes * 60
+    big = "big.bin"
+    size, crc = a.files.crc[big]
+    url = "http://%s:%d/%s" % (t.peer, a.http_port, big)
+    stats = {k: [0, 0, 0, 0.0] for k in ("down1", "down2", "up1", "up2")}   # runs, errors, bytes, secs
+    lock = threading.Lock()
+    tmo = 100
+
+    def down(k):
+        while time.time() < end:
+            t0 = time.time()
+            out = t.cmd("InetFetch -crc %s" % url, timeout=tmo)
+            dt = time.time() - t0
+            m = re.search(r"InetFetch: (\d+) (?:body )?bytes[^,]*, CRC-32 &([0-9A-F]{8}), (\d+)\.(\d\d) s", out)
+            with lock:
+                s = stats[k]
+                s[0] += 1
+                if m and int(m.group(1)) == size and int(m.group(2), 16) == crc:
+                    s[2] += size
+                    s[3] += int(m.group(3)) + int(m.group(4)) / 100
+                else:
+                    s[1] += 1
+                    r.note("%s run %d: %s" % (k, s[0], out.strip()[-160:]))
+
+    # The machine sending: rd get of a file put there first, compared here
+    # byte for byte (and by rd against the CRC the machine sends).  Through
+    # RemoteDebug's own connection, so no forwarded port is needed: a host
+    # connection into QEMU's *InetFetch -listen (upload_once) hung with
+    # slirp's forward accepting before the guest listened (12/12/2026).
+    up_local = os.path.join(a.work, "files", "big.bin")
+    up_remote = disc_path(t, a) + ".upsrc"
+    t.cmd("CDir %s" % disc_path(t, a).rsplit(".", 1)[0])
+    t.cmd("CDir %s" % disc_path(t, a))
+    p = t.rd("put", up_local, up_remote, "FFD", timeout=1800)
+    want = open(up_local, "rb").read()
+
+    def up(k, port):
+        back = os.path.join(a.work, k + ".bin")
+        while time.time() < end:
+            t0 = time.time()
+            q = t.rd("get", up_remote, back, timeout=600)
+            dt = time.time() - t0
+            try:
+                got = open(back, "rb").read()
+            except OSError:
+                got = b""
+            ok = q.returncode == 0 and got == want
+            with lock:
+                s = stats[k]
+                s[0] += 1
+                if ok:
+                    s[2] += len(got)
+                    s[3] += dt
+                else:
+                    s[1] += 1
+                    first = next((i for i in range(min(len(got), len(want))) if got[i] != want[i]), None)
+                    r.note("%s run %d: %d bytes back, first difference at %s; %s" %
+                           (k, s[0], len(got), first, q.stderr.strip()[-120:]))
+
+    ths = [threading.Thread(target=down, args=("down1",)), threading.Thread(target=down, args=("down2",)),
+           threading.Thread(target=up, args=("up1", 5601)), threading.Thread(target=up, args=("up2", 5602))]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join()
+    errs = 0
+    for k, s in stats.items():
+        rate = s[2] / s[3] / 1e6 if s[3] else 0
+        r.num(k, "%d runs, %d errors, %.1f MB, %.2f MB/s" % (s[0], s[1], s[2] / 1e6, rate))
+        errs += s[1]
+        if s[0] == 0:
+            r.fail("%s never completed a run" % k)
+    t.cmd("Delete %s" % up_remote)
+    if errs:
+        r.fail("%d runs failed or came back wrong" % errs)
+    ok2, lat = t.alive(15)
+    if not ok2:
+        r.fail("rd did not answer after the transfers")
+
+
+def t_udp_flood(t, a, r):
+    """A UDP flood at a closed port for 30 s: the machine stays answering, and TCP works after."""
+    host, hp = t.forward("udp", 5700)
+    secs = 10 if a.quick else 30
+    stop = time.time() + secs
+    sent = [0]
+
+    def flood():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pkt = os.urandom(1200)
+        while time.time() < stop:
+            try:
+                s.sendto(pkt, (host, hp))
+                sent[0] += 1
+            except OSError:
+                time.sleep(0.001)
+    ths = [threading.Thread(target=flood) for _ in range(2)]
+    for th in ths:
+        th.start()
+    lats, misses = [], 0
+    while time.time() < stop:
+        ok, lat = t.alive(20)
+        lats.append(lat)
+        misses += not ok
+        time.sleep(1)
+    for th in ths:
+        th.join()
+    time.sleep(3)
+    ok, lat = t.alive(20)
+    size, crc = a.files.crc["small.bin"]
+    out = t.cmd("InetFetch -crc http://%s:%d/small.bin" % (t.peer, a.http_port), timeout=30)
+    after = bool(re.search(r"CRC-32 &%08X" % crc, out))
+    r.num("datagrams sent", sent[0])
+    r.num("rd during, worst s", "%.2f" % max(lats) if lats else "-")
+    r.num("rd misses", misses)
+    r.num("after", "rd %s, fetch %s" % ("ok" if ok else "NO", "ok" if after else "NO"))
+    if misses:
+        r.fail("rd missed %d of %d during the flood" % (misses, len(lats)))
+    if not (ok and after):
+        r.fail("not working after the flood")
+
+
+def t_icmp(t, a, r):
+    """ICMP echo out of the machine (and in, on a board)."""
+    n = 10 if a.quick else 50
+    target = t.peer
+    out = t.cmd("Ping -c %d %s" % (n, target), timeout=n * 2 + 20)
+    m = re.search(r"(\d+) packets transmitted, (\d+) (packets )?received", out)
+    if not m:
+        r.fail("no statistics: %s" % out.strip()[-160:])
+        return
+    sent, got = int(m.group(1)), int(m.group(2))
+    r.num("out", "%d/%d" % (got, sent))
+    if got < sent:
+        r.fail("%d of %d echoes lost" % (sent - got, sent))
+    if not t.qemu:
+        p = subprocess.run(["ping", "-c", str(n), "-i", "0.2", t.host.split(":")[0]],
+                           capture_output=True, text=True)
+        m = re.search(r"(\d+) packets transmitted, (\d+) received", p.stdout)
+        if m:
+            r.num("in", "%s/%s" % (m.group(2), m.group(1)))
+            if m.group(1) != m.group(2):
+                r.fail("echoes to the board lost")
+
+
+def t_ipv6(t, a, r):
+    """IPv6 SLAAC: a global address from the router's advertisement, and Ping6 to the router."""
+    out = t.cmd("IPv6")
+    addrs = re.findall(r"([0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7})", out, re.I)
+    glob = [x for x in addrs if not x.lower().startswith("fe80")]
+    r.note("IPv6: " + " ".join(out.split())[:300])
+    r.num("global addresses", len(glob))
+    if not glob:
+        r.fail("no global address by SLAAC")
+        return
+    gw = "fec0::2" if t.qemu else None
+    if gw:
+        out = t.cmd("Ping6 -c 5 %s" % gw, timeout=30)
+        m = re.search(r"(\d+) packets transmitted, (\d+) (packets )?received", out)
+        r.num("ping6", "%s/%s" % (m.group(2), m.group(1)) if m else "none")
+        if not m or m.group(1) != m.group(2):
+            r.fail("Ping6 to %s: %s" % (gw, out.strip()[-120:]))
+
+
+def usb_devices(t):
+    """The device lines of *USBInfo ("  2   0   2  0/ 0 QEMU QEMU USB Keyboard")."""
+    out = t.cmd("USBInfo")
+    return re.findall(r"(?m)^\s*\d+\s+\d+\s+\d+\s+\d+/\s*\d+\s+(.*)$", out)
+
+
+def t_usb_input_hotplug(t, a, r):
+    """USB keyboard and mouse plugged and pulled N times; the machine keeps going."""
+    t.need_qemu()
+    n = 5 if a.quick else 50
+    misses = left = 0
+    base_log = len(t.log())
+    devs = usb_devices(t)
+    base_kb, base_ms = sum("Keyboard" in d for d in devs), sum("Mouse" in d for d in devs)
+    for i in range(n):
+        t.mon("device_add usb-kbd,id=hk")
+        t.mon("device_add usb-mouse,id=hm")
+        time.sleep(3)
+        devs = usb_devices(t)
+        kb, ms = sum("Keyboard" in d for d in devs), sum("Mouse" in d for d in devs)
+        if kb < base_kb + 1 or ms < base_ms + 1:
+            misses += 1
+            if misses <= 3:
+                r.note("cycle %d: plugged, *USBInfo shows %d keyboards, %d mice" % (i + 1, kb, ms))
+        t.mon("device_del hk")
+        t.mon("device_del hm")
+        time.sleep(3)
+        t.qemu_died(r, "unplug", i + 1)
+        devs = usb_devices(t)
+        if sum("Keyboard" in d for d in devs) != base_kb or sum("Mouse" in d for d in devs) != base_ms:
+            left += 1
+        ok, _ = t.alive(15)
+        if not ok:
+            r.fail("cycle %d: rd stopped answering" % (i + 1))
+            break
+    log = t.log()[base_log:]
+    r.num("cycles", n)
+    r.num("not seen when plugged", misses)
+    r.num("still listed when pulled", left)
+    if misses:
+        r.fail("a plugged keyboard or mouse was not listed %d times" % misses)
+    if left:
+        r.fail("a pulled keyboard or mouse stayed listed %d times" % left)
+    bad = re.findall(r"(?im)^.*(abort|data abort|panic|stack overflow|assert).*$", log)
+    if bad:
+        r.fail("the log says: %s" % bad[0][:160])
+
+
+def fat_image(path, mb):
+    with open(path, "wb") as f:
+        f.truncate(mb << 20)
+    subprocess.run(["mkfs.vfat", "-n", "SOAKUSB", path], capture_output=True, check=True)
+
+
+def t_usb_storage_hotplug(t, a, r):
+    """A USB disc plugged, read and pulled N times."""
+    t.need_qemu()
+    n = 5 if a.quick else 50
+    img = os.path.join(a.work, "usbdisc.img")
+    fat_image(img, 64)
+    subprocess.run(["mcopy", "-i", img, os.path.join(a.work, "files", "small.bin"), "::small.bin"],
+                   capture_output=True)
+    seen = 0
+    for i in range(n):
+        t.mon("drive_add 0 if=none,id=hpd,file=%s,format=raw" % img)
+        t.mon("device_add usb-storage,drive=hpd,id=hps")
+        ok = False
+        for _ in range(20):
+            time.sleep(1)
+            out = t.cmd("Cat FatFS::SOAKUSB.$", timeout=20)
+            if "small" in out.lower():
+                ok = True
+                break
+        seen += ok
+        if not ok and seen == 0 and i == 0:
+            r.note("first plug: %s" % out.strip()[:200])
+        t.mon("device_del hps")
+        time.sleep(2)
+        t.qemu_died(r, "unplug", i + 1)
+        alive, _ = t.alive(15)
+        if not alive:
+            r.fail("cycle %d: rd stopped answering after the unplug" % (i + 1))
+            break
+    r.num("cycles", n)
+    r.num("mounted and listed", seen)
+    if seen < n:
+        r.fail("the disc was seen %d times in %d" % (seen, n))
+
+
+def disc_path(t, a):
+    return a.disc or "$.Scratch.treliable"
+
+
+def t_disc_verify(t, a, r):
+    """Write, drop the caches, read back and compare a big file (the boot disc)."""
+    mb = 64 if a.quick else a.disc_mb
+    d = disc_path(t, a)
+    t.cmd("CDir %s" % d.rsplit(".", 1)[0])
+    t.cmd("CDir %s" % d)
+    local = os.path.join(a.work, "disc.bin")
+    with open(local, "wb") as f:
+        for i in range(mb):
+            f.write(pattern(1 << 20, 1000 + i))
+    want = hashlib.sha256(open(local, "rb").read()).hexdigest()
+    remote = d + ".big"
+    t0 = time.time()
+    p = t.rd("put", local, remote, "FFD", timeout=7200)
+    tw = time.time() - t0
+    if p.returncode != 0:
+        r.fail("put: %s" % (p.stderr.strip()[-200:]))
+        return
+    t.cmd("DropCaches")
+    back = local + ".back"
+    t0 = time.time()
+    p = t.rd("get", remote, back, timeout=7200)
+    tr = time.time() - t0
+    got = hashlib.sha256(open(back, "rb").read()).hexdigest() if os.path.exists(back) else "none"
+    r.num("size MB", mb)
+    r.num("write MB/s (network+disc)", "%.2f" % (mb / tw))
+    r.num("read MB/s", "%.2f" % (mb / tr))
+    r.num("sha256", "match" if got == want else "MISMATCH")
+    if got != want:
+        r.fail("what came back differs from what was written")
+    t.cmd("Delete %s" % remote)
+    for f in (local, back):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def t_large_dir(t, a, r):
+    """A directory of N files: created in batches (time per file as it grows), listed, deleted."""
+    n = 1000 if a.quick else a.dir_files
+    batch = 250 if a.quick else 500
+    d = disc_path(t, a) + ".bigdir"
+    t.cmd("CDir %s" % disc_path(t, a))
+    t.cmd("Wipe %s ~CFR~V" % d, timeout=110)
+    t.cmd("CDir %s" % d)
+    curve = []
+    made = 0
+    give_up = a.dir_batch_limit
+    while made < n:
+        k = min(batch, n - made)
+        loc = os.path.join(a.work, "batch")
+        shutil.rmtree(loc, ignore_errors=True)
+        os.makedirs(loc)
+        for j in range(k):
+            # long names (not 8.3): every one needs a numbered short name
+            with open(os.path.join(loc, "soakfile_%05d,ffd" % (made + j)), "wb") as f:
+                f.write(b"x" * 64)
+        t0 = time.time()
+        p = t.rd("putdir", loc, d, timeout=give_up + 600)
+        dt = time.time() - t0
+        if p.returncode != 0:
+            r.fail("batch at %d: %s" % (made, p.stderr.strip()[-200:]))
+            break
+        made += k
+        curve.append((made, dt / k * 1000))
+        print("    %d files, %.1f ms a file in the last batch" % (made, dt / k * 1000), flush=True)
+        if dt > give_up:
+            r.fail("a batch of %d took %.0f s (over %d s): stopped at %d files" % (k, dt, give_up, made))
+            break
+    r.num("files", made)
+    r.num("ms/file first batch", "%.1f" % curve[0][1] if curve else "-")
+    r.num("ms/file last batch", "%.1f" % curve[-1][1] if curve else "-")
+    t0 = time.time()
+    out = t.cmd("Count %s" % d, timeout=110)
+    tl = time.time() - t0
+    m = re.search(r"(\d+)\s+files?", out)
+    r.num("count s", "%.1f" % tl)
+    if m and int(m.group(1)) != made:
+        r.fail("*Count says %s files, %d were made" % (m.group(1), made))
+    t0 = time.time()
+    out = t.cmd("Wipe %s ~CFR~V" % d, timeout=110)
+    r.num("wipe s", "%.1f" % (time.time() - t0))
+    if "ERROR" in out:
+        r.fail("wipe: %s" % out.strip()[-160:])
+    if curve and len(curve) > 1 and curve[-1][1] > 10 * curve[0][1] and curve[-1][1] > 50:
+        r.fail("creating a file got %.0fx slower as the directory grew (%.1f to %.1f ms)" %
+               (curve[-1][1] / curve[0][1], curve[0][1], curve[-1][1]))
+    r.note("curve (files, ms a file): " + ", ".join("%d %.1f" % c for c in curve))
+
+
+def t_reboot_loop(t, a, r):
+    """Reboot N times: each reaches the desktop, its lease and rd within the limit."""
+    if not t.qemu and not a.allow_reboot:
+        raise Skip("reboots a board: only the coordinator runs it, with --allow-reboot")
+    n = 3 if a.quick else 20
+    worst = 0.0
+    fails = 0
+    for i in range(n):
+        t0 = time.time()
+        if t.qemu:
+            t.rq("stop", str(t.n))
+            p = t.rq("start", str(t.n), "--wait", *t.kernel_args())
+            ok = p.returncode == 0
+            dt = time.time() - t0
+            log = t.log()
+            bound = serial_times(log, r"DHCP: ej0: bound to")
+            if not bound:
+                ok = False
+                r.note("boot %d: no lease" % (i + 1))
+        else:
+            t.cmd("Reboot", timeout=5)
+            time.sleep(20)
+            ok = False
+            while time.time() - t0 < a.boot_limit:
+                if t.alive(10)[0]:
+                    ok = True
+                    break
+                time.sleep(2)
+            dt = time.time() - t0
+        worst = max(worst, dt)
+        if not ok or dt > a.boot_limit:
+            fails += 1
+            r.note("boot %d: %s after %.0f s" % (i + 1, "up" if ok else "NOT up", dt))
+        print("    boot %d: %.0f s" % (i + 1, dt), flush=True)
+    r.num("boots", n)
+    r.num("failed", fails)
+    r.num("worst s", "%.0f" % worst)
+    if fails:
+        r.fail("%d of %d boots did not reach rd and a lease within %d s" % (fails, n, a.boot_limit))
+
+
+def t_bluetooth(t, a, r):
+    """Paired devices connected after boot (board only; out-of-range by hand)."""
+    if t.qemu:
+        raise Skip("QEMU's raspi3b has no Bluetooth controller")
+    out = t.cmd("BTInfo")
+    r.note("BTInfo: " + " | ".join(l.strip() for l in out.splitlines()[:20]))
+    paired = re.findall(r"(?im)^.*pair.*$", out)
+    conn = re.findall(r"(?im)^.*connected.*$", out)
+    r.num("paired lines", len(paired))
+    r.num("connected lines", len(conn))
+    if paired and not conn:
+        r.fail("pairings known, nothing connected")
+
+
+TESTS = [
+    ("boot_dhcp", t_boot_dhcp), ("link_flap", t_link_flap), ("usb_eth_hotplug", t_usb_eth_hotplug),
+    ("dns", t_dns), ("tcp_short", t_tcp_short), ("tcp_bulk", t_tcp_bulk), ("udp_flood", t_udp_flood),
+    ("icmp", t_icmp), ("ipv6", t_ipv6), ("usb_input_hotplug", t_usb_input_hotplug),
+    ("usb_storage_hotplug", t_usb_storage_hotplug), ("disc_verify", t_disc_verify),
+    ("large_dir", t_large_dir), ("bluetooth", t_bluetooth), ("reboot_loop", t_reboot_loop),
+]
+
+
+def report(t, a, results, started):
+    path = a.report or os.path.join("/projects/riscos-64/Backups/reliable",
+                                    "%s-%s.md" % (t.name, started.strftime("%d-%m-%Y")))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    rev = subprocess.run(["git", "-C", TREE, "log", "--oneline", "-1"], capture_output=True,
+                         text=True).stdout.strip()
+    lines = ["# Reliability soak: %s, %s" % (t.name, started.strftime("%d/%m/%Y %H:%M")), "",
+             "Tree: %s  " % rev, "Target: %s  " % t.host, "Options: %s" % " ".join(sys.argv[1:]), "",
+             "| Test | Result | Numbers | Time |", "|---|---|---|---|"]
+    for res in results:
+        lines.append("| %s | %s | %s | %.0f s |" % (res.name, res.status, "; ".join(res.numbers),
+                                                    res.secs))
+    lines.append("")
+    for res in results:
+        if res.notes:
+            lines.append("## %s" % res.name)
+            lines += ["- " + n for n in res.notes]
+            lines.append("")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--qemu", type=int)
+    p.add_argument("--kernel", help="QEMU: the kernel8.img rq starts (default rq's own)")
+    p.add_argument("--board")
+    p.add_argument("--name")
+    p.add_argument("--host-ip")
+    p.add_argument("--tests")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--disc")
+    p.add_argument("--disc-mb", type=int)
+    p.add_argument("--dir-files", type=int, default=10000)
+    p.add_argument("--dir-batch-limit", type=int, default=600)
+    p.add_argument("--bulk-minutes", type=int, default=10)
+    p.add_argument("--up-bytes", type=int)
+    p.add_argument("--dhcp-limit", type=int, default=90)
+    p.add_argument("--boot-limit", type=int, default=240)
+    p.add_argument("--allow-reboot", action="store_true")
+    p.add_argument("--report")
+    a = p.parse_args()
+    if a.list:
+        for nm, fn in TESTS:
+            print("%-20s %s" % (nm, fn.__doc__.strip().splitlines()[0]))
+        return 0
+    if (a.qemu is None) == (a.board is None):
+        p.error("one of --qemu N or --board HOST")
+    if a.board and not a.host_ip:
+        p.error("--host-ip: this machine's address as the board sees it")
+    t = Target(a)
+    if a.disc_mb is None:
+        a.disc_mb = 256 if t.qemu else 1024
+    if a.up_bytes is None:
+        a.up_bytes = (8 << 20) if t.qemu else (64 << 20)
+    a.work = tempfile.mkdtemp(prefix="soak-", dir=os.environ.get("SOAK_TMP"))
+    os.makedirs(os.path.join(a.work, "files"))
+    a.files = Files(os.path.join(a.work, "files"))
+    a.files.make("small.bin", 1024, 1)
+    a.files.make("big.bin", (16 << 20) if t.qemu else (128 << 20), 2)
+    srv, a.http_port = http_server(os.path.join(a.work, "files"))
+    want = a.tests.split(",") if a.tests else [nm for nm, _ in TESTS]
+    started = datetime.datetime.now()
+    results = []
+    if t.qemu:
+        st = subprocess.run([RQ, "list"], capture_output=True, text=True).stdout
+        if not re.search(r"^%d\s+running" % t.n, st, re.M) and "boot_dhcp" not in want:
+            r = t.rq("start", str(t.n), "--wait", *t.kernel_args())
+            print(r.stdout.strip())
+    try:
+        for nm, fn in TESTS:
+            if nm not in want:
+                continue
+            res = Result(nm)
+            print("%s: %s" % (nm, fn.__doc__.strip().splitlines()[0]), flush=True)
+            try:
+                fn(t, a, res)
+            except Skip as e:
+                res.status = "SKIP"
+                res.note(str(e))
+            except Exception as e:                       # a test's own fault is a FAIL, said
+                res.fail("%s: %s" % (type(e).__name__, e))
+            res.secs = time.time() - res.t0
+            print("  %s %s  %s" % (res.status, nm, "; ".join(res.numbers)), flush=True)
+            results.append(res)
+            path = report(t, a, results, started)
+    finally:
+        srv.shutdown()
+        shutil.rmtree(a.work, ignore_errors=True)
+    print("report: %s" % path)
+    return 1 if any(x.status == "FAIL" for x in results) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

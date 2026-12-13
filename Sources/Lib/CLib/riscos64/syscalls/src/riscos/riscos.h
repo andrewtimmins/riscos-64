@@ -52,57 +52,23 @@
  * SWI chunk (OS_Descriptor 20 and 25 to 27; Kernel h.descriptor). */
 #define RISCOS_SOCKET_SOURCE 0x41200
 
-/* The V3D module's DRM device, /dev/dri/renderD128 (Doc.Plans.GPU, "DRM
- * device for Mesa"): its descriptors are source &81C80, its errors
- * &81C80 plus Linux's errno, and V3D_DRM (&81C8E) takes an ioctl (0), a
- * map (1: MMAP_BO's offset checked, the BO's address back) and the
- * question whether a range is a BO's (3, for munmap). */
-#define RISCOS_V3D_SOURCE 0x81C80
-#define V3D_DRM           0x81C8E
-
-/* The Panfrost module's (the Mali GPU's, 24/11/2026): the same interface
- * in its own chunk, &82080.  A GPU driver module's DRM SWI is its chunk
- * plus &E and its errors its chunk plus Linux's errno, so the descriptor's
- * source names the SWI (riscos_drm_swi). */
-#define RISCOS_PANFROST_SOURCE 0x82080
-#define PANFROST_DRM           0x8208E
+/* Devices modules answer for under /dev (a GPU's DRM device, V4L2, a
+ * pad's evdev), found through the kernel (OS_Descriptor 43) in
+ * sys_device.c: a device's descriptors are of the source named by its
+ * module's SWI chunk, its device SWI is that chunk + &E (0 ioctl, 1 map,
+ * 2 export, 3 the munmap question) and its errors the chunk plus Linux's
+ * errno.  No module is named here. */
 #define RISCOS_DRM_SWI_OFFSET  0xE
 
-/* The VideoDecode module's /dev/video10 (V4L2, 28/11/2026,
- * Doc.Plans.VideoDecode 3.4): the same convention in its chunk, &82200;
- * VideoDecode_V4L2 (&8220E) takes the ioctl (0), the map (1, mmap's
- * offset a cookie, the buffer's address back) and the munmap question (3). */
-#define RISCOS_VDEC_SOURCE 0x82200
-#define VDEC_V4L2          0x8220E
-
-/* The Joystick module's /dev/input/eventN (evdev, 04/12/2026, Doc.Plans.
- * GameControllers): the same convention in 5.30 Joystick's chunk, &43F40;
- * Joystick_Evdev (&43F4E) takes the ioctl (0) and gives its answer in R0
- * (EVIOCGNAME and EVIOCGBIT answer with a length, which SDL checks).  Its
- * errors are &43F40 plus Linux's errno from 2 (&43F41 is 5.30's BadJoy). */
-#define RISCOS_JOYSTICK_SOURCE 0x43F40
-#define JOYSTICK_EVDEV         0x43F4E
-
-/* The Camera module's /dev/video0 (V4L2 capture, 04/12/2026,
- * Doc.Plans.Webcam): the same convention in its chunk, &82600. */
-#define RISCOS_CAMERA_SOURCE 0x82600
-#define CAMERA_V4L2          0x8260E
-
-/* The VideoEncode module's /dev/video11 (V4L2 encoder, 04/12/2026,
- * Doc.Plans.VideoEncode 2): the same convention in its chunk, &82640. */
-#define RISCOS_VENC_SOURCE 0x82640
-#define VENC_V4L2          0x8264E
-
-/* The device SWI for descriptors of source, or 0 if it is no such
- * driver's (a GPU's DRM, the video decoder's or encoder's V4L2, the
- * camera's V4L2, a pad's evdev). */
-static inline unsigned long riscos_drm_swi(long source)
-{
-	return source == RISCOS_V3D_SOURCE || source == RISCOS_PANFROST_SOURCE ||
-	       source == RISCOS_VDEC_SOURCE || source == RISCOS_JOYSTICK_SOURCE ||
-	       source == RISCOS_CAMERA_SOURCE || source == RISCOS_VENC_SOURCE
-	       ? (unsigned long)source + RISCOS_DRM_SWI_OFFSET : 0;
-}
+/* The device SWI for descriptors of source, or 0 if it is no device's. */
+hidden unsigned long riscos_drm_swi(long source);
+/* Whether source's devices are under /dev/input (evdev: an ioctl's answer
+ * is in R0). */
+hidden int riscos_device_is_input(long source);
+/* Linux's errno for a device's error number, 0 if it is none. */
+hidden int riscos_device_errno(unsigned number);
+/* munmap of a device's buffer: 1 if some device says it was one of its. */
+hidden int riscos_device_unmap(unsigned long at, unsigned long length);
 
 /* Issues SWI number with R0 to R9 in and out of r; returns the flags. */
 hidden unsigned long __riscos_swi(unsigned long number, long r[10]);

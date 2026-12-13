@@ -1,0 +1,327 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* HAL_CPUPerf (h.halapi, entry 143) on the Pi 5, and the fan.
+ *
+ * The ARM clock is the firmware's, as on the Pi 3 (HAL_BCM2837 c.entries
+ * HAL_CPUPerf, after Linux's raspberrypi-cpufreq): SET_CLOCK_RATE on clock
+ * 3, the firmware moving the voltage with it; the points every 100 MHz from
+ * its minimum to its maximum (1500 to 2400 MHz on a Pi 5 as the firmware
+ * ships, config.txt arm_freq and arm_freq_min changing them).  The CPUPerf
+ * module's governor and power modes choose among them (HWSupport.CPUPerf),
+ * as on every other board.  One temperature, the SoC's (tag &30006).
+ *
+ * The fan.  Fan_PWM is RP1 GPIO 45, function 0 (PWM1 channel 3), an open
+ * collector, so the waveform is inverted (the Pi 5's device tree, as
+ * Tools.pi5.firmware carries it: cooling_fan pwms = <&rp1_pwm1 3 41566 1>,
+ * 1 being PWM_POLARITY_INVERTED), at 41566 ns a period
+ * from clk_pwm1 on RP1's 50 MHz crystal (Linux pwm-rp1.c, clk-rp1.c).
+ * Register facts as RISC OS One's FanControl lists them (Reference
+ * risc-os-one-main next/Sources/HWSupport/FanControl c/fancontrol.c and
+ * next/include/hal/fan_device.h, MIT; facts only): PWM1 at RP1 &9C000,
+ * global control &00 (bit 3 channel 3 on, bit 31 update), channel 3's
+ * control &44 (&101: FIFO pop mask, trailing edge; bit 3 invert), range
+ * &48, duty &50; clk_pwm1 at clocks +&84 (bit 11 enable, aux source 2 the
+ * crystal at bits 5-9), divider +&88, fraction +&8C; GPIO 45's control in
+ * IO bank 2 (&D8000) at 11*8+4, function in bits 0-4, the output overrides
+ * in bits 12-15.
+ *
+ * The curve is Linux's for the Pi 5 (the same tree: cooling-levels
+ * 0 75 125 175 250 of 255; cpu-thermal's trips 50, 60, 67.5 and 75 C, each
+ * with 5 C of hysteresis), which Raspberry Pi's frequency-management page describes
+ * as off below 50 C and flat out at 75 C.  The fan follows every
+ * temperature the CPUPerf module reads (reason 6); a reading that fails
+ * puts it flat out.  Until the first reading the fan is as the firmware
+ * left it (running).
+ *
+ * The tachometer (Fan_Tacho, RP1 GPIO 29 into PWM1): the fan's speed in
+ * revolutions a minute is the word at PWM1 + &3C (the tree's cooling_fan
+ * rpm-regmap <&rp1_pwm1> and rpm-offset <0x3c>, which Raspberry Pi's
+ * pwm-fan reads), given by reason 8 (h.halapi).  Reason 9 fixes the level
+ * or gives the curve back; a fixed level still goes flat out at the
+ * passive trip (80 C) or when the temperature cannot be read.  Both from
+ * RISC OS One's FanControl (docs/fancontrol.md: the RPM word, manual and
+ * automatic modes, the safety override); no code taken. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "halapi.h"
+#include "log.h"
+#include "mailbox.h"
+#include "rp1.h"
+
+#define TAG_MAX_CLOCK_RATE  0x00030004u
+#define TAG_MIN_CLOCK_RATE  0x00030007u
+#define TAG_SET_CLOCK_RATE  0x00038002u
+#define TAG_TEMPERATURE_    0x00030006u
+#define CLOCK_ARM           3u
+
+/* RP1 offsets. */
+#define RP1_CLOCKS          0x018000u
+#define CLK_PWM1_CTRL       0x84u
+#define CLK_PWM1_DIV_INT    0x88u
+#define CLK_PWM1_DIV_FRAC   0x8Cu
+#define CLK_ENABLE          (1u << 11)
+#define CLK_AUXSRC_MASK     0x3E0u
+#define CLK_AUXSRC_XOSC     (2u << 5)
+#define RP1_PWM1            0x09C000u
+#define PWM_GLOBAL_CTRL     0x00u
+#define PWM_CHAN3_CTRL      0x44u
+#define PWM_CHAN3_RANGE     0x48u
+#define PWM_CHAN3_DUTY      0x50u
+#define PWM_CHAN3_EN        (1u << 3)
+#define PWM_SET_UPDATE      (1u << 31)
+#define PWM_CHAN_DEFAULT    ((1u << 8) | 1u)
+#define PWM_INVERT          (1u << 3)
+#define GPIO45_CTRL         (0x0D8000u + 11u * 8u + 4u)
+#define GPIO_FUNCSEL        0x1Fu
+#define GPIO_OVERRIDES      ((3u << 12) | (3u << 14))
+#define XOSC_HZ             50000000u
+#define PERIOD_NS           41566u
+
+static const int32_t  trip_mc[4] = { 50000, 60000, 67500, 75000 };
+static const uint32_t level[5]   = { 0, 75, 125, 175, 250 };
+#define HYSTERESIS_MC 5000
+
+static bool     fan_ready, fan_tried;
+static uint32_t fan_range;
+static unsigned fan_state = 4;          /* the firmware leaves it running */
+static uint32_t fan_mode = HAL_FAN_AUTO; /* reason 9: the curve, or a fixed level */
+static uint32_t fan_level = 255;         /* what the PWM is driving now, of 255 */
+static bool     fan_hot;                 /* the last reading was past the passive trip */
+#define PWM1_FAN_RPM        0x3Cu
+#define FAN_SAFE_MC         80000
+
+static volatile uint32_t *rp1_word(uint32_t offset);
+
+static void fan_drive(uint32_t l)
+{
+  if (l > 255u)
+    l = 255u;
+  fan_level = l;
+  *rp1_word(RP1_PWM1 + PWM_CHAN3_DUTY) = fan_range * l / 255u;
+  *rp1_word(RP1_PWM1 + PWM_GLOBAL_CTRL) = *rp1_word(RP1_PWM1 + PWM_GLOBAL_CTRL) | PWM_SET_UPDATE;
+}
+
+static volatile uint32_t *rp1_word(uint32_t offset)
+{
+  return (volatile uint32_t *)(rp1_regs + offset);
+}
+
+static void fan_setup(void)
+{
+  uint32_t clk, div, pin, tick_ns;
+
+  fan_tried = true;
+  if (!rp1_up)
+    return;
+  clk = *rp1_word(RP1_CLOCKS + CLK_PWM1_CTRL);
+  div = *rp1_word(RP1_CLOCKS + CLK_PWM1_DIV_INT);
+  pin = *rp1_word(GPIO45_CTRL);
+  hlog("fan: as found: clk_pwm1 &%08X divider &%X, GPIO 45 &%08X, PWM1 global &%08X, channel 3 "
+       "&%08X range %u duty %u", (unsigned)clk, (unsigned)div, (unsigned)pin,
+       (unsigned)*rp1_word(RP1_PWM1 + PWM_GLOBAL_CTRL),
+       (unsigned)*rp1_word(RP1_PWM1 + PWM_CHAN3_CTRL),
+       (unsigned)*rp1_word(RP1_PWM1 + PWM_CHAN3_RANGE),
+       (unsigned)*rp1_word(RP1_PWM1 + PWM_CHAN3_DUTY));
+  if (!((clk & CLK_ENABLE) && (clk & CLK_AUXSRC_MASK) == CLK_AUXSRC_XOSC && (div & 0xFFFFu) == 1)) {
+    *rp1_word(RP1_CLOCKS + CLK_PWM1_CTRL) = clk & ~CLK_ENABLE;
+    *rp1_word(RP1_CLOCKS + CLK_PWM1_DIV_INT) = 1;
+    *rp1_word(RP1_CLOCKS + CLK_PWM1_DIV_FRAC) = 0;
+    *rp1_word(RP1_CLOCKS + CLK_PWM1_CTRL) = (clk & ~(CLK_AUXSRC_MASK | CLK_ENABLE)) |
+                                            CLK_AUXSRC_XOSC | CLK_ENABLE;
+  }
+  tick_ns = (1000000000u + XOSC_HZ / 2u) / XOSC_HZ;
+  fan_range = (PERIOD_NS + tick_ns / 2u) / tick_ns;
+  if ((pin & (GPIO_FUNCSEL | GPIO_OVERRIDES)) != 0)
+    *rp1_word(GPIO45_CTRL) = pin & ~(GPIO_FUNCSEL | GPIO_OVERRIDES);
+  fan_level = level[fan_state];
+  *rp1_word(RP1_PWM1 + PWM_CHAN3_DUTY) = fan_range * fan_level / 255u;
+  *rp1_word(RP1_PWM1 + PWM_CHAN3_RANGE) = fan_range;
+  *rp1_word(RP1_PWM1 + PWM_CHAN3_CTRL) = PWM_CHAN_DEFAULT | PWM_INVERT;
+  *rp1_word(RP1_PWM1 + PWM_GLOBAL_CTRL) = *rp1_word(RP1_PWM1 + PWM_GLOBAL_CTRL) |
+                                          PWM_CHAN3_EN | PWM_SET_UPDATE;
+  fan_ready = true;
+  hlog("fan: RP1 PWM1 channel 3 on GPIO 45, inverted, range %u at 50 MHz (%u ns); Linux's "
+       "curve: off below 50 C, 75/125/175/250 of 255 from 50, 60, 67.5 and 75 C",
+       (unsigned)fan_range, (unsigned)PERIOD_NS);
+}
+
+/* Linux's step_wise with hysteresis: up a state when the temperature
+ * reaches the next trip, down when it falls 5 C below the current one. */
+static void fan_follow(int32_t mc, bool known)
+{
+  unsigned s = fan_state;
+
+  if (!fan_tried)
+    fan_setup();
+  if (!fan_ready)
+    return;
+  if (!known)
+    s = 4;
+  else {
+    while (s < 4 && mc >= trip_mc[s])
+      s++;
+    while (s > 0 && mc < trip_mc[s - 1] - HYSTERESIS_MC)
+      s--;
+  }
+  fan_hot = !known || mc >= FAN_SAFE_MC;
+  if (fan_mode != HAL_FAN_AUTO) {
+    uint32_t want = fan_hot ? 255u : fan_mode;
+    fan_state = s;
+    if (want != fan_level)
+      fan_drive(want);
+    return;
+  }
+  if (s == fan_state && known && fan_level == level[s])
+    return;
+  fan_state = s;
+  fan_drive(level[s]);
+}
+
+hal_cpuperf_fn HAL_CPUPerf;
+
+#define POINTS_MAX 16u
+
+static uint32_t points[POINTS_MAX];
+static unsigned npoints;
+
+static void copy_name(char *to, const char *from)
+{
+  while ((*to++ = *from++) != 0)
+    ;
+}
+
+static void points_find(void)
+{
+  uint32_t w[2], lo = 0, hi = 0;
+
+  if (npoints != 0)
+    return;
+  w[0] = CLOCK_ARM; w[1] = 0;
+  if (mailbox_property(TAG_MIN_CLOCK_RATE, w, 1, 2))
+    lo = w[1] / 1000u;
+  w[0] = CLOCK_ARM; w[1] = 0;
+  if (mailbox_property(TAG_MAX_CLOCK_RATE, w, 1, 2))
+    hi = w[1] / 1000u;
+  if (lo == 0 || hi < lo)
+    return;
+  for (uint32_t k = lo; k < hi && npoints < POINTS_MAX - 1u; k += 100000u)
+    points[npoints++] = k;
+  points[npoints++] = hi;
+}
+
+intptr_t HAL_CPUPerf(uintptr_t reason, uintptr_t a2, uintptr_t a3)
+{
+  uint32_t w[3];
+
+  if (reason == HAL_CPUPERF_CPU_POWER)
+    return 0;                           /* not yet: PSCI CPU_OFF untried on the Pi 5 */
+  points_find();
+  switch (reason) {
+  case HAL_CPUPERF_CLUSTERS:
+    return npoints > 1 ? 1 : 0;
+  case HAL_CPUPERF_CLUSTER_INFO: {
+    hal_cpuperf_cluster_t *c = (hal_cpuperf_cluster_t *)a3;
+    uint32_t               now = 0;
+    if (a2 != 0 || npoints < 2 || c == NULL || c->size < sizeof *c)
+      return 0;
+    w[0] = CLOCK_ARM; w[1] = 0;
+    if (mailbox_property(TAG_CLOCK_RATE, w, 1, 2))
+      now = w[1] / 1000u;
+    c->cpus = 0xFu;
+    c->points = npoints;
+    c->current = ~0u;
+    c->capacity = 1;
+    copy_name(c->name, "Cortex-A76 x4");
+    for (unsigned i = 0; i < npoints; i++) {
+      c->point[i].khz = points[i];
+      c->point[i].uv = 0;               /* the firmware's to choose */
+      if (points[i] == now)
+        c->current = i;
+    }
+    return 1;
+  }
+  case HAL_CPUPERF_SET_POINT:
+    if (a2 != 0 || a3 >= npoints)
+      return 0;
+    w[0] = CLOCK_ARM; w[1] = points[a3] * 1000u; w[2] = 0;
+    return mailbox_property(TAG_SET_CLOCK_RATE, w, 3, 2) ? 1 : 0;
+  case HAL_CPUPERF_RATE:
+    if (a2 != 0)
+      return 0;
+    w[0] = CLOCK_ARM; w[1] = 0;
+    return mailbox_property(TAG_CLOCK_RATE, w, 1, 2) ? (intptr_t)(w[1] / 1000u) : 0;
+  case HAL_CPUPERF_SENSORS:
+    return 1;
+  case HAL_CPUPERF_SENSOR_INFO: {
+    hal_thermal_t *t = (hal_thermal_t *)a3;
+    if (a2 != 0 || t == NULL || t->size < sizeof *t)
+      return 0;
+    /* The firmware throttles the ARM itself (from 80 C, hard at 85 C on
+     * a Pi 5): the governor's trips sit with it, its critical one beyond. */
+    t->passive_mc = 80000;
+    t->hot_mc = 85000;
+    t->critical_mc = 100000;
+    copy_name(t->name, "SoC");
+    return 1;
+  }
+  case HAL_CPUPERF_TEMPERATURE: {
+    bool ok;
+    if (a2 != 0)
+      return HAL_TEMP_UNKNOWN;
+    w[0] = 0; w[1] = 0;
+    ok = mailbox_property(TAG_TEMPERATURE_, w, 1, 2);
+    fan_follow(ok ? (int32_t)w[1] : 0, ok);
+    return ok ? (intptr_t)w[1] : HAL_TEMP_UNKNOWN;
+  }
+  case HAL_CPUPERF_POWER_EVENTS:
+    /* The firmware's GET_THROTTLED word has HAL_POWER_EVENT_'s layout:
+     * bits 0 to 3 now, 16 to 19 since the machine started. */
+    w[0] = 0;
+    return mailbox_property(0x00030046u, w, 1, 1) ? (intptr_t)(w[0] & 0x000F000Fu) : -1;
+  case HAL_CPUPERF_FAN: {
+    hal_fan_t *f = (hal_fan_t *)a2;
+    if (!fan_tried)
+      fan_setup();
+    if (!fan_ready || f == NULL || f->size < sizeof *f)
+      return 0;
+    f->flags = HAL_FAN_HAS_RPM;
+    f->level = fan_level;
+    f->mode = fan_mode;
+    f->rpm = *rp1_word(RP1_PWM1 + PWM1_FAN_RPM);
+    copy_name(f->name, "Active Cooler");
+    return 1;
+  }
+  case HAL_CPUPERF_FAN_SET:
+    if (!fan_tried)
+      fan_setup();
+    if (!fan_ready)
+      return 0;
+    fan_mode = a2 == HAL_FAN_AUTO || a2 == (uintptr_t)-1 ? HAL_FAN_AUTO
+             : a2 > 255u ? 255u : (uint32_t)a2;
+    if (fan_mode == HAL_FAN_AUTO)
+      fan_drive(level[fan_state]);
+    else
+      fan_drive(fan_hot ? 255u : fan_mode);
+    hlog("fan: %s", fan_mode == HAL_FAN_AUTO ? "on the curve again" : "fixed by CPUPerf");
+    return 1;
+  default:
+    return 0;
+  }
+}

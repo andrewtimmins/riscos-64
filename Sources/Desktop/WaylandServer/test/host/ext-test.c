@@ -17,7 +17,7 @@
 /* ext-test.c: c.ext's protocols on the host (gmake hosttest), against the
  * host's libwayland: a server thread with c.ext's globals and a stand-in
  * wl_compositor whose commit calls c.ext as c.server does, and a client in
- * the main thread speaking the real protocol.  The Wimp and the V3D are
+ * the main thread speaking the real protocol.  The Wimp and the GPU are
  * the test's _swix: ImportBO gives handle 7, every commit is Presented at
  * once with known times except every third, which is Discarded.
  *
@@ -67,7 +67,7 @@ static void check(bool ok, const char *fmt, ...)
   printf("\n");
 }
 
-/* --- the Wimp and the V3D, as the test's ----------------------------------------- */
+/* --- the Wimp and the kernel, as the test's ------------------------------------- */
 
 static const char *scale_text;
 
@@ -94,15 +94,29 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
     *len = (long)strlen(buf);
     return NULL;
   }
-  if (swi == 0x81C80) {                   /* V3D_GetParam IDENT0 */
-    long *out;
+  if (swi == OS_Descriptor) {             /* the kernel's list of devices */
+    static _kernel_oserror not_source = { 0x4EC, "That descriptor is not a module's handle" };
+    long reason = va_arg(ap, long);
 
-    (void)va_arg(ap, long);
-    (void)va_arg(ap, long);
-    out = va_arg(ap, long *);
-    *out = 0x02443356;
-    va_end(ap);
-    return NULL;
+    if (reason == 43) {                   /* DeviceSources: one GPU */
+      long  index = va_arg(ap, long);
+      char *name = va_arg(ap, char *);
+      long  size = va_arg(ap, long);
+      long *chunk = va_arg(ap, long *), *next = va_arg(ap, long *);
+
+      if (index == 0) {
+        snprintf(name, (size_t)size, "dri/renderD128");
+        *chunk = 0x81C80;
+        *next = 1;
+      } else {
+        *chunk = -1;
+        *next = 16;
+      }
+      va_end(ap);
+      return NULL;
+    }
+    va_end(ap);                           /* 26, Handle: a memfd is no module's */
+    return &not_source;
   }
   if (swi == Wimp_Extend) {
     long *out, reason;
@@ -115,7 +129,7 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
       va_end(ap);
       return NULL;
     }
-    for (int i = 2; i < 8; i++)           /* 65, 10: ImportBO */
+    for (int i = 2; i < 9; i++)           /* 65, 10: ImportBO, R2-R8 */
       (void)va_arg(ap, long);
     out = va_arg(ap, long *);
     *out = 7;
@@ -452,7 +466,7 @@ int main(int argc, char *argv[])
     check(cl.scale == (uint32_t)scale, "preferred_scale %u (want %d)", cl.scale, scale);
   }
 
-  /* A V3D BO's record as the dmabuf; a bad one fails. */
+  /* A GPU BO's record as the dmabuf; a bad one fails. */
   b = bo_buffer(d, 160, 120);
   {
     struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(cl.dmabuf);

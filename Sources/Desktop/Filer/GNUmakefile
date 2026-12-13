@@ -70,7 +70,21 @@ $(OBJ)/sdkinc/drives.h: $(KERNELLIB)/h/drives
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
-$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(OBJ)/sdkinc/drives.h $(SDK_LIBS) | headers
+# And its property lists and FSExtend's numbers (h.fsx, h.fsextend,
+# Doc.Interface.FSExtensions), plain C too, with c.fsx built in.
+$(OBJ)/sdkinc/fsx.h: $(KERNELLIB)/h/fsx
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+$(OBJ)/sdkinc/fsextend.h: $(KERNELLIB)/h/fsextend
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h
+
+$(OBJ)/sdk/fsx.o: $(KERNELLIB)/c/fsx $(SDKINC) $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ)/sdkinc -x c -c -o $@ $<
+
+$(OBJ)/sdk/%.o: c/% $(OBJ)/FilerHdr.h $(SDKINC) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
@@ -98,7 +112,7 @@ TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
              $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o \
              $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o $(OBJ)/sdk/binicon.o \
-             $(OBJ)/sdk/toolbar.o
+             $(OBJ)/sdk/toolbar.o $(OBJ)/sdk/fsx.o
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 

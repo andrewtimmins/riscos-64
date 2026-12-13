@@ -42,24 +42,38 @@
  * disc (dirty), so a write of one sector never has to read the other
  * seven first.
  *
- * Two locks.  lock covers the buffers, the hash and the list, and is
- * never held while a driver is called; io is held for every command
- * sent to a driver (one at a time, which is what the SD card allows
- * anyway), and owns stage, the memory a command's sectors go through.
- * io is taken before lock, never the other way round.  A buffer in a
- * command has busy set, and is not taken for anything else until the
- * command is over; meanwhile its data can still be read, and written,
- * which only marks it dirty again for the next write-back.
+ * Locks (Doc.Plans.BlockLayer 2.1, 12/12/2026).  lock covers the
+ * buffers, the hash, the list and every device's counts, and is never
+ * held while a driver is called.  Each device has its own:
+ *   - slots, a semaphore of its driver's queue depth (1 unless a version
+ *     4 driver says more), held only around a call into the driver;
+ *   - wb, a mutex held for one write-back pass of it;
+ *   - its own worker thread, its read-ahead and write-back.
+ * Order: wb, then a slot, then lock; a slot's holder takes nothing but
+ * lock.  Until 12/12/2026 one mutex, io, was held for every command to
+ * every device and one stage buffer carried all their data, so the SD
+ * card, a USB disc and an NVMe drive took turns.
+ *
+ * A buffer in a command has busy set, and is not taken for anything else
+ * until the command is over.  A buffer being filled straight from the
+ * device (filling) or written straight to it (writing) must not change
+ * meanwhile: a writer that would change one waits for the device's next
+ * completion (gen, done) before changing anything of its call.
+ *
+ * The data.  A version 4 driver with readv and writev is given the
+ * buffers themselves, as segments (h.vfs block_segment_t): no copy.  An
+ * older one gets one contiguous run through a stage of its device's own,
+ * under its one slot, as before but per device.
  *
  * Reads.  A miss reads every buffer the request needs, in one command,
  * and when the request starts where the last one on that device ended
  * it reads ahead eight more buffers (32 KB) in the same command; it also
- * asks the block worker to read the 256 KB after that, so a reader that
- * goes on through a file finds it in memory while it was busy with the
- * last piece (prefetch, below).
+ * asks the device's worker to read the 256 KB after that, so a reader
+ * that goes on through a file finds it in memory while it was busy with
+ * the last piece (prefetch, below).
  *
  * Writes.  A write goes into buffers and marks them dirty; nothing goes
- * to the device then.  The block worker writes a device's dirty sectors
+ * to the device then.  The worker writes a device's dirty sectors
  * back once a quarter of a megabyte of them has built up, or a second
  * after the last write, sorted, each run of consecutive sectors in one
  * command of up to 256 KB, with lock free so that the writer goes on
@@ -101,6 +115,7 @@
 #include "spinlock.h"
 #include "string.h"
 #include "thread.h"
+#include "waitq.h"
 
 #define SECTOR_SIZE     512u
 #define BUFFER_SECTORS  8u                          /* one 4 KB page */
@@ -114,21 +129,61 @@
 #define PREFETCH        readahead.worker            /* buffers, by the worker */
 #define FLUSH_DELAY_CS  100u                        /* a second of no writes */
 #define DIRTY_START     64u                         /* buffers: 256 KB, the worker starts */
-#define DIRTY_LIMIT     1024u                       /* buffers: 4 MB, a writer waits */
+#define DIRTY_LIMIT     1024u                       /* buffers: 4 MB, a writer waits, at most */
+#define DIRTY_LEAST     64u                         /* buffers: 256 KB, the least limit */
+#define DIRTY_FIRST     256u                        /* buffers: 1 MB, before a speed is known */
+#define DIRTY_MS        250u                        /* a sync waits about this much writing */
+#define RA_MS           50u                         /* read-ahead: this much of the device */
+#define RA_MOST         256u                        /* buffers: 1 MB, the largest window */
+#define MERGE_SEGMENTS  128u                        /* segments in one merged read */
 #define FULL            0xFFu                       /* all eight sectors */
+#define DEPTH_MOST      32u                         /* commands in a driver at once */
+#define ROOM_TRIES      50u                         /* looks for room, a centisecond apart */
 
 typedef struct cbuf {
   blockcache_dev_t *dev;          /* NULL: free */
   uint64_t          index;        /* sector / BUFFER_SECTORS */
   uint8_t           valid, dirty; /* a bit a sector */
   uint8_t           busy;         /* commands it is in now: not to be taken */
+  uint8_t           filling;      /* being read into straight from the device */
+  uint8_t           writing;      /* being written straight to the device */
   uint8_t          *data;
   struct cbuf      *hnext;
   struct cbuf      *older, *newer;
 } cbuf_t;
 
+/* A device's write-back tables, under its wb: the sort, and one load's
+ * runs, the buffers it holds busy and its segments. */
+typedef struct blockcache_wb {
+  uint64_t sorted[SORT_MOST];
+  struct {
+    uint64_t start;
+    uint32_t length, first;       /* sectors; first: where in the stage, or the first segment */
+    uint32_t segments;
+    uint32_t buffers;             /* dirty buffers it joins: buffers - 1 merged */
+  } runs[STAGE_SECTORS];
+  cbuf_t          *pinned[STAGE_SECTORS];
+  block_segment_t  seg[STAGE_SECTORS];
+} blockcache_wb_t;
+
+/* A reader's request waiting for a command slot (Doc.Plans.BlockLayer
+ * 2.8): the reader that gets a slot takes any that touch its own and
+ * sends them all as one command. */
+typedef struct blockcache_pend {
+  struct blockcache_pend *next;
+  uint64_t                first, last;     /* sectors */
+  block_segment_t        *seg;
+  uint32_t                n;
+  volatile uint32_t       state;           /* PEND_ */
+  const os_error_t       *e;
+} pend_t;
+
+#define PEND_WAITING 0u
+#define PEND_TAKEN   1u                    /* in another's command */
+#define PEND_DONE    2u
+
 static mutex_t  lock = MUTEX_INIT;
-static mutex_t  io = MUTEX_INIT;
+static mutex_t  setup = MUTEX_INIT;           /* the tables' first making */
 static cbuf_t  *buffers;                      /* capacity of them, made at the first device */
 static unsigned capacity;
 static unsigned made;                         /* records ever used: [0, made) */
@@ -137,87 +192,120 @@ static cbuf_t  *spare;                        /* records used, with no page now 
 static cbuf_t **hash;                         /* hash_size of them */
 static unsigned hash_size;
 static cbuf_t  *newest, *oldest;              /* the buffers with a page */
-static uint8_t *stage;                        /* STAGE_SECTORS, under io */
-static uint64_t *sorted;                      /* SORT_MOST, under io */
-/* One load of the stage (write_back_some), under io: its runs, and the
- * buffers it holds busy (each gives at least one sector). */
-static struct {
-  uint64_t start;
-  uint32_t length, first;                     /* sectors; first: where in stage */
-} stage_runs[STAGE_SECTORS];
-static struct cbuf *pinned[STAGE_SECTORS];
-static bool     worker_started;
+static bool     announced;
 
-/* The cached devices, for the worker's look at what is dirty (under
- * lock): it once walked every buffer, which may be a quarter of a
- * million now. */
+/* The cached devices, for a look at what is dirty (under lock). */
 #define DEVICES_MOST 32u
 static blockcache_dev_t *devices[DEVICES_MOST];
-
-/* What the worker is asked to read ahead: one request, the latest
- * sequential reader's (under lock). */
-static blockcache_dev_t *prefetch_dev;
-static uint64_t          prefetch_index;
 
 static struct {
   uint64_t reads, writes;                     /* asked of the cache */
   uint64_t hits;                              /* reads met from memory */
   uint64_t driver_reads, driver_writes;       /* commands sent to drivers */
-  uint64_t worker_reads, worker_writes;       /* of those, the worker's */
+  uint64_t worker_reads, worker_writes;       /* of those, the workers' */
   uint64_t retries, recovered, lost;          /* write-backs tried again, then */
+  uint64_t direct;                            /* commands given the buffers themselves */
+  uint64_t overlapped;                        /* commands sent while another device's ran */
+  uint64_t reads_merged, writes_merged;       /* requests joined to a neighbour (2.8) */
+  uint64_t throttled;                         /* writers held to a dirty limit (2.10) */
 } stats;                                      /* written, or given up on */
 
-/* --- waking the worker ---------------------------------------------------- */
+static unsigned in_drivers;                   /* commands in any driver now */
+
+static uint64_t phys_of(const void *p)
+{
+  return (uint64_t)(uintptr_t)p - (uint64_t)(uintptr_t)phys_to_virt(0);
+}
+
+/* n bytes of zeroed memory of the kernel's own, contiguous; NULL if none. */
+static void *table(uint64_t n)
+{
+  uint64_t pages = (n + PAGE_SIZE - 1) / PAGE_SIZE, pa = pages_alloc((unsigned)pages);
+
+  if (pa == 0)
+    return NULL;
+  memset(phys_to_virt(pa), 0, pages * PAGE_SIZE);
+  return phys_to_virt(pa);
+}
+
+static void table_free(void *p, uint64_t n)
+{
+  if (p != NULL)
+    pages_free(phys_of(p), (unsigned)((n + PAGE_SIZE - 1) / PAGE_SIZE));
+}
+
+/* --- waking a device's worker -------------------------------------------- */
 
 /* The worker sleeps until it is kicked or, when something is dirty, until
  * the time it is next due; a kick that comes while it is busy is kept for
  * its next look.  The pattern is the kernel pipe's and futex's (c.pipe,
  * c.futex): the state set and the thread put where its waker finds it
  * under a spinlock, with interrupts masked, before it blocks. */
-static spinlock_t kick_lock = SPINLOCK_INIT;
-static thread_t  *worker_thread;
-static bool       kicked, asleep, asleep_timed;
-
-static void kick(void)
+static void kick(blockcache_dev_t *c)
 {
-  uint64_t state = spinlock_acquire(&kick_lock);
+  uint64_t state = spinlock_acquire(&c->kick_lock);
 
-  kicked = true;
-  if (asleep) {
-    asleep = false;
-    if (asleep_timed)
-      (void)sched_wake_sleeper(worker_thread);   /* false: its time came first */
+  c->kicked = true;
+  if (c->asleep) {
+    c->asleep = false;
+    if (c->asleep_timed)
+      (void)sched_wake_sleeper(c->worker);   /* false: its time came first */
     else
-      sched_wake(worker_thread);
+      sched_wake(c->worker);
   }
-  spinlock_release(&kick_lock, state);
+  spinlock_release(&c->kick_lock, state);
 }
 
 /* wake_at: nanoseconds on the monotonic clock, or 0 to wait for a kick. */
-static void wait_for_kick(uint64_t wake_at)
+static void wait_for_kick(blockcache_dev_t *c, uint64_t wake_at)
 {
   thread_t *self = thread_self();
   uint64_t  daif, state;
 
   __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
-  state = spinlock_acquire(&kick_lock);
-  if (!kicked) {
-    asleep = true;
-    asleep_timed = wake_at != 0;
-    if (asleep_timed)
+  state = spinlock_acquire(&c->kick_lock);
+  if (!c->kicked) {
+    c->asleep = true;
+    c->asleep_timed = wake_at != 0;
+    if (c->asleep_timed)
       sched_sleep_prepare(wake_at);
     else
       self->state = THREAD_BLOCKED;
     self->waits_for = "work for the block cache";
-    spinlock_release(&kick_lock, state);
+    spinlock_release(&c->kick_lock, state);
     sched_block();
     self->waits_for = NULL;
-    state = spinlock_acquire(&kick_lock);
-    asleep = false;
+    state = spinlock_acquire(&c->kick_lock);
+    c->asleep = false;
   }
-  kicked = false;
-  spinlock_release(&kick_lock, state);
+  c->kicked = false;
+  spinlock_release(&c->kick_lock, state);
   __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+}
+
+/* --- waiting for a device's commands -------------------------------------- */
+
+/* With lock held: the end of a fill or a load of c, which its waiting
+ * writers are woken for once lock is let go (done_wake). */
+static void done_mark(blockcache_dev_t *c)
+{
+  __atomic_add_fetch(&c->gen, 1u, __ATOMIC_RELEASE);
+}
+
+static void done_wake(blockcache_dev_t *c)
+{
+  waitq_wake_all(&c->done);
+}
+
+/* With lock held: let it go, wait for c's next fill or load to end, take
+ * it again.  The caller looks again at whatever it was looking at. */
+static void wait_for_io(blockcache_dev_t *c)
+{
+  uint64_t g = __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE);
+
+  mutex_unlock(&lock);
+  waitq_wait_while(&c->done, &c->gen, g, "a block device's command to end");
+  mutex_lock(&lock);
 }
 
 /* --- the list and the hash ------------------------------------------------ */
@@ -298,25 +386,9 @@ static bool whole(const blockcache_dev_t *c, const cbuf_t *b)
 
 /* --- the drivers ---------------------------------------------------------- */
 
-static bool on_worker(void)
+static bool on_worker(const blockcache_dev_t *c)
 {
-  return worker_thread != NULL && thread_self() == worker_thread;
-}
-
-/* Every request a driver is given goes through these two, and is
- * counted for /proc/diskstats (h.block, block_io_start); a read that is
- * not the worker's read-ahead is also the calling task's read_bytes
- * (h.process, /proc/<pid>/io). */
-static const os_error_t *device_write(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                      const void *from)
-{
-  uint64_t          t0 = clock_monotonic_ns();
-  const os_error_t *e;
-
-  block_io_start(c, sector, count);
-  e = c->driver->write(c->driver->handle, sector, count, from);
-  block_io_done(c, true, sector, count, clock_monotonic_ns() - t0);
-  return e;
+  return c->worker != NULL && thread_self() == c->worker;
 }
 
 /* Reads by size, for *ReadAhead (tcold): 4 KB or less, 8, 16, ... 256 KB,
@@ -340,44 +412,125 @@ void blockcache_sizes(uint64_t *reads, uint64_t *bytes, uint64_t *ns, unsigned n
     }
 }
 
-static const os_error_t *device_read(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                     void *to)
+/* Every request a driver is given goes through here, and is counted for
+ * /proc/diskstats (h.block, block_io_start); a read that is not the
+ * worker's read-ahead is also the calling task's read_bytes (h.process,
+ * /proc/<pid>/io).  seg: the buffers themselves (readv, writev), else
+ * flat is one contiguous run (read, write). */
+/* A device's speed, from a command of 32 KB or more: a running average,
+ * KB/s; and the dirty limit that follows from the write speed (2.10). */
+static void note_speed(blockcache_dev_t *c, bool write, uint64_t bytes, uint64_t ns)
 {
-  uint64_t          t0 = clock_monotonic_ns(), ns, bytes;
-  const os_error_t *e;
-  unsigned          k = 0;
+  uint64_t  kbs, *at = write ? &c->write_kbs : &c->read_kbs, old;
 
+  if (bytes < 32768u || ns == 0)
+    return;
+  kbs = bytes * 1000000000ull / ns / 1024u;
+  old = __atomic_load_n(at, __ATOMIC_RELAXED);
+  __atomic_store_n(at, old == 0 ? kbs : (old * 7u + kbs) / 8u, __ATOMIC_RELAXED);
+  if (write) {
+    uint64_t limit = __atomic_load_n(at, __ATOMIC_RELAXED) * DIRTY_MS / 1000u / (BUFFER_BYTES / 1024u);
+    if (limit < DIRTY_LEAST)
+      limit = DIRTY_LEAST;
+    if (limit > DIRTY_LIMIT)
+      limit = DIRTY_LIMIT;
+    __atomic_store_n(&c->dirty_limit, (uint32_t)limit, __ATOMIC_RELAXED);
+  }
+}
+
+static const os_error_t *device_io(blockcache_dev_t *c, bool write, uint64_t sector,
+                                   uint32_t count, const block_segment_t *seg, uint32_t nseg,
+                                   void *flat, uint32_t merged)
+{
+  const block_driver_t *dr = c->driver;
+  uint64_t              t0 = clock_monotonic_ns(), ns, bytes;
+  const os_error_t     *e;
+  unsigned              k = 0;
+
+  if (__atomic_add_fetch(&in_drivers, 1u, __ATOMIC_ACQ_REL) > 1u)
+    __atomic_add_fetch(&stats.overlapped, 1, __ATOMIC_RELAXED);
+  __atomic_add_fetch(write ? &stats.driver_writes : &stats.driver_reads, 1, __ATOMIC_RELAXED);
+  if (on_worker(c))
+    __atomic_add_fetch(write ? &stats.worker_writes : &stats.worker_reads, 1, __ATOMIC_RELAXED);
+  if (seg != NULL)
+    __atomic_add_fetch(&stats.direct, 1, __ATOMIC_RELAXED);
   block_io_start(c, sector, count);
-  e = c->driver->read(c->driver->handle, sector, count, to);
+  if (seg != NULL)
+    e = write ? dr->writev(dr->handle, sector, seg, nseg) : dr->readv(dr->handle, sector, seg, nseg);
+  else
+    e = write ? dr->write(dr->handle, sector, count, flat) : dr->read(dr->handle, sector, count, flat);
   ns = clock_monotonic_ns() - t0;
-  block_io_done(c, false, sector, count, ns);
-  bytes = (uint64_t)count * c->driver->sector_size;
+  block_io_done(c, write, sector, count, merged, ns);
+  if (merged != 0)
+    __atomic_add_fetch(write ? &stats.writes_merged : &stats.reads_merged, merged,
+                       __ATOMIC_RELAXED);
+  __atomic_sub_fetch(&in_drivers, 1u, __ATOMIC_ACQ_REL);
+  bytes = (uint64_t)count * dr->sector_size;
+  if (e == NULL)
+    note_speed(c, write, bytes, ns);
+  if (write)
+    return e;
   while (k < SIZES - 1 && bytes > (4096ull << k))
     k++;
   __atomic_add_fetch(&size_reads[k], 1, __ATOMIC_RELAXED);
   __atomic_add_fetch(&size_bytes[k], bytes, __ATOMIC_RELAXED);
   __atomic_add_fetch(&size_ns[k], ns, __ATOMIC_RELAXED);
-  if (!on_worker())
-    process_io_storage(false, (uint64_t)count * c->driver->sector_size);
+  if (!on_worker(c))
+    process_io_storage(false, bytes);
   return e;
 }
 
-static const os_error_t *driver_write(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                      const void *from)
+/* A slot given back: and the readers waiting for one to be free, or for
+ * their request to be sent in another's (2.8), told to look. */
+static void slot_release(blockcache_dev_t *c)
 {
-  __atomic_add_fetch(&stats.driver_writes, 1, __ATOMIC_RELAXED);
-  if (on_worker())
-    __atomic_add_fetch(&stats.worker_writes, 1, __ATOMIC_RELAXED);
-  return device_write(c, sector, count, from);
+  ksem_up(&c->slots);
+  if (__atomic_load_n(&c->pending, __ATOMIC_ACQUIRE) != NULL) {
+    done_mark(c);
+    done_wake(c);
+  }
 }
 
-static const os_error_t *driver_read(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                     void *to)
+/* One command, holding one of c's slots for it. */
+static const os_error_t *slot_io(blockcache_dev_t *c, bool write, uint64_t sector,
+                                 uint32_t count, const block_segment_t *seg, uint32_t nseg,
+                                 void *flat, uint32_t merged)
 {
-  __atomic_add_fetch(&stats.driver_reads, 1, __ATOMIC_RELAXED);
-  if (on_worker())
-    __atomic_add_fetch(&stats.worker_reads, 1, __ATOMIC_RELAXED);
-  return device_read(c, sector, count, to);
+  const os_error_t *e;
+
+  ksem_down(&c->slots, "a block device's command slot");
+  e = device_io(c, write, sector, count, seg, nseg, flat, merged);
+  slot_release(c);
+  return e;
+}
+
+/* Segments seg[0, n) as commands within the driver's limits: each its
+ * own slot, so a device of several slots may have them all in at once
+ * when several threads send. */
+static const os_error_t *send(blockcache_dev_t *c, bool write, uint64_t sector,
+                              const block_segment_t *seg, uint32_t n, uint32_t merged)
+{
+  while (n > 0) {
+    uint32_t k = 0, sectors = 0;
+
+    while (k < n && (c->max_segments == 0 || k < c->max_segments)) {
+      uint32_t s = seg[k].bytes / SECTOR_SIZE;
+      if (k > 0 && sectors + s > c->max_sectors)
+        break;
+      sectors += s;
+      k++;
+    }
+    {
+      const os_error_t *e = slot_io(c, write, sector, sectors, seg, k, NULL, merged);
+      if (e != NULL)
+        return e;
+    }
+    sector += sectors;
+    seg += k;
+    n -= k;
+    merged = 0;
+  }
+  return NULL;
 }
 
 /* --- writing back --------------------------------------------------------- */
@@ -393,14 +546,35 @@ static const os_error_t *driver_read(blockcache_dev_t *c, uint64_t sector, uint3
 #define WRITE_TRIES 5u
 static const unsigned retry_wait_cs[WRITE_TRIES - 1] = { 2, 10, 50, 150 };
 
-/* With io held and lock not: write the run in stage to the device, tried
- * again after a pause when it fails.  The stage is not touched meanwhile
- * (only write_back fills it, under io). */
+/* One run of a load: from the stage (an older driver; its slot held by
+ * the caller) or as segments of the buffers.  Tried again after a pause
+ * when it fails. */
+static const os_error_t *write_run_once(blockcache_dev_t *c, uint64_t sector, uint32_t count,
+                                        const block_segment_t *seg, uint32_t nseg,
+                                        const uint8_t *from, uint32_t merged)
+{
+  if (seg != NULL)
+    return send(c, true, sector, seg, nseg, merged);
+  while (count > 0) {
+    uint32_t          k = count < c->max_sectors ? count : c->max_sectors;
+    const os_error_t *e = device_io(c, true, sector, k, NULL, 0, (void *)(uintptr_t)from,
+                                    merged);
+    merged = 0;
+    if (e != NULL)
+      return e;
+    sector += k;
+    count -= k;
+    from += (size_t)k * SECTOR_SIZE;
+  }
+  return NULL;
+}
+
 static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_t count,
-                                   const uint8_t *from)
+                                   const block_segment_t *seg, uint32_t nseg,
+                                   const uint8_t *from, uint32_t merged)
 {
   const char       *name = c->driver->name != NULL ? c->driver->name : "a device";
-  const os_error_t *e = driver_write(c, sector, count, from);
+  const os_error_t *e = write_run_once(c, sector, count, seg, nseg, from, merged);
 
   for (unsigned t = 1; e != NULL && t < WRITE_TRIES; t++) {
     __atomic_add_fetch(&stats.retries, 1, __ATOMIC_RELAXED);
@@ -408,7 +582,7 @@ static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_
          "in %u cs", (unsigned)count, (unsigned long long)sector, name, e->errmess, t + 1,
          WRITE_TRIES, retry_wait_cs[t - 1]);
     thread_sleep(retry_wait_cs[t - 1]);
-    e = driver_write(c, sector, count, from);
+    e = write_run_once(c, sector, count, seg, nseg, from, 0);
     if (e == NULL) {
       __atomic_add_fetch(&stats.recovered, 1, __ATOMIC_RELAXED);
       klog("block: the write of %u sectors at %llu on %s succeeded on try %u of %u",
@@ -421,9 +595,8 @@ static const os_error_t *write_run(blockcache_dev_t *c, uint64_t sector, uint32_
 }
 
 /* sorted[0, n) into order: a heapsort, since n is up to SORT_MOST and an
- * insertion sort of 2048 scattered indexes would be millions of steps
- * with io held. */
-static void sift_down(unsigned at, unsigned n)
+ * insertion sort of 2048 scattered indexes would be millions of steps. */
+static void sift_down(uint64_t *sorted, unsigned at, unsigned n)
 {
   uint64_t v = sorted[at];
 
@@ -441,45 +614,30 @@ static void sift_down(unsigned at, unsigned n)
   sorted[at] = v;
 }
 
-static void sort_indexes(unsigned n)
+static void sort_indexes(uint64_t *sorted, unsigned n)
 {
   for (unsigned i = n / 2u; i-- > 0;)
-    sift_down(i, n);
+    sift_down(sorted, i, n);
   for (unsigned end = n; end > 1u; end--) {
     uint64_t top = sorted[0];
     sorted[0] = sorted[end - 1u];
     sorted[end - 1u] = top;
-    sift_down(0, end - 1u);
+    sift_down(sorted, 0, end - 1u);
   }
 }
 
-/* With io held and lock not: write c's dirty sectors back, in order,
+/* With c's wb held and lock not: write c's dirty sectors back, in order,
  * each run of consecutive sectors as one command, lock let go while each
  * command runs.  Every sector dirty when this starts is written (or has
  * failed) when it returns; what is written meanwhile waits for the next.
  * The first error of this pass is returned, and kept for blockcache_sync
  * if none is kept already. */
-static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more);
-
-static const os_error_t *write_back(blockcache_dev_t *c)
+static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more, unsigned loads)
 {
-  const os_error_t *first_error = NULL;
-  bool              more = true;
-
-  /* SORT_MOST buffers a pass, and more passes while there were more (a
-   * writer is held to DIRTY_LIMIT, so one pass is the usual case). */
-  for (unsigned passes = 0; more && passes < 64u; passes++) {
-    const os_error_t *e = write_back_some(c, &more);
-    if (first_error == NULL)
-      first_error = e;
-  }
-  return first_error;
-}
-
-static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
-{
+  blockcache_wb_t  *w = c->wb_tables;
   const os_error_t *first_error = NULL;
   unsigned          n = 0, i = 0;
+  bool              direct = c->vectored;
 
   *more = false;
   mutex_lock(&lock);
@@ -489,27 +647,40 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
         *more = true;
         break;
       }
-      sorted[n++] = buffers[k].index;
+      w->sorted[n++] = buffers[k].index;
     }
   mutex_unlock(&lock);
-  sort_indexes(n);
+  sort_indexes(w->sorted, n);
 
   while (i < n) {
-    unsigned          pins = 0, runs = 0, staged = 0;
+    unsigned          pins = 0, runs = 0, staged = 0, segs = 0;
+
+    if (loads-- == 0) {
+      *more = true;                       /* the rest when wb is next taken */
+      break;
+    }
     const os_error_t *e = NULL;
 
-    /* One load of the stage: the dirty sectors from here, in order, as
-     * runs of consecutive sectors, until 256 KB is staged, all copied in
-     * one hold of lock.  So a change that a writer put in the cache in
-     * one call (a directory, say, whose header, entries and tail are
-     * three runs) reaches the device all of it or, if this load was taken
-     * before it, none of it, rather than one run old and the next new: a
-     * reset or power cut between two loads left directories "written
-     * half way" (Doc.Bugs.ADFSG G1; tadfs, 28/11/2026).  A buffer whose
-     * dirty sectors do not all fit keeps the rest for the next load. */
+    /* An older driver's stage is its one slot's: taken before the stage
+     * is filled, given back after the last run is sent. */
+    if (!direct)
+      ksem_down(&c->slots, "a block device's command slot");
+
+    /* One load: the dirty sectors from here, in order, as runs of
+     * consecutive sectors, until 256 KB, all chosen in one hold of lock.
+     * So a change that a writer put in the cache in one call (a
+     * directory, say, whose header, entries and tail are three runs)
+     * reaches the device all of it or, if this load was taken before it,
+     * none of it, rather than one run old and the next new: a reset or
+     * power cut between two loads left directories "written half way"
+     * (Doc.Bugs.ADFSG G1; tadfs, 28/11/2026).  Straight from the buffers,
+     * each is marked writing, and a writer waits for the load before it
+     * changes one (blockcache_write); through the stage, it is copied.  A
+     * buffer whose dirty sectors do not all fit keeps the rest for the
+     * next load. */
     mutex_lock(&lock);
     while (i < n && staged < STAGE_SECTORS) {
-      cbuf_t *b = lookup(c, sorted[i]);
+      cbuf_t *b = lookup(c, w->sorted[i]);
       bool    full = false;
 
       if (b != NULL && b->dirty != 0) {
@@ -522,22 +693,44 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
             full = true;
             break;
           }
-          if (runs == 0 || at != stage_runs[runs - 1].start + stage_runs[runs - 1].length) {
-            stage_runs[runs].start = at;
-            stage_runs[runs].length = 0;
-            stage_runs[runs].first = staged;
+          if (runs == 0 || at != w->runs[runs - 1].start + w->runs[runs - 1].length) {
+            w->runs[runs].start = at;
+            w->runs[runs].length = 0;
+            w->runs[runs].first = direct ? segs : staged;
+            w->runs[runs].segments = 0;
+            w->runs[runs].buffers = 0;
             runs++;
           }
-          memcpy(stage + (size_t)staged * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
-                 SECTOR_SIZE);
-          stage_runs[runs - 1].length++;
+          if (!used)
+            w->runs[runs - 1].buffers++;  /* this buffer's first sector in the run */
+          if (direct) {
+            /* The run's last segment grows if this sector follows it in
+             * the same buffer; else a new one starts here. */
+            block_segment_t *last = w->runs[runs - 1].segments > 0 ? &w->seg[segs - 1] : NULL;
+            uint8_t         *p = b->data + s * SECTOR_SIZE;
+            if (last != NULL && (uint8_t *)last->addr + last->bytes == p) {
+              last->bytes += SECTOR_SIZE;
+            } else {
+              w->seg[segs].addr = p;
+              w->seg[segs].phys = phys_of(p);
+              w->seg[segs].bytes = SECTOR_SIZE;
+              w->seg[segs].reserved = 0;
+              segs++;
+              w->runs[runs - 1].segments++;
+            }
+          } else
+            memcpy(c->stage + (size_t)staged * SECTOR_SIZE, b->data + s * SECTOR_SIZE,
+                   SECTOR_SIZE);
+          w->runs[runs - 1].length++;
           staged++;
           b->dirty &= (uint8_t)~(1u << s);
           used = true;
         }
         if (used) {
           b->busy++;
-          pinned[pins++] = b;
+          if (direct)
+            b->writing++;
+          w->pinned[pins++] = b;
           if (b->dirty == 0 && c->dirty > 0)
             c->dirty--;
         }
@@ -549,21 +742,31 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
     mutex_unlock(&lock);
 
     for (unsigned r = 0; r < runs; r++) {
-      const os_error_t *f = write_run(c, stage_runs[r].start, stage_runs[r].length,
-                                      stage + (size_t)stage_runs[r].first * SECTOR_SIZE);
+      const os_error_t *f =
+        direct ? write_run(c, w->runs[r].start, w->runs[r].length, &w->seg[w->runs[r].first],
+                           w->runs[r].segments, NULL,
+                           w->runs[r].buffers > 1 ? w->runs[r].buffers - 1u : 0u)
+               : write_run(c, w->runs[r].start, w->runs[r].length, NULL, 0,
+                           c->stage + (size_t)w->runs[r].first * SECTOR_SIZE,
+                           w->runs[r].buffers > 1 ? w->runs[r].buffers - 1u : 0u);
       if (f != NULL) {
         klog("block: a write of %u sectors at %llu on %s failed %u times and is lost: %s",
-             (unsigned)stage_runs[r].length, (unsigned long long)stage_runs[r].start,
+             (unsigned)w->runs[r].length, (unsigned long long)w->runs[r].start,
              c->driver->name != NULL ? c->driver->name : "a device", WRITE_TRIES,
              f->errmess);
         if (e == NULL)
           e = f;
       }
     }
+    if (!direct)
+      slot_release(c);
 
     mutex_lock(&lock);
-    for (unsigned k = 0; k < pins; k++)
-      pinned[k]->busy--;
+    for (unsigned k = 0; k < pins; k++) {
+      w->pinned[k]->busy--;
+      if (direct)
+        w->pinned[k]->writing--;
+    }
     if (e != NULL) {
       if (!c->failed) {
         c->failed = true;
@@ -574,41 +777,93 @@ static const os_error_t *write_back_some(blockcache_dev_t *c, bool *more)
       if (first_error == NULL)
         first_error = &c->failure;
     }
+    done_mark(c);
     mutex_unlock(&lock);
+    done_wake(c);
   }
   return first_error;
 }
 
-/* With io held and lock not: write back every device that has anything
- * dirty (the cache is full of dirty or busy buffers). */
-/* With lock held: a device with something dirty, or NULL. */
-static blockcache_dev_t *dirty_device(void)
+/* With c's wb held. */
+static const os_error_t *write_back_locked(blockcache_dev_t *c)
 {
-  for (unsigned k = 0; k < DEVICES_MOST; k++)
-    if (devices[k] != NULL && devices[k]->dirty != 0)
-      return devices[k];
-  return NULL;
+  const os_error_t *first_error = NULL;
+  bool              more = true;
+
+  /* SORT_MOST buffers a pass, and more passes while there were more (a
+   * writer is held to DIRTY_LIMIT, so one pass is the usual case). */
+  for (unsigned passes = 0; more && passes < 64u; passes++) {
+    const os_error_t *e = write_back_some(c, &more, ~0u);
+    if (first_error == NULL)
+      first_error = e;
+  }
+  return first_error;
 }
 
+static const os_error_t *write_back(blockcache_dev_t *c)
+{
+  const os_error_t *e;
+
+  mutex_lock(&c->wb);
+  e = write_back_locked(c);
+  mutex_unlock(&c->wb);
+  return e;
+}
+
+/* The worker's write-back (Doc.Plans.BlockLayer 2.10): a megabyte at a
+ * time, wb let go between, so a sync (blockcache_sync) waits behind one
+ * load of the worker's, never behind everything a big writer has made
+ * dirty. */
+static const os_error_t *write_back_yielding(blockcache_dev_t *c)
+{
+  const os_error_t *first_error = NULL;
+  bool              more = true;
+
+  for (unsigned passes = 0; more && passes < 4096u; passes++) {
+    const os_error_t *e;
+    mutex_lock(&c->wb);
+    e = write_back_some(c, &more, 4u);
+    mutex_unlock(&c->wb);
+    if (first_error == NULL)
+      first_error = e;
+  }
+  return first_error;
+}
+
+/* The cache is full of dirty or busy buffers: write back every device
+ * that has anything dirty and whose wb is free.  One that is held is
+ * passed over, never waited for: the caller may be inside a driver (the
+ * RAID module reading a member, a loop's file) whose device's holder is
+ * waiting for it (Doc.Plans.BlockLayer 2.2).  If every one was passed
+ * over, a centisecond's pause, and the caller looks for room again. */
 static void write_back_all(void)
 {
+  uint32_t passed = 0;
+
   for (unsigned tries = 0; tries < 64u; tries++) {
-    blockcache_dev_t *d;
+    blockcache_dev_t *d = NULL;
+    unsigned          k;
 
     mutex_lock(&lock);
-    d = dirty_device();
+    for (k = 0; k < DEVICES_MOST; k++)
+      if (devices[k] != NULL && devices[k]->dirty != 0 && (passed & (1u << k)) == 0) {
+        d = devices[k];
+        break;
+      }
     mutex_unlock(&lock);
     if (d == NULL)
-      return;
-    (void)write_back(d);
+      break;
+    if (mutex_trylock(&d->wb)) {
+      (void)write_back_locked(d);
+      mutex_unlock(&d->wb);
+    }
+    passed |= 1u << k;
   }
+  thread_sleep(1);
 }
 
 /* --- finding room --------------------------------------------------------- */
 
-/* With lock held: a buffer for c's buffer index, empty, hashed and most
- * recently used; NULL if none can be had without a write-back first
- * (every buffer dirty or in a command), or with no memory at all. */
 /* With lock held: whether the cache may take another page.  Below its
  * least size always; else only while more than the reclaim high-water
  * mark is free, so that it never pushes the machine into giving memory
@@ -622,6 +877,9 @@ static bool may_grow(void)
   return reclaim_high() != 0 && pages_free_count() > reclaim_high() + 256u;
 }
 
+/* With lock held: a buffer for c's buffer index, empty, hashed and most
+ * recently used; NULL if none can be had without a write-back first
+ * (every buffer dirty or in a command), or with no memory at all. */
 static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
 {
   cbuf_t *b = NULL;
@@ -649,7 +907,7 @@ static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
   }
   b->dev = c;
   b->index = index;
-  b->valid = b->dirty = b->busy = 0;
+  b->valid = b->dirty = b->busy = b->filling = b->writing = 0;
   {
     unsigned h = bucket(c, index);
     b->hnext = hash[h];
@@ -661,26 +919,167 @@ static cbuf_t *take(blockcache_dev_t *c, uint64_t index)
 
 /* --- reading -------------------------------------------------------------- */
 
-/* With io held and lock not: read buffers index onwards into the cache,
- * up to wanted of them, in one command, starting at the first that is
- * not whole and stopping at the next that is.  Sectors that are dirty in
- * the cache keep the cache's data. */
+/* With lock not held: read buffers index onwards into the cache, up to
+ * wanted of them, in one command (or a few, within the driver's limits),
+ * starting at the first that is not whole and stopping at the next that
+ * is.  Sectors that are dirty in the cache keep the cache's data.
+ *
+ * A fresh buffer (nothing valid, nothing dirty) of a driver with readv is
+ * read into straight, marked filling meanwhile; one that holds anything
+ * already is read into a page of its own and its clean sectors copied, as
+ * an older driver's are from its device's stage. */
+/* A read of c's buffers seg[0, n), sectors [first, last), merged with
+ * other readers' (Doc.Plans.BlockLayer 2.8).  It waits for a slot listed
+ * in c->pending; whoever gets a slot takes every listed request that
+ * touches its own (before it or after it, as far as the driver's limits
+ * allow) and sends them all as one command, then tells each how it went.
+ * So readers that come together (a filing system's threads, a program's
+ * and the worker's read-ahead) make fewer, longer commands, and a request
+ * found in another's never waits for a slot of its own. */
+static const os_error_t *read_merged(blockcache_dev_t *c, uint64_t first, uint64_t last,
+                                     block_segment_t *seg, uint32_t n)
+{
+  pend_t            me = { NULL, first, last, seg, n, PEND_WAITING, NULL };
+  uint32_t          most = c->max_segments == 0 || c->max_segments > MERGE_SEGMENTS
+                             ? MERGE_SEGMENTS : c->max_segments;
+  struct { uint64_t first; block_segment_t *seg; uint32_t n; } piece[MERGE_SEGMENTS];
+  pend_t           *took[MERGE_SEGMENTS];
+  block_segment_t   all[MERGE_SEGMENTS];
+  unsigned          pieces = 0, ntook = 0, nseg = 0;
+  uint64_t          lo = first, hi = last;
+  const os_error_t *e;
+  bool              listed = false, changed;
+
+#ifdef BLOCKCACHE_LEGACY
+  (void)most;   /* for benchmarks only: no merging, as before 2.8 */
+  return send(c, false, first, seg, n, 0);
+#endif
+  if (n > most || last - first > c->max_sectors)
+    return send(c, false, first, seg, n, 0);
+  if (!ksem_try_down(&c->slots)) {
+    mutex_lock(&lock);
+    me.next = c->pending;
+    c->pending = &me;
+    mutex_unlock(&lock);
+    listed = true;
+    for (;;) {
+      uint64_t g = __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&me.state, __ATOMIC_ACQUIRE) == PEND_DONE)
+        return me.e;
+      if (__atomic_load_n(&me.state, __ATOMIC_ACQUIRE) == PEND_WAITING &&
+          ksem_try_down(&c->slots)) {
+        mutex_lock(&lock);
+        if (me.state == PEND_WAITING) {
+          for (pend_t **q = &c->pending; *q != NULL; q = &(*q)->next)
+            if (*q == &me) {
+              *q = me.next;
+              break;
+            }
+          mutex_unlock(&lock);
+          break;
+        }
+        mutex_unlock(&lock);
+        slot_release(c);                   /* taken into another's meanwhile */
+        continue;
+      }
+      waitq_wait_while(&c->done, &c->gen, g, "a block device's command slot");
+    }
+  }
+  (void)listed;
+
+  /* Holding a slot: take the listed requests that touch. */
+  piece[pieces].first = first;
+  piece[pieces].seg = seg;
+  piece[pieces++].n = n;
+  nseg = n;
+  mutex_lock(&lock);
+  do {
+    changed = false;
+    for (pend_t **q = &c->pending; *q != NULL && pieces < MERGE_SEGMENTS;) {
+      pend_t  *p = *q;
+      uint64_t nlo = p->first < lo ? p->first : lo, nhi = p->last > hi ? p->last : hi;
+      if (p->state == PEND_WAITING && (p->first == hi || p->last == lo) &&
+          nseg + p->n <= most && nhi - nlo <= c->max_sectors) {
+        *q = p->next;
+        p->state = PEND_TAKEN;
+        took[ntook++] = p;
+        piece[pieces].first = p->first;
+        piece[pieces].seg = p->seg;
+        piece[pieces++].n = p->n;
+        nseg += p->n;
+        lo = nlo;
+        hi = nhi;
+        changed = true;
+        continue;
+      }
+      q = &p->next;
+    }
+  } while (changed);
+  mutex_unlock(&lock);
+
+  if (ntook == 0) {
+    e = device_io(c, false, first, (uint32_t)(last - first), seg, n, NULL, 0);
+  } else {
+    /* In order of sector: a few pieces, an insertion sort. */
+    for (unsigned i = 1; i < pieces; i++)
+      for (unsigned j = i; j > 0 && piece[j - 1].first > piece[j].first; j--) {
+        __typeof__(piece[0]) t = piece[j];
+        piece[j] = piece[j - 1];
+        piece[j - 1] = t;
+      }
+    nseg = 0;
+    for (unsigned i = 0; i < pieces; i++)
+      for (uint32_t k = 0; k < piece[i].n; k++)
+        all[nseg++] = piece[i].seg[k];
+    e = device_io(c, false, lo, (uint32_t)(hi - lo), all, nseg, NULL, ntook);
+  }
+  mutex_lock(&lock);
+  for (unsigned i = 0; i < ntook; i++) {
+    took[i]->e = e;
+    __atomic_store_n(&took[i]->state, PEND_DONE, __ATOMIC_RELEASE);
+  }
+  mutex_unlock(&lock);
+  ksem_up(&c->slots);
+  done_mark(c);
+  done_wake(c);
+  return e;
+}
+
 static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned wanted)
 {
   cbuf_t           *got[STAGE_BUFFERS];
+  block_segment_t   seg[STAGE_BUFFERS];
+  uint64_t          bounce[STAGE_BUFFERS];
+  bool              fresh[STAGE_BUFFERS];
   unsigned          n = 0;
   uint64_t          first, last;
-  const os_error_t *e;
+  const os_error_t *e = NULL;
+  bool              direct = c->vectored;
 
   if (wanted > STAGE_BUFFERS)
     wanted = STAGE_BUFFERS;
+  if (wanted > c->max_sectors / BUFFER_SECTORS && c->max_sectors >= BUFFER_SECTORS && !direct)
+    wanted = c->max_sectors / BUFFER_SECTORS;
 
   for (unsigned tries = 0;; tries++) {
     mutex_lock(&lock);
-    /* Whole already (another reader, or the worker, got there first). */
-    while (wanted > 0 && index * BUFFER_SECTORS < c->sectors && whole(c, lookup(c, index))) {
-      index++;
-      wanted--;
+    /* Whole already (another reader, or the worker, got there first); a
+     * first buffer another is filling now is waited for. */
+    for (;;) {
+      cbuf_t *b;
+      if (wanted == 0 || index * BUFFER_SECTORS >= c->sectors)
+        break;
+      b = lookup(c, index);
+      if (whole(c, b)) {
+        index++;
+        wanted--;
+        continue;
+      }
+      if (b != NULL && b->filling != 0) {
+        wait_for_io(c);
+        continue;
+      }
+      break;
     }
     for (n = 0; n < wanted; n++) {
       uint64_t i = index + n;
@@ -689,15 +1088,18 @@ static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned want
       if (i * BUFFER_SECTORS >= c->sectors)
         break;
       b = lookup(c, i);
-      if (b != NULL && n > 0 && whole(c, b))
+      if (b != NULL && n > 0 && (whole(c, b) || b->filling != 0))
         break;
       if (b == NULL && (b = take(c, i)) == NULL)
         break;
       touch(b);
       b->busy++;
+      fresh[n] = direct && b->valid == 0 && b->dirty == 0;
+      if (fresh[n])
+        b->filling++;
       got[n] = b;
     }
-    if (n > 0 || wanted == 0 || index * BUFFER_SECTORS >= c->sectors || tries == 2) {
+    if (n > 0 || wanted == 0 || index * BUFFER_SECTORS >= c->sectors || tries == ROOM_TRIES) {
       mutex_unlock(&lock);
       break;
     }
@@ -714,12 +1116,39 @@ static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned want
   last = (index + n) * BUFFER_SECTORS;
   if (last > c->sectors)
     last = c->sectors;
-  e = driver_read(c, first, (uint32_t)(last - first), stage);
+
+  if (direct) {
+    for (unsigned j = 0; j < n; j++) {
+      uint64_t from = (index + j) * BUFFER_SECTORS;
+      uint32_t bytes = (uint32_t)((last - from < BUFFER_SECTORS ? last - from : BUFFER_SECTORS) *
+                                  SECTOR_SIZE);
+      bounce[j] = 0;
+      if (fresh[j]) {
+        seg[j].addr = got[j]->data;
+      } else {
+        if ((bounce[j] = pages_alloc(1)) == 0 && e == NULL)
+          e = kernel_error(0x448, "NoMemory:Not enough memory for the filing system");
+        seg[j].addr = bounce[j] != 0 ? phys_to_virt(bounce[j]) : NULL;
+      }
+      seg[j].phys = seg[j].addr != NULL ? phys_of(seg[j].addr) : 0;
+      seg[j].bytes = bytes;
+      seg[j].reserved = 0;
+    }
+    if (e == NULL)
+      e = read_merged(c, first, last, seg, n);
+  } else {
+    ksem_down(&c->slots, "a block device's command slot");
+    e = device_io(c, false, first, (uint32_t)(last - first), NULL, 0, c->stage, 0);
+  }
 
   mutex_lock(&lock);
   for (unsigned j = 0; j < n; j++) {
-    cbuf_t *b = got[j];
+    cbuf_t        *b = got[j];
+    const uint8_t *from = direct ? (bounce[j] != 0 ? phys_to_virt(bounce[j]) : NULL)
+                                 : c->stage + (size_t)j * BUFFER_BYTES;
     b->busy--;
+    if (direct && fresh[j])
+      b->filling--;
     if (e != NULL) {
       /* Nothing new is kept from a failed read. */
       if (b->valid == 0 && b->dirty == 0 && b->busy == 0) {
@@ -729,103 +1158,92 @@ static const os_error_t *fill(blockcache_dev_t *c, uint64_t index, unsigned want
       }
       continue;
     }
-    for (unsigned s = 0; s < BUFFER_SECTORS; s++)
-      if ((b->dirty & (1u << s)) == 0 && (b->index * BUFFER_SECTORS + s) < last)
-        memcpy(b->data + s * SECTOR_SIZE, stage + ((size_t)j * BUFFER_SECTORS + s) * SECTOR_SIZE,
-               SECTOR_SIZE);
+    /* Only sectors that hold nothing yet: one that is valid holds what
+     * the device does or newer (a write since, or one being written back
+     * now, whose dirty bit its load has cleared). */
+    if (!(direct && fresh[j]))
+      for (unsigned s = 0; s < BUFFER_SECTORS; s++)
+        if ((b->valid & (1u << s)) == 0 && (b->index * BUFFER_SECTORS + s) < last)
+          memcpy(b->data + s * SECTOR_SIZE, from + s * SECTOR_SIZE, SECTOR_SIZE);
     b->valid = FULL;
   }
+  done_mark(c);
   mutex_unlock(&lock);
+  if (!direct)
+    slot_release(c);
+  else
+    for (unsigned j = 0; j < n; j++)
+      if (bounce[j] != 0)
+        pages_free(bounce[j], 1);
+  done_wake(c);
   return e;
 }
 
-/* --- the worker ----------------------------------------------------------- */
+/* --- the workers ---------------------------------------------------------- */
 
+/* One a cached device: its read-ahead and its write-back, so one
+ * device's slow write-back never holds up another's read-ahead. */
 static void worker(void *arg)
 {
-  (void)arg;
-  for (;;) {
-    uint64_t now_cs, due_cs = 0;
-    bool     again = false;
+  blockcache_dev_t *c = arg;
 
-    /* io first: a device being forgotten takes it too, so none of the
-     * devices seen below can go while the worker works on it. */
-    mutex_lock(&io);
+  while (!__atomic_load_n(&c->stopping, __ATOMIC_ACQUIRE)) {
+    uint64_t now_cs, due_cs = 0, pi = 0;
+    unsigned pw;
+    bool     pd, due, again;
 
-    {
-      blockcache_dev_t *pd;
-      uint64_t          pi;
-      mutex_lock(&lock);
-      pd = prefetch_dev;
-      pi = prefetch_index;
-      prefetch_dev = NULL;
-      mutex_unlock(&lock);
-      if (pd != NULL)
-        (void)fill(pd, pi, PREFETCH);    /* a reader that wants it reads it itself */
-    }
-
-    for (;;) {
-      blockcache_dev_t *d = NULL;
-
-      now_cs = clock_centiseconds();
-      mutex_lock(&lock);
-      for (unsigned k = 0; k < DEVICES_MOST && d == NULL; k++) {
-        blockcache_dev_t *c = devices[k];
-        if (c != NULL && c->dirty != 0 &&
-            (c->dirty >= DIRTY_START || now_cs - c->last_write >= FLUSH_DELAY_CS))
-          d = c;
-      }
-      mutex_unlock(&lock);
-      if (d == NULL)
+    mutex_lock(&lock);
+    pd = c->prefetch_wanted;
+    pi = c->prefetch_index;
+    pw = c->ra_window;
+    c->prefetch_wanted = false;
+    mutex_unlock(&lock);
+    /* The window, in commands of at most STAGE_BUFFERS; a reader that
+     * wants it sooner reads it itself (and its request and the worker's
+     * merge when they touch). */
+    for (unsigned done = 0; pd && done < pw; done += STAGE_BUFFERS)
+      if (fill(c, pi + done, pw - done < STAGE_BUFFERS ? pw - done : STAGE_BUFFERS) != NULL)
         break;
-      (void)write_back(d);               /* kept for the next sync if it failed */
-    }
 
-    /* When next: a second after the latest write to anything still dirty,
-     * or a kick. */
     now_cs = clock_centiseconds();
     mutex_lock(&lock);
-    for (unsigned k = 0; k < DEVICES_MOST; k++) {
-      blockcache_dev_t *c = devices[k];
-      if (c != NULL && c->dirty != 0) {
-        uint64_t at = c->last_write + FLUSH_DELAY_CS;
-        if (due_cs == 0 || at < due_cs)
-          due_cs = at;
-      }
-    }
-    again = prefetch_dev != NULL;
+    due = c->dirty != 0 && (c->dirty >= DIRTY_START || now_cs - c->last_write >= FLUSH_DELAY_CS);
     mutex_unlock(&lock);
-    mutex_unlock(&io);
+    if (due)
+#ifdef BLOCKCACHE_LEGACY
+      (void)write_back(c);
+#else
+      (void)write_back_yielding(c);      /* kept for the next sync if it failed */
+#endif
 
+    /* When next: a second after the latest write if still dirty, or a
+     * kick. */
+    now_cs = clock_centiseconds();
+    mutex_lock(&lock);
+    if (c->dirty != 0)
+      due_cs = c->last_write + FLUSH_DELAY_CS;
+    again = c->prefetch_wanted;
+    mutex_unlock(&lock);
     if (again)
       continue;
-    wait_for_kick(due_cs == 0 ? 0
-                              : clock_monotonic_ns() +
-                                  (due_cs > now_cs ? due_cs - now_cs : 1) * 10000000ull);
+    wait_for_kick(c, due_cs == 0 ? 0
+                                 : clock_monotonic_ns() +
+                                     (due_cs > now_cs ? due_cs - now_cs : 1) * 10000000ull);
   }
+  __atomic_store_n(&c->worker_done, true, __ATOMIC_RELEASE);
+  thread_exit();
 }
 
 /* --- the tables and the shrinker ------------------------------------------ */
-
-/* n bytes of zeroed memory of the kernel's own, contiguous; NULL if none. */
-static void *table(uint64_t n)
-{
-  uint64_t pages = (n + PAGE_SIZE - 1) / PAGE_SIZE, pa = pages_alloc((unsigned)pages);
-
-  if (pa == 0)
-    return NULL;
-  memset(phys_to_virt(pa), 0, pages * PAGE_SIZE);
-  return phys_to_virt(pa);
-}
 
 static uint64_t shrink(uint64_t want, bool direct);
 static uint64_t shrinkable(void);
 static reclaim_shrinker_t shrinker = { "the sector cache", shrink, shrinkable, NULL };
 
-/* With io held: the buffers' records, the hash and the write-back's sort,
- * sized for an eighth of the memory free now (the first device comes
- * early in the boot); the records take about 1.4% of what they can hold.
- * Fewer if that much cannot be had in one piece. */
+/* With setup held: the buffers' records and the hash, sized for an eighth
+ * of the memory free now (the first device comes early in the boot); the
+ * records take about 1.4% of what they can hold.  Fewer if that much
+ * cannot be had in one piece. */
 static void make_tables(void)
 {
   uint64_t want = pages_free_count() / 8;
@@ -834,9 +1252,7 @@ static void make_tables(void)
     want = BUFFERS_LEAST;
   if (want > BUFFERS_MOST)
     want = BUFFERS_MOST;
-  if (sorted == NULL)
-    sorted = table(SORT_MOST * sizeof(uint64_t));
-  for (; sorted != NULL && want >= BUFFERS_LEAST; want /= 2) {
+  for (; want >= BUFFERS_LEAST; want /= 2) {
     unsigned h = 1024u;
     while (h < want / 2)
       h *= 2;
@@ -861,7 +1277,7 @@ static void make_tables(void)
  * caller may be this cache itself, holding lock), only if lock is free. */
 static uint64_t shrink(uint64_t want, bool direct)
 {
-  uint64_t given = 0, linear = (uint64_t)(uintptr_t)phys_to_virt(0);
+  uint64_t given = 0;
   cbuf_t  *b, *newer;
 
   if (direct) {
@@ -875,7 +1291,7 @@ static uint64_t shrink(uint64_t want, bool direct)
       continue;
     unhash(b);
     unlink_lru(b);
-    pages_free((uint64_t)(uintptr_t)b->data - linear, 1);
+    pages_free(phys_of(b->data), 1);
     b->data = NULL;
     b->dev = NULL;
     b->valid = 0;
@@ -904,24 +1320,54 @@ static uint64_t shrinkable(void)
 
 /* --- the interface -------------------------------------------------------- */
 
+static void free_device_tables(blockcache_dev_t *c)
+{
+  table_free(c->wb_tables, sizeof(blockcache_wb_t));
+  table_free(c->stage, STAGE_SECTORS * SECTOR_SIZE);
+  c->wb_tables = NULL;
+  c->stage = NULL;
+}
+
 void blockcache_init(blockcache_dev_t *c, const block_driver_t *driver, bool cached)
 {
+  unsigned depth = 1;
+
   memset(c, 0, sizeof *c);
   c->driver = driver;
   c->sectors = driver->sectors;
   c->cached = cached && driver->sector_size == SECTOR_SIZE;
+  c->max_sectors = STAGE_SECTORS;
+  c->kick_lock = (spinlock_t)SPINLOCK_INIT;
+  c->wb = (mutex_t)MUTEX_INIT;
+  c->done = (waitq_t)WAITQ_INIT;
+  c->dirty_limit = DIRTY_FIRST;
+
+  /* Version 4: how many commands at once, how long each, and the
+   * buffers given straight to it (Doc.Plans.BlockLayer 2.3, 2.4).  More
+   * than one at once only with readv and writev: the older path has one
+   * stage. */
+  if (driver->version >= 4u) {
+    if (driver->max_sectors != 0 && driver->max_sectors < c->max_sectors)
+      c->max_sectors = driver->max_sectors < BUFFER_SECTORS ? BUFFER_SECTORS
+                                                            : driver->max_sectors;
+    c->max_segments = driver->max_segments;
+    c->vectored = driver->readv != NULL && driver->writev != NULL;
+    if (c->vectored && driver->queue_depth > 1u)
+      depth = driver->queue_depth > DEPTH_MOST ? DEPTH_MOST : driver->queue_depth;
+  }
+  c->depth = depth;
+  ksem_init(&c->slots, depth);
 
   if (!c->cached)
     return;
-  mutex_lock(&io);
-  if (stage == NULL) {
-    uint64_t pa = pages_alloc(STAGE_SECTORS * SECTOR_SIZE / 4096u);
-    if (pa != 0)
-      stage = phys_to_virt(pa);
-  }
-  if (stage != NULL && buffers == NULL)
+  mutex_lock(&setup);
+  if (buffers == NULL)
     make_tables();
-  if (stage == NULL || buffers == NULL)
+  mutex_unlock(&setup);
+  c->wb_tables = table(sizeof(blockcache_wb_t));
+  if (!c->vectored)
+    c->stage = table(STAGE_SECTORS * SECTOR_SIZE);
+  if (buffers == NULL || c->wb_tables == NULL || (!c->vectored && c->stage == NULL))
     c->cached = false;
   if (c->cached) {
     mutex_lock(&lock);
@@ -934,19 +1380,31 @@ void blockcache_init(blockcache_dev_t *c, const block_driver_t *driver, bool cac
       }
     mutex_unlock(&lock);
   }
-  if (c->cached && !worker_started) {
-    worker_thread = thread_create("block worker", worker, NULL, 1, THREAD_ANY_CPU);
-    worker_started = worker_thread != NULL;
-    if (worker_started)
-      klog("block: a sector cache of up to %u KB, given back as memory is wanted; its "
-           "worker reads ahead %u KB of a sequential reader and writes back at %u KB "
-           "dirty or %u cs after the last write",
-           capacity * BUFFER_BYTES / 1024u, PREFETCH * BUFFER_BYTES / 1024u,
-           DIRTY_START * BUFFER_BYTES / 1024u, FLUSH_DELAY_CS);
-    else
+  if (c->cached) {
+    c->worker = thread_create("block worker", worker, c, 1, THREAD_ANY_CPU);
+    if (c->worker == NULL) {
+      mutex_lock(&lock);
+      for (unsigned k = 0; k < DEVICES_MOST; k++)
+        if (devices[k] == c)
+          devices[k] = NULL;
+      mutex_unlock(&lock);
       c->cached = false;
+    }
   }
-  mutex_unlock(&io);
+  if (!c->cached) {
+    free_device_tables(c);
+    return;
+  }
+  mutex_lock(&setup);
+  if (!announced) {
+    announced = true;
+    klog("block: a sector cache of up to %u KB, given back as memory is wanted; its "
+         "worker reads ahead %u KB of a sequential reader and writes back at %u KB "
+         "dirty or %u cs after the last write",
+         capacity * BUFFER_BYTES / 1024u, PREFETCH * BUFFER_BYTES / 1024u,
+         DIRTY_START * BUFFER_BYTES / 1024u, FLUSH_DELAY_CS);
+  }
+  mutex_unlock(&setup);
 }
 
 /* The thread warming the cache in the background (a start-up prefetch
@@ -959,20 +1417,35 @@ const os_error_t *blockcache_read(blockcache_dev_t *c, uint64_t sector, uint32_t
                                   void *to)
 {
   uint8_t          *out = to;
-
-  if ((void *)thread_self() != __atomic_load_n(&blockcache_quiet_thread, __ATOMIC_RELAXED))
-    __atomic_store_n(&blockcache_last_read_ns, clock_monotonic_ns(), __ATOMIC_RELAXED);
   bool              sequential, missed = false, ask = false;
   const os_error_t *e = NULL;
 
-  if (!c->cached) {
-    __atomic_add_fetch(&stats.driver_reads, 1, __ATOMIC_RELAXED);
-    return device_read(c, sector, count, to);
-  }
+  if ((void *)thread_self() != __atomic_load_n(&blockcache_quiet_thread, __ATOMIC_RELAXED))
+    __atomic_store_n(&blockcache_last_read_ns, clock_monotonic_ns(), __ATOMIC_RELAXED);
+  if (!c->cached)
+    return device_io(c, false, sector, count, NULL, 0, to, 0);
   mutex_lock(&lock);
   stats.reads++;
   sequential = sector == c->next_read && sector != 0;
   c->next_read = sector + count;
+  /* The worker's read-ahead window (2.9): PREFETCH at the first read that
+   * carries on from the last, doubled at each after, up to about RA_MS of
+   * the device's reading (RA_MOST at most); gone at a read that does not
+   * carry on, so a random reader's reads are not wasted. */
+  if (!sequential)
+    c->ra_window = 0;
+  else if (PREFETCH != 0) {
+    uint64_t most = c->read_kbs * RA_MS / 1000u / (BUFFER_BYTES / 1024u);
+    if (most < PREFETCH)
+      most = PREFETCH;
+    if (most > RA_MOST)
+      most = RA_MOST;
+    c->ra_window = c->ra_window == 0 ? PREFETCH
+                 : c->ra_window * 2u > most ? (uint32_t)most : c->ra_window * 2u;
+#ifdef BLOCKCACHE_LEGACY
+    c->ra_window = PREFETCH;            /* for benchmarks only: fixed, as before 2.9 */
+#endif
+  }
   while (count > 0) {
     uint64_t index = sector / BUFFER_SECTORS;
     unsigned off = (unsigned)(sector % BUFFER_SECTORS);
@@ -986,9 +1459,7 @@ const os_error_t *blockcache_read(blockcache_dev_t *c, uint64_t sector, uint32_t
         wanted += READ_AHEAD;
       missed = true;
       mutex_unlock(&lock);
-      mutex_lock(&io);
       e = fill(c, index, wanted);
-      mutex_unlock(&io);
       mutex_lock(&lock);
       if (e != NULL)
         break;
@@ -1004,14 +1475,32 @@ const os_error_t *blockcache_read(blockcache_dev_t *c, uint64_t sector, uint32_t
     stats.hits++;
   /* A sequential reader: the worker reads on from where this ended. */
   if (sequential && e == NULL && c->next_read < c->sectors && PREFETCH != 0) {
-    prefetch_dev = c;
-    prefetch_index = c->next_read / BUFFER_SECTORS;
+    c->prefetch_wanted = true;
+    c->prefetch_index = c->next_read / BUFFER_SECTORS;
     ask = true;
   }
   mutex_unlock(&lock);
   if (ask)
-    kick();
+    kick(c);
   return e;
+}
+
+/* With lock held: wait until no buffer of c in [sector, sector + count)
+ * is being filled or written straight (each wait lets lock go, so look
+ * again from the start). */
+static void wait_stable(blockcache_dev_t *c, uint64_t sector, uint32_t count)
+{
+  uint64_t first = sector / BUFFER_SECTORS, end = (sector + count + BUFFER_SECTORS - 1) / BUFFER_SECTORS;
+
+  if (!c->vectored)
+    return;
+  for (uint64_t i = first; i < end; i++) {
+    cbuf_t *b = lookup(c, i);
+    if (b != NULL && (b->filling != 0 || b->writing != 0)) {
+      wait_for_io(c);
+      i = first - 1u;
+    }
+  }
 }
 
 const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_t count,
@@ -1024,12 +1513,14 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
   /* Made dirty by the caller, whenever it reaches the device: its
    * write_bytes, as Linux counts a page dirtied (/proc/<pid>/io). */
   process_io_storage(true, (uint64_t)count * c->driver->sector_size);
-  if (!c->cached) {
-    __atomic_add_fetch(&stats.driver_writes, 1, __ATOMIC_RELAXED);
-    return device_write(c, sector, count, from);
-  }
+  if (!c->cached)
+    return device_io(c, true, sector, count, NULL, 0, (void *)(uintptr_t)from, 0);
   mutex_lock(&lock);
   stats.writes++;
+  /* Nothing of this call changes while any of its buffers is in a
+   * command straight from the device's memory: all of it waits, then all
+   * of it goes in under this hold of lock (stable pages, G1). */
+  wait_stable(c, sector, count);
   while (count > 0) {
     uint64_t index = sector / BUFFER_SECTORS;
     unsigned off = (unsigned)(sector % BUFFER_SECTORS);
@@ -1037,24 +1528,25 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
     uint8_t  mask = (uint8_t)(((1u << take_n) - 1u) << off);
     cbuf_t  *b = lookup(c, index);
 
+    if (b != NULL && (b->filling != 0 || b->writing != 0)) {
+      /* lock was let go below (room made), and a command began on it. */
+      wait_for_io(c);
+      continue;
+    }
     if (b == NULL && (b = take(c, index)) == NULL) {
       if (may_grow()) {
         /* No memory for a buffer: this part goes straight to the device,
          * after anything dirty that it might overtake. */
         mutex_unlock(&lock);
-        mutex_lock(&io);
         (void)write_back(c);
-        e = driver_write(c, sector, take_n, in);
-        mutex_unlock(&io);
+        e = slot_io(c, true, sector, take_n, NULL, 0, (void *)(uintptr_t)in, 0);
         mutex_lock(&lock);
         if (e != NULL)
           break;
       } else {
         /* Every buffer dirty or in a command: room is made first. */
         mutex_unlock(&lock);
-        mutex_lock(&io);
         write_back_all();
-        mutex_unlock(&io);
         mutex_lock(&lock);
         continue;
       }
@@ -1089,22 +1581,50 @@ const os_error_t *blockcache_write(blockcache_dev_t *c, uint64_t sector, uint32_
   }
   c->last_write = clock_centiseconds();
   start = c->dirty >= DIRTY_START;
-  wait = c->dirty >= DIRTY_LIMIT;
+  wait = c->dirty >= c->dirty_limit;
   mutex_unlock(&lock);
+#ifdef BLOCKCACHE_LEGACY
+  /* For benchmarks only: the writer over 4 MB writes back itself holding
+   * wb, as before 2.10. */
+  if (start || c->dirty >= DIRTY_LIMIT)
+    kick(c);
+  if (c->dirty >= DIRTY_LIMIT) {
+    mutex_lock(&c->wb);
+    (void)write_back_locked(c);
+    mutex_unlock(&c->wb);
+  }
+  return e;
+#endif
 
-  /* The worker writes back behind the writer; is the writer so far ahead
-   * that it should wait?  Taking io waits for the worker's pass, and if
-   * that still leaves too much the writer writes the rest itself. */
-  if (start)
-    kick();
+  /* The worker writes back behind the writer.  One so far ahead that its
+   * device holds more dirty than a quarter second's writing waits for
+   * the worker to bring it down to three quarters of that (2.10): it
+   * holds no lock meanwhile, so a sync, here or on another device, is not
+   * queued behind it, and its own data is the worker's to write.  If the
+   * worker makes no progress in two seconds the writer writes back
+   * itself, as before. */
+  if (start || wait)
+    kick(c);
   if (wait) {
-    mutex_lock(&io);
-    mutex_lock(&lock);
-    wait = c->dirty >= DIRTY_LIMIT;
-    mutex_unlock(&lock);
-    if (wait)
+    uint64_t until = clock_monotonic_ns() + 2000000000ull;
+    bool     stuck = true;
+
+    __atomic_add_fetch(&stats.throttled, 1, __ATOMIC_RELAXED);
+    while (clock_monotonic_ns() < until) {
+      unsigned target = c->dirty_limit * 3u / 4u < DIRTY_START ? DIRTY_START
+                                                                : c->dirty_limit * 3u / 4u;
+      mutex_lock(&lock);
+      if (c->dirty < target) {
+        mutex_unlock(&lock);
+        stuck = false;
+        break;
+      }
+      mutex_unlock(&lock);
+      kick(c);
+      thread_sleep(1);
+    }
+    if (stuck)
       (void)write_back(c);
-    mutex_unlock(&io);
   }
   return e;
 }
@@ -1113,11 +1633,9 @@ const os_error_t *blockcache_flush(blockcache_dev_t *c)
 {
   const os_error_t *e = NULL;
 
-  mutex_lock(&io);
-  if (c != NULL) {
-    if (c->cached)
-      e = write_back(c);
-  } else {
+  if (c != NULL)
+    return c->cached ? write_back(c) : NULL;
+  {
     /* Every device: the reset and *ShutDown path, so said in the log. */
     unsigned dirty = 0;
     mutex_lock(&lock);
@@ -1127,20 +1645,20 @@ const os_error_t *blockcache_flush(blockcache_dev_t *c)
     mutex_unlock(&lock);
     if (dirty != 0)
       klog("block: writing back %u KB the cache held", dirty * BUFFER_BYTES / 1024u);
-    for (unsigned tries = 0; tries < 64u; tries++) {
-      blockcache_dev_t *d;
-      const os_error_t *f;
-      mutex_lock(&lock);
-      d = dirty_device();
-      mutex_unlock(&lock);
-      if (d == NULL)
-        break;
-      f = write_back(d);
-      if (e == NULL)
-        e = f;
-    }
   }
-  mutex_unlock(&io);
+  for (unsigned k = 0; k < DEVICES_MOST; k++) {
+    blockcache_dev_t *d;
+    const os_error_t *f;
+
+    mutex_lock(&lock);
+    d = devices[k] != NULL && devices[k]->dirty != 0 ? devices[k] : NULL;
+    mutex_unlock(&lock);
+    if (d == NULL)
+      continue;
+    f = write_back(d);
+    if (e == NULL)
+      e = f;
+  }
   return e;
 }
 
@@ -1150,8 +1668,8 @@ const os_error_t *blockcache_sync(blockcache_dev_t *c)
 
   if (!c->cached)
     return NULL;
-  mutex_lock(&io);
-  (void)write_back(c);
+  mutex_lock(&c->wb);
+  (void)write_back_locked(c);
   mutex_lock(&lock);
   if (c->failed) {
     /* Given once, to this caller, and kept nowhere else: the copy in the
@@ -1160,7 +1678,7 @@ const os_error_t *blockcache_sync(blockcache_dev_t *c)
     e = &c->failure;
   }
   mutex_unlock(&lock);
-  mutex_unlock(&io);
+  mutex_unlock(&c->wb);
   return e;
 }
 
@@ -1179,30 +1697,92 @@ bool blockcache_holds(blockcache_dev_t *c, uint64_t sector, uint32_t count)
 
 void blockcache_forget(blockcache_dev_t *c)
 {
+  bool busy = true;
+
   if (!c->cached)
     return;
-  mutex_lock(&io);
+  /* Its worker first, so that nothing starts on it again; then what is
+   * dirty written back; then wait for any command still in. */
+  __atomic_store_n(&c->stopping, true, __ATOMIC_RELEASE);
+  kick(c);
+  while (!__atomic_load_n(&c->worker_done, __ATOMIC_ACQUIRE))
+    thread_sleep(1);
   (void)write_back(c);
+  while (busy) {
+    busy = false;
+    mutex_lock(&lock);
+    for (unsigned i = 0; i < made && !busy; i++)
+      busy = buffers[i].dev == c && buffers[i].busy != 0;
+    mutex_unlock(&lock);
+    if (busy)
+      thread_sleep(1);
+  }
   mutex_lock(&lock);
   for (unsigned i = 0; i < made; i++)
     if (buffers[i].dev == c) {
       unhash(&buffers[i]);
       buffers[i].dev = NULL;
       buffers[i].valid = buffers[i].dirty = buffers[i].busy = 0;
+      buffers[i].filling = buffers[i].writing = 0;
       make_oldest(&buffers[i]);
     }
-  if (prefetch_dev == c)
-    prefetch_dev = NULL;
   for (unsigned k = 0; k < DEVICES_MOST; k++)
     if (devices[k] == c)
       devices[k] = NULL;
   mutex_unlock(&lock);
-  mutex_unlock(&io);
+  free_device_tables(c);
+  c->cached = false;
+}
+
+void blockcache_changed(blockcache_dev_t *c, uint64_t sectors)
+{
+  unsigned lost = 0;
+  bool     busy = true;
+
+  if (!c->cached) {
+    c->sectors = sectors;
+    return;
+  }
+  /* Whatever is in a command finishes first; nothing new starts on the
+   * old medium after this, since its readers were told it went. */
+  while (busy) {
+    busy = false;
+    mutex_lock(&lock);
+    for (unsigned i = 0; i < made && !busy; i++)
+      busy = buffers[i].dev == c && buffers[i].busy != 0;
+    if (!busy) {
+      for (unsigned i = 0; i < made; i++)
+        if (buffers[i].dev == c) {
+          if (buffers[i].dirty != 0)
+            lost++;
+          unhash(&buffers[i]);
+          buffers[i].dev = NULL;
+          buffers[i].valid = buffers[i].dirty = 0;
+          make_oldest(&buffers[i]);
+        }
+      c->dirty = 0;
+      c->sectors = sectors;
+      c->next_read = 0;
+      c->prefetch_wanted = false;
+    }
+    mutex_unlock(&lock);
+    if (busy)
+      thread_sleep(1);
+  }
+  if (lost != 0)
+    klog("block: %s's medium changed with %u KB not written to the old one",
+         c->driver->name != NULL ? c->driver->name : "a device", lost * BUFFER_BYTES / 1024u);
 }
 
 uint64_t blockcache_bytes(void)
 {
   return (uint64_t)__atomic_load_n(&held, __ATOMIC_RELAXED) * BUFFER_BYTES;
+}
+
+void blockcache_overlap(uint64_t *direct, uint64_t *overlapped)
+{
+  *direct = __atomic_load_n(&stats.direct, __ATOMIC_RELAXED);
+  *overlapped = __atomic_load_n(&stats.overlapped, __ATOMIC_RELAXED);
 }
 
 void blockcache_describe(void)
@@ -1221,6 +1801,25 @@ void blockcache_describe(void)
   in_use = held;
   seen = stats;
   mutex_unlock(&lock);
+  {
+    unsigned devs = 0;
+    output_printf("Merged: %llu reads and %llu writes joined to a neighbour's command; "
+                  "%llu writers held to their device's dirty limit\n",
+                  (unsigned long long)seen.reads_merged, (unsigned long long)seen.writes_merged,
+                  (unsigned long long)seen.throttled);
+    for (unsigned k = 0; k < DEVICES_MOST; k++) {
+      const blockcache_dev_t *d = devices[k];
+      if (d == NULL)
+        continue;
+      if (devs++ == 0)
+        output_printf("Devices: read KB/s, write KB/s, read-ahead window, dirty limit\n");
+      output_printf("  %-8s %8llu %8llu %5u KB %6u KB\n",
+                    d->driver->name != NULL ? d->driver->name : "?",
+                    (unsigned long long)d->read_kbs, (unsigned long long)d->write_kbs,
+                    (unsigned)(d->ra_window * BUFFER_BYTES / 1024u),
+                    (unsigned)(d->dirty_limit * BUFFER_BYTES / 1024u));
+    }
+  }
   output_printf("Cache: %u of %u KB in use, %u KB dirty; %llu reads (%llu from memory), "
                 "%llu writes; %llu commands read (%llu ahead by the worker), "
                 "%llu written (%llu by the worker); %llu writes tried again, "

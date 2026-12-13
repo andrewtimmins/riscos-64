@@ -1,0 +1,1107 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RP1Sound: sound on the Pi 5's 40-pin header, 12/12/2026 (tpi5): RP1's
+ * I2S0 as clock master on GPIO 18 to 21, fed by RP1's DMA controller, to
+ * a DAC (and from an ADC) that needs no set-up, the board's path described
+ * by the HAL (HAL_Audio, HAL_BCM2712 c.audio, which also chooses the codec
+ * from an overlay or a boot word).  Written without the board; nothing
+ * here has been heard yet (Doc.Plans.RaspberryPi5 5.13).
+ *
+ * Its shape is HDMIAudio's (Sound.HDMIAudio c.module): a HAL audio
+ * controller device for SoundDMA, API 3 and synchronous, one worker of
+ * this module's (OS_Worker, real-time level 7 as every audio path)
+ * keeping a ring of periods in uncached memory filled from SoundDMA's
+ * buffers about 40 ms ahead of the DMA controller, which plays the ring
+ * into the I2S transmit FIFO, a period a block (c.axidma), stopping at each
+ * block's end until the channel is enabled again.  That is done by the DMA
+ * controller's interrupt (RP1's line 40, which needs rp1_irq=1 or
+ * rp1_irq=msix in cmdline5.txt) and by a ticker every centisecond, which
+ * does the same if the interrupt has not (with no interrupt there is a
+ * gap at each period's end: heard, but not silence).  Stopped after 3 s of
+ * silence, with a probe ticker keeping SoundDMA's clients in real time, as
+ * HDMIAudio and RKSound are.
+ *
+ * The samples are SoundDMA's 16-bit stereo; the DMA controller writes them
+ * a sample at a time (16 bits, Linux's addr_width 2 for S16_LE) into the
+ * I2S block's DMA port, left then right, as SoundDMA's StereoReverse order
+ * leaves them (to check on the board: AudioFlag_StereoReverse swaps them if
+ * not).  48000 frames a second, the one rate offered (SoundDMA, SharedSound
+ * and SoundStream play any rate on it).
+ *
+ * Capture, where the codec has an ADC (HAL_AUDIO_FLAG_INPUT, "i2s=generic"):
+ * the receive side into a ring of CAP_BLOCKS blocks by a second channel,
+ * served as the first; the worker pushes each block that has ended to
+ * SoundStream as the device "Header I2S input", 16-bit stereo. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "services.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "modlog.h"
+
+#include "RP1SoundHdr.h"
+#include "rp1sound.h"
+#include "soundsys.h"
+#include "soundinput.h"
+
+#define AUDIO_LEVEL 7L
+
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_Audio      138
+
+#define HAL_AUDIO_INFO      0
+#define HAL_AUDIO_CLOCKS    1
+#define HAL_AUDIO_CODEC     4
+#define HAL_AUDIO_CODEC_PCM5102A    2u
+#define HAL_AUDIO_CODEC_I2S_GENERIC 3u
+#define HAL_AUDIO_FLAG_INPUT 2u
+#define HAL_AUDIO_DMA_DWAXI 1u
+
+typedef struct {
+  uint64_t i2s_base;
+  uint32_t i2s_device, mclk;
+  uint64_t dma_base;
+  uint32_t dma_device, dma_request;
+  uint64_t i2s_txdr;
+  uint32_t codec_bus, codec_address, codec, flags;
+  uint32_t dma_kind, dma_rx_request;
+  uint64_t i2s_rxdr, dma_offset;
+} hal_audio_t;
+
+/* Ours (Doc.Plans.Allocations 11): HDMIAudio's VC4HDMI is 9. */
+#define HALDeviceID_AudC_RP1I2S  10u
+#define HALDeviceSysBus_AXI      (1u << 24)
+
+#define TX_CHANNEL 0u                     /* RP1's DMA channels: ours (Allocations 11) */
+#define RX_CHANNEL 1u
+#define DEV_BURST  4u                     /* the I2S nodes' dma-maxburst */
+#define DEV_WIDTH  1u                     /* 16-bit accesses to the FIFO */
+
+/* --- the ring ------------------------------------------------------------------- */
+
+#define SRC_MAX    8192u                  /* SoundDMA's largest buffer, as HDMIAudio */
+#define SLOT_SIZE  SRC_MAX
+#define KMAX       16u
+#define AHEAD_NS   40000000u
+
+static uint8_t   *ring;                   /* KMAX slots, then KMAX descriptors */
+static uint64_t   ring_phys;
+static axi_cyclic_t tx;
+
+#define CAP_BLOCKS 8u
+#define CAP_FRAMES 960u                   /* 20 ms a block */
+#define CAP_BLOCK  (CAP_FRAMES * 4u)
+
+static uint8_t   *cap_ring;               /* CAP_BLOCKS blocks, then their descriptors */
+static uint64_t   cap_phys;
+static axi_cyclic_t rx;
+
+/* --- the device --------------------------------------------------------------------- */
+
+#define RATE 48000u
+static const audio_rate_t rates[] = { { RATE * 1024u, 21, { 0 } } };
+#define NUM_RATES 1u
+
+static audio_device_t audio;
+static bool           audio_added, vector_claimed, up;
+static hal_audio_t    info;
+static volatile uint32_t *i2s_regs, *dmac;
+static dwi2s_t        i2s;
+
+static long  worker;
+static void *pw_saved;
+
+static uint8_t               *buffers[2];
+static uint32_t               buff_size;
+static void                  *dma_param;
+static audio_dma_callback_fn *dma_callback;
+static uint32_t               buff_index;
+static volatile uint32_t      running, in_callback;
+static bool                   streaming;
+static uint32_t               periods;
+static volatile uint32_t      produced, done;
+
+#define IDLE_NS  3000000000u
+#define PROBE_CS 5L
+static bool              suspended, probe_ticking, poll_ticking;
+static uint64_t          silent_since, probe_at, period_ns_now;
+static volatile uint32_t want_suspend;
+
+/* The DMA controller's service, from the interrupt or the poll: one at a
+ * time. */
+static volatile uint32_t service_lock;
+static volatile uint32_t tx_live, rx_live;
+
+enum { CMD_START, CMD_STOP, CMD_CAP_START, CMD_CAP_STOP };
+
+typedef struct {
+  volatile uint32_t ready;
+  uint32_t          kind, arg;
+} command_t;
+
+#define COMMANDS 32u
+static command_t         commands[COMMANDS];
+static volatile uint32_t commands_in, commands_out;
+
+typedef struct {
+  uint64_t irqs, irq_blocks, poll_blocks, underruns, skipped, fills, wakes, starts;
+  uint64_t suspends, resumes, probes, tx_errors, rx_errors, commands_lost;
+  uint64_t cap_blocks, cap_overruns, cap_starts;
+  uint32_t last_tx_status, last_rx_status, ahead_min, ahead_max;
+  uint64_t start_ns;
+} stats_t;
+
+static stats_t stats;
+
+/* --- capture ------------------------------------------------------------------------ */
+
+static volatile bool        capturing;
+static volatile uint32_t    cap_done;     /* blocks ended (the service's) */
+static uint32_t             cap_taken;    /* blocks pushed (the worker's) */
+static uint32_t             cap_device;
+static soundstream_push_fn *cap_push;
+static soundstream_input_t  cap_desc;
+
+/* --- helpers --------------------------------------------------------------------------- */
+
+static uint64_t now_ns(void)
+{
+  return sound_now_ns();
+}
+
+static void dsb(void)
+{
+#ifdef __aarch64__
+  __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static long hal(long entry, long a0, long a1, long a2, long a3)
+{
+  long result = 0;
+
+  if (_swix(OS_Hardware, _INR(0, 3) | _INR(8, 9) | _OUT(0), a0, a1, a2, a3, 0L, entry,
+            &result) != NULL)
+    return 0;
+  return result;
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  modlog_say(line);
+}
+
+static void futex_wake(volatile uint32_t *word)
+{
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)word, 0x7FFFFFFFL);
+}
+
+static bool futex_wait_while(volatile uint32_t *word, uint32_t value, unsigned ms)
+{
+  uint64_t end = now_ns() + (uint64_t)ms * 1000000u;
+
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == value) {
+    uint64_t t = now_ns();
+    if (t >= end)
+      return false;
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)word, (long)value,
+                (long)(end - t < 100000000u ? end - t : 100000000u));
+  }
+  return true;
+}
+
+static void wake_worker(void)
+{
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, worker);
+}
+
+static void post(uint32_t kind, uint32_t arg)
+{
+  uint32_t   slot = __atomic_fetch_add(&commands_in, 1u, __ATOMIC_ACQ_REL);
+  command_t *c;
+
+  if (slot - __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE) >= COMMANDS) {
+    stats.commands_lost++;
+    return;
+  }
+  c = &commands[slot % COMMANDS];
+  c->kind = kind;
+  c->arg = arg;
+  __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
+  wake_worker();
+}
+
+static uint8_t *slot_of(uint32_t period)
+{
+  return ring + (period % periods) * SLOT_SIZE;
+}
+
+/* --- the DMA controller's service ------------------------------------------------------- */
+
+/* Both channels looked at; returns whether anything was there.  A block
+ * the transmit channel ended is a period played; if the worker had not
+ * filled the one after, that is an underrun (it plays what it held). */
+static bool service(bool from_irq)
+{
+  bool     any = false;
+  uint32_t st;
+
+  if (__atomic_exchange_n(&service_lock, 1u, __ATOMIC_ACQUIRE) != 0)
+    return false;
+  if (__atomic_load_n(&tx_live, __ATOMIC_ACQUIRE) != 0) {
+    unsigned n = axidma_service(&tx, &st);
+    if (st != 0) {
+      any = true;
+      stats.last_tx_status = st;
+      if ((st & AXI_IRQ_ALL_ERR) != 0)
+        stats.tx_errors++;
+    }
+    if (n != 0) {
+      uint32_t d = __atomic_add_fetch(&done, n, __ATOMIC_ACQ_REL);
+      if (from_irq)
+        stats.irq_blocks++;
+      else
+        stats.poll_blocks++;
+      if ((int32_t)(__atomic_load_n(&produced, __ATOMIC_ACQUIRE) - d) <= 0)
+        stats.underruns++;
+    }
+  }
+  if (__atomic_load_n(&rx_live, __ATOMIC_ACQUIRE) != 0) {
+    unsigned n = axidma_service(&rx, &st);
+    if (st != 0) {
+      any = true;
+      stats.last_rx_status = st;
+      if ((st & AXI_IRQ_ALL_ERR) != 0)
+        stats.rx_errors++;
+    }
+    if (n != 0)
+      (void)__atomic_add_fetch(&cap_done, n, __ATOMIC_ACQ_REL);
+  }
+  __atomic_store_n(&service_lock, 0u, __ATOMIC_RELEASE);
+  if (any)
+    wake_worker();
+  return any;
+}
+
+int rp1sound_irq(_kernel_swi_regs *r, void *pw);
+int rp1sound_irq(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (dmac == NULL)
+    return VECTOR_PASSON;
+  stats.irqs++;
+  if (!service(true))
+    return VECTOR_PASSON;
+  hal(EntryNo_HAL_IRQClear, (long)info.dma_device, 0, 0, 0);
+  return VECTOR_CLAIM;
+}
+
+_kernel_oserror *rp1sound_poll(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rp1sound_poll(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  (void)service(false);
+  return NULL;
+}
+
+static void poll_on(void)
+{
+  if (!poll_ticking &&
+      _swix(OS_CallEvery, _INR(0, 2), 0L, rp1sound_poll_entry, pw_saved) == NULL)
+    poll_ticking = true;
+}
+
+static void poll_off(void)
+{
+  if (poll_ticking && !__atomic_load_n(&tx_live, __ATOMIC_ACQUIRE) &&
+      !__atomic_load_n(&rx_live, __ATOMIC_ACQUIRE)) {
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rp1sound_poll_entry, pw_saved);
+    poll_ticking = false;
+  }
+}
+
+/* --- the transmit side ------------------------------------------------------------------- */
+
+static void tx_stop(void)
+{
+  __atomic_store_n(&tx_live, 0u, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&service_lock, __ATOMIC_ACQUIRE) != 0)
+    ;
+  if (!axidma_stop(&tx))
+    stats.tx_errors++;
+  dwi2s_stop(&i2s, true);
+  poll_off();
+}
+
+static bool tx_start(uint32_t period_bytes)
+{
+  tx.block = period_bytes;
+  tx.blocks = periods;
+  if (!axidma_prepare(&tx))
+    return false;
+  dwi2s_start(&i2s, true);
+  axidma_start(&tx);
+  __atomic_store_n(&tx_live, 1u, __ATOMIC_RELEASE);
+  poll_on();
+  return true;
+}
+
+/* --- the worker ------------------------------------------------------------------- */
+
+static bool silent(const uint8_t *b)
+{
+  const uint64_t *w = (const uint64_t *)(const void *)b;
+  uint64_t        any = 0;
+
+  for (uint32_t k = 0; k < buff_size / 8u; k++)
+    any |= w[k];
+  return any == 0;
+}
+
+static void probe_off(void);
+
+static void fill(void)
+{
+  for (;;) {
+    uint32_t d = __atomic_load_n(&done, __ATOMIC_ACQUIRE), p = produced, idx, ahead;
+
+    if ((int32_t)(p - (d + 1u)) < 0) {
+      stats.skipped += (uint32_t)(d + 1u - p);
+      p = d + 1u;
+      __atomic_store_n(&produced, p, __ATOMIC_RELEASE);
+    }
+    ahead = p - d;
+    if (ahead < stats.ahead_min)
+      stats.ahead_min = ahead;
+    if (ahead > stats.ahead_max)
+      stats.ahead_max = ahead;
+    if (ahead >= periods)
+      break;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      break;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    memcpy(slot_of(p), buffers[idx], buff_size);
+    if (silent(buffers[idx])) {
+      if (silent_since == 0)
+        silent_since = now_ns();
+      else if (now_ns() - silent_since >= IDLE_NS)
+        __atomic_store_n(&want_suspend, 1u, __ATOMIC_RELEASE);
+    } else
+      silent_since = 0;
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    dsb();
+    __atomic_store_n(&produced, p + 1u, __ATOMIC_RELEASE);
+    stats.fills++;
+  }
+}
+
+static void do_stop(void)
+{
+  if (suspended) {
+    probe_off();
+    return;
+  }
+  if (!streaming)
+    return;
+  tx_stop();
+  streaming = false;
+}
+
+static void ring_start(const uint8_t *first)
+{
+  uint32_t frames = buff_size / 4u;
+
+  if (first != NULL) {                    /* after silence: that buffer, then silence */
+    memcpy(slot_of(0), first, buff_size);
+    for (uint32_t i = 1; i < periods; i++)
+      memset(slot_of(i), 0, buff_size);
+    __atomic_store_n(&produced, 1u, __ATOMIC_RELEASE);
+  } else {
+    for (uint32_t i = 0; i < periods; i++)
+      memcpy(slot_of(i), buffers[i & 1u], buff_size);
+    __atomic_store_n(&produced, periods, __ATOMIC_RELEASE);
+  }
+  __atomic_store_n(&done, 0u, __ATOMIC_RELEASE);
+  stats.ahead_min = UINT32_MAX;
+  stats.ahead_max = 0;
+  if (!tx_start(frames * 4u)) {
+    say("RP1Sound: the DMA ring could not be made (%u periods of %u bytes)",
+        (unsigned)periods, (unsigned)(frames * 4u));
+    return;
+  }
+  streaming = true;
+}
+
+static void do_start(void)
+{
+  uint64_t period_ns;
+  uint32_t frames = buff_size / 4u;
+
+  do_stop();
+  silent_since = 0;
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  if (frames == 0)
+    return;
+  period_ns = (uint64_t)frames * 1000000000u / RATE;
+  periods = (uint32_t)((AHEAD_NS + period_ns - 1u) / period_ns);
+  if (periods < 4u)
+    periods = 4u;
+  if (periods > KMAX)
+    periods = KMAX;
+  period_ns_now = period_ns;
+  buff_index = 0;
+  stats.starts++;
+  if (stats.start_ns == 0)
+    stats.start_ns = now_ns();
+  ring_start(NULL);
+}
+
+_kernel_oserror *rp1sound_probe(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rp1sound_probe(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  if (suspended)
+    wake_worker();
+  return NULL;
+}
+
+static void probe_off(void)
+{
+  if (probe_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rp1sound_probe_entry, pw_saved);
+  probe_ticking = false;
+  suspended = false;
+}
+
+static void do_suspend(void)
+{
+  __atomic_store_n(&want_suspend, 0u, __ATOMIC_RELEASE);
+  if (!streaming || suspended)
+    return;
+  if (!probe_ticking) {
+    if (_swix(OS_CallEvery, _INR(0, 2), PROBE_CS - 1L, rp1sound_probe_entry, pw_saved) != NULL)
+      return;
+    probe_ticking = true;
+  }
+  tx_stop();
+  streaming = false;
+  suspended = true;
+  probe_at = now_ns();
+  stats.suspends++;
+}
+
+static void probe(void)
+{
+  uint64_t now = now_ns(), period = period_ns_now != 0 ? period_ns_now : 5000000u;
+  uint32_t n = (uint32_t)((now - probe_at) / period);
+
+  if (n > 200u) {
+    probe_at = now - 200u * period;
+    n = 200u;
+  }
+  stats.probes++;
+  while (n-- > 0) {
+    uint32_t idx;
+
+    probe_at += period;
+    __atomic_store_n(&in_callback, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&running, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+      futex_wake(&in_callback);
+      return;
+    }
+    idx = buff_index;
+    buff_index ^= 1;
+    dma_callback(idx, dma_param);
+    __atomic_store_n(&in_callback, 0u, __ATOMIC_SEQ_CST);
+    futex_wake(&in_callback);
+    stats.fills++;
+    if (!silent(buffers[idx])) {
+      probe_off();
+      silent_since = 0;
+      stats.resumes++;
+      ring_start(buffers[idx]);
+      fill();
+      return;
+    }
+  }
+}
+
+/* --- capture ------------------------------------------------------------------------------ */
+
+static void cap_stop_now(void)
+{
+  if (!capturing)
+    return;
+  __atomic_store_n(&rx_live, 0u, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&service_lock, __ATOMIC_ACQUIRE) != 0)
+    ;
+  if (!axidma_stop(&rx))
+    stats.rx_errors++;
+  dwi2s_stop(&i2s, false);
+  capturing = false;
+  poll_off();
+}
+
+static void cap_start_now(void)
+{
+  if (capturing || cap_ring == NULL)
+    return;
+  memset(cap_ring, 0, CAP_BLOCKS * CAP_BLOCK);
+  rx.block = CAP_BLOCK;
+  rx.blocks = CAP_BLOCKS;
+  if (!axidma_prepare(&rx))
+    return;
+  __atomic_store_n(&cap_done, 0u, __ATOMIC_RELEASE);
+  cap_taken = 0;
+  dwi2s_start(&i2s, false);
+  axidma_start(&rx);
+  capturing = true;
+  __atomic_store_n(&rx_live, 1u, __ATOMIC_RELEASE);
+  poll_on();
+  stats.cap_starts++;
+}
+
+static void cap_drain(void)
+{
+  uint32_t d = __atomic_load_n(&cap_done, __ATOMIC_ACQUIRE);
+
+  if (d - cap_taken > CAP_BLOCKS - 1u) {  /* the ring has gone round under us */
+    stats.cap_overruns += d - cap_taken - (CAP_BLOCKS - 1u);
+    cap_taken = d - (CAP_BLOCKS - 1u);
+  }
+  while (cap_taken != d) {
+    const int16_t *f = (const int16_t *)(const void *)(cap_ring + (cap_taken % CAP_BLOCKS) * CAP_BLOCK);
+    if (cap_push != NULL && cap_device != 0)
+      cap_push(cap_device, f, CAP_FRAMES);
+    cap_taken++;
+    stats.cap_blocks++;
+  }
+}
+
+static bool cap_start(void *ctx)
+{
+  (void)ctx;
+  post(CMD_CAP_START, 0);
+  return true;
+}
+
+static void cap_stop(void *ctx)
+{
+  (void)ctx;
+  post(CMD_CAP_STOP, 0);
+}
+
+static void cap_set_level(void *ctx, int32_t gain, bool mute)
+{
+  (void)ctx;
+  (void)gain;
+  (void)mute;
+}
+
+static void cap_get_level(void *ctx, int32_t *gain, bool *mute)
+{
+  (void)ctx;
+  *gain = 0;
+  *mute = false;
+}
+
+static void cap_register(void)
+{
+  long number = 0, push = 0;
+
+  if (cap_device != 0 || cap_ring == NULL)
+    return;
+  cap_desc.version = SOUNDINPUT_VERSION;
+  cap_desc.flags = 0;                     /* no level: the ADC has no control bus */
+  cap_desc.rate = RATE;
+  cap_desc.channels = 2;
+  cap_desc.name = "Header I2S input";
+  cap_desc.min_gain = 0;
+  cap_desc.max_gain = 0;
+  cap_desc.ctx = NULL;
+  cap_desc.start = cap_start;
+  cap_desc.stop = cap_stop;
+  cap_desc.set_level = cap_set_level;
+  cap_desc.get_level = cap_get_level;
+  if (_swix(SoundStream_Register, _IN(0) | _OUTR(0, 1), &cap_desc, &number, &push) != NULL)
+    return;
+  cap_push = (soundstream_push_fn *)(uintptr_t)push;
+  cap_device = (uint32_t)number;
+}
+
+void rp1sound_service(int service_number, _kernel_swi_regs *r, void *pw);
+void rp1sound_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  const char *title = (const char *)(uintptr_t)r->r[2];
+
+  (void)pw;
+  if (service_number == Service_DMAWriters) {  /* hibernation: its hardware writes to memory */
+    servicedma_add(r->r, "RP1Sound");
+    return;
+  }
+  if (!up || title == NULL || strcmp(title, "SoundStream") != 0)
+    return;
+  if (service_number == Service_ModulePostInit)
+    cap_register();
+  else if (service_number == Service_ModulePostFinal) {
+    cap_device = 0;
+    cap_push = NULL;
+    post(CMD_CAP_STOP, 0);
+  }
+}
+
+_kernel_oserror *rp1sound_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *rp1sound_work(_kernel_swi_regs *r, void *pw)
+{
+  (void)r;
+  (void)pw;
+  stats.wakes++;
+  for (;;) {
+    uint32_t   out = __atomic_load_n(&commands_out, __ATOMIC_ACQUIRE);
+    command_t *c = &commands[out % COMMANDS];
+
+    if (out == __atomic_load_n(&commands_in, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE))
+      break;
+    if (c->kind == CMD_START)
+      do_start();
+    else if (c->kind == CMD_STOP)
+      do_stop();
+    else if (c->kind == CMD_CAP_START)
+      cap_start_now();
+    else if (c->kind == CMD_CAP_STOP)
+      cap_stop_now();
+    __atomic_store_n(&c->ready, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&commands_out, out + 1, __ATOMIC_RELEASE);
+  }
+  if (streaming) {
+    fill();
+    if (__atomic_load_n(&want_suspend, __ATOMIC_ACQUIRE) != 0 &&
+        __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+      do_suspend();
+  } else if (suspended && __atomic_load_n(&running, __ATOMIC_ACQUIRE) != 0)
+    probe();
+  if (capturing)
+    cap_drain();
+  return NULL;
+}
+
+/* --- the audio device ------------------------------------------------------------------- */
+
+static int audio_activate(hal_device_t *d)
+{
+  (void)d;
+  return 1;
+}
+
+static void audio_deactivate(hal_device_t *d)
+{
+  (void)d;
+}
+
+static void audio_reset(hal_device_t *d)
+{
+  (void)d;
+}
+
+static int audio_sleep(hal_device_t *d, int state)
+{
+  (void)d;
+  (void)state;
+  return 0;
+}
+
+static void audio_null(audio_device_t *d)
+{
+  (void)d;
+}
+
+static void audio_pre_disable(audio_device_t *d)
+{
+  (void)d;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  post(CMD_STOP, 0);
+}
+
+static void audio_set_rate(audio_device_t *d, uint32_t index)
+{
+  (void)d;
+  (void)index;                            /* one rate */
+}
+
+static _kernel_oserror *audio_custom_dma_enable(audio_device_t *d, uint32_t size, void *buffer0,
+                                                void *buffer1, void *param,
+                                                audio_dma_callback_fn *callback)
+{
+  (void)d;
+  buff_size = size <= SRC_MAX ? size & ~15u : SRC_MAX;
+  buffers[0] = buffer0;
+  buffers[1] = buffer1;
+  dma_param = param;
+  dma_callback = callback;
+  __atomic_store_n(&running, 1u, __ATOMIC_SEQ_CST);
+  post(CMD_START, 0);
+  return NULL;
+}
+
+static void device_set_up(void)
+{
+  memset(&audio, 0, sizeof audio);
+  audio.dev.type = HALDeviceType_Audio + HALDeviceAudio_AudC;
+  audio.dev.id = HALDeviceID_AudC_RP1I2S;
+  audio.dev.location = HALDeviceBus_Sys + HALDeviceSysBus_AXI;
+  audio.dev.version = 3u << 16;
+  audio.dev.description = info.codec == HAL_AUDIO_CODEC_PCM5102A
+                              ? "RP1 I2S to a PCM5102A DAC (HiFiBerry DAC)"
+                              : "RP1 I2S to an I2S DAC";
+  audio.dev.activate = audio_activate;
+  audio.dev.deactivate = audio_deactivate;
+  audio.dev.reset = audio_reset;
+  audio.dev.sleep = audio_sleep;
+  audio.dev.device = -1;
+  audio.mixer = NULL;
+  audio.channels_out = 1;
+  audio.pre_disable = audio_pre_disable;
+  audio.post_disable = audio_null;
+  audio.num_rates = NUM_RATES;
+  audio.rate_table = rates;
+  audio.set_rate = audio_set_rate;
+  audio.custom_dma_enable = audio_custom_dma_enable;
+  audio.flags = AudioFlag_StereoReverse | AudioFlag_Synchronous;
+  audio.min_buff_size = 256 * 4;
+}
+
+/* --- the module ---------------------------------------------------------------------- */
+
+static _kernel_oserror error_none = { 0x81B60, "RP1Sound: no I2S codec on the header "
+                                               "(dtoverlay=hifiberry-dac in config.txt, or "
+                                               "i2s=hifiberry-dac or i2s=generic in cmdline5.txt)" };
+static _kernel_oserror error_kind = { 0x81B61, "RP1Sound: this machine's I2S is not RP1's" };
+static _kernel_oserror error_codec = { 0x81B62, "RP1Sound: the codec is one of off, hifiberry-dac "
+                                                "or generic" };
+
+static _kernel_oserror *map(uint64_t phys, uint32_t size, volatile uint32_t **out)
+{
+  uint64_t         page = phys & ~(uint64_t)0xFFFu;
+  long             at = 0;
+  _kernel_oserror *e;
+
+  if ((e = _swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)page,
+                 (long)(size + (phys - page)), &at)) != NULL)
+    return e;
+  *out = (volatile uint32_t *)(uintptr_t)(at + (long)(phys - page));
+  return NULL;
+}
+
+static void release(void *pw)
+{
+  if (vector_claimed) {
+    hal(EntryNo_HAL_IRQDisable, (long)info.dma_device, 0, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)info.dma_device, rp1sound_irq_entry, pw);
+  }
+  vector_claimed = false;
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  if (ring != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), ring);
+  ring = NULL;
+  if (cap_ring != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), cap_ring);
+  cap_ring = NULL;
+}
+
+/* The header's sound, for the codec the HAL has now: the registers, the
+ * clocks and pins, the rings, the worker, the interrupt, SoundDMA's device
+ * and SoundStream's input.  take_down undoes it, so *RP1SoundCodec can
+ * change the codec while the machine runs. */
+static _kernel_oserror *bring_up(void *pw)
+{
+  _kernel_oserror *e;
+  uint32_t         comp1;
+
+  memset(&info, 0, sizeof info);
+  if (hal(EntryNo_HAL_Audio, HAL_AUDIO_INFO, (long)(uintptr_t)&info, 0, 0) != 1)
+    return &error_none;
+  if (info.dma_kind != HAL_AUDIO_DMA_DWAXI)
+    return &error_kind;
+  if ((e = map(info.i2s_base, 0x1000u, &i2s_regs)) != NULL ||
+      (e = map(info.dma_base, 0x1000u, &dmac)) != NULL)
+    return e;
+  (void)hal(EntryNo_HAL_Audio, HAL_AUDIO_CLOCKS, 0, 0, 0);
+  dwi2s_init(&i2s, i2s_regs, DEV_BURST);
+  comp1 = i2s_regs[I2S_COMP_PARAM_1 / 4u];
+  axidma_reset(dmac);
+  if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1),
+                 (long)(KMAX * SLOT_SIZE + KMAX * sizeof(axi_lli_t)), 4096L, 0L, &ring,
+                 &ring_phys)) != NULL)
+    return e;
+  memset(ring, 0, KMAX * SLOT_SIZE + KMAX * sizeof(axi_lli_t));
+  tx.dmac = dmac;
+  tx.channel = TX_CHANNEL;
+  tx.to_dev = true;
+  tx.handshake = info.dma_request;
+  tx.dev_width_log2 = DEV_WIDTH;
+  tx.dev_burst = DEV_BURST;
+  tx.dev = info.i2s_txdr;
+  tx.lli = (axi_lli_t *)(void *)(ring + KMAX * SLOT_SIZE);
+  tx.lli_bus = ring_phys + KMAX * SLOT_SIZE + info.dma_offset;
+  tx.ring_bus = ring_phys + info.dma_offset;
+  if ((info.flags & HAL_AUDIO_FLAG_INPUT) != 0) {
+    if ((e = _swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1),
+                   (long)(CAP_BLOCKS * CAP_BLOCK + CAP_BLOCKS * sizeof(axi_lli_t)), 4096L, 0L,
+                   &cap_ring, &cap_phys)) != NULL)
+      goto fail;
+    rx.dmac = dmac;
+    rx.channel = RX_CHANNEL;
+    rx.to_dev = false;
+    rx.handshake = info.dma_rx_request;
+    rx.dev_width_log2 = DEV_WIDTH;
+    rx.dev_burst = DEV_BURST;
+    rx.dev = info.i2s_rxdr;
+    rx.lli = (axi_lli_t *)(void *)(cap_ring + CAP_BLOCKS * CAP_BLOCK);
+    rx.lli_bus = cap_phys + CAP_BLOCKS * CAP_BLOCK + info.dma_offset;
+    rx.ring_bus = cap_phys + info.dma_offset;
+  }
+  if ((e = _swix(OS_Worker, _INR(0, 5) | _OUT(0), 3L, rp1sound_work_entry, pw, "RP1Sound",
+                 -1L, AUDIO_LEVEL, &worker)) != NULL)
+    goto fail;
+  if ((e = _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.dma_device,
+                 rp1sound_irq_entry, pw)) != NULL)
+    goto fail;
+  vector_claimed = true;
+  (void)hal(EntryNo_HAL_IRQEnable, (long)info.dma_device, 0, 0, 0);
+  device_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceAdd)) != NULL)
+    goto fail;
+  audio_added = true;
+  cap_register();
+  say("RP1Sound: %s, I2S at &%llX (FIFO %u, %s, %s, version &%08X), DMA at &%llX "
+      "channel %u (request &%X)%s, interrupt %u%s; %u Hz, 64 bit clocks a frame",
+      info.codec == HAL_AUDIO_CODEC_PCM5102A ? "PCM5102A DAC" : "generic I2S DAC and ADC",
+      (unsigned long long)info.i2s_base, (unsigned)i2s.fifo_depth,
+      I2S_COMP1_TX_ENABLED(comp1) ? "transmits" : "NO transmitter",
+      I2S_COMP1_MODE_EN(comp1) ? "clock master" : "NOT a clock master",
+      (unsigned)i2s_regs[I2S_COMP_VERSION / 4u], (unsigned long long)info.dma_base, TX_CHANNEL,
+      (unsigned)info.dma_request,
+      cap_ring != NULL ? ", input on channel 1" : "", (unsigned)info.dma_device,
+      " (and a poll each centisecond: rp1_irq=1 or msix routes the interrupt)", RATE);
+  up = true;
+  return NULL;
+
+fail:
+  release(pw);
+  return e;
+}
+
+static void take_down(void *pw)
+{
+  if (!up)
+    return;
+  up = false;
+  if (cap_device != 0)
+    (void)_swix(SoundStream_Deregister, _IN(0), (long)cap_device);
+  cap_device = 0;
+  cap_push = NULL;
+  if (audio_added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &audio, (long)OSHW_DeviceRemove);
+  audio_added = false;
+  __atomic_store_n(&running, 0u, __ATOMIC_SEQ_CST);
+  (void)futex_wait_while(&in_callback, 1u, 500);
+  if (worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, worker);
+  worker = 0;
+  do_stop();
+  probe_off();
+  cap_stop_now();
+  if (poll_ticking)
+    (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), rp1sound_poll_entry, pw);
+  poll_ticking = false;
+  release(pw);
+  running = 0;
+  streaming = false;
+  suspended = false;
+  tx_live = rx_live = 0;
+  capturing = false;
+  commands_in = commands_out = 0;
+}
+
+/* Which codec the HAL has: -1 if it cannot be chosen here (not a Pi 5's
+ * HAL, or RP1 is not up), else 0 (none) or HAL_AUDIO_CODEC_. */
+static long codec_now(void)
+{
+  return hal(EntryNo_HAL_Audio, HAL_AUDIO_CODEC, -1L, 0, 0);
+}
+
+_kernel_oserror *rp1sound_init(const char *tail, int podule, void *pw)
+{
+  long c;
+
+  (void)tail;
+  (void)podule;
+  pw_saved = pw;
+  c = codec_now();
+  if (c < 0)
+    return &error_kind;
+  if (c == 0) {
+    say("RP1Sound: no codec on the header yet; *RP1SoundCodec, Configure's Sound page, "
+        "dtoverlay=hifiberry-dac or i2s= in cmdline5.txt chooses one");
+    return NULL;
+  }
+  return bring_up(pw);
+}
+
+_kernel_oserror *rp1sound_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  take_down(pw);
+  return NULL;
+}
+
+static bool same_word(const char *a, const char *b, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    char x = a[i] >= 'A' && a[i] <= 'Z' ? (char)(a[i] + 32) : a[i];
+    if (x != b[i])
+      return false;
+  }
+  return true;
+}
+
+/* *RP1SoundCodec [off|hifiberry-dac|generic]: say, or change, the codec. */
+static _kernel_oserror *codec_command(const char *arg, int argc, void *pw)
+{
+  static const struct { const char *word; long codec; } words[] = {
+    { "off", 0 }, { "none", 0 }, { "hifiberry-dac", HAL_AUDIO_CODEC_PCM5102A },
+    { "pcm5102a", HAL_AUDIO_CODEC_PCM5102A }, { "generic", HAL_AUDIO_CODEC_I2S_GENERIC }
+  };
+  long c = codec_now(), want = -1;
+  size_t n = 0;
+
+  if (argc == 0) {
+    say("RP1Sound: codec %s%s", c == HAL_AUDIO_CODEC_PCM5102A ? "hifiberry-dac (PCM5102A)"
+                                : c == HAL_AUDIO_CODEC_I2S_GENERIC ? "generic (I2S DAC and ADC)"
+                                                                   : "off",
+        up ? ", running" : "");
+    return NULL;
+  }
+  while (arg[n] > ' ')
+    n++;
+  for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
+    if (strlen(words[i].word) == n && same_word(arg, words[i].word, n))
+      want = words[i].codec;
+  if (want < 0)
+    return &error_codec;
+  if (want == c && (up || want == 0))
+    return NULL;
+  take_down(pw);
+  if (hal(EntryNo_HAL_Audio, HAL_AUDIO_CODEC, want, 0, 0) != want)
+    return &error_kind;
+  return want != 0 ? bring_up(pw) : NULL;
+}
+
+/* --- the command ------------------------------------------------------------------------ */
+
+static void show_stats(void)
+{
+  stats_t  s = stats;
+  uint64_t secs = s.start_ns != 0 ? (now_ns() - s.start_ns) / 1000000000u : 0;
+
+  say("RP1Sound: %s; %s, %s; %u Hz, buffer %u bytes, ring %u periods",
+      info.codec == HAL_AUDIO_CODEC_PCM5102A ? "PCM5102A DAC" : "generic I2S DAC and ADC",
+      running ? "running" : "stopped", streaming ? "streaming" : "not streaming", RATE,
+      (unsigned)buff_size, (unsigned)periods);
+  say("  periods played %u, filled %u; ended by the interrupt %llu (%llu calls), by the poll "
+      "%llu; underruns %llu, skipped %llu",
+      (unsigned)done, (unsigned)produced, (unsigned long long)s.irq_blocks,
+      (unsigned long long)s.irqs, (unsigned long long)s.poll_blocks,
+      (unsigned long long)s.underruns, (unsigned long long)s.skipped);
+  say("  ahead least %u, most %u; starts %llu, %llu s since the first; fills %llu, wakes %llu, "
+      "commands lost %llu",
+      s.ahead_min == UINT32_MAX ? 0u : (unsigned)s.ahead_min, (unsigned)s.ahead_max,
+      (unsigned long long)s.starts, (unsigned long long)secs, (unsigned long long)s.fills,
+      (unsigned long long)s.wakes, (unsigned long long)s.commands_lost);
+  say("  stopped for silence %llu times, started again %llu, %llu looks while stopped%s",
+      (unsigned long long)s.suspends, (unsigned long long)s.resumes,
+      (unsigned long long)s.probes, suspended ? "; stopped now (silence)" : "");
+  if (dmac != NULL)
+    say("  DMA: CHEN &%08X; channel %u status &%08X (last &%08X), errors %llu; channel %u last "
+        "&%08X, errors %llu",
+        (unsigned)dmac[AXI_DMAC_CHEN / 4u], TX_CHANNEL,
+        (unsigned)dmac[(AXI_CH(TX_CHANNEL) + AXI_CH_INTSTATUS) / 4u], (unsigned)s.last_tx_status,
+        (unsigned long long)s.tx_errors, RX_CHANNEL, (unsigned)s.last_rx_status,
+        (unsigned long long)s.rx_errors);
+  if (i2s_regs != NULL)
+    say("  I2S: IER %u CER %u ITER %u IRER %u CCR &%X DMACR &%08X ISR &%X TOR %u ROR %u",
+        (unsigned)i2s_regs[I2S_IER / 4u], (unsigned)i2s_regs[I2S_CER / 4u],
+        (unsigned)i2s_regs[I2S_ITER / 4u], (unsigned)i2s_regs[I2S_IRER / 4u],
+        (unsigned)i2s_regs[I2S_CCR / 4u], (unsigned)i2s_regs[I2S_DMACR / 4u],
+        (unsigned)i2s_regs[I2S_ISR(0) / 4u], (unsigned)i2s_regs[I2S_TOR(0) / 4u],
+        (unsigned)i2s_regs[I2S_ROR(0) / 4u]);
+  if (cap_ring != NULL)
+    say("  input: %s, SoundStream device %u, starts %llu, blocks %llu, overruns %llu",
+        capturing ? "capturing" : "idle", (unsigned)cap_device, (unsigned long long)s.cap_starts,
+        (unsigned long long)s.cap_blocks, (unsigned long long)s.cap_overruns);
+}
+
+_kernel_oserror *rp1sound_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  /* *AudioCodec is every I2S driver's name for it (Doc.Plans.Portability
+   * step 7, 12/12/2026: Configure's Sound page names no driver);
+   * *RP1SoundCodec stays for one release. */
+  if (cmd_no == CMD_RP1SoundCodec || cmd_no == CMD_AudioCodec)
+    return codec_command(arg_string, argc, pw);
+  if (cmd_no == CMD_RP1SoundStats) {
+    show_stats();
+    if (argc == 1 && strncmp(arg_string, "-reset", 6) == 0) {
+      memset(&stats, 0, sizeof stats);
+      stats.ahead_min = UINT32_MAX;
+      stats.start_ns = now_ns();
+    }
+  }
+  return NULL;
+}

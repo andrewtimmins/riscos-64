@@ -41,6 +41,11 @@ typedef struct {
   unsigned lbads, mdts, dstrd;
   bool     vwc, dsm, ignore_io, fatal, fail_next_write;
   unsigned flushes, dsm_ranges, reads, writes, max_prp_pages;
+  /* Held I/O: commands kept, finished in reverse when let go. */
+  bool     hold;
+  const uint32_t *held[16];
+  unsigned nheld;
+  unsigned self_test_code;
   uint64_t now;
 } sim_t;
 
@@ -64,7 +69,7 @@ static void complete(unsigned q, uint16_t cid, uint32_t status, uint32_t result)
 static unsigned prps(const uint32_t *c, unsigned bytes, uint8_t **pages)
 {
   uint64_t p1 = c[6] | ((uint64_t)c[7] << 32), p2 = c[8] | ((uint64_t)c[9] << 32);
-  unsigned n = (bytes + 4095u) / 4096u;
+  unsigned n = (unsigned)(((p1 & 4095u) + bytes + 4095u) / 4096u);
 
   pages[0] = ptr(p1);
   if (n == 2)
@@ -92,17 +97,50 @@ static void admin(const uint32_t *c)
       memcpy(buf + 24, "Simulated SSD 970                       ", 40);
       memcpy(buf + 64, "1B2QEXM7", 8);
       buf[77] = (uint8_t)sim->mdts;
+      buf[256] = 0x10;                 /* OACS: Device Self-test */
       buf[520] = sim->dsm ? 4 : 0;
       buf[525] = sim->vwc ? 1 : 0;
     } else {
       uint64_t nsze = SECTORS * 512u >> sim->lbads;
       memcpy(buf, &nsze, 8);
       buf[26] = 1;
+      buf[24] = 0x10;                  /* NSFEAT: NPWG and the rest valid */
+      buf[64] = (uint8_t)((4096u >> sim->lbads) - 1u);   /* NPWG: 4 KB, 0's based */
       buf[128 + 4 + 2] = (uint8_t)sim->lbads;
     }
     complete(0, cid, 0, 0);
     return;
   case 0x09:
+    complete(0, cid, 0, 0);
+    return;
+  case 0x02: {                        /* Get Log Page */
+    unsigned lid = c[10] & 0xFFu, bytes = ((c[10] >> 16) + 1u) * 4u;
+    CHECK(c[1] == 0xFFFFFFFFu);
+    memset(buf, 0, bytes);
+    if (lid == 2) {
+      buf[0] = 0;                      /* no critical warning */
+      buf[1] = 0x36; buf[2] = 0x01;    /* 310 K */
+      buf[3] = 100; buf[4] = 10; buf[5] = 3;
+      buf[32] = 0x10;                  /* data units read: 16 */
+      buf[48] = 0x20;                  /* written: 32 */
+      buf[112] = 7;                    /* power cycles */
+      buf[128] = 0xB4; buf[129] = 0x04;   /* 1204 hours */
+      buf[144] = 2;                    /* unsafe shutdowns */
+    } else if (lid == 6) {
+      buf[0] = (uint8_t)sim->self_test_code;
+      buf[1] = sim->self_test_code != 0 ? 40 : 0;
+      for (unsigned i = 0; i < 20; i++)
+        buf[4 + 28 * i] = 0x0F;        /* unused */
+      buf[4] = 0x10;                   /* short, completed without error */
+      buf[4 + 4] = 0xB0; buf[4 + 5] = 0x04;   /* at 1200 hours */
+      buf[32] = 0x21;                  /* extended, aborted by a command */
+    }
+    complete(0, cid, 0, 0);
+    return;
+  }
+  case 0x14:
+    CHECK(c[1] == 0xFFFFFFFFu);
+    sim->self_test_code = (c[10] & 0xFu) == 0xFu ? 0 : (c[10] & 0xFu);
     complete(0, cid, 0, 0);
     return;
   case 0x05:
@@ -132,6 +170,10 @@ static void nvm(const uint32_t *c)
 
   if (sim->ignore_io)
     return;
+  if (sim->hold) {
+    sim->held[sim->nheld++] = c;
+    return;
+  }
   switch (op) {
   case 0x02:
   case 0x01: {
@@ -143,7 +185,8 @@ static void nvm(const uint32_t *c)
       return;
     }
     for (unsigned i = 0; i < n; i++) {
-      unsigned k = bytes - done < 4096u ? bytes - done : 4096u;
+      unsigned room = 4096u - (i == 0 ? (unsigned)((uintptr_t)pages[0] & 4095u) : 0u);
+      unsigned k = bytes - done < room ? bytes - done : room;
       if (op == 0x02)
         memcpy(pages[i], sim->disc + lba * ss + done, k);
       else
@@ -173,6 +216,14 @@ static void nvm(const uint32_t *c)
   default:
     complete(1, cid, 1, 0);
   }
+}
+
+/* The held commands done, the last first. */
+static void let_go(void)
+{
+  sim->hold = false;
+  while (sim->nheld > 0)
+    nvm(sim->held[--sim->nheld]);
 }
 
 static uint32_t sim_rd(void *ctx, unsigned off)
@@ -223,7 +274,7 @@ static void sim_wr(void *ctx, unsigned off, uint32_t v)
 static uint64_t sim_now(void *ctx) { (void)ctx; return sim->now += 1000; }
 static void sim_sleep(void *ctx, unsigned us) { (void)ctx; sim->now += (uint64_t)us * 1000u; }
 
-static const nvme_platform_t plat = { sim_rd, sim_wr, sim_now, sim_sleep, NULL };
+static const nvme_platform_t plat = { sim_rd, sim_wr, sim_now, sim_sleep, NULL, NULL, NULL };
 
 static void reset_sim(unsigned lbads, unsigned mdts, unsigned dstrd)
 {
@@ -330,6 +381,63 @@ int main(void)
   sim->ignore_io = true;
   sim->fatal = true;
   CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "CFS") != NULL);
+
+  /* 11. Straight from segments: a first piece that starts part way into
+   * a page, a whole page, and a short last one (the block layer's). */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat, &m) == NULL);
+  CHECK(n.self_test && n.physical_sector == 4096 && n.max_direct == 128u * 1024u);
+  {
+    uint8_t   *p1 = aligned_alloc(4096, 4096), *p2 = aligned_alloc(4096, 4096),
+              *p3 = aligned_alloc(4096, 4096), *q = aligned_alloc(4096, 3 * 4096);
+    nvme_seg_t seg[3] = { { (uint64_t)(uintptr_t)(p1 + 1024), 3072 },
+                          { (uint64_t)(uintptr_t)p2, 4096 },
+                          { (uint64_t)(uintptr_t)p3, 1536 } };
+    nvme_seg_t one = { (uint64_t)(uintptr_t)q, 3072 + 4096 + 1536 };
+    for (unsigned i = 0; i < 4096; i++) {
+      p1[i] = (uint8_t)i; p2[i] = (uint8_t)(i * 3u); p3[i] = (uint8_t)(i * 5u);
+    }
+    CHECK(nvme_write_segments(&n, 200, 17, seg, 3) == NULL);
+    CHECK(nvme_read_segments(&n, 200, 17, &one, 1) == NULL);
+    CHECK(memcmp(q, p1 + 1024, 3072) == 0 && memcmp(q + 3072, p2, 4096) == 0 &&
+          memcmp(q + 7168, p3, 1536) == 0);
+    /* A middle piece that does not start on a page is refused. */
+    seg[1].phys += 512;
+    CHECK(nvme_write_segments(&n, 200, 17, seg, 3) != NULL);
+    seg[1].phys -= 512;
+
+    /* 12. Several commands in at once, finished in another order. */
+    {
+      int         k[4];
+      const char *why;
+      sim->hold = true;
+      for (unsigned i = 0; i < 4; i++) {
+        nvme_seg_t s1 = { (uint64_t)(uintptr_t)(q + 4096u * (i % 3u)), 512 };
+        k[i] = nvme_io_submit(&n, 0x02, 200 + i, 1, &s1, 1, &why);
+        CHECK(k[i] >= 0);
+      }
+      CHECK(n.in_flight == 4 && n.most_in_flight >= 4 && sim->nheld == 4);
+      let_go();
+      for (unsigned i = 0; i < 4; i++)
+        CHECK(nvme_io_wait(&n, k[i]) == NULL);
+      CHECK(n.in_flight == 0);
+      for (unsigned i = 0; i < NVME_SLOTS; i++)
+        CHECK(!n.slot[i].used);
+    }
+    free(p1); free(p2); free(p3); free(q);
+  }
+
+  /* 13. SMART / Health and the self-test log. */
+  {
+    uint8_t log[564];
+    CHECK(nvme_get_log(&n, 2, 512, log) == NULL);
+    CHECK((log[1] | (log[2] << 8)) == 310 && log[5] == 3 && log[128] == 0xB4);
+    CHECK(nvme_self_test(&n, 1) == NULL && sim->self_test_code == 1);
+    CHECK(nvme_get_log(&n, 6, 564, log) == NULL && log[0] == 1 && log[1] == 40);
+    CHECK(log[4] == 0x10 && log[32] == 0x21 && log[4 + 28 * 2] == 0x0F);
+    CHECK(nvme_self_test(&n, 15) == NULL && sim->self_test_code == 0);
+    CHECK(nvme_get_log(&n, 6, 566, log) != NULL);    /* not a whole number of words */
+  }
 
   /* 10. Registers that do not answer. */
   reset_sim(9, 5, 0);

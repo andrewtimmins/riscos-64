@@ -91,13 +91,13 @@ UPSTREAM := $(shell find upstream -type f)
 # The RISC OS layer.  KernelLib's RISC OS interface files are used where
 # they are, not copied: they call nothing but each other, so they build
 # on musl's headers unchanged, and there is one kernel.h in the tree.
-KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs
+KERNELLIB_HEADERS := kernel swis riscos swinums messages services vfs gfxengine
 KERNELLIB_SOURCES := swi kernel swix messages
-OWN_HEADERS  := appspace asmport filenames filetypes oserror osthread
+OWN_HEADERS  := appspace asmport filenames filetypes ioring oserror osthread
 # Linux UAPI headers a port includes by name (include/linux/): constants
 # only, none of the kernel's calls.
 LINUX_HEADERS := input-event-codes.h
-OWN_SOURCES  := appspace filenames filetypes oserror osthread
+OWN_SOURCES  := appspace filenames filetypes ioring oserror osthread
 LAYER_OBJS   := $(addprefix $(OBJ)/kernellib_,$(addsuffix .o,$(KERNELLIB_SOURCES))) \
                 $(addprefix $(OBJ)/,$(addsuffix .o,$(OWN_SOURCES))) $(OBJ)/errnos.o
 
@@ -381,7 +381,7 @@ $(TESTOUT)/%$(comma)e1f: $(TESTOUT)/%.elf
 # the SDK with its own tests and installed into it, in the order they need
 # each other.  Making the SDK again starts it afresh, so they go in again.
 # C++ (gmake cxx) comes first, for HarfBuzz.
-PORTS := zlib bzip2 libpng libjpeg freetype libxml2 openssl curl harfbuzz
+PORTS := zlib bzip2 libpng libjpeg freetype libxml2 openssl curl harfbuzz libffi wayland
 
 ports: sdk cxx
 	@for p in $(PORTS); do $(MAKE) -C ../$$p install || exit 1; done

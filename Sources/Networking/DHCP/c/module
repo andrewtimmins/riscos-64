@@ -101,11 +101,14 @@
  * until the next Execute), and Execute and release are an
  * administrator's (&46D otherwise).
  *
- * The socket is made by the ticker (OS_CallEvery), never by a callback
- * or a SWI: the Internet module lets a socket change interfaces and
- * routes only if its maker was an administrator (the maker, not the
- * thread at the ioctl), and a transient callback can run on anyone's
- * thread, while the kernel's timer thread reads as root.
+ * The socket is made by the module's store worker (OS_Worker, woken by
+ * the ticker), never by a callback or a SWI: the Internet module lets a
+ * socket change interfaces and routes only if its maker was an
+ * administrator (the maker, not the thread at the ioctl), and a transient
+ * callback can run on anyone's thread, while a worker, a kernel thread of
+ * no task, reads as root.  Not by the ticker itself, as it was until
+ * 12/12/2026: a Socket SWI may wait for the Internet module's lock, and a
+ * ticker that waits holds up every other ticker on its CPU.
  *
  * It talks to the stack otherwise only through the Socket SWIs, from a callback:
  * a ticker every tenth of a second adds the callback (the original's
@@ -942,6 +945,8 @@ static bool          leases_loaded;
 static unsigned long store_worker;
 static char          store_text[LEASES * 48];
 static volatile int  store_held;              /* held only for a copy: no SWIs */
+static volatile int  sockets_wanted;          /* dhcp_tick asks the store worker for them */
+static void          open_socket(void);
 
 static bool leases_path(char *path, size_t size, bool dir_only)
 {
@@ -1074,6 +1079,12 @@ _kernel_oserror *dhcp_store(_kernel_swi_regs *r, void *pw)
 
   (void)r;
   (void)pw;
+  /* The sockets, when the ticker asks (dhcp_tick): here, where waiting
+   * is allowed. */
+  if (__atomic_exchange_n(&sockets_wanted, 0, __ATOMIC_ACQ_REL) != 0) {
+    open_socket();
+    dhcp_server_sockets();
+  }
   while (__atomic_exchange_n(&store_held, 1, __ATOMIC_ACQUIRE) != 0)
     ;
   memcpy(text, store_text, sizeof text);
@@ -1475,6 +1486,8 @@ _kernel_oserror *dhcp_callback(_kernel_swi_regs *r, void *pw);
 /* Drivers starting or going, queued by the service handler (which must
  * not take the module's lock) and applied by the callback holding it. */
 static dhcp_if_t *find(const char *name);
+static dhcp_if_t *control(const char *name, const uint8_t mac[6], unsigned swibase,
+                          unsigned unit);
 
 #define PENDING 8
 static struct {
@@ -1502,6 +1515,109 @@ static void pending_driver(const dib_t *dib, bool starting)
   __atomic_store_n(&pending_held, 0, __ATOMIC_RELEASE);
 }
 
+/* *DHCPExecute -a's promise for later (Andy's rule: fitted hardware works
+ * with no command): an interface whose driver starts after it ran (a USB
+ * adapter plugged in, a driver loaded late) and that nothing configures
+ * comes under DHCP too.  Its driver's start (Service_DCIDriverStatus,
+ * pending_apply) queues it; three seconds later, when the Internet module
+ * has the interface and anything that sets it by hand has had its turn,
+ * auto_poll looks: an address already, turned off on the Network page
+ * (Inet$<if>$Disabled), or set by hand when -a ran, and it is left alone. */
+#define AUTO_QUEUE 4
+#define AUTO_KNOWN 8
+static bool auto_on;                        /* -a has run */
+static long auto_flags;
+static char auto_by_hand[AUTO_KNOWN][16];   /* had an address when -a ran */
+static struct {
+  char          name[16];
+  uint8_t       mac[6];
+  unsigned      swibase, unit, tries;
+  unsigned long due;
+  bool          used;
+} auto_q[AUTO_QUEUE];
+
+static bool auto_was_by_hand(const char *name)
+{
+  for (unsigned i = 0; i < AUTO_KNOWN; i++)
+    if (strcmp(auto_by_hand[i], name) == 0)
+      return true;
+  return false;
+}
+
+static void auto_queue(const char *name, const uint8_t mac[6], unsigned swibase, unsigned unit)
+{
+  for (unsigned i = 0; i < AUTO_QUEUE; i++)
+    if (auto_q[i].used && strcmp(auto_q[i].name, name) == 0)
+      return;
+  for (unsigned i = 0; i < AUTO_QUEUE; i++)
+    if (!auto_q[i].used) {
+      snprintf(auto_q[i].name, sizeof auto_q[i].name, "%s", name);
+      memcpy(auto_q[i].mac, mac, 6);
+      auto_q[i].swibase = swibase;
+      auto_q[i].unit = unit;
+      auto_q[i].tries = 0;
+      auto_q[i].due = now_cs() + 300;
+      auto_q[i].used = true;
+      return;
+    }
+}
+
+/* Called holding the module's lock, from dhcp_run with the socket open. */
+static void auto_poll(void)
+{
+  unsigned long now = now_cs();
+  char          line[160], var[48], val[8];
+
+  for (unsigned i = 0; i < AUTO_QUEUE; i++) {
+    struct { char name[16]; uint8_t addr[16]; } req;
+    long       len = 0;
+    dhcp_if_t *di;
+
+    if (!auto_q[i].used || now < auto_q[i].due)
+      continue;
+    if (find(auto_q[i].name) != NULL || auto_was_by_hand(auto_q[i].name)) {
+      auto_q[i].used = false;               /* DHCP's already, or set by hand */
+      continue;
+    }
+    snprintf(var, sizeof var, "Inet$%s$Disabled", auto_q[i].name);
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), var, val, (long)sizeof val - 1, 0L, 0L,
+              &len) == NULL && len > 0) {
+      snprintf(line, sizeof line, "DHCP: %s has started, turned off on the Network page: "
+               "left alone", auto_q[i].name);
+      log_line(line);
+      auto_q[i].used = false;
+      continue;
+    }
+    memset(&req, 0, sizeof req);
+    snprintf(req.name, sizeof req.name, "%s", auto_q[i].name);
+    if (_swix(Socket_Ioctl, _INR(0, 2), sock, (long)SIOCGIFADDR, &req) != NULL) {
+      /* Not the Internet module's yet, or no address at all: the
+       * error is the same, so a few looks a second apart. */
+      if (++auto_q[i].tries < 5) {
+        auto_q[i].due = now + 100;
+        continue;
+      }
+    } else if (be32(req.addr + 4) != 0) {
+      auto_q[i].used = false;               /* given an address by hand */
+      continue;
+    }
+    auto_q[i].used = false;
+    snprintf(line, sizeof line, "DHCP: %s has started since *DHCPExecute -a and has no "
+             "configuration of its own, so it is under DHCP's control by default", auto_q[i].name);
+    log_line(line);
+    di = control(auto_q[i].name, auto_q[i].mac, auto_q[i].swibase, auto_q[i].unit);
+    if (di == NULL) {
+      snprintf(line, sizeof line, "DHCP: %s could not be put under DHCP's control (no room)",
+               auto_q[i].name);
+      log_line(line);
+      continue;
+    }
+    di->private_fallback = (auto_flags & 8) != 0;
+    di->private_given = false;
+    reelect = true;
+  }
+}
+
 /* Called holding the module's lock. */
 static void pending_apply(void)
 {
@@ -1517,8 +1633,11 @@ static void pending_apply(void)
   __atomic_store_n(&pending_held, 0, __ATOMIC_RELEASE);
   for (unsigned i = 0; i < n; i++) {
     dhcp_if_t *di = find(copy[i].name);
-    if (di == NULL)
+    if (di == NULL) {
+      if (copy[i].starting && auto_on)
+        auto_queue(copy[i].name, copy[i].mac, copy[i].swibase, copy[i].unit);
       continue;
+    }
     if (copy[i].starting) {
       memcpy(di->mac, copy[i].mac, 6);
       di->swibase = copy[i].swibase;
@@ -1570,6 +1689,8 @@ static void dhcp_run(bool wait)
       next_links = now + 100;
       links_look(again);
     }
+    if (auto_on)
+      auto_poll();
     receive();
     timers();
   }
@@ -1592,18 +1713,35 @@ _kernel_oserror *dhcp_tick(_kernel_swi_regs *r, void *pw)
   bool any = false;
 
   (void)r;
-  /* The socket made here, at most once a second until it is (the
-   * Internet module may start after this one). */
-  if (__atomic_load_n(&sock, __ATOMIC_ACQUIRE) < 0 && ++open_wait >= 10) {
+  bool server_needs = false;
+
+  /* The sockets made by the store worker, at most once a second until
+   * they are (the Internet module may start after this one): a Socket
+   * SWI may wait for the Internet module's lock, and a ticker must not
+   * wait (Kernel c.timers; 12/12/2026, QEMU: "the ticker DHCP+&718
+   * waited (for a futex)", with every other ticker on CPU 0 held behind
+   * it).  The worker is a kernel thread of no task, root, as the ticker
+   * is, which the Internet module wants of the socket's maker (the head
+   * of this file).  With no worker, made here as before. */
+  if (++open_wait >= 10) {
     open_wait = 0;
-    open_socket();
+    (void)dhcp_server_tick(&server_needs);
+    if (__atomic_load_n(&sock, __ATOMIC_ACQUIRE) < 0 || server_needs) {
+      if (store_worker != 0) {
+        __atomic_store_n(&sockets_wanted, 1, __ATOMIC_RELEASE);
+        (void)_swix(OS_Worker, _INR(0, 1), 1L, store_worker);
+      } else {
+        open_socket();
+        dhcp_server_sockets();
+      }
+    }
   }
   for (unsigned i = 0; i < IFACES; i++)
     any |= ifaces[i].used;
   /* Every tenth of a second while an interface is DHCP's; otherwise once
    * a second, for the interfaces set by hand, or at once on a change. */
   any |= __atomic_load_n(&reelect, __ATOMIC_ACQUIRE) || ++tick_count % 10 == 0;
-  any |= dhcp_server_tick();                /* c.server: its socket made here too */
+  any |= dhcp_server_tick(&server_needs);   /* c.server: its socket by the worker too */
   if (any && __atomic_load_n(&sock, __ATOMIC_ACQUIRE) >= 0 &&
       __atomic_exchange_n(&callback_pending, 1, __ATOMIC_ACQ_REL) == 0)
     if (_swix(OS_AddCallBack, _INR(0, 1), dhcp_callback_entry, pw) != NULL)
@@ -2100,6 +2238,75 @@ static void info(const dhcp_if_t *di, int route, int primary)
   }
 }
 
+/* *DHCPExecute -a: every interface the stack has that nothing has
+ * configured, under DHCP's control, so that one never seen before (the
+ * Pi 5's ge0, a USB adapter's) is not left without an address until the
+ * Network page is used (the first Pi 5 boot, 12/12/2026: ge0 "new, not
+ * configured", no address until Renew).  The Startup file runs it last,
+ * after its own lines: an interface it set by hand has an address by
+ * then, one under DHCP already is passed over, the loopback and an
+ * interface that is down (turned off on the Network page) are left
+ * alone.  Never waits; each one taken is said. */
+static void unconfigured_to_dhcp(long flags)
+{
+  static const int name[4] = { INETSTAT_CTL_NET, INETSTAT_PF_INET, 0, INETCTL_LINKS };
+  inetstat_link_t  links[MANUALS + 2];
+  size_t           size = sizeof links;
+  unsigned         count;
+  long             s = -1;
+  char             line[160];
+
+  if (_swix(Socket_Sysctl, _INR(0, 5), name, 4L, links, &size, 0L, 0L) != NULL)
+    size = 0;
+  count = (unsigned)(size / sizeof links[0]);
+  if (count > sizeof links / sizeof links[0])
+    count = sizeof links / sizeof links[0];
+  if (_swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 2L, 0L, &s) != NULL)
+    s = -1;
+  for (unsigned i = 0; i < count; i++) {
+    const inetstat_link_t *l = &links[i];
+    struct { char name[16]; uint8_t addr[16]; } req;
+    uint32_t addr = 0;
+    bool     ours;
+
+    if (l->module[0] == 0 || (l->flags & LINK_UP) == 0)
+      continue;                           /* the loopback, or turned off */
+    lock();
+    ours = find(l->name) != NULL;
+    unlock();
+    if (ours)
+      continue;
+    memset(&req, 0, sizeof req);
+    snprintf(req.name, sizeof req.name, "%s", l->name);
+    if (s >= 0 && _swix(Socket_Ioctl, _INR(0, 2), s, (long)SIOCGIFADDR, &req) == NULL)
+      addr = be32(req.addr + 4);
+    if (addr != 0) {
+      lock();                             /* set by hand: never DHCP's by default */
+      for (unsigned k = 0; k < AUTO_KNOWN; k++)
+        if (auto_by_hand[k][0] == 0 || strcmp(auto_by_hand[k], l->name) == 0) {
+          snprintf(auto_by_hand[k], sizeof auto_by_hand[k], "%s", l->name);
+          break;
+        }
+      unlock();
+      continue;
+    }
+    snprintf(line, sizeof line, "DHCP: %s has no configuration of its own, so it is under "
+             "DHCP's control by default (*DHCPExecute -a)", l->name);
+    log_line(line);
+    if (execute(flags, l->name) != NULL) {
+      snprintf(line, sizeof line, "DHCP: %s could not be put under DHCP's control", l->name);
+      log_line(line);
+    }
+  }
+  if (s >= 0)
+    (void)_swix(Socket_Close, _IN(0), s);
+  /* And every interface whose driver starts from now on (auto_poll). */
+  lock();
+  auto_flags = flags;
+  auto_on = true;
+  unlock();
+}
+
 _kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void *pw)
 {
   char  words[6][32];
@@ -2140,8 +2347,11 @@ _kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void
       return error(0);
     return NULL;
   }
+  bool every = false;
   for (int i = 0; i < n; i++) {
-    if (strcmp(words[i], "-b") == 0 || strcmp(words[i], "-block") == 0)
+    if (strcmp(words[i], "-a") == 0)
+      every = true;
+    else if (strcmp(words[i], "-b") == 0 || strcmp(words[i], "-block") == 0)
       flags |= 4;
     else if (strcmp(words[i], "-w") == 0)
       wait = true;
@@ -2151,6 +2361,12 @@ _kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void
       set_error = true;
     else
       name = words[i];
+  }
+  if (every) {
+    if (!caller_admin())
+      return set_error ? (setvar("Inet$Error", not_admin.errmess), NULL) : &not_admin;
+    unconfigured_to_dhcp(flags & ~4L);
+    return NULL;
   }
   if (name == NULL)
     e = error(0);
@@ -2168,8 +2384,15 @@ _kernel_oserror *dhcp_command(const char *arg_string, int argc, int cmd_no, void
       if (++tries > 100) {
         char line[96];
         snprintf(line, sizeof line, "DHCP: %s: not there after 10 s; *DHCPExecute -w waits no "
-                 "longer", name);
+                 "longer, and takes it up if it comes", name);
         log_line(line);
+        /* Not an error: the original waited for ever and never gave one.
+         * With -e an error became Inet$Error, and the Startup file's
+         * CheckError ended it there, so a machine without that interface
+         * (the Pi 5 or the Pinebook Pro without ej0, a Startup written on
+         * a Pi 3) never ran its later lines: wl0's DHCP, lo0, the
+         * Resolver's configuration, and !Run's after it (12/12/2026). */
+        e = NULL;
         break;
       }
       unsigned long f = 0;

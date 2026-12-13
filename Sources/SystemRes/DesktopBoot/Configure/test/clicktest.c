@@ -266,6 +266,8 @@ void plugin_idle_period(int cs) { (void)cs; }
 void plugin_also_messages(const int32_t *list, int n) { (void)list; (void)n; }
 void plugin_end(void) {}
 bool plugin_report(const char *text, bool ask) { (void)text; (void)ask; return false; }
+void plugin_inform(const char *text) { (void)text; }
+void plugin_set(long window, long icon, const char *text) { (void)window; (void)icon; (void)text; }
 void plugin_menu_full(long window, int id, const char *title, const char *const *items, int n, uint32_t shaded,
                       uint32_t ticked, uint32_t dotted, const plugin_submenu_t *subs, int nsubs)
 {

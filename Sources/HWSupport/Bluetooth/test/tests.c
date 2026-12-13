@@ -1067,6 +1067,20 @@ static void test_le_pair_sc(void)
           back.key_size == the_bond.key_size && back.authenticated == the_bond.authenticated &&
           back.has_irk && memcmp(back.irk, the_bond.irk, 16) == 0 && strcmp(back.name, the_bond.name) == 0,
           "store: the SC bond's line read back whole (f5 LTK, EDIV 0, Rand 0, size, MITM, IRK)");
+    /* 12/12/2026: the address it was made under, and an old line without one */
+    {
+      lebond_t with = the_bond, old;
+      char     line2[300];
+      (void)bt_addr_parse("98:FE:54:45:DC:B4", &with.host);
+      with.host_known = true;
+      (void)store_le_line(&with, line2, sizeof line2);
+      CHECK(strstr(line2, " host=98:FE:54:45:DC:B4 ") != NULL && store_le_parse(line2 + 3, &back) &&
+            back.host_known && bt_addr_equal(&back.host, &with.host) &&
+            strcmp(back.name, the_bond.name) == 0,
+            "store: host= written and read back, the name after it whole");
+      CHECK(store_le_parse(line + 3, &old) && !old.host_known,
+            "store: a line from before host= has no host");
+    }
   }
   le_disconnected(0x0041, 0x13);
 }
@@ -1931,7 +1945,7 @@ static void test_att_server(void)
         get16(out + 5) == 3 && get16(out + 7) == 0x2A00 && get16(out + 14) == 0x2A01,
         "ATT server: characteristics Device Name and Appearance");
   n = att_serve(NULL, name, sizeof name, out, 23);
-  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "RiscOS-64", 9) == 0, "ATT server: Device Name read");
+  CHECK(n == 10 && out[0] == 0x0B && memcmp(out + 1, "Pi3B-test", 9) == 0, "ATT server: Device Name read: the machine's name");
   n = att_serve(NULL, svc, sizeof svc, out, 23);
   CHECK(n == 5 && out[0] == 0x07 && get16(out + 1) == 1 && get16(out + 3) == 5,
         "ATT server: Find By Type Value finds &1800");
