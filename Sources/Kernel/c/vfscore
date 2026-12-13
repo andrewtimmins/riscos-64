@@ -40,6 +40,7 @@
 #include "parttable.h"
 #include "vfscore.h"
 #include "vfserror.h"
+#include "vfskeep.h"
 
 /* Set once the boot file has run (vfs_boot_finished). */
 static bool boot_finished;
@@ -1361,6 +1362,58 @@ static bool is_mount_point(vfs_node_t *n)
   return __atomic_load_n(&n->mounted, __ATOMIC_ACQUIRE) != NULL;
 }
 
+/* --- Keeping: what is excluded, by node (h.vfskeep) ----------------------
+ *
+ * A disc's excluded directories (OS_VFS 69) reach everything below them
+ * through the lookups that find it: each node's keep_tag says whether it
+ * is under one, at a generation of the rules.  Read and written with
+ * atomics, with or without the names lock (the name cache's lookups have
+ * none).  A node whose tag is of an older generation does not know, which
+ * keep_wanted takes as "not excluded": the safe side is to keep. */
+
+/* Is n itself the disc's store, or one of its excluded directories? */
+static bool keep_listed(const vfs_node_t *n)
+{
+  const vfs_mount_t *m = n->mount;
+  unsigned           count = __atomic_load_n(&m->keep_excluded_count, __ATOMIC_ACQUIRE);
+  uint64_t           store = __atomic_load_n(&m->keep_store, __ATOMIC_ACQUIRE);
+
+  if (store != 0 && n->ino == store)
+    return true;
+  for (unsigned i = 0; i < count && i < VFS_KEEP_EXCLUDED_MAX; i++)
+    if (__atomic_load_n(&m->keep_excluded[i], __ATOMIC_RELAXED) == n->ino)
+      return true;
+  return false;
+}
+
+/* 1 under an excluded directory (or one), 0 not, -1 not known. */
+static int keep_tag(const vfs_node_t *n)
+{
+  uint32_t generation = vfs_keep_generation() & 0x7FFFFFFFu;
+  uint32_t tag = __atomic_load_n(&n->keep_tag, __ATOMIC_RELAXED);
+
+  if (keep_listed(n))
+    return 1;
+  if ((tag >> 1) == generation)
+    return (int)(tag & 1u);
+  if (n->ino == n->mount->root)
+    return 0;
+  return -1;
+}
+
+/* child has just been found in dir (or made there): its tag from dir's. */
+static void keep_inherit(const vfs_node_t *dir, vfs_node_t *child)
+{
+  int      under;
+  uint32_t generation;
+
+  if (!vfs_keep_active() || dir->mount != child->mount || (under = keep_tag(dir)) < 0)
+    return;
+  generation = vfs_keep_generation() & 0x7FFFFFFFu;
+  under = under != 0 || keep_listed(child);
+  __atomic_store_n(&child->keep_tag, generation << 1 | (uint32_t)under, __ATOMIC_RELAXED);
+}
+
 /* n, or if a disc is mounted at it the root of that disc, and so on down
  * if a disc is mounted at that root too: Linux's follow_mount.  n is
  * given up for what is returned in its place. */
@@ -1434,6 +1487,7 @@ const os_error_t *vfs_lookup_attr(vfs_node_t *dir, const char *name, vfs_node_t 
       if ((*found = vfs_node_get(m, ino)) == NULL)
         return vfs_error(VFSError_NoMemory);
       inotify_named(dir, *found, name);
+      keep_inherit(dir, *found);
       if (have && attr != NULL && have_attr != NULL && !is_mount_point(*found)) {
         attr_from_cache(&cached, attr);
         *have_attr = true;
@@ -1447,8 +1501,10 @@ const os_error_t *vfs_lookup_attr(vfs_node_t *dir, const char *name, vfs_node_t 
   if (key != 0)
     stamp = namecache_stamp((uint32_t)(key >> 32), dir->ino);
   e = lookup_locked(dir, name, found);
-  if (e == NULL && *found != NULL)
+  if (e == NULL && *found != NULL) {
     inotify_named(dir, *found, name);
+    keep_inherit(dir, *found);
+  }
   if (e == NULL && key != 0) {
     vfs_attr_t got;
     uint32_t   object_stamp = *found != NULL ? namecache_object_stamp((uint32_t)(key >> 32),
@@ -1784,6 +1840,11 @@ const os_error_t *vfs_create(vfs_node_t *dir, const char *name, const vfs_attr_t
     inotify_change_made();
     inotify_named(dir, *made, name);
     inotify_dir_event(dir, IN_CREATE | (attr->kind == VFS_DIRECTORY ? IN_ISDIR : 0u), 0, name);
+    /* For keeping (h.vfskeep): what it is under, when it was made, and
+     * whether its name was one this task has just had kept (a save). */
+    __atomic_store_n(&(*made)->made_ns, clock_monotonic_ns(), __ATOMIC_RELAXED);
+    keep_inherit(dir, *made);
+    vfs_keep_made(m, dir->ino, name);
   }
   mutex_unlock(&m->names);
   return e;
@@ -2089,6 +2150,202 @@ static void removed_event(vfs_node_t *dir, const char *name, vfs_node_t *n,
     inotify_gone(n);
 }
 
+/* --- Keeping removed objects (h.vfskeep; the Bin) ------------------------
+ *
+ * remove_locked asks keep_wanted whether a removal may be kept and, if so,
+ * keep_locked renames the object into <store>.<uid>.Files on the same
+ * disc and posts its record.  Both run with the names lock held: they
+ * call only the disc's own driver, as the orphans' rename does, and
+ * h.vfskeep, which never waits.  Whatever keep_locked cannot do, it
+ * leaves undone and says so, and remove_locked removes the object as it
+ * always did: a removal's result never changes because of keeping. */
+
+static unsigned keep_failures;
+
+static void keep_failed(vfs_mount_t *m, const char *why, const os_error_t *e)
+{
+  unsigned n = __atomic_add_fetch(&keep_failures, 1, __ATOMIC_RELAXED);
+
+  /* Said, but not without end: the first few, then every hundredth. */
+  if (n <= 8 || n % 100 == 0)
+    klog("files: %s::%s: a removed object could not be kept (%s%s%s); it is removed as before "
+         "(%u so far)", m->fs, m->name, why, e != NULL ? ": " : "", e != NULL ? e->errmess : "",
+         n);
+}
+
+/* With the names lock: the directory name in parent, made if need be
+ * (owned by uid and gid, mode 0700), counted; NULL if it cannot be had. */
+static vfs_node_t *keep_directory(vfs_node_t *parent, const char *name, uint32_t uid,
+                                  uint32_t gid)
+{
+  vfs_mount_t *m = parent->mount;
+  vfs_node_t  *d = NULL;
+  vfs_attr_t   attr;
+  uint64_t     ino = 0;
+
+  if (lookup_locked(parent, name, &d) != NULL)
+    return NULL;
+  if (d == NULL) {
+    memset(&attr, 0, sizeof attr);
+    attr.kind = VFS_DIRECTORY;
+    attr.access = 0x03u;                  /* owner read and write */
+    attr.mode = 0700u;
+    attr.uid = uid;
+    attr.gid = gid;
+    attr.have = VFS_ATTR_MODE | VFS_ATTR_OWNER;
+    vfs_mount_changing(m);
+    if (VFS_CALL(m, create, parent->ino, name, &attr, &ino) != NULL || ino == 0)
+      return NULL;
+    cache_dir_changed(m, parent->ino);
+    d = vfs_node_get(m, ino);
+  } else if (VFS_CALL(m, get_attr, d->ino, &attr) != NULL || attr.kind != VFS_DIRECTORY) {
+    vfs_node_put(d);
+    d = NULL;
+  }
+  return d;
+}
+
+/* Whether the removal of name (n, attributes attr) from dir may be kept,
+ * flags being VFS_Remove's; empty says whether a directory has nothing in
+ * it.  *who filled in when it may. */
+static bool keep_wanted(vfs_node_t *dir, const char *name, vfs_node_t *n, const vfs_attr_t *attr,
+                        unsigned flags, bool empty, vfs_keep_who_t *who)
+{
+  vfs_mount_t *m = dir->mount;
+
+  if (!vfs_keep_active() || __atomic_load_n(&m->keep_store, __ATOMIC_ACQUIRE) == 0 ||
+      (flags & REMOVE_REPLACED) != 0 || (m->flags & VFS_MOUNT_READ_ONLY) != 0 ||
+      m->driver->rename == NULL || m->driver->create == NULL)
+    return false;
+  if (!vfs_keep_caller(flags, who))
+    return false;
+  /* What is worth keeping at all: not a FIFO, socket or device; not one
+   * name of several (the object stays under the others). */
+  if (attr->kind != VFS_FILE && attr->kind != VFS_DIRECTORY && attr->kind != VFS_IMAGE &&
+      attr->kind != VFS_SYMLINK)
+    return false;
+  if (attr->kind != VFS_DIRECTORY && (attr->have & VFS_ATTR_LINKS) != 0 && attr->links > 1)
+    return false;
+  /* Not from under an excluded directory, nor one itself, nor the store. */
+  if (keep_tag(dir) == 1 || keep_listed(n))
+    return false;
+  if (attr->kind == VFS_DIRECTORY) {
+    if (!empty && (flags & VFS_REMOVE_TREE) == 0)
+      return false;                       /* refused as always */
+    /* An empty directory is worth keeping for a person, or at the end of
+     * a recursive delete whose contents were kept. */
+    if (empty && !who->person && !vfs_keep_recent_dir(who, m, n->ino))
+      return false;
+  }
+  return vfs_keep_worth(who, name, attr, __atomic_load_n(&n->made_ns, __ATOMIC_RELAXED));
+}
+
+/* With the names lock: n, called name in dir, renamed into its disc's
+ * store for who; its record posted.  False, with nothing changed, if it
+ * could not be. */
+static bool keep_locked(vfs_node_t *dir, const char *name, vfs_node_t *n, const vfs_attr_t *attr,
+                        unsigned flags, const vfs_keep_who_t *who)
+{
+  static unsigned   kept_count;
+  vfs_mount_t      *m = dir->mount;
+  vfs_node_t       *store, *mine = NULL, *files = NULL;
+  const os_error_t *e;
+  char              uid[16], kept[24];
+  uint64_t          now = 0, store_ino = __atomic_load_n(&m->keep_store, __ATOMIC_ACQUIRE);
+  bool              done = false, was_open;
+
+  if (store_ino == 0 || (store = vfs_node_get(m, store_ino)) == NULL)
+    return false;
+  snprintf(uid, sizeof uid, "%u", who->uid);
+  if ((mine = keep_directory(store, uid, who->uid, who->gid)) == NULL ||
+      (files = keep_directory(mine, "Files", who->uid, who->gid)) == NULL) {
+    keep_failed(m, "its account's directory in the store could not be made", NULL);
+    goto out;
+  }
+  if (files->ino == dir->ino || mine->ino == dir->ino || store->ino == dir->ino)
+    goto out;                             /* the store's own: removed for good */
+  snprintf(kept, sizeof kept, "k%08X-%06X", boot_id(),
+           __atomic_add_fetch(&kept_count, 1, __ATOMIC_RELAXED) & 0xFFFFFFu);
+  was_open = n->opens != 0 || __atomic_load_n(&n->maps, __ATOMIC_RELAXED) != 0;
+  vfs_mount_changing(m);                  /* sizes asked again (vfs_size) */
+  e = VFS_CALL(m, rename, n->ino, dir->ino, name, files->ino, kept);
+  cache_dir_changed(m, dir->ino);
+  cache_dir_changed(m, files->ino);
+  if (e != NULL) {
+    keep_failed(m, "the rename into the store was refused", e);
+    goto out;
+  }
+  /* As a rename (rename_as): the node follows the object, and a moved
+   * directory's cached names go. */
+  if (VFS_CALL(m, lookup, files->ino, kept, &now) == NULL && now != 0 && now != n->ino) {
+    if (attr->kind == VFS_DIRECTORY)
+      cache_forget(m);
+    node_rekey(n, now);
+  }
+  /* A directory took what was under it along: what nodes know about
+   * being excluded is asked again. */
+  if (attr->kind == VFS_DIRECTORY)
+    vfs_keep_generation_next();
+  removed_event(dir, name, n, attr, flags, false);
+  vfs_keep_post(who, m, dir->ino, name, files->ino, kept, attr,
+                (who->person ? VFS_KEEP_FLAG_PERSON : 0u) |
+                  (attr->kind == VFS_DIRECTORY && (flags & VFS_REMOVE_TREE) != 0 ? VFS_KEEP_FLAG_TREE
+                                                                                 : 0u) |
+                  (was_open ? VFS_KEEP_FLAG_WAS_OPEN : 0u));
+  done = true;
+out:
+  if (files != NULL)
+    vfs_node_put(files);
+  if (mine != NULL)
+    vfs_node_put(mine);
+  vfs_node_put(store);
+  return done;
+}
+
+const os_error_t *vfs_keep_store(vfs_mount_t *m, uint64_t store, const uint64_t *excluded,
+                                 unsigned count)
+{
+  vfs_mount_t *p;
+  vfs_attr_t   attr;
+  bool         listed = false;
+  uint64_t     state;
+
+  if (count > VFS_KEEP_EXCLUDED_MAX || (count != 0 && excluded == NULL))
+    return vfs_error(VFSError_BadReason);
+  state = spinlock_acquire(&mounts_lock);
+  for (p = mount_list; p != NULL; p = p->next)
+    if (p == m && (m->flags & VFS_MOUNT_GONE) == 0)
+      listed = true;
+  spinlock_release(&mounts_lock, state);
+  if (!listed)
+    return vfs_error(VFSError_NotMounted);
+  if (store != 0) {
+    const os_error_t *e;
+
+    if ((e = writable(m)) != NULL)
+      return e;
+    if (m->driver->rename == NULL || m->driver->create == NULL)
+      return vfs_disc_error(m, VFSDiscError_Access);
+    if ((e = VFS_CALL(m, get_attr, store, &attr)) != NULL)
+      return e;
+    if (attr.kind != VFS_DIRECTORY)
+      return kernel_error(0x4B1, "PathNotDir:That is not a directory");
+    vfs_keep_activate();
+  }
+  mutex_lock(&m->names);
+  __atomic_store_n(&m->keep_excluded_count, 0u, __ATOMIC_RELEASE);
+  for (unsigned i = 0; i < count; i++)
+    __atomic_store_n(&m->keep_excluded[i], excluded[i], __ATOMIC_RELAXED);
+  __atomic_store_n(&m->keep_excluded_count, count, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->keep_store, store, __ATOMIC_RELEASE);
+  mutex_unlock(&m->names);
+  vfs_keep_generation_next();
+  klog("files: %s::%s: %s (%u directories never kept from)", m->fs, m->name,
+       store != 0 ? "removed objects are kept in its store" : "removed objects are not kept",
+       count);
+  return NULL;
+}
+
 /* vfs_remove's work, with the names lock held: also how a rename that
  * replaces its target removes it first (vfs_rename_replace). */
 static const os_error_t *remove_locked(vfs_node_t *dir, const char *name, unsigned flags)
@@ -2099,7 +2356,8 @@ static const os_error_t *remove_locked(vfs_node_t *dir, const char *name, unsign
   vfs_entry_t      *entry;
   const os_error_t *e;
   uint64_t          index = 0;
-  bool              end = true;
+  bool              end = true, full = false;
+  vfs_keep_who_t    who;
 
   e = lookup_locked(dir, name, &n);
   if (e == NULL && n == NULL)                   /* nothing to remove */
@@ -2120,9 +2378,18 @@ static const os_error_t *remove_locked(vfs_node_t *dir, const char *name, unsign
     e = entry == NULL ? vfs_error(VFSError_NoMemory)
                       : VFS_CALL(m, read_dir, n->ino, &index, entry, &end);
     system_heap_free(entry);
-    if (e == NULL && !end)
-      e = vfs_disc_error(m, VFSDiscError_DirNotEmpty);
+    full = e == NULL && !end;             /* refused below, unless kept whole */
   }
+  /* Kept instead (the Bin; h.vfskeep): renamed into the disc's store.
+   * Anything that cannot be is removed as it always was, with the same
+   * result: a directory that is not empty is refused, and so on. */
+  if (e == NULL && keep_wanted(dir, name, n, &attr, flags, !full, &who) &&
+      keep_locked(dir, name, n, &attr, flags, &who)) {
+    vfs_node_put(n);
+    return NULL;
+  }
+  if (e == NULL && full)
+    e = vfs_disc_error(m, VFSDiscError_DirNotEmpty);
   /* Mapped by a task is as good as open (c.vm counts the runs): a
    * shared library's file is closed once the dynamic loader has mapped
    * it, and its object, removed or renamed over, must stay for the pages
@@ -2385,6 +2652,16 @@ static const os_error_t *rename_as(vfs_node_t *from_dir, const char *from, vfs_n
           cache_forget(m);
         node_rekey(n, now);
       }
+    }
+    /* Keeping (h.vfskeep): a directory moved takes what is under it
+     * along, so what nodes know about being excluded is asked again; and
+     * a name this task had just had kept, made again, was a save. */
+    if (e == NULL && vfs_keep_active()) {
+      vfs_attr_t moved;
+
+      if (VFS_CALL(m, get_attr, n->ino, &moved) == NULL && moved.kind == VFS_DIRECTORY)
+        vfs_keep_generation_next();
+      vfs_keep_made(m, to_dir->ino, to);
     }
     if (e == NULL) {
       inotify_change_made();

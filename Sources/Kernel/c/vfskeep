@@ -1,0 +1,441 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Keeping removed objects: the rules, the records' queue and each task's
+ * batch (h.vfskeep; Doc.Interface.Discs "Keeping removed objects").
+ *
+ * One spinlock, keep_lock, covers the rules, the queue and every task's
+ * keep_batch, keep_recent and keep_recent_next.  It is taken with a
+ * mount's names lock held (remove_locked, vfs_create, rename_as), so
+ * nothing under it waits, allocates or calls out: the rules are a copy,
+ * the queue a ring allocated once, before any store is set. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "area.h"
+#include "clock.h"
+#include "cred.h"
+#include "log.h"
+#include "loginsession.h"
+#include "process.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "thread.h"
+#include "vfserror.h"
+#include "vfskeep.h"
+
+#define PTR(r) ((void *)(uintptr_t)(r))
+
+#define QUEUE_SIZE   512u            /* records (about 200 KB) */
+#define BATCH_NS     2000000000ull   /* removals closer than this are one batch */
+#define REPLACED_NS 10000000000ull   /* a name made again within this was a save */
+#define RECENT       (sizeof ((process_t *)0)->keep_recent / sizeof ((process_t *)0)->keep_recent[0])
+
+static spinlock_t        keep_lock = SPINLOCK_INIT;
+static vfs_keep_rules_t  rules = { .version = VFS_KEEP_RULES_VERSION };
+static vfs_keep_event_t *queue;      /* QUEUE_SIZE records, once a store is set */
+static unsigned          head, count, lost;
+static uint32_t          batches;
+static bool              active;
+static uint32_t          generation = 1;
+
+/* The self-test's stand-in for a task (vfs_keep_test_task), on its own
+ * thread only. */
+static thread_t  *test_thread;
+static process_t *test_task;
+
+static process_t *caller(void)
+{
+  if (__atomic_load_n(&test_task, __ATOMIC_ACQUIRE) != NULL &&
+      __atomic_load_n(&test_thread, __ATOMIC_ACQUIRE) == thread_self())
+    return test_task;
+  return process_self();
+}
+
+void vfs_keep_test_task(struct process *p)
+{
+  __atomic_store_n(&test_thread, p != NULL ? thread_self() : NULL, __ATOMIC_RELEASE);
+  __atomic_store_n(&test_task, p, __ATOMIC_RELEASE);
+}
+
+bool vfs_keep_active(void)
+{
+  return __atomic_load_n(&active, __ATOMIC_ACQUIRE);
+}
+
+/* The queue is made here, before the first store is set (OS_VFS 69,
+ * without a names lock), so that posting never allocates. */
+void vfs_keep_activate(void)
+{
+  vfs_keep_event_t *q;
+  uint64_t          state;
+
+  if (vfs_keep_active())
+    return;
+  q = system_heap_claim(sizeof *q * QUEUE_SIZE);
+  state = spinlock_acquire(&keep_lock);
+  if (queue == NULL && q != NULL) {
+    queue = q;
+    q = NULL;
+  }
+  spinlock_release(&keep_lock, state);
+  if (q != NULL)
+    system_heap_free(q);
+  if (queue == NULL)
+    klog("files: keeping removed objects: no memory for the queue of records; kept objects "
+         "will have none");
+  __atomic_store_n(&active, true, __ATOMIC_RELEASE);
+}
+
+uint32_t vfs_keep_generation(void)
+{
+  return __atomic_load_n(&generation, __ATOMIC_ACQUIRE);
+}
+
+void vfs_keep_generation_next(void)
+{
+  uint32_t now = __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
+
+  /* The tag keeps 31 bits of it, and 0 means "not known". */
+  if ((now & 0x7FFFFFFFu) == 0)
+    __atomic_add_fetch(&generation, 1, __ATOMIC_ACQ_REL);
+}
+
+bool vfs_keep_caller(unsigned flags, vfs_keep_who_t *who)
+{
+  process_t *p = caller();
+  cred_t     c;
+  uint32_t   mode = p != NULL ? __atomic_load_n(&p->keep_mode, __ATOMIC_RELAXED) : 0;
+  uint32_t   rule_flags;
+  uint64_t   state;
+
+  memset(who, 0, sizeof *who);
+  if ((flags & VFS_REMOVE_FOR_GOOD) != 0 || mode == VFS_KEEP_MODE_FOR_GOOD)
+    return false;
+  who->task = p;
+  who->person = (flags & VFS_REMOVE_KEEP) != 0 || mode == VFS_KEEP_MODE_KEEP;
+  cred_get(p, &c);
+  who->uid = c.euid;
+  who->gid = c.egid;
+  if (who->person)
+    return true;
+  if (p == NULL)
+    return false;                          /* a kernel thread's own work */
+  state = spinlock_acquire(&keep_lock);
+  rule_flags = rules.flags;
+  spinlock_release(&keep_lock, state);
+  if ((rule_flags & VFS_KEEP_RULE_PROGRAMS) == 0)
+    return false;
+  if (login_session_of(p) == 0 && (rule_flags & VFS_KEEP_RULE_SESSIONLESS) == 0)
+    return false;                          /* a service, the boot */
+  return true;
+}
+
+/* A leaf name against a pattern: "*" any run, "?" one character, letters
+ * without regard to case, as RISC OS matches names. */
+static char lower(char c)
+{
+  return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+}
+
+static bool match(const char *p, const char *s)
+{
+  const char *star = NULL, *back = NULL;
+
+  while (*s != 0) {
+    if (*p == '*') {
+      star = ++p;
+      back = s;
+    } else if (*p != 0 && (*p == '?' || lower(*p) == lower(*s))) {
+      p++;
+      s++;
+    } else if (star != NULL) {
+      p = star;
+      s = ++back;
+    } else
+      return false;
+  }
+  while (*p == '*')
+    p++;
+  return *p == 0;
+}
+
+bool vfs_keep_worth(const vfs_keep_who_t *who, const char *leaf, const vfs_attr_t *attr,
+                    uint64_t made_ns)
+{
+  bool     worth = true;
+  uint64_t state;
+
+  if (who->person)
+    return true;
+  state = spinlock_acquire(&keep_lock);
+  if (attr->kind != VFS_DIRECTORY) {
+    if (attr->size == 0 && (rules.flags & VFS_KEEP_RULE_EMPTY) == 0)
+      worth = false;
+    if (rules.max_size != 0 && attr->size > rules.max_size)
+      worth = false;
+    if ((attr->load & 0xFFF00000u) == 0xFFF00000u)
+      for (unsigned i = 0; i < rules.types && i < VFS_KEEP_TYPES_MAX; i++)
+        if (((attr->load >> 8) & 0xFFFu) == (rules.type[i] & 0xFFFu))
+          worth = false;
+  }
+  if (worth && rules.min_age != 0) {
+    int64_t age = (attr->have & VFS_ATTR_BTIME) != 0 ? clock_realtime_ns() - attr->btime
+                  : made_ns != 0                     ? (int64_t)(clock_monotonic_ns() - made_ns)
+                                                     : INT64_MAX;
+    if (age >= 0 && age < (int64_t)rules.min_age * 1000000000ll)
+      worth = false;
+  }
+  for (unsigned i = 0; worth && i < rules.patterns && i < VFS_KEEP_PATTERNS_MAX; i++)
+    if (rules.pattern[i][0] != 0 && match(rules.pattern[i], leaf))
+      worth = false;
+  spinlock_release(&keep_lock, state);
+  return worth;
+}
+
+static uint32_t hash_of(const char *leaf)
+{
+  uint32_t h = 2166136261u;
+
+  for (; *leaf != 0; leaf++)
+    h = (h ^ (uint8_t)lower(*leaf)) * 16777619u;
+  return h | 1u;                           /* never 0: 0 is an empty entry */
+}
+
+bool vfs_keep_recent_dir(const vfs_keep_who_t *who, const vfs_mount_t *m, uint64_t dir)
+{
+  process_t *p = who->task;
+  uint64_t   state, now = clock_monotonic_ns();
+  bool       found = false;
+
+  if (p == NULL)
+    return false;
+  state = spinlock_acquire(&keep_lock);
+  for (unsigned i = 0; i < RECENT && !found; i++)
+    found = p->keep_recent[i].hash != 0 && p->keep_recent[i].mount == m &&
+            p->keep_recent[i].dir == dir && now - p->keep_recent[i].ns < BATCH_NS;
+  spinlock_release(&keep_lock, state);
+  return found;
+}
+
+static void copy(char *to, size_t size, const char *from)
+{
+  size_t n = strnlen(from, size - 1);
+
+  memcpy(to, from, n);
+  to[n] = 0;
+}
+
+void vfs_keep_post(const vfs_keep_who_t *who, vfs_mount_t *m, uint64_t dir, const char *leaf,
+                   uint64_t files, const char *kept, const vfs_attr_t *attr, unsigned flags)
+{
+  process_t        *p = who->task;
+  vfs_keep_event_t *e;
+  uint64_t          state, now = clock_monotonic_ns();
+  uint32_t          batch = 0;
+
+  state = spinlock_acquire(&keep_lock);
+  if (p != NULL) {
+    if (p->keep_batch == 0 || now - p->keep_batch_ns >= BATCH_NS)
+      p->keep_batch = ++batches != 0 ? batches : ++batches;
+    p->keep_batch_ns = now;
+    batch = p->keep_batch;
+    p->keep_recent[p->keep_recent_next].mount = m;
+    p->keep_recent[p->keep_recent_next].dir = dir;
+    p->keep_recent[p->keep_recent_next].hash = hash_of(leaf);
+    p->keep_recent[p->keep_recent_next].ns = now;
+    p->keep_recent_next = (p->keep_recent_next + 1) % RECENT;
+  }
+  if (queue == NULL || count == QUEUE_SIZE) {
+    lost++;
+    spinlock_release(&keep_lock, state);
+    return;
+  }
+  e = &queue[(head + count) % QUEUE_SIZE];
+  count++;
+  memset(e, 0, sizeof *e);
+  e->size = sizeof *e;
+  e->what = VFS_KEEP_EVENT_KEPT;
+  e->mount = (uint64_t)(uintptr_t)m;
+  e->dir = dir;
+  e->store = files;
+  e->bytes = attr->kind == VFS_DIRECTORY ? 0 : attr->size;
+  e->when = clock_realtime_ns();
+  e->btime = (attr->have & VFS_ATTR_BTIME) != 0 ? attr->btime : 0;
+  e->uid = who->uid;
+  e->owner = attr->uid;
+  e->task = p != NULL ? p->id : 0;
+  e->batch = batch;
+  e->kind = attr->kind;
+  e->load = attr->load;
+  e->exec = attr->exec;
+  e->flags = flags;
+  copy(e->fs, sizeof e->fs, m->fs);
+  copy(e->disc, sizeof e->disc, m->name);
+  if (p != NULL)
+    copy(e->task_name, sizeof e->task_name, p->name);
+  copy(e->kept, sizeof e->kept, kept);
+  copy(e->leaf, sizeof e->leaf, leaf);
+  spinlock_release(&keep_lock, state);
+}
+
+void vfs_keep_made(vfs_mount_t *m, uint64_t dir, const char *leaf)
+{
+  process_t        *p;
+  vfs_keep_event_t *e;
+  uint64_t          state, now;
+  uint32_t          h;
+
+  if (!vfs_keep_active() || (p = caller()) == NULL)
+    return;
+  h = hash_of(leaf);
+  now = clock_monotonic_ns();
+  state = spinlock_acquire(&keep_lock);
+  for (unsigned i = 0; i < RECENT; i++) {
+    if (p->keep_recent[i].hash != h || p->keep_recent[i].mount != m ||
+        p->keep_recent[i].dir != dir || now - p->keep_recent[i].ns >= REPLACED_NS)
+      continue;
+    p->keep_recent[i].hash = 0;           /* once */
+    if (queue == NULL || count == QUEUE_SIZE) {
+      lost++;
+      break;
+    }
+    e = &queue[(head + count) % QUEUE_SIZE];
+    count++;
+    memset(e, 0, sizeof *e);
+    e->size = sizeof *e;
+    e->what = VFS_KEEP_EVENT_REPLACED;
+    e->mount = (uint64_t)(uintptr_t)m;
+    e->dir = dir;
+    e->when = clock_realtime_ns();
+    e->task = p->id;
+    e->batch = p->keep_batch;
+    copy(e->fs, sizeof e->fs, m->fs);
+    copy(e->disc, sizeof e->disc, m->name);
+    copy(e->task_name, sizeof e->task_name, p->name);
+    copy(e->leaf, sizeof e->leaf, leaf);
+    break;
+  }
+  spinlock_release(&keep_lock, state);
+}
+
+/* One record taken off the queue into *out, if want and there is one
+ * (false if not); the records lost since the last call added to
+ * *lost_out, if given, and how many are left in *left. */
+static bool take(bool want, vfs_keep_event_t *out, unsigned *lost_out, unsigned *left)
+{
+  uint64_t state = spinlock_acquire(&keep_lock);
+  bool     got = want && queue != NULL && count != 0;
+
+  if (got) {
+    *out = queue[head];
+    head = (head + 1) % QUEUE_SIZE;
+    count--;
+  }
+  if (lost_out != NULL) {
+    *lost_out += lost;
+    lost = 0;
+  }
+  *left = count;
+  spinlock_release(&keep_lock, state);
+  return got;
+}
+
+/* Each record through one on the stack, so that the caller's buffer is
+ * never written with the lock held. */
+const os_error_t *vfs_keep_events_swi(swi_t *s)
+{
+  vfs_keep_event_t one;
+  char            *to = PTR(s->r[1]);
+  uint64_t         size = s->r[2];
+  unsigned         copied = 0, gone = 0, left = 0;
+
+  if (to == NULL && size != 0)
+    return vfs_error(VFSError_CoreNotWriteable);
+  (void)take(false, &one, &gone, &left);
+  while (size >= sizeof one && take(true, &one, NULL, &left)) {
+    memcpy(to, &one, sizeof one);
+    to += sizeof one;
+    size -= sizeof one;
+    copied++;
+  }
+  s->r[0] = copied;
+  s->r[1] = gone;
+  s->r[2] = left;
+  return NULL;
+}
+
+void vfs_keep_rules_set(const vfs_keep_rules_t *r)
+{
+  vfs_keep_rules_t now;
+  uint64_t         state;
+
+  memset(&now, 0, sizeof now);
+  now.version = VFS_KEEP_RULES_VERSION;
+  if (r != NULL) {
+    now = *r;
+    if (now.types > VFS_KEEP_TYPES_MAX)
+      now.types = VFS_KEEP_TYPES_MAX;
+    if (now.patterns > VFS_KEEP_PATTERNS_MAX)
+      now.patterns = VFS_KEEP_PATTERNS_MAX;
+    for (unsigned i = 0; i < VFS_KEEP_PATTERNS_MAX; i++)
+      now.pattern[i][VFS_KEEP_PATTERN_MAX - 1] = 0;
+  }
+  state = spinlock_acquire(&keep_lock);
+  rules = now;
+  spinlock_release(&keep_lock, state);
+  vfs_keep_generation_next();
+}
+
+void vfs_keep_rules_get(vfs_keep_rules_t *r)
+{
+  uint64_t state = spinlock_acquire(&keep_lock);
+
+  *r = rules;
+  spinlock_release(&keep_lock, state);
+}
+
+const os_error_t *vfs_keep_rules_swi(swi_t *s)
+{
+  const vfs_keep_rules_t *r = PTR(s->r[1]);
+
+  if (r != NULL && r->version != VFS_KEEP_RULES_VERSION)
+    return vfs_error(VFSError_BadReason);
+  vfs_keep_rules_set(r);
+  return NULL;
+}
+
+unsigned vfs_keep_drain(vfs_keep_event_t *last, unsigned *replaced)
+{
+  vfs_keep_event_t one;
+  unsigned         n = 0, left = 0, gone = 0;
+
+  *replaced = 0;
+  (void)take(false, &one, &gone, &left);
+  while (take(true, &one, NULL, &left)) {
+    if (one.what == VFS_KEEP_EVENT_REPLACED)
+      (*replaced)++;
+    else {
+      n++;
+      if (last != NULL)
+        *last = one;
+    }
+  }
+  return n;
+}
