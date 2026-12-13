@@ -449,6 +449,70 @@ int main(int argc, char **argv)
 	cpu(&d, NULL, 0, 0);
 	compare("shadow 8 px &80 offset 4 round the rectangle", &d, ret, us, 2);
 
+	/* speed by size and operation, in a 1024x1024 pair of BOs */
+	{
+		bo_t big_d, big_s;
+
+		if (bo_new(1024u * 1024u * 4u, &big_d) == 0 && bo_new(1024u * 1024u * 4u, &big_s) == 0) {
+			v7e_surface_t bd = { big_d.gpu, 4096u, 1024u, 1024u }, bs = { big_s.gpu, 4096u, 1024u, 1024u };
+			static const unsigned sizes[] = { 32, 128, 256, 512, 1024 };
+			static const char *const names[] = { "fill", "blend 50%", "copy", "scale x1", "shadow" };
+			bo_t keep_d = dst, keep_s = src;
+
+			dst = big_d;
+			src = big_s;
+			for (unsigned op = 0; op < 5; op++)
+				for (unsigned k = 0; k < 5; k++) {
+					unsigned n = sizes[k], reps = n <= 128 ? 50 : n <= 512 ? 10 : 4;
+					double   t0 = now_us(), best = 1e12;
+
+					memset(&d, 0, sizeof d);
+					d.rect[2] = (int32_t)n; d.rect[3] = (int32_t)n;
+					d.alpha = op == 2 ? 255u : 0x80u; d.colour = 0xFF102030u;
+					d.op = op == 0 ? V3DE_FILL : op == 1 || op == 2 ? V3DE_BLEND :
+					       op == 3 ? V3DE_SCALE : V3DE_SHADOW;
+					if (op == 3) { d.sw = (int32_t)n << 16; d.sh = (int32_t)n << 16; }
+					if (op == 4) { d.size = 8; d.rect[0] = 16; d.rect[1] = 16;
+						       d.rect[2] = (int32_t)n - 16; d.rect[3] = (int32_t)n - 16; }
+					for (unsigned i = 0; i < reps; i++) {
+						double u = 0;
+
+						ret = draw(&d, &bd, &bs, &u);
+						best = u < best ? u : best;
+					}
+					fprintf(out, "%-10s %4ux%-4u: best %7.0f us, mean %7.0f us (%.1f Mpixel/s best)%s\n",
+						names[op], n, n, best, (now_us() - t0) / reps,
+						(double)n * n / best, ret ? " FAILED" : "");
+				}
+			dst = keep_d;
+			src = keep_s;
+		}
+	}
+	/* The CPU on the same work, cached memory, for comparison. */
+	{
+		uint32_t *a = malloc(1024u * 1024u * 4u), *b = malloc(1024u * 1024u * 4u);
+
+		if (a != NULL && b != NULL) {
+			for (uint32_t i = 0; i < 1024u * 1024u; i++)
+				a[i] = i * 2654435761u, b[i] = i ^ 0x12345678u;
+			for (unsigned n = 128; n <= 1024; n *= 2) {
+				double t0 = now_us();
+
+				for (unsigned r = 0; r < 4; r++)
+					for (unsigned y = 0; y < n; y++)
+						for (unsigned x = 0; x < n; x++)
+							a[y * 1024u + x] = over(b[y * 1024u + x], a[y * 1024u + x], 0x80u);
+				fprintf(out, "CPU blend %4ux%-4u: %7.0f us (%.1f Mpixel/s)\n", n, n,
+					(now_us() - t0) / 4, (double)n * n * 4 / (now_us() - t0));
+				t0 = now_us();
+				for (unsigned r = 0; r < 4; r++)
+					for (unsigned y = 0; y < n; y++)
+						memcpy(&a[y * 1024u], &b[y * 1024u], n * 4u);
+				fprintf(out, "CPU copy  %4ux%-4u: %7.0f us (%.1f Mpixel/s)\n", n, n,
+					(now_us() - t0) / 4, (double)n * n * 4 / (now_us() - t0));
+			}
+		}
+	}
 	/* speed: a 128x128 copy, 100 times */
 	{
 		double t0 = now_us();
