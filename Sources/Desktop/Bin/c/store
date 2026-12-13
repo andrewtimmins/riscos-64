@@ -1,0 +1,933 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* store.c: the discs' stores, and what is in them (h.bin).
+ *
+ * Each writable local disc keeps what is deleted on it in a store of its
+ * own (Andy, 12/12/2026, decision 2a): the boot disc in !Boot.Resources.
+ * !Bin, any other in RemovedInUse.Bin, the kernel's hidden directory, so
+ * no new folder appears at a disc's root.  In each, per account (the
+ * kernel makes <uid> and <uid>.Files, the account's, 0700):
+ *
+ *   <store>.<uid>.Files.<kept>   the object, as it was (the kernel's rename)
+ *   <store>.<uid>.Info.<kept>    freedesktop.org's Trash Info, as the
+ *                                Filer reads it: Path, DeletionDate, X-Size,
+ *                                and X-When, X-DeletedBy, X-Batch of ours
+ *
+ * Discs are known by name, never held: a mount or node held would stop a
+ * USB stick being taken out.  Called with bin_lock held (c.module). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "bin.h"
+#include "userdb.h"
+
+#define STORES   32u
+#define RECENT   256u              /* records remembered, for grouping and saves */
+#define ITEMS    1024u             /* items listed at once */
+
+typedef struct {
+  char fs[32], disc[64];
+  char root[256];                  /* the store's full name */
+  bool boot;
+} store_t;
+
+
+typedef struct {
+  unsigned store;
+  uint32_t uid;
+  char     name[32];
+  int64_t  when;
+  uint64_t size;
+} purge_t;
+
+static store_t        stores[STORES];
+static unsigned       store_count;
+static recent_t       recent[RECENT];
+static unsigned       recent_next;
+static unsigned       written, lost_records, grouped, replaced;
+static bin_settings_t settings;
+static bin_entry_t   *listed;      /* Bin_Enumerate's list, ITEMS */
+static unsigned       listed_count;
+static uint32_t       listed_uid = 0xFFFFFFFFu;
+
+/* --- names and times -------------------------------------------------------- */
+
+static void canonical(const char *in, char *out, size_t size)
+{
+  if (_swix(OS_FSControl, _INR(0, 5), 37L, in, out, 0L, 0L, (long)size) != NULL)
+    out[0] = 0;
+}
+
+/* "FS::Disc" of a full name, into fs and disc. */
+static bool split(const char *path, char *fs, size_t fsize, char *disc, size_t dsize)
+{
+  const char *colon = strchr(path, ':'), *end;
+  size_t      n;
+
+  if (colon == NULL || (size_t)(colon - path) >= fsize)
+    return false;
+  memcpy(fs, path, (size_t)(colon - path));
+  fs[colon - path] = 0;
+  disc[0] = 0;
+  if (colon[1] == ':') {
+    end = strchr(colon + 2, '.');
+    n = end != NULL ? (size_t)(end - colon - 2) : strlen(colon + 2);
+    if (n >= dsize)
+      return false;
+    memcpy(disc, colon + 2, n);
+    disc[n] = 0;
+  }
+  return true;
+}
+
+/* UTC ns since 1970 as local "YYYY-MM-DDThh:mm:ss" (the Filer's DeletionDate). */
+static void local_date(int64_t ns, char *out, size_t size)
+{
+  uint64_t cs = (uint64_t)(ns / 10000000) + 220898880000ull;   /* since 1900 */
+  uint8_t  t[5];
+  int32_t  o[9];
+
+  for (unsigned i = 0; i < 5; i++)
+    t[i] = (uint8_t)(cs >> (8 * i));
+  memset(o, 0, sizeof o);
+  if (_swix(Territory_ConvertTimeToOrdinals, _INR(0, 2), -1L, t, o) != NULL) {
+    o[6] = 1970;
+    o[5] = o[4] = 1;
+  }
+  snprintf(out, size, "%04d-%02d-%02dT%02d:%02d:%02d", (int)o[6], (int)o[5], (int)o[4], (int)o[3],
+           (int)o[2], (int)o[1]);
+}
+
+
+
+/* --- a store's directories ------------------------------------------------------ */
+
+/* The store's directory for root, resolved now: its mount and node,
+ * both counted; false if the disc or the store is not there. */
+static bool store_node(const store_t *s, vfsm_t **m, vfsn_t **node)
+{
+  vfsn_t *parent = NULL;
+  char    leaf[VFS_NAME_MAX + 1];
+
+  *m = NULL;
+  *node = NULL;
+  if (vio_resolve(s->root, false, 0, 0, m, &parent, leaf, sizeof leaf) != NULL)
+    return false;
+  if (leaf[0] == 0)
+    *node = parent;
+  else {
+    (void)vio_lookup(parent, leaf, node);
+    vio_release(parent);
+  }
+  if (*node == NULL) {
+    vio_mount_release(*m);
+    *m = NULL;
+    return false;
+  }
+  return true;
+}
+
+/* <store>.<uid> and in it Files and Info (Info made if need be, the
+ * account's), counted; false if the account has nothing there. */
+static bool account_dirs(vfsn_t *store, uint32_t uid, vfsn_t **files, vfsn_t **info, bool make)
+{
+  vfsn_t    *mine = NULL;
+  vfs_attr_t attr;
+  char       name[16];
+
+  *files = *info = NULL;
+  snprintf(name, sizeof name, "%u", (unsigned)uid);
+  if (vio_lookup(store, name, &mine) != NULL || mine == NULL)
+    return false;
+  if (vio_attr(mine, &attr) != NULL)
+    attr.gid = uid;
+  (void)vio_lookup(mine, "Files", files);
+  if (make)
+    (void)vio_dir(mine, "Info", uid, attr.gid, 0700u, info);
+  else
+    (void)vio_lookup(mine, "Info", info);
+  vio_release(mine);
+  if (*files == NULL || *info == NULL) {
+    vio_release(*files);
+    vio_release(*info);
+    *files = *info = NULL;
+    return false;
+  }
+  return true;
+}
+
+static int find_store(const char *fs, const char *disc)
+{
+  for (unsigned i = 0; i < store_count; i++)
+    if (strcasecmp(stores[i].fs, fs) == 0 && strcasecmp(stores[i].disc, disc) == 0)
+      return (int)i;
+  return -1;
+}
+
+static int find_root(const char *root)
+{
+  for (unsigned i = 0; i < store_count; i++)
+    if (strcasecmp(stores[i].root, root) == 0)
+      return (int)i;
+  return -1;
+}
+
+/* --- setting the stores ------------------------------------------------------------ */
+
+/* A directory to never keep from, if it is on m: added to list. */
+static void exclude(vfsm_t *m, const char *path, vfsn_t **list, unsigned *count)
+{
+  vfsm_t *pm = NULL;
+  vfsn_t *parent = NULL, *n = NULL;
+  char    leaf[VFS_NAME_MAX + 1], full[256];
+
+  if (*count >= VFS_KEEP_EXCLUDED_MAX || path[0] == 0)
+    return;
+  canonical(path, full, sizeof full);
+  if (full[0] == 0 || vio_resolve(full, false, 0, 0, &pm, &parent, leaf, sizeof leaf) != NULL)
+    return;
+  if (pm == m) {
+    if (leaf[0] == 0)
+      n = parent, parent = NULL;
+    else
+      (void)vio_lookup(parent, leaf, &n);
+    if (n != NULL)
+      list[(*count)++] = n;
+  }
+  vio_release(parent);
+  vio_mount_release(pm);
+}
+
+static void store_set(vfsm_t *m, vfsn_t *store, vfsn_t **excluded, unsigned count)
+{
+  _kernel_oserror *e = _swix(OS_VFS, _INR(0, 4), (long)VFS_KeepStore, m, store, excluded,
+                             (long)count);
+
+  if (e != NULL)
+    bin_log("Bin: a disc's store could not be set: %s", e->errmess);
+}
+
+void store_rescan(void)
+{
+  vfs_keep_rules_t rules;
+  char             boot[256], scrap[256], fs[32], disc[64];
+  uint32_t         flags;
+  vfsm_t          *m = NULL;
+
+  bin_settings_read(&settings);
+  bin_rules_from(&settings, &rules);
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_KeepRules, settings.enabled ? &rules : NULL);
+  canonical("<Boot$Dir>", boot, sizeof boot);
+  {
+    char sd[256];
+
+    canonical("<Wimp$ScrapDir>", sd, sizeof sd);
+    snprintf(scrap, sizeof scrap, "%s", sd);
+  }
+  store_count = 0;
+  while ((m = vio_next_mount(m)) != NULL) {
+    vfsn_t  *root, *store = NULL, *orphans = NULL, *excluded[VFS_KEEP_EXCLUDED_MAX];
+    unsigned count = 0;
+    uint32_t driver;
+    bool     is_boot = false;
+    store_t *s;
+    char     bfs[32], bdisc[64];
+
+    if (!vio_mount_names(m, fs, sizeof fs, disc, sizeof disc, &flags))
+      continue;
+    driver = vio_driver_flags(fs, disc);
+    if (split(boot, bfs, sizeof bfs, bdisc, sizeof bdisc))
+      is_boot = strcasecmp(bfs, fs) == 0 && strcasecmp(bdisc, disc) == 0;
+    /* What has no Bin: read-only, an image (the space is inside a file),
+     * another system's, a disc somewhere else (by its driver's word, never
+     * its name), one with no name of its own (ResourceFS), one turned off
+     * on the Bin page, or the Bin itself off. */
+    if (!settings.enabled || (flags & (VFS_MOUNT_READ_ONLY | VFS_MOUNT_IMAGE | VFS_MOUNT_HIDDEN |
+                                       VFS_MOUNT_NO_DISC_NAME | VFS_MOUNT_SPECIAL)) != 0 ||
+        (driver & VFS_DRIVER_REMOTE) != 0 || disc[0] == 0 || bin_disc_off(&settings, disc) ||
+        store_count == STORES) {
+      store_set(m, NULL, NULL, 0);
+      continue;
+    }
+    if ((root = vio_root(m)) == NULL)
+      continue;
+    s = &stores[store_count];
+    memset(s, 0, sizeof *s);
+    snprintf(s->fs, sizeof s->fs, "%s", fs);
+    snprintf(s->disc, sizeof s->disc, "%s", disc);
+    s->boot = is_boot;
+    if (is_boot) {
+      vfsm_t *bm = NULL;
+      vfsn_t *parent = NULL;
+      char    leaf[VFS_NAME_MAX + 1], where[300];
+
+      snprintf(where, sizeof where, "%s.Resources.!Bin", boot);
+      if (vio_resolve(where, true, 0, 0, &bm, &parent, leaf, sizeof leaf) == NULL) {
+        (void)vio_dir(parent, leaf, 0, 0, 0755u, &store);
+        vio_release(parent);
+        vio_mount_release(bm);
+      }
+      snprintf(s->root, sizeof s->root, "%s", where);
+    } else {
+      if (vio_dir(root, "RemovedInUse", 0, 0, 0700u, &orphans) == NULL && orphans != NULL)
+        (void)vio_dir(orphans, "Bin", 0, 0, 0700u, &store);
+      snprintf(s->root, sizeof s->root, "%s::%s.$.RemovedInUse.Bin", fs, disc);
+    }
+    if (store != NULL) {
+      char more[300];
+
+      exclude(m, scrap, excluded, &count);
+      snprintf(more, sizeof more, "%s.Resources.!Scrap", boot);
+      exclude(m, more, excluded, &count);
+      if (orphans != NULL && count < VFS_KEEP_EXCLUDED_MAX) {
+        vio_hold(orphans);
+        excluded[count++] = orphans;
+      }
+      store_set(m, store, excluded, count);
+      store_count++;
+    } else {
+      bin_log("Bin: %s::%s: its store could not be made; deletes there are for good", fs, disc);
+      store_set(m, NULL, NULL, 0);
+    }
+    for (unsigned i = 0; i < count; i++)
+      vio_release(excluded[i]);
+    vio_release(store);
+    vio_release(orphans);
+    vio_release(root);
+  }
+  listed_uid = 0xFFFFFFFFu;
+}
+
+void store_init(void)
+{
+  memset(recent, 0, sizeof recent);
+  listed = malloc(sizeof *listed * ITEMS);
+}
+
+void store_final(void)
+{
+  vfsm_t *m = NULL;
+
+  /* Nothing is kept once the module has gone: no one would write the
+   * records. */
+  while ((m = vio_next_mount(m)) != NULL)
+    store_set(m, NULL, NULL, 0);
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_KeepRules, 0L);
+  free(listed);
+  listed = NULL;
+}
+
+/* --- records ----------------------------------------------------------------------- */
+
+static void write_info(vfsn_t *info, const char *kept, const char *path, int64_t when, uint64_t size,
+                       const vfs_keep_event_t *e, uint32_t gid)
+{
+  char text[1024], date[24];
+
+  local_date(when, date, sizeof date);
+  info_text(text, sizeof text, path, date, size, when, e->task_name, e->batch);
+  if (vio_write_text(info, kept, text, e->uid, gid) == NULL)
+    written++;
+}
+
+/* r's object and record gone for good. */
+static void let_go(const recent_t *r)
+{
+  int     i = find_store(r->fs, r->disc);
+  vfsm_t *m;
+  vfsn_t *store, *files, *info;
+
+  if (i < 0 || !store_node(&stores[i], &m, &store))
+    return;
+  if (account_dirs(store, r->uid, &files, &info, false)) {
+    (void)vio_remove_tree(files, r->kept, 0);
+    (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, info, r->kept, (long)VFS_REMOVE_FOR_GOOD);
+    vio_release(files);
+    vio_release(info);
+  }
+  vio_release(store);
+  vio_mount_release(m);
+}
+
+void store_event(const vfs_keep_event_t *e)
+{
+  int        i = find_store(e->fs, e->disc);
+  vfsm_t    *m = NULL;
+  vfsn_t    *store = NULL, *files = NULL, *info = NULL, *kept_dir = NULL;
+  vfs_attr_t attr;
+  uint64_t   size = e->bytes;
+  char       path[600];
+  recent_t  *r;
+
+  if (e->what == VFS_KEEP_EVENT_REPLACED) {
+    /* Half of a save: the newest of that name the task had kept goes. */
+    for (unsigned k = 0; k < RECENT; k++) {
+      recent_t *c = &recent[(recent_next + RECENT - 1 - k) % RECENT];
+
+      if (info_replaces(c, e)) {
+        let_go(c);
+        c->gone = true;
+        replaced++;
+        break;
+      }
+    }
+    return;
+  }
+  if (i < 0 || !store_node(&stores[i], &m, &store))
+    return;                               /* kept where no store of ours is: left */
+  if (!account_dirs(store, e->uid, &files, &info, true))
+    goto out;
+  if (vio_attr(store, &attr) != NULL)
+    attr.gid = 0;
+  /* A directory: what this task kept from it in the same batch goes into
+   * it, under the names it had, so a recursive delete is one item. */
+  if (e->kind == VFS_DIRECTORY && vio_lookup(files, e->kept, &kept_dir) == NULL && kept_dir != NULL) {
+    for (unsigned k = 0; k < RECENT; k++) {
+      recent_t *c = &recent[k];
+
+      if (!info_belongs(c, e))
+        continue;
+      if (vio_rename(files, c->kept, kept_dir, c->leaf) == NULL) {
+        (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, info, c->kept, (long)VFS_REMOVE_FOR_GOOD);
+        c->gone = true;
+        grouped++;
+      }
+    }
+    vio_release(kept_dir);
+    size = vio_size(files, e->kept, 0);
+  }
+  if (e->path[0] != 0)
+    snprintf(path, sizeof path, "%s", e->path);
+  else                                    /* not recorded: its disc's root */
+    snprintf(path, sizeof path, "%s::%s.$.%s", e->fs, e->disc, e->leaf);
+  {
+    vfs_attr_t mine;
+    char       name[16];
+    vfsn_t    *md = NULL;
+
+    snprintf(name, sizeof name, "%u", (unsigned)e->uid);
+    if (vio_lookup(store, name, &md) == NULL && md != NULL && vio_attr(md, &mine) == NULL)
+      attr.gid = mine.gid;
+    vio_release(md);
+  }
+  write_info(info, e->kept, path, e->when, size, e, attr.gid);
+  r = &recent[recent_next];
+  recent_next = (recent_next + 1) % RECENT;
+  memset(r, 0, sizeof *r);
+  snprintf(r->fs, sizeof r->fs, "%s", e->fs);
+  snprintf(r->disc, sizeof r->disc, "%s", e->disc);
+  r->uid = e->uid;
+  r->task = e->task;
+  r->batch = e->batch;
+  r->kind = e->kind;
+  r->dir = e->dir;
+  r->object = e->object;
+  snprintf(r->leaf, sizeof r->leaf, "%s", e->leaf);
+  snprintf(r->kept, sizeof r->kept, "%s", e->kept);
+  listed_uid = 0xFFFFFFFFu;               /* the list is out of date */
+out:
+  vio_release(files);
+  vio_release(info);
+  vio_release(store);
+  vio_mount_release(m);
+}
+
+void store_lost(unsigned count)
+{
+  lost_records += count;
+  bin_log("Bin: %u records lost (the kernel's queue was full); their objects are kept without "
+          "one",
+          count);
+}
+
+/* --- listing ------------------------------------------------------------------------- */
+
+
+static int newest_first(const void *a, const void *b)
+{
+  const bin_entry_t *x = a, *y = b;
+
+  return x->when < y->when ? 1 : x->when > y->when ? -1 : 0;
+}
+
+/* Every item uid has, from every store, into listed. */
+static void list_all(uint32_t uid)
+{
+  static vfs_entry_t entry;
+  static char        text[1200];
+
+  listed_count = 0;
+  if (listed == NULL)
+    return;
+  for (unsigned i = 0; i < store_count && listed_count < ITEMS; i++) {
+    vfsm_t  *m;
+    vfsn_t  *store, *files, *info;
+    uint64_t index = 0;
+
+    if (!store_node(&stores[i], &m, &store))
+      continue;
+    if (account_dirs(store, uid, &files, &info, false)) {
+      while (listed_count < ITEMS && vio_read_dir(info, &index, &entry)) {
+        bin_entry_t *it = &listed[listed_count];
+        vfsn_t      *obj = NULL;
+        vfs_attr_t   attr;
+
+        memset(it, 0, sizeof *it);
+        if (!vio_read_text(info, entry.name, text, sizeof text))
+          continue;
+        info_parse(text, it);
+        if (vio_lookup(files, entry.name, &obj) != NULL || obj == NULL)
+          continue;                       /* its object has gone: the record goes later */
+        if (vio_attr(obj, &attr) == NULL) {
+          it->type = attr.kind == VFS_DIRECTORY ? 2u : attr.kind == VFS_IMAGE ? 3u : 1u;
+          it->filetype = (attr.load & 0xFFF00000u) == 0xFFF00000u ? (int32_t)((attr.load >> 8) & 0xFFFu)
+                         : attr.kind == VFS_DIRECTORY             ? 0x1000
+                                                                  : -1;
+        }
+        vio_release(obj);
+        snprintf(it->root, sizeof it->root, "%s", stores[i].root);
+        snprintf(it->name, sizeof it->name, "%s", entry.name);
+        listed_count++;
+      }
+      vio_release(files);
+      vio_release(info);
+    }
+    vio_release(store);
+    vio_mount_release(m);
+  }
+  qsort(listed, listed_count, sizeof listed[0], newest_first);
+  listed_uid = uid;
+}
+
+_kernel_oserror *store_enumerate(uint32_t uid, unsigned index, bin_entry_t *out, unsigned *next)
+{
+  if (listed == NULL)
+    return bin_error(BinError_NoRoom, "The Bin has no memory for its list");
+  if (index == 0 || listed_uid != uid)
+    list_all(uid);
+  if (index >= listed_count) {
+    *next = 0xFFFFFFFFu;
+    return NULL;
+  }
+  *out = listed[index];
+  *next = index + 1;
+  return NULL;
+}
+
+/* --- restore, erase, empty, purge ------------------------------------------------------ */
+
+_kernel_oserror *store_restore(uint32_t uid, const char *root, const char *name, char *to,
+                               size_t size)
+{
+  static char      text[1200];
+  bin_entry_t      it;
+  int              i = find_root(root);
+  vfsm_t          *m = NULL, *pm = NULL;
+  vfsn_t          *store = NULL, *files = NULL, *info = NULL, *parent = NULL, *there = NULL;
+  char             leaf[VFS_NAME_MAX + 1], want[VFS_NAME_MAX + 1];
+  _kernel_oserror *e = NULL;
+
+  to[0] = 0;
+  if (i < 0 || !store_node(&stores[i], &m, &store))
+    return bin_error(BinError_NotFound, "That is not in the Bin");
+  if (!account_dirs(store, uid, &files, &info, false) || !vio_read_text(info, name, text, sizeof text)) {
+    e = bin_error(BinError_NotFound, "That is not in the Bin");
+    goto out;
+  }
+  memset(&it, 0, sizeof it);
+  info_parse(text, &it);
+  /* Its directory made again if it went, as the account's. */
+  if ((e = vio_resolve(it.path, true, uid, uid, &pm, &parent, leaf, sizeof leaf)) != NULL)
+    goto out;
+  if (pm != m || leaf[0] == 0) {
+    e = bin_error(BinError_Elsewhere, "Its place is on another disc");
+    goto out;
+  }
+  snprintf(want, sizeof want, "%s", leaf);
+  for (unsigned n = 2; n < 100; n++) {
+    there = NULL;
+    if (vio_lookup(parent, want, &there) != NULL || there == NULL)
+      break;
+    vio_release(there);
+    snprintf(want, sizeof want, "%.*s_%u", (int)(sizeof want - 8), leaf, n);
+  }
+  if ((e = vio_rename(files, name, parent, want)) != NULL)
+    goto out;
+  (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, info, name, (long)VFS_REMOVE_FOR_GOOD);
+  {
+    char *dot = strrchr(it.path, '.');
+    size_t n = dot != NULL ? (size_t)(dot - it.path) : strlen(it.path);
+
+    snprintf(to, size, "%.*s.%s", (int)n, it.path, want);
+  }
+  listed_uid = 0xFFFFFFFFu;
+out:
+  vio_release(parent);
+  vio_mount_release(pm);
+  vio_release(files);
+  vio_release(info);
+  vio_release(store);
+  vio_mount_release(m);
+  return e;
+}
+
+_kernel_oserror *store_erase(uint32_t uid, const char *root, const char *name)
+{
+  int              i = find_root(root);
+  vfsm_t          *m;
+  vfsn_t          *store, *files, *info;
+  _kernel_oserror *e = NULL;
+
+  if (i < 0 || !store_node(&stores[i], &m, &store))
+    return bin_error(BinError_NotFound, "That is not in the Bin");
+  if (account_dirs(store, uid, &files, &info, false)) {
+    e = vio_remove_tree(files, name, 0);
+    if (e == NULL)
+      (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, info, name, (long)VFS_REMOVE_FOR_GOOD);
+    vio_release(files);
+    vio_release(info);
+  } else
+    e = bin_error(BinError_NotFound, "That is not in the Bin");
+  vio_release(store);
+  vio_mount_release(m);
+  listed_uid = 0xFFFFFFFFu;
+  return e;
+}
+
+_kernel_oserror *store_empty(uint32_t uid, const char *disc)
+{
+  static bin_entry_t all[ITEMS];
+  unsigned           n = 0, next = 0;
+  size_t             dn = disc != NULL ? strlen(disc) : 0;
+
+  /* Copied first: erasing changes the list. */
+  for (unsigned at = 0; at != 0xFFFFFFFFu && n < ITEMS; at = next)
+    if (store_enumerate(uid, at, &all[n], &next) != NULL || next == 0xFFFFFFFFu)
+      break;
+    else
+      n++;
+  for (unsigned i = 0; i < n; i++)
+    if (disc == NULL || strncasecmp(all[i].path, disc, dn) == 0)
+      (void)store_erase(uid, all[i].root, all[i].name);
+  return NULL;
+}
+
+static int oldest_first(const void *a, const void *b)
+{
+  const purge_t *x = a, *y = b;
+
+  return x->uid != y->uid ? (x->uid < y->uid ? -1 : 1) : x->when < y->when ? -1 : x->when > y->when;
+}
+
+unsigned store_purge(void)
+{
+  static vfs_entry_t who, entry;
+  static char        text[1200];
+  purge_t           *all = malloc(sizeof *all * ITEMS * 2);
+  unsigned           n = 0, gone = 0;
+  int64_t            now = 0;
+
+  if (all == NULL)
+    return 0;
+  {
+    uint8_t t[5] = { 3 };
+    uint64_t cs = 0;
+
+    if (_swix(OS_Word, _INR(0, 1), 14L, t) == NULL)
+      for (unsigned i = 0; i < 5; i++)
+        cs |= (uint64_t)t[i] << (8 * i);
+    now = (int64_t)(cs / 100) - 2208988800ll;
+  }
+  /* Every account's items in every store. */
+  for (unsigned i = 0; i < store_count; i++) {
+    vfsm_t  *m;
+    vfsn_t  *store;
+    uint64_t at = 0;
+
+    if (!store_node(&stores[i], &m, &store))
+      continue;
+    while (vio_read_dir(store, &at, &who)) {
+      vfsn_t  *files, *info;
+      uint32_t uid = (uint32_t)strtoul(who.name, NULL, 10);
+      uint64_t index = 0;
+
+      if (who.name[0] < '0' || who.name[0] > '9' || !account_dirs(store, uid, &files, &info, false))
+        continue;
+      while (n < ITEMS * 2 && vio_read_dir(info, &index, &entry)) {
+        bin_entry_t it;
+
+        memset(&it, 0, sizeof it);
+        if (!vio_read_text(info, entry.name, text, sizeof text))
+          continue;
+        info_parse(text, &it);
+        all[n].store = i;
+        all[n].uid = uid;
+        snprintf(all[n].name, sizeof all[n].name, "%s", entry.name);
+        all[n].when = it.when;
+        all[n].size = it.size;
+        n++;
+      }
+      vio_release(files);
+      vio_release(info);
+    }
+    vio_release(store);
+    vio_mount_release(m);
+  }
+  qsort(all, n, sizeof all[0], oldest_first);
+  for (unsigned a = 0; a < n;) {
+    unsigned b = a;
+    uint64_t total = 0, max = (uint64_t)settings.max_mb * 1024 * 1024;
+
+    while (b < n && all[b].uid == all[a].uid)
+      total += all[b++].size;
+    for (unsigned k = a; k < b; k++) {
+      bool old = settings.days > 0 && all[k].when > 0 && now - all[k].when > (int64_t)settings.days * 86400;
+      bool big = max > 0 && total > max;
+
+      if (!old && !big)
+        continue;
+      if (store_erase(all[k].uid, stores[all[k].store].root, all[k].name) == NULL) {
+        total -= all[k].size;
+        gone++;
+      }
+    }
+    a = b;
+  }
+  free(all);
+  if (gone != 0)
+    bin_log("Bin: %u items older than %d days, or over %d MB, deleted for good", gone, settings.days,
+            settings.max_mb);
+  return gone;
+}
+
+
+/* --- other programs' trash (decision 10) ------------------------------------------
+ *
+ * GIO (GTK's Files, Firefox's downloads), KDE and Wine "move to trash" by
+ * freedesktop.org's rules: $HOME/.local/share/Trash, or .Trash-<uid> at a
+ * disc's root for another disc.  There is to be one Bin: what they put
+ * there is taken into the account's store on the same disc (a rename),
+ * with a record of ours, and a .Trash-<uid> at a disc's root, once empty,
+ * goes (Andy: no system folders at a disc's root).  Every 30 seconds,
+ * with the work worker's look at the discs.  A link from the home's Trash
+ * to the store would be quicker, but the boot disc may be FAT, which has
+ * none, so it is done the same way everywhere. */
+
+static unsigned imported;
+
+static bool nameless(const char *fs)
+{
+  long mount = 0;
+
+  for (;;) {
+    long next = 0, number = 0, flags = 0;
+    char f[32], d[64];
+
+    if (_swix(OS_VFS, _INR(0, 4) | _OUT(0) | _OUTR(2, 3), (long)VFS_MountNames, mount, f, d,
+              (long)sizeof f, &next, &number, &flags) != NULL || next == 0)
+      return false;
+    if (strcasecmp(f, fs) == 0)
+      return (flags & VFS_MOUNT_NO_DISC_NAME) != 0;
+    mount = next;
+  }
+}
+
+/* trash (with files and info in it) taken into store s for uid; true if
+ * it is empty after. */
+static bool import_trash(unsigned s, vfsn_t *trash, uint32_t uid, uint32_t gid, const char *home)
+{
+  static vfs_entry_t entry;
+  static char        text[1200], path[600], line[1400];
+  vfsm_t            *m = NULL;
+  vfsn_t            *files = NULL, *info = NULL, *store = NULL, *mine = NULL, *ours = NULL,
+                    *our_info = NULL;
+  uint64_t           index = 0;
+  bool               empty = true;
+  char               name[16];
+
+  if (vio_lookup(trash, "files", &files) != NULL || files == NULL ||
+      vio_lookup(trash, "info", &info) != NULL || info == NULL) {
+    empty = false;                        /* not GIO's shape: left alone */
+    goto out;
+  }
+  while (vio_read_dir(info, &index, &entry)) {
+    char        leaf[VFS_NAME_MAX + 1], kept[24];
+    size_t      n = strlen(entry.name);
+    bin_entry_t it;
+    uint64_t    bytes;
+    vfs_keep_event_t e;
+
+    empty = false;
+    if (n <= 10 || strcmp(entry.name + n - 10, "/trashinfo") != 0 ||
+        !vio_read_text(info, entry.name, text, sizeof text))
+      continue;
+    memcpy(leaf, entry.name, n - 10);
+    leaf[n - 10] = 0;
+    memset(&it, 0, sizeof it);
+    info_parse(text, &it);
+    if (!info_riscos_path(it.path, home, nameless, path, sizeof path))
+      snprintf(path, sizeof path, "%s::%s.$.%s", stores[s].fs, stores[s].disc, leaf);
+    if (store == NULL) {
+      if (!store_node(&stores[s], &m, &store))
+        break;
+      snprintf(name, sizeof name, "%u", (unsigned)uid);
+      if (vio_dir(store, name, uid, gid, 0700u, &mine) != NULL || mine == NULL ||
+          vio_dir(mine, "Files", uid, gid, 0700u, &ours) != NULL || ours == NULL ||
+          vio_dir(mine, "Info", uid, gid, 0700u, &our_info) != NULL || our_info == NULL)
+        break;
+    }
+    snprintf(kept, sizeof kept, "g%08X-%06X", (unsigned)it.when, ++imported & 0xFFFFFFu);
+    bytes = vio_size(files, leaf, 0);
+    if (vio_rename(files, leaf, ours, kept) != NULL)
+      continue;                           /* another disc, or gone: left where it is */
+    memset(&e, 0, sizeof e);
+    e.uid = uid;
+    snprintf(e.task_name, sizeof e.task_name, "Trash (GIO, Wine)");
+    info_text(line, sizeof line, path, it.date[0] != 0 ? it.date : "1970-01-01T00:00:00", bytes,
+              (int64_t)it.when * 1000000000ll, e.task_name, 0);
+    (void)vio_write_text(our_info, kept, line, uid, gid);
+    (void)_swix(OS_VFS, _INR(0, 3), (long)VFS_Remove, info, entry.name, (long)VFS_REMOVE_FOR_GOOD);
+    index = 0;                            /* the directory changed */
+    listed_uid = 0xFFFFFFFFu;
+  }
+  /* Empty only with nothing in files either: an object with no record is
+   * never thrown away with the directory. */
+  if (empty) {
+    uint64_t at = 0;
+
+    if (vio_read_dir(files, &at, &entry))
+      empty = false;
+  }
+out:
+  vio_release(our_info);
+  vio_release(ours);
+  vio_release(mine);
+  vio_release(store);
+  vio_mount_release(m);
+  vio_release(files);
+  vio_release(info);
+  return empty;
+}
+
+void store_import(void)
+{
+  static vfs_entry_t entry;
+  char               home_root[256], v[256];
+  userdb_file_t      passwd;
+  long               n = 0;
+
+  home_root[0] = 0;
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "UnixFS$/home", v, (long)sizeof v - 1, 0L, 3L, &n) ==
+          NULL &&
+      n > 0) {
+    v[n] = 0;
+    canonical(v, home_root, sizeof home_root);
+  }
+  for (unsigned i = 0; i < store_count; i++) {
+    vfsm_t  *m;
+    vfsn_t  *root;
+    uint64_t index = 0;
+
+    /* .Trash-<uid> at the disc's root ("/Trash-1000" as RISC OS names it). */
+    if (!store_node(&stores[i], &m, &root))
+      continue;
+    vio_release(root);
+    if ((root = vio_root(m)) != NULL) {
+      while (vio_read_dir(root, &index, &entry)) {
+        vfsn_t  *trash = NULL;
+        uint32_t uid;
+
+        if (strncmp(entry.name, "/Trash-", 7) != 0 || entry.name[7] < '0' || entry.name[7] > '9')
+          continue;
+        uid = (uint32_t)strtoul(entry.name + 7, NULL, 10);
+        if (vio_lookup(root, entry.name, &trash) != NULL || trash == NULL)
+          continue;
+        if (import_trash(i, trash, uid, uid, home_root)) {
+          vio_release(trash);
+          if (vio_remove_tree(root, entry.name, 0) == NULL) {
+            bin_log("Bin: %s::%s: .Trash-%u at the disc's root taken into the Bin and removed",
+                    stores[i].fs, stores[i].disc, (unsigned)uid);
+            index = 0;
+          }
+          continue;
+        }
+        vio_release(trash);
+      }
+      vio_release(root);
+    }
+    vio_mount_release(m);
+  }
+  /* Each account's $HOME/.local/share/Trash. */
+  if (home_root[0] == 0 || userdb_load(USERDB_PASSWD, &passwd) != NULL)
+    return;
+  {
+    size_t at = 0;
+    char   line[USERDB_LINE];
+
+    while (userdb_next(&passwd, &at, line, sizeof line)) {
+      char   *f[8], where[600], fs[32], disc[64];
+      vfsm_t *m = NULL;
+      vfsn_t *parent = NULL, *trash = NULL;
+      char    leaf[VFS_NAME_MAX + 1];
+      int     k;
+
+      if (userdb_split(line, f, 8) < 7 || strncmp(f[5], "/home/", 6) != 0)
+        continue;
+      snprintf(where, sizeof where, "%s.%s./local.share.Trash", home_root, f[5] + 6);
+      if (!split(where, fs, sizeof fs, disc, sizeof disc) || (k = find_store(fs, disc)) < 0)
+        continue;
+      if (vio_resolve(where, false, 0, 0, &m, &parent, leaf, sizeof leaf) == NULL) {
+        if (vio_lookup(parent, leaf, &trash) == NULL && trash != NULL) {
+          (void)import_trash((unsigned)k, trash, (uint32_t)strtoul(f[2], NULL, 10),
+                             (uint32_t)strtoul(f[3], NULL, 10), home_root);
+          vio_release(trash);
+        }
+        vio_release(parent);
+        vio_mount_release(m);
+      }
+    }
+    userdb_free(&passwd);
+  }
+}
+
+void store_status(unsigned *count, unsigned *made, unsigned *lost)
+{
+  *count = store_count;
+  *made = written;
+  *lost = lost_records;
+}
+
+void store_describe(void)
+{
+  printf("The Bin is %s; programs' deletes %s; kept %d days, at most %d MB; files under %d s old "
+         "not kept from programs\n",
+         settings.enabled ? "on" : "off", settings.programs ? "kept" : "not kept", settings.days,
+         settings.max_mb, settings.min_age);
+  for (unsigned i = 0; i < store_count; i++)
+    printf("  %s::%s: %s%s\n", stores[i].fs, stores[i].disc, stores[i].root,
+           stores[i].boot ? " (the boot disc)" : "");
+  printf("%u records written, %u grouped into a directory, %u let go as half of a save, %u lost\n",
+         written, grouped, replaced, lost_records);
+}

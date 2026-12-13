@@ -5,6 +5,8 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <string.h>
+#include <strings.h>
 #include "syscall.h"
 #include "riscos.h"
 
@@ -21,11 +23,29 @@ static long dispatch(long n, long a, long b, long c, long d, long e, long f);
 extern char **__environ;
 static int strace_fd;	/* 0 not looked yet, -1 off, else the descriptor */
 
+/* RISCOS_BIN in the environment (Doc.Interface.Discs, "Keeping removed
+ * objects"): 0, off or no, what this program deletes is deleted for good,
+ * never kept in the Bin; 1, on or yes, it is always kept, as a person's
+ * delete.  Told to the kernel once (OS_Process 26, the task's delete
+ * mode), which its children inherit; unset, the Bin's rules decide. */
+static void bin_mode(const char *v)
+{
+	long r[10], mode;
+	if (!strcmp(v, "0") || !strcasecmp(v, "off") || !strcasecmp(v, "no")) mode = 1;
+	else if (!strcmp(v, "1") || !strcasecmp(v, "on") || !strcasecmp(v, "yes")) mode = 2;
+	else return;
+	__riscos_regs(r);
+	r[0] = 26; r[1] = 1; r[2] = mode;
+	(void)__riscos_call(OS_Process, r);
+}
+
 static int strace_look(void)
 {
 	char **e = __environ;
 	if (!e) return -1;	/* too early: look again next time */
 	strace_fd = -1;
+	for (char **b = e; *b; b++)
+		if (!strncmp(*b, "RISCOS_BIN=", 11)) bin_mode(*b + 11);
 	for (; *e; e++) {
 		const char *v = *e, *k = "RISCOS_STRACE=";
 		while (*k && *v == *k) v++, k++;

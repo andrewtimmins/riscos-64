@@ -92,7 +92,7 @@ COMMON_DESKTOP := \
   Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
-  FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct FileSys/ResFiler:ResFiler \
+  FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct Desktop/Bin:Bin FileSys/ResFiler:ResFiler \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
   Desktop/Notify:Notify Desktop/Desktop:Desktop Desktop/Demo:WimpDemo \
