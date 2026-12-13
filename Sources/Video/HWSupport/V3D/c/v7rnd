@@ -1,0 +1,398 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* v7rnd.c: the V3D 7.1 2D engine's render path, pure (no RISC OS calls),
+ * so the same code builds the kernel's jobs (c.v7engine) and a program's
+ * through the DRM device (test/v7rtest.c).
+ *
+ * The compute path (c.v7eng) reads and writes every pixel through the TMU
+ * at 30 to 60 Mpixel/s, slower than the CPU.  This one does what Mesa
+ * does for GL: each piece is a frame of its own, the piece's size, whose
+ * tiles the render list loads from the destination into the tile buffer,
+ * shades and stores back, so pixels move through the tile buffer's loads
+ * and stores:
+ *
+ *   COPY    (BLEND at 255 without the source's alpha): a render list
+ *           alone, each tile loaded from the source and stored to the
+ *           destination (red and blue swapped by the store if asked); no
+ *           binning, no shader.
+ *   BLEND   render target 0 the destination, 1 the source (loaded, never
+ *           stored); a quad over the frame whose fragment shader reads
+ *           both from the tile buffer (framebuffer fetch) and writes the
+ *           CPU's blend exactly (muld).
+ *   FILL    render target 0 alone; the shader blends the colour.
+ *   SHADOW  render target 0 alone; the shader computes the box blur's
+ *           alpha from the pixel's place in the surface.
+ *   SCALE   not here: the V3D does not sample raster textures (Mesa:
+ *           "V3D still doesn't support sampling from raster textures"), so
+ *           SCALE stays on the compute path.
+ *
+ * The shaders and their uniform templates are Mesa's (h.v7rshaders,
+ * captured by tools/glcap); the lists are written here from the packet
+ * layouts in Mesa's src/broadcom/cle/v3d_packet.xml (MIT; facts: codes,
+ * field positions), in the order Mesa's v3dx_rcl.c and v3dx_draw.c give
+ * them, as tools/glcap/cldecode.py decoded them from the captures.
+ *
+ * Frames are rows of tiles 64 pixels wide, 64 high with one render target
+ * and 32 with two, each tile its own supertile.  A store writes only the
+ * pixels inside the frame, so a piece's neighbours are never touched. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "engine.h"
+#include "v7eng.h"
+#include "v7rnd.h"
+#include "v7rshaders.h"
+
+/* Packet codes (v3d_packet.xml). */
+#define P_HALT            0u
+#define P_FLUSH           4u
+#define P_START_BINNING   6u
+#define P_END_RENDER      13u
+#define P_RETURN          18u
+#define P_FLUSH_VCD       19u
+#define P_GENERIC_LIST    20u
+#define P_BRANCH_IMPLICIT 21u
+#define P_SUPERTILE       23u
+#define P_CLEAR_RT        25u
+#define P_END_LOADS       26u
+#define P_END_TILE        27u
+#define P_STORE           29u
+#define P_LOAD            30u
+#define P_VERTEX_ARRAY    36u
+#define P_SET_INSTANCE    54u
+#define P_PRIM_FORMAT     56u
+#define P_GL_SHADER       64u
+#define P_VCM_CACHE       71u
+#define P_TF_SPECS        74u
+#define P_BLEND_ENABLES   83u
+#define P_BLEND_CCOLOR    86u
+#define P_COLOR_WMASKS    87u
+#define P_ZERO_CENTROID   88u
+#define P_SAMPLE_STATE    91u
+#define P_OCCLUSION       92u
+#define P_CFG_BITS        96u
+#define P_ZERO_FLAT       97u
+#define P_ZERO_NOPERSP    99u
+#define P_POINT_SIZE      104u
+#define P_LINE_WIDTH      105u
+#define P_CLIP_WINDOW     107u
+#define P_VIEWPORT_OFFSET 108u
+#define P_CLIPPER_Z_MM    109u
+#define P_CLIPPER_XY      110u
+#define P_CLIPPER_Z       111u
+#define P_LAYERS          119u
+#define P_BINNING_CFG     120u
+#define P_RENDERING_CFG   121u
+#define P_SUPERTILE_CFG   122u
+#define P_LIST_BASE       123u
+#define P_TILE_COORDS     124u
+#define P_IMPLICIT_COORDS 125u
+#define P_INITIAL_BLOCK   126u
+
+#define FMT_RGBA8         27u          /* Output/Input Image Format: as Mesa's for RGBA8 */
+#define BUFFER_NONE       8u           /* Buffer to Store: none */
+
+typedef struct {
+	uint8_t *p;
+	uint32_t n, cap;
+	bool     over;
+} cl_t;
+
+static void u8(cl_t *c, uint32_t v)
+{
+	if (c->n < c->cap)
+		c->p[c->n] = (uint8_t)v;
+	else
+		c->over = true;
+	c->n++;
+}
+
+/* A packet: its code and body bytes from a 64-bit or 96-bit value. */
+static void pk(cl_t *c, uint32_t code, uint64_t lo, uint32_t hi, unsigned bytes)
+{
+	u8(c, code);
+	for (unsigned i = 0; i < bytes; i++)
+		u8(c, i < 8 ? (uint32_t)(lo >> (8 * i)) : hi >> (8 * (i - 8)));
+}
+
+/* An integer's float bits (exact below 2^24), with no floating point
+ * (the kernel builds with general registers only). */
+static uint32_t fbits(int64_t v)
+{
+	uint32_t sign = v < 0 ? 0x80000000u : 0, e = 0;
+	uint64_t m = (uint64_t)(v < 0 ? -v : v);
+
+	if (m == 0)
+		return 0;
+	while (m >= (1ull << 24)) {
+		m >>= 1;
+		e++;
+	}
+	while (m < (1ull << 23)) {
+		m <<= 1;
+		e--;
+	}
+	return sign | (uint32_t)(127 + 23 + (int32_t)e) << 23 | (uint32_t)(m & 0x7FFFFFu);
+}
+
+/* Load or store one render target (code P_LOAD or P_STORE). */
+static void loadstore(cl_t *c, uint32_t code, unsigned buffer, uint32_t addr, uint32_t stride,
+		      bool swap)
+{
+	uint64_t lo = (uint64_t)buffer | (uint64_t)FMT_RGBA8 << 12 | (uint64_t)(swap ? 1u : 0u) << 20 |
+		      (uint64_t)(stride & 0xFFFFFu) << 28;
+
+	pk(c, code, lo, addr, 12);
+}
+
+static void common_cfg(cl_t *c, uint32_t w, uint32_t h, unsigned rts)
+{
+	uint64_t v = (uint64_t)(rts - 1u) << 4 | (uint64_t)w << 8 | (uint64_t)h << 24 |
+		     1ull << 46 |                                  /* Early-Z disable */
+		     3ull << 52 | (uint64_t)(rts == 2 ? 2u : 3u) << 55;  /* 64 wide, 32 or 64 high */
+
+	pk(c, P_RENDERING_CFG, v, 0, 8);
+}
+
+/* The render list's frame set-up, Mesa's order (v3dx_rcl.c). */
+static void rcl_head(cl_t *c, uint32_t w, uint32_t h, unsigned rts, const v7r_ctx_t *x,
+		     uint32_t tiles_w, uint32_t tiles_h)
+{
+	common_cfg(c, w, h, rts);
+	/* Render target 0, and 1 at tile buffer offset 128: RGBA8 (internal
+	 * type 8), stride 32 (Mesa's values as captured). */
+	pk(c, P_RENDERING_CFG, 0x407C0002ull, 0, 8);
+	if (rts == 2)
+		pk(c, P_RENDERING_CFG, 0x407C400Aull, 0, 8);
+	pk(c, P_RENDERING_CFG, 0x01ull, 0, 8);                  /* ZS clear values */
+	pk(c, P_INITIAL_BLOCK, 0x04u, 0, 1);                    /* auto-chained tile lists */
+	pk(c, P_LIST_BASE, x->talloc_va, 0, 4);
+	pk(c, P_SUPERTILE_CFG, (uint64_t)tiles_w << 16 | (uint64_t)tiles_h << 24 |
+	   (uint64_t)tiles_w << 32 | (uint64_t)tiles_h << 44, 0, 8);
+	/* The two empty tiles Mesa puts first (the first clearing). */
+	for (int k = 0; k < 2; k++) {
+		pk(c, P_TILE_COORDS, 0, 0, 3);
+		u8(c, P_END_LOADS);
+		pk(c, P_STORE, BUFFER_NONE, 0, 12);
+		if (k == 0)
+			u8(c, P_CLEAR_RT);
+		u8(c, P_END_TILE);
+	}
+	u8(c, P_FLUSH_VCD);
+}
+
+static void rcl_tail(cl_t *c, uint32_t list_va, uint32_t list_end, uint32_t tiles_w,
+		     uint32_t tiles_h)
+{
+	pk(c, P_GENERIC_LIST, (uint64_t)list_va | (uint64_t)list_end << 32, 0, 8);
+	for (uint32_t r = 0; r < tiles_h; r++)
+		for (uint32_t q = 0; q < tiles_w; q++)
+			pk(c, P_SUPERTILE, q | r << 8, 0, 2);
+	u8(c, P_END_RENDER);
+}
+
+/* The binning list for a quad over a w by h frame, Mesa's order
+ * (v3dx_draw.c, v3dx_emit.c), Mesa's state values as captured. */
+static void bcl(cl_t *c, uint32_t w, uint32_t h, unsigned rts, uint32_t record_va)
+{
+	pk(c, P_LAYERS, 0, 0, 1);
+	pk(c, P_BINNING_CFG, (uint64_t)3u << 8 | (uint64_t)(rts == 2 ? 2u : 3u) << 11 |
+	   (uint64_t)(w - 1u) << 32 | (uint64_t)(h - 1u) << 48, 0, 8);
+	u8(c, P_FLUSH_VCD);
+	pk(c, P_OCCLUSION, 0, 0, 4);
+	u8(c, P_START_BINNING);
+	pk(c, P_CLIP_WINDOW, (uint64_t)w << 32 | (uint64_t)h << 48, 0, 8);
+	pk(c, P_CFG_BITS, 0x407003u, 0, 3);
+	pk(c, P_POINT_SIZE, 0x3F800000u, 0, 4);
+	pk(c, P_LINE_WIDTH, 0x3F800000u, 0, 4);
+	pk(c, P_CLIPPER_XY, (uint64_t)fbits((int64_t)w * 32) | (uint64_t)fbits((int64_t)h * 32) << 32,
+	   0, 8);
+	pk(c, P_CLIPPER_Z, 0x3F0000003F000000ull, 0, 8);
+	pk(c, P_CLIPPER_Z_MM, 0x3F80000000000000ull, 0, 8);
+	pk(c, P_VIEWPORT_OFFSET, (uint64_t)(w * 128u) | (uint64_t)(h * 128u) << 32, 0, 8);
+	pk(c, P_BLEND_ENABLES, 0, 0, 1);
+	pk(c, P_COLOR_WMASKS, 0xFFFFFF00u, 0, 4);
+	pk(c, P_BLEND_CCOLOR, 0, 0, 8);
+	u8(c, P_ZERO_FLAT);
+	u8(c, P_ZERO_NOPERSP);
+	u8(c, P_ZERO_CENTROID);
+	pk(c, P_TF_SPECS, 0, 0, 1);
+	pk(c, P_OCCLUSION, 0, 0, 4);
+	pk(c, P_SAMPLE_STATE, 0x3F80000Fu, 0, 4);
+	pk(c, P_VCM_CACHE, 0x44u, 0, 1);
+	pk(c, P_GL_SHADER, record_va | 1u, 0, 4);               /* one attribute array */
+	pk(c, P_VERTEX_ARRAY, 4u | 6ull << 8, 0, 9);            /* triangles, 6 vertices, from 0 */
+	u8(c, P_FLUSH);
+}
+
+static uint32_t align(uint32_t v, uint32_t a)
+{
+	return (v + a - 1u) & ~(a - 1u);
+}
+
+uint32_t v7r_code_bytes(void)
+{
+	return sizeof v7r_code;
+}
+
+void v7r_code_copy(void *to)
+{
+	static const uint32_t quad[12] = { 0xBF800000u, 0xBF800000u, 0x3F800000u, 0xBF800000u,
+					   0xBF800000u, 0x3F800000u, 0x3F800000u, 0xBF800000u,
+					   0x3F800000u, 0x3F800000u, 0xBF800000u, 0x3F800000u };
+
+	memcpy(to, v7r_code, sizeof v7r_code);
+	memcpy((uint8_t *)to + V7R_VERTS, quad, sizeof quad);
+}
+
+bool v7r_handles(const v3d_draw_t *d)
+{
+	return d->op == V3DE_FILL || d->op == V3DE_BLEND || d->op == V3DE_SHADOW;
+}
+
+int v7r_piece(const v3d_draw_t *d, const v7e_surface_t *dst, const v7e_surface_t *src,
+	      const int32_t *p, const v7r_ctx_t *x, uint8_t *mem, uint32_t mem_va, uint32_t cap,
+	      v7r_job_t *job)
+{
+	uint32_t w = (uint32_t)(p[2] - p[0]), h = (uint32_t)(p[3] - p[1]);
+	uint32_t alpha = d->alpha > 255u ? 255u : d->alpha;
+	bool     src_alpha = (d->flags & V3DE_SRC_ALPHA) != 0;
+	bool     copy = d->op == V3DE_BLEND && alpha == 255u && !src_alpha;
+	unsigned rts = d->op == V3DE_BLEND && !copy ? 2u : 1u;
+	uint32_t tw = (w + 63u) / 64u, th = (h + (rts == 2 ? 31u : 63u)) / (rts == 2 ? 32u : 64u);
+	uint32_t dst_at = dst->gpu_va + (uint32_t)p[1] * dst->stride + (uint32_t)p[0] * 4u, src_at = 0;
+	uint32_t list_off, list_end, unif_off, rec_off, bcl_off, rcl_off;
+	cl_t     c = { mem, 0, cap, false };
+
+	memset(job, 0, sizeof *job);
+	if (!v7r_handles(d) || w == 0 || h == 0 || tw > 255u || th > 255u)
+		return -1;
+	if (d->op == V3DE_BLEND) {
+		if (src == NULL)
+			return -1;
+		src_at = src->gpu_va + (uint32_t)(d->sy + p[1] - d->rect[1]) * src->stride +
+			 (uint32_t)(d->sx + p[0] - d->rect[0]) * 4u;
+	}
+	/* The generic tile list (each tile's loads, draw, store). */
+	list_off = c.n;
+	u8(&c, P_IMPLICIT_COORDS);
+	if (copy) {
+		loadstore(&c, P_LOAD, 0, src_at, src->stride, false);
+		u8(&c, P_END_LOADS);
+	} else {
+		loadstore(&c, P_LOAD, 0, dst_at, dst->stride, false);
+		if (rts == 2)
+			loadstore(&c, P_LOAD, 1, src_at, src->stride, false);
+		u8(&c, P_END_LOADS);
+		pk(&c, P_PRIM_FORMAT, 0x02u, 0, 1);
+		pk(&c, P_SET_INSTANCE, 0, 0, 4);
+		pk(&c, P_BRANCH_IMPLICIT, 0, 0, 1);
+	}
+	loadstore(&c, P_STORE, 0, dst_at, dst->stride, copy && (d->flags & V3DE_SWAP_RB) != 0);
+	u8(&c, P_END_TILE);
+	u8(&c, P_RETURN);
+	list_end = c.n;
+	if (!copy) {
+		uint32_t *u, *rec;
+		uint32_t  fs_off, fs_flags, n_fs;
+
+		/* The uniform streams: the fragment shader's, then the vertex
+		 * and coordinate shaders'. */
+		c.n = align(c.n, 16);
+		unif_off = c.n;
+		u = (uint32_t *)(void *)(mem + unif_off);
+		if (unif_off + 128u > cap)
+			return -1;
+		switch (d->op) {
+		case V3DE_BLEND:
+			memcpy(u, v7r_blend_unif, sizeof v7r_blend_unif);
+			u[2] = fbits(src_alpha ? 0 : 255);
+			u[4] = fbits(alpha);
+			n_fs = sizeof v7r_blend_unif / 4u;
+			fs_off = V7R_BLEND_FS;
+			fs_flags = V7R_BLEND_FS_FLAGS;
+			break;
+		case V3DE_FILL:
+			memcpy(u, v7r_fill_unif, sizeof v7r_fill_unif);
+			for (unsigned k = 0; k < 4; k++)
+				u[2 + k] = fbits(d->colour >> (8 * k) & 0xFFu);
+			u[6] = fbits(alpha);
+			n_fs = sizeof v7r_fill_unif / 4u;
+			fs_off = V7R_FILL_FS;
+			fs_flags = V7R_FILL_FS_FLAGS;
+			break;
+		default:                                /* SHADOW */
+			memcpy(u, v7r_shadow_unif, sizeof v7r_shadow_unif);
+			u[2] = fbits(p[0]);
+			u[3] = fbits(p[1]);
+			u[4] = fbits(d->rect[0] + d->dx - d->size);
+			u[5] = fbits(d->rect[2] + d->dx + d->size);
+			u[6] = fbits(d->rect[1] + d->dy - d->size);
+			u[7] = fbits(d->rect[3] + d->dy + d->size);
+			u[9] = fbits(d->size);
+			u[10] = fbits(alpha);
+			n_fs = sizeof v7r_shadow_unif / 4u;
+			fs_off = V7R_SHADOW_FS;
+			fs_flags = V7R_SHADOW_FS_FLAGS;
+			break;
+		}
+		memcpy(u + n_fs, v7r_vs_unif, sizeof v7r_vs_unif);
+		u[n_fs + 0] = fbits((int64_t)w * 32);
+		u[n_fs + 3] = fbits((int64_t)h * 32);
+		memcpy(u + n_fs + 8, v7r_cs_unif, sizeof v7r_cs_unif);
+		u[n_fs + 8 + 3] = fbits((int64_t)w * 32);
+		u[n_fs + 8 + 4] = fbits((int64_t)h * 32);
+		c.n = unif_off + 4u * (n_fs + 18u);
+		/* The GL shader state record and its attribute record. */
+		c.n = align(c.n, 32);
+		rec_off = c.n;
+		if (rec_off + 48u > cap)
+			return -1;
+		rec = (uint32_t *)(void *)(mem + rec_off);
+		rec[0] = v7r_record[0];
+		rec[1] = v7r_record[1];
+		rec[2] = (x->code_va + fs_off) | fs_flags;
+		rec[3] = mem_va + unif_off;
+		rec[4] = (x->code_va + V7R_VS) | V7R_VS_FLAGS;
+		rec[5] = mem_va + unif_off + 4u * n_fs;
+		rec[6] = (x->code_va + V7R_CS) | V7R_CS_FLAGS;
+		rec[7] = mem_va + unif_off + 4u * (n_fs + 8u);
+		rec[8] = x->code_va + V7R_VERTS;
+		rec[9] = v7r_attr[0];
+		rec[10] = v7r_attr[1];
+		rec[11] = v7r_attr[2];
+		c.n = rec_off + 48u;
+		bcl_off = c.n;
+		bcl(&c, w, h, rts, mem_va + rec_off);
+		job->bcl_start = mem_va + bcl_off;
+		job->bcl_end = mem_va + c.n;
+		job->qma = x->talloc_va;
+		job->qms = x->talloc_size;
+		job->qts = x->tsda_va;
+	}
+	rcl_off = c.n;
+	rcl_head(&c, w, h, rts, x, tw, th);
+	rcl_tail(&c, mem_va + list_off, mem_va + list_end, tw, th);
+	job->rcl_start = mem_va + rcl_off;
+	job->rcl_end = mem_va + c.n;
+	job->bytes = c.n;
+	if (c.over)
+		return -1;
+	return 0;
+}
