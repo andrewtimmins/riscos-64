@@ -223,7 +223,15 @@ int main(int argc, char **argv)
 		CHECK(inotify_has(IN_CREATE | IN_ISDIR, "sub") == 1);
 		CHECK(inotify_has(IN_MOVED_FROM, "a.txt") == 1);
 		CHECK(inotify_has(IN_MOVED_TO, "b.txt") == 1);
-		CHECK(inotify_has(IN_ATTRIB, "b.txt") == 1);
+		/* chmod's, once; the unlink gives its own for the count of links,
+		 * as Linux's does, after IN_DELETE. */
+		{
+			int attrib = 0;
+			for (int i = 0; i < got_count && !((got[i].mask & IN_DELETE) && strcmp(got[i].name, "b.txt") == 0); i++)
+				if ((got[i].mask & IN_ATTRIB) && strcmp(got[i].name, "b.txt") == 0)
+					attrib++;
+			CHECK(attrib == 1);
+		}
 		CHECK(inotify_has(IN_DELETE, "b.txt") == 1);
 		CHECK(inotify_has(IN_DELETE | IN_ISDIR, "sub") == 1);
 		CHECK(inotify_has(IN_CREATE, "c.txt") == 1);
