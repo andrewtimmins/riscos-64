@@ -55,6 +55,7 @@
 #include "v3d7.h"
 #include "v3d_drm.h"
 #include "v7eng.h"
+#include "v7rnd.h"
 
 #define SURFACES    64u
 #define VA_FIRST    0x40000000u             /* surfaces' GPU addresses: 1 GB up */
@@ -74,6 +75,9 @@ typedef struct {
 
 typedef struct {
 	v7_work_t w;
+	bool      render;                        /* c.v7rnd's (else compute) */
+	unsigned  slot;                          /* compute: its uniform slot */
+	uint32_t  ring_off, ring_len;            /* render: its lists in the ring */
 	unsigned  dst, src;
 	int32_t   rect[4];                       /* the piece, for its rows */
 	int32_t   srect[4];                      /* what of the source it reads */
@@ -85,6 +89,16 @@ static bool          ready;
 static uint64_t      generation;
 static surface_t     surfaces[SURFACES];
 static struct v7_bo *code_bo, *unif_bo;
+/* The render path (c.v7rnd): Mesa's shaders and the quad, the binner's
+ * memory, and a ring for the pieces' lists and streams; each run of the
+ * ring is reused once the job that read it has ended. */
+#define RING        (4u * 1024u * 1024u)
+#define RING_RUNS   1024u
+static struct v7_bo *rcode_bo, *talloc_bo, *tsda_bo, *ring_bo;
+static v7r_ctx_t     rx;
+static uint32_t      ring_head;
+static struct { uint32_t off, len; uint64_t seqno; } runs[RING_RUNS];
+static unsigned long render_jobs, compute_jobs;
 static uint32_t      code_va[V7E_SHADERS];
 static uint64_t      slot_seqno[SLOTS];
 static unsigned      slot_next;
@@ -121,6 +135,23 @@ bool v7_engine_start(void)
 		code_va[i] = code_bo->gpu_va + at;
 		at = (at + s->instructions * 8u + 255u) & ~255u;
 	}
+	rcode_bo = v7_bo_create(V7R_CODE_BYTES);
+	talloc_bo = v7_bo_create(V7R_TALLOC);
+	tsda_bo = v7_bo_create(V7R_TSDA);
+	ring_bo = v7_bo_create(RING);
+	if (rcode_bo != NULL && talloc_bo != NULL && tsda_bo != NULL && ring_bo != NULL) {
+		v7r_code_copy(rcode_bo->cpu);
+		rx = (v7r_ctx_t){ rcode_bo->gpu_va, talloc_bo->gpu_va, V7R_TALLOC, tsda_bo->gpu_va };
+	} else {
+		v7_bo_put(rcode_bo);
+		v7_bo_put(talloc_bo);
+		v7_bo_put(tsda_bo);
+		v7_bo_put(ring_bo);
+		rcode_bo = talloc_bo = tsda_bo = ring_bo = NULL;
+		v3d_log("V3D 7.1 engine: no pool memory for the render path; compute only");
+	}
+	memset(runs, 0, sizeof runs);
+	ring_head = 0;
 	__asm__ volatile("dsb sy" ::: "memory");      /* the pool is uncached */
 	memset(slot_seqno, 0, sizeof slot_seqno);
 	slot_next = 0;
@@ -128,8 +159,9 @@ bool v7_engine_start(void)
 	generation++;
 	ready = true;
 	mutex_unlock(&lock);
-	v3d_log("V3D 7.1 engine: started, shaders fill, blend, copy, scale and shadow (Mesa's, "
-		"h.v7shaders), %u bytes of code", (unsigned)at);
+	v3d_log("V3D 7.1 engine: started; fill, blend, copy and shadow through the tile buffer%s "
+		"(h.v7rshaders), scale by compute (h.v7shaders, %u bytes)",
+		ring_bo != NULL ? "" : " NOT (no memory)", (unsigned)at);
 	return true;
 }
 
@@ -151,7 +183,11 @@ void v7_engine_final(void)
 	memset(surfaces, 0, sizeof surfaces);
 	v7_bo_put(code_bo);
 	v7_bo_put(unif_bo);
-	code_bo = unif_bo = NULL;
+	v7_bo_put(rcode_bo);
+	v7_bo_put(talloc_bo);
+	v7_bo_put(tsda_bo);
+	v7_bo_put(ring_bo);
+	code_bo = unif_bo = rcode_bo = talloc_bo = tsda_bo = ring_bo = NULL;
 	ready = false;
 	mutex_unlock(&lock);
 }
@@ -357,6 +393,49 @@ static int slot_take(unsigned *slot)
 	return 0;
 }
 
+/* len bytes of the ring at *off, once every run they overlap has ended;
+ * the run is recorded as in use until submitted (UINT64_MAX). */
+static int ring_take(uint32_t len, uint32_t *off, unsigned *run)
+{
+	uint32_t at;
+	unsigned free_run = RING_RUNS;
+
+	len = (len + 255u) & ~255u;
+	if (len > RING)
+		return -ENOSPC;
+	at = ring_head + len > RING ? 0 : ring_head;
+	for (unsigned r = 0; r < RING_RUNS; r++) {
+		if (runs[r].len == 0) {
+			if (free_run == RING_RUNS)
+				free_run = r;
+			continue;
+		}
+		if (runs[r].off < at + len && at < runs[r].off + runs[r].len) {
+			if (runs[r].seqno == UINT64_MAX)
+				return -EBUSY;           /* this chain's own: too long */
+			if (!ended(runs[r].seqno) &&
+			    v7_wait_seqno(runs[r].seqno, (int64_t)v3d_now_ns() + 200000000LL) != 0)
+				return -EBUSY;
+			runs[r].len = 0;
+			if (free_run == RING_RUNS)
+				free_run = r;
+		} else if (runs[r].seqno != UINT64_MAX && ended(runs[r].seqno)) {
+			runs[r].len = 0;
+			if (free_run == RING_RUNS)
+				free_run = r;
+		}
+	}
+	if (free_run == RING_RUNS)
+		return -EBUSY;
+	runs[free_run].off = at;
+	runs[free_run].len = len;
+	runs[free_run].seqno = UINT64_MAX;
+	ring_head = at + len;
+	*off = at;
+	*run = free_run;
+	return 0;
+}
+
 static int add(const v3d_draw_t *d)
 {
 	int32_t        pieces[V3DE_CLIPS + 1][4];
@@ -385,6 +464,45 @@ static int add(const v3d_draw_t *d)
 		unsigned                  slot, which;
 		int                       ret;
 
+		chain[chain_n].render = false;
+		if (ring_bo != NULL && v7r_handles(d)) {
+			struct drm_v3d_submit_cl cl;
+			v7r_job_t                j;
+			uint32_t                 off;
+			unsigned                 run;
+
+			/* The most a piece's lists take: its tiles' coordinates
+			 * and the fixed part. */
+			if ((ret = ring_take(V7R_JOB_MAX, &off, &run)) != 0)
+				return ret;
+			if (v7r_piece(d, &dv, ss != NULL ? &sv : NULL, pieces[k], &rx, ring_bo->cpu + off,
+				      ring_bo->gpu_va + off, V7R_JOB_MAX, &j) != 0) {
+				runs[run].len = 0;
+				return -EINVAL;
+			}
+			/* Only what was written stays taken. */
+			runs[run].len = (j.bytes + 255u) & ~255u;
+			ring_head = off + runs[run].len;
+			memset(&cl, 0, sizeof cl);
+			cl.bcl_start = j.bcl_start;
+			cl.bcl_end = j.bcl_end;
+			cl.rcl_start = j.rcl_start;
+			cl.rcl_end = j.rcl_end;
+			cl.qma = j.qma;
+			cl.qms = j.qms;
+			cl.qts = j.qts;
+			/* No FLUSH_CACHE: the tile buffer's stores go to memory,
+			 * nothing is written through the TMU. */
+			if (v7_work_cl(&chain[chain_n].w, &cl) != 0) {
+				runs[run].len = 0;
+				return -EINVAL;
+			}
+			chain[chain_n].render = true;
+			chain[chain_n].slot = run;
+			chain[chain_n].ring_off = off;
+			chain[chain_n].ring_len = runs[run].len;
+			goto piece_done;
+		}
 		if ((ret = slot_take(&slot)) != 0)
 			return ret;
 		u = (uint32_t *)(void *)(unif_bo->cpu + slot * SLOT_BYTES);
@@ -398,6 +516,9 @@ static int add(const v3d_draw_t *d)
 		memcpy(a.cfg, cfg, sizeof cfg);
 		if (v7_work_csd(&chain[chain_n].w, &a) != 0)
 			return -EINVAL;
+		chain[chain_n].slot = slot;
+		slot_seqno[slot] = UINT64_MAX;          /* in use until submitted */
+piece_done:
 		chain[chain_n].dst = d->dst;
 		chain[chain_n].src = ss != NULL ? d->src : 0;
 		memcpy(chain[chain_n].rect, pieces[k], sizeof pieces[k]);
@@ -413,7 +534,6 @@ static int add(const v3d_draw_t *d)
 			chain[chain_n].srect[2] = (int32_t)ss->width;
 			chain[chain_n].srect[3] = (int32_t)ss->height;
 		}
-		slot_seqno[slot] = UINT64_MAX;          /* in use until submitted */
 		chain[chain_n].seqno = 0;
 		chain_n++;
 	}
@@ -427,6 +547,9 @@ static void slots_release(void)
 	for (unsigned s = 0; s < SLOTS; s++)
 		if (slot_seqno[s] == UINT64_MAX)
 			slot_seqno[s] = 0;
+	for (unsigned r = 0; r < RING_RUNS; r++)
+		if (runs[r].seqno == UINT64_MAX)
+			runs[r].len = 0;
 }
 
 /* The pixels of rect in surface h: cleaned (a source's, before),
@@ -471,24 +594,30 @@ static int submit(uint64_t *fence)
 	for (unsigned k = 0; k < chain_n; k++) {
 		struct v7_bo **bos = calloc(2, sizeof *bos);
 		uint64_t       seqno;
-		unsigned       slot = (chain[k].w.cfg[6] - unif_bo->gpu_va) / SLOT_BYTES;
+		unsigned       slot = chain[k].slot;
 
 		if (bos == NULL) {
 			err = -ENOMEM;
 			break;
 		}
-		bos[0] = code_bo;
-		bos[1] = unif_bo;
-		v7_bo_get(code_bo);
-		v7_bo_get(unif_bo);
+		bos[0] = chain[k].render ? rcode_bo : code_bo;
+		bos[1] = chain[k].render ? ring_bo : unif_bo;
+		v7_bo_get(bos[0]);
+		v7_bo_get(bos[1]);
 		seqno = v7_submit(&chain[k].w, bos, 2, &err);
 		if (seqno == 0) {
-			v7_bo_put(code_bo);
-			v7_bo_put(unif_bo);
+			v7_bo_put(bos[0]);
+			v7_bo_put(bos[1]);
 			free(bos);
 			break;
 		}
-		slot_seqno[slot] = seqno;
+		if (chain[k].render) {
+			runs[slot].seqno = seqno;
+			render_jobs++;
+		} else {
+			slot_seqno[slot] = seqno;
+			compute_jobs++;
+		}
 		chain[k].seqno = seqno;
 		last = seqno;
 		jobs++;
@@ -607,14 +736,15 @@ int v7_engine_swi(long *r)
 
 void v7_engine_info(void (*out)(const char *line))
 {
-	char     line[160];
+	char     line[240];
 	unsigned n = 0;
 
 	for (unsigned h = 1; h < SURFACES; h++)
 		n += surfaces[h].used;
 	snprintf(line, sizeof line,
-		 "V3D 7.1 engine: %s; %lu jobs, %lu failed, %lu timed out; %u surfaces attached",
-		 ready ? "ready" : "not started", jobs, failures, timeouts, n);
+		 "V3D 7.1 engine: %s; %lu jobs (%lu through the tile buffer, %lu compute), %lu failed, "
+		 "%lu timed out; %u surfaces attached", ready ? "ready" : "not started", jobs,
+		 render_jobs, compute_jobs, failures, timeouts, n);
 	out(line);
 }
 
@@ -946,8 +1076,10 @@ bool v7_engine_test(void (*out)(const char *line))
 	 * the CPU doing the same on cached RAM.  Measured 13/12/2026 on the
 	 * Pi 5 from a program (test/v7etest): the GPU 1962 us, 33 Mpixel/s
 	 * (one pixel an invocation through the TMU), the CPU 435 us; a copy
-	 * 60 Mpixel/s against the CPU's 300 to 1300.  The engine is offered
-	 * by priority only where it is at least twice as fast as the CPU. */
+	 * 60 Mpixel/s against the CPU's 300 to 1300.  Through the tile buffer
+	 * (c.v7rnd) it blends at 264 and copies at 720.  The engine is offered
+	 * by priority only where it is at least 1.2 times as fast as the CPU
+	 * (the coordinator, 13/12/2026: it frees the CPU besides). */
 	bool worth = false;
 	{
 		struct v7_bo *ga = v7_bo_create(256u * 256u * 4u), *gb = v7_bo_create(256u * 256u * 4u);
@@ -983,7 +1115,7 @@ bool v7_engine_test(void (*out)(const char *line))
 					for (uint32_t p = 0; p < 256u * 256u; p++)
 						ca[p] = t_over(cb[p], ca[p], 0x80u);
 				cpu_ns = (v3d_now_ns() - t0) / 4u;
-				worth = ret == 0 && gpu_ns * 2u < cpu_ns;
+				worth = ret == 0 && gpu_ns * 6u < cpu_ns * 5u;   /* 1.2 times as fast */
 				snprintf(line, sizeof line, "V3D 7.1 engine test: a 256x256 blend: the GPU %u us, "
 					 "the CPU %u us%s", (unsigned)(gpu_ns / 1000u),
 					 (unsigned)(cpu_ns / 1000u), worth ? "" : "; the CPU is the better choice");
