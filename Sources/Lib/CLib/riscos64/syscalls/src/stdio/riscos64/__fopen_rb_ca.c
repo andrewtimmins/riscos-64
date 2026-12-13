@@ -32,7 +32,7 @@ static int riscos_posix(const char *riscos, char *out, size_t size)
 	if (*p == '.') p++;
 	if (*p == '$') p++;
 	for (; *p && n + 1 < size; p++)
-		out[n++] = *p == '.' ? '/' : *p == '/' ? '.' : *p;
+		out[n++] = *p == '.' ? '/' : *p == '/' ? '.' : *p == '\xF7' ? ':' : *p;
 	out[n] = 0;
 	return n + 1 < size ? 0 : -1;
 }

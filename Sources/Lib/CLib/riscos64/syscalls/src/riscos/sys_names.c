@@ -49,7 +49,9 @@ hidden long __riscos_filename(const char *posix, char *out, size_t size, long *k
 			out[at++] = '.';
 			for (; *s; s++) {
 				if (at + 1 >= size) return -ENAMETOOLONG;
-				out[at++] = *s == '/' ? '.' : *s == '.' ? '/' : *s;
+				/* POSIX's ':' is '\xF7' (Kernel h.ospath, path_swap_char). */
+				out[at++] = *s == '/' ? '.' : *s == '.' ? '/' : *s == ':' ? '\xF7'
+				          : *s == '\xF7' ? ':' : *s;
 			}
 		}
 		out[at] = 0;

@@ -802,9 +802,25 @@ class GEntry:
         return bytes(e)
 
 
+# A name's bytes on the disc: UTF-8 (Doc.Interface.Discs), except that
+# the division sign is the one byte &F7, the RISC OS character POSIX's ":"
+# is (Kernel h.ospath, path_swap_char; CardImage decision 9): the kernel
+# passes RISC OS's byte straight through, so a host-made disc must hold the
+# same byte.  Tools.pi.mkimage stages a ":" as the division sign.
+COLON_STAND_IN = "\u00f7"
+
+
+def name_encode(name):
+    return b"\xf7".join(part.encode("utf-8") for part in name.split(COLON_STAND_IN))
+
+
+def name_decode(raw, errors="replace"):
+    return COLON_STAND_IN.join(part.decode("utf-8", errors) for part in raw.split(b"\xf7"))
+
+
 def name_key(name):
     """ADFS's order: without regard to case, A to Z only (c.name)."""
-    return bytes(c + 32 if 65 <= c <= 90 else c for c in name.encode("utf-8"))
+    return bytes(c + 32 if 65 <= c <= 90 else c for c in name_encode(name))
 
 
 def xattr_encode(attrs):
@@ -867,8 +883,8 @@ class GDir:
         """The size the driver gives a G directory called name holding
         names (c.gdir, write_whole): header, entries and heap, the tail,
         to eight bytes, and never under LEAST."""
-        at = (32 + len(name.encode("utf-8")) + 7) & ~7
-        heap = sum(len(n.encode("utf-8")) for n in names)
+        at = (32 + len(name_encode(name)) + 7) & ~7
+        heap = sum(len(name_encode(n)) for n in names)
         return max(DIR_SIZE, (at + 64 * len(names) + heap + 8 + 7) & ~7)
 
     def add(self, name, entry):
@@ -877,13 +893,13 @@ class GDir:
         self.entries[name] = entry
 
     def encode(self):
-        name_bytes = self.name.encode("utf-8")
+        name_bytes = name_encode(self.name)
         entries_at = (32 + len(name_bytes) + 7) & ~7
         names = sorted(self.entries, key=name_key)
         heap = bytearray()
         table = bytearray()
         for n in names:
-            nb = n.encode("utf-8")
+            nb = name_encode(n)
             table += self.entries[n].encode(len(heap), len(nb))
             heap += nb
             if self.entries[n].xattr:
@@ -1216,7 +1232,7 @@ class Checker(Disc):
                 self.unsure.append("an entry of %s cannot be read" % path)
                 continue
             heap_used += run
-            name = b[heap_at + name_at:heap_at + name_at + nlen].decode("utf-8", "replace")
+            name = name_decode(b[heap_at + name_at:heap_at + name_at + nlen])
             where = path + "." + name
             key = name_key(name)
             if last is not None and key <= last:
@@ -1394,7 +1410,7 @@ class Checker(Disc):
         table, heap = bytearray(), bytearray()
         kept = 0
         name_length = struct.unpack_from("<H", b, 28)[0]
-        path = b[32:32 + name_length].decode("utf-8", "replace")
+        path = name_decode(b[32:32 + name_length])
         for i in range(count):
             raw = bytearray(b[entries_at + i * 64:entries_at + i * 64 + 64])
             name_at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
@@ -1403,7 +1419,7 @@ class Checker(Disc):
                 if flags & FLAG_XATTR else b""
             if i in drop:
                 self.notes.append("%s: the entry %s, which led to an object that had gone, "
-                                  "is taken out" % (path, name.decode("utf-8", "replace")))
+                                  "is taken out" % (path, name_decode(name)))
                 continue
             if flags & FLAG_BTIME:
                 at = heap_at + name_at + nlen + (4 if flags & FLAG_XATTR else 0)
@@ -1420,7 +1436,7 @@ class Checker(Disc):
                 flags &= ~FLAG_XATTR
                 extra = b""
                 self.notes.append("%s: %s's extended attributes had gone; the flag is "
-                                  "cleared" % (path, name.decode("utf-8", "replace")))
+                                  "cleared" % (path, name_decode(name)))
             struct.pack_into("<IHH", raw, 56, len(heap), nlen, flags)
             table += raw
             heap += name + extra + btime
@@ -1515,7 +1531,7 @@ def disc_listing(c, xattrs=False):
             raw = b[entries_at + i * 64:entries_at + i * 64 + 64]
             length, addr, tw = struct.unpack_from("<QII", raw, 0)
             at, nlen, flags = struct.unpack_from("<IHH", raw, 56)
-            name = b[heap_at + at:heap_at + at + nlen].decode("utf-8")
+            name = name_decode(b[heap_at + at:heap_at + at + nlen], "strict")
             path = prefix + name
             kind = (tw >> 12) & 0xF
             attrs = {}
