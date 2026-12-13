@@ -254,7 +254,7 @@ names modules answer (OS_Descriptor 31), such as the GPU's
 
 Debian packages are not installed with `pkg` (which is for our own
 `.rpk` packages in `!Unix`, [Chapter 4](04-PortingLinuxSoftware.md)).
-Debian desktop applications are made into `$.AppsUnix.!App` by
+Debian desktop applications are made into `$.Apps.Linux.!App` by
 `Sources/Ports/apps/mkdebapp` on the host, and by `!AppStore` on the
 machine, which calls the same `build()` in `debcore.py`
 (`Sources/Ports/apps/mkdebapp/ReadMe`):

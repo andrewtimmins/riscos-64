@@ -70,13 +70,13 @@ static void record(uint64_t fp, uint64_t prev, uint64_t ret)
 
 /* --- The fake map ------------------------------------------------------ */
 
-static const char program[] = "AppsUnix program", libc_node[] = "libc", ssl_node[] = "ssl",
+static const char program[] = "Apps.Linux program", libc_node[] = "libc", ssl_node[] = "ssl",
                   webkit_node[] = "webkit";
 
 static const crashwalk_run_t runs[] = {
   /* The program in application space, linked at &8000 (fixed-address:
    * offsets are its addresses, as addr2line takes them). */
-  { 0x8000, 0x40000, 0x8000, program, "/AppsUnix/!Web/MiniBrowser" },
+  { 0x8000, 0x40000, 0x8000, program, "/Apps/Linux/!Web/MiniBrowser" },
   /* ld-musl: code, then data, at file offsets 0 and &A0000. */
   { 0x100000000ull, 0x100090000ull, 0, libc_node, "/lib/ld-musl-aarch64.so.1" },
   { 0x1000A0000ull, 0x1000A4000ull, 0xA0000, libc_node, "/lib/ld-musl-aarch64.so.1" },

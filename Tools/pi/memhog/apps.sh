@@ -4,7 +4,7 @@
 # shows in the counts of running programs.
 D=/ADFS/HardDisc/Scratch/tswap
 L=$D/apps.log
-U=/ADFS/HardDisc/AppsUnix
+U=/ADFS/HardDisc/Apps/Linux
 : > $L
 mi() {
   echo "== $1 at $(date +%T)" >> $L

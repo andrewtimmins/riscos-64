@@ -36,7 +36,7 @@ flowchart LR
     PFX -- yes --> WINE
     SET --> WINE["wine64 (Debian 13) on CLib's glibc front door"]
     WINE --> WL["Wine's Wayland driver -> WaylandServer -> Wimp window (Wine's own frame)"]
-    WINE --> SYNC["winapps sync: Start-menu shortcuts -> $.AppsWin.!App"]
+    WINE --> SYNC["winapps sync: Start-menu shortcuts -> $.Apps.Windows.!App"]
 ```
 
 ## Technical details
@@ -102,18 +102,18 @@ module (an older ROM) it provides `*WinRun` and the run types by alias.
 | `winenv` | Sets `HOME` (the running user's own home from `/etc/passwd` if the given `HOME` belongs to someone else) and `WINEPREFIX` (default `$HOME/.wine`); with no home, no prefix is made |
 | `winrun` | What `*WinRun` runs: RISC OS name to POSIX name, the prefix made at first run (`winsetup`'s window on the desktop, else a message), then the program or `msiexec /i`, then `winapps sync` |
 | `winsetup` | The first-run window while `wineboot -i` makes the prefix |
-| `winapps`, `winappcore.py` | Make or remove `$.AppsWin.!App` applications for Start-menu shortcuts that came or went |
+| `winapps`, `winappcore.py` | Make or remove `$.Apps.Windows.!App` applications for Start-menu shortcuts that came or went |
 
-### $.AppsWin
+### $.Apps.Windows
 
-A `$.AppsWin.!App` is made by `winappcore.py` from three places that
+A `$.Apps.Windows.!App` is made by `winappcore.py` from three places that
 share it: `winapps` (after each run, from the Start-menu shortcuts a
 program's installer made), `Sources/Ports/apps/Win/mkwinapp` (on the
 host, from a portable program: `mkwinapp program.exe --name App
 [--files DIR]`), and `!AppStore` (the Windows catalogue). Its contents:
 
 - `!Run`: `WimpTask Sh /opt/unixgui/launch <App$Dir> App winapp %*0`, the
-  same launcher as `$.AppsUnix` (the Wayland environment, the person's
+  same launcher as `$.Apps.Linux` (the Wayland environment, the person's
   own log, no command window);
 - `bin/winapp`: runs `winrun -f` on `prog/<program>`;
 - `prog/`: the program and its files as its vendor ships them (a
@@ -132,7 +132,7 @@ SHA-256 (the maker's published sum where there is one): kind `exe` (one
 portable program), `zip` (a portable zip) or `setup` (an installer run
 silently under Wine into the application, with arguments such as
 `/S /D={dir}`). Checked 27/11/2026: PuTTY 0.85, Notepad++ 8.9.9.1,
-7-Zip 26.06. A package named `win:<id>` is installed into `AppsWin`
+7-Zip 26.06. A package named `win:<id>` is installed into `Apps.Windows`
 (`appstore.py`, `install_windows`; `winstore.py`).
 
 ### The Configure Wine page
@@ -147,7 +147,7 @@ settings, along `winecfg`'s lines:
 - Text size (`HKCU\Control Panel\Desktop` "LogPixels", 96 if none).
 - Drives D: to Y:, each a link `$WINEPREFIX/dosdevices/<x>:` to a POSIX
   directory; C: and Z: are Wine's own.
-- Programs: those in `$.AppsWin`, those with their own settings, and any
+- Programs: those in `$.Apps.Windows`, those with their own settings, and any
   added by name, each with its own Windows version and "Use the RISC OS
   window frame" (kept in `Choices:Wine.WimpFrame` as one
   `Set Win$WimpFrame ...` line, which `!Win.!Boot` runs).

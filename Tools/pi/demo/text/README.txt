@@ -41,18 +41,18 @@ A 15-minute demonstration
      page (adapters, routes, names, status; join Wi-Fi here), Disc
      manager (check and format FAT32, exFAT and ADFS G), RAM discs,
      Screen, Windows (effects), Wayland and Users.
-  4  Filer. Open HardDisc.AppsUnix and HardDisc.Apps. Every application
+  4  Filer. Open HardDisc.Apps.Linux and HardDisc.Apps. Every application
      starts with a double-click, and you can drop a file on one to open it.
-  5  OpenGL. AppsUnix.!GLGears runs OpenGL ES 2 on the Pi's VideoCore IV
+  5  OpenGL. Apps.Linux.!GLGears runs OpenGL ES 2 on the Pi's VideoCore IV
      GPU (Mesa vc4).
-  6  Web. AppsUnix.!Web is WebKitGTK. Try https://www.riscosopen.org/ or
+  6  Web. Apps.Linux.!Web is WebKitGTK. Try https://www.riscosopen.org/ or
      Wikipedia.
-  7  Graphics and sound. AppsUnix.!GIMP (GIMP 3.0), AppsUnix.!Inkscape
-     (1.4), AppsUnix.!Audacity (3.7) and AppsUnix.!MPV (video).
+  7  Graphics and sound. Apps.Linux.!GIMP (GIMP 3.0), Apps.Linux.!Inkscape
+     (1.4), Apps.Linux.!Audacity (3.7) and Apps.Linux.!MPV (video).
   8  Office and text. !AbiWord, !Gnumeric, !Evince (PDF), !Mousepad,
      !Geany, !LiteXL, !Neovim, and !Foot (a terminal with bash,
      coreutils, git, python3, perl and gcc).
-  9  Mail. AppsUnix.!ClawsMail. You need your own mail account.
+  9  Mail. Apps.Linux.!ClawsMail. You need your own mail account.
  10  Translator. Run 26-bit software from 1990-1994: Apps26.Impression
      (!Publisher), Apps26.Symphony, Apps26.Magpie and Apps26.Pendown+.
      Run 32-bit software too: Apps.!Draw, !Paint, !Edit and !NetSurf,

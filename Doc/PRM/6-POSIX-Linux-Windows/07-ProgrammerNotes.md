@@ -61,7 +61,7 @@ each kind of program.
   for nothing and draws no shadow, gets the Wimp's. Users can override
   per program in Configure (`Wayland$WimpFrame`, `Wayland$OwnFrame`,
   `Win$WimpFrame`). See [Chapter 1](01-ChoosingAPath.md).
-- Icons: `$.AppsUnix` and `$.AppsWin` applications take their sprites
+- Icons: `$.Apps.Linux` and `$.Apps.Windows` applications take their sprites
   from the program's own icon (freedesktop hicolor PNG, or the PE's first
   icon group). Give your port a good 256x256 icon.
 - File types: native and ported programs can set types (`filetype_set`,
@@ -78,7 +78,7 @@ each kind of program.
 | What | Where |
 |------|-------|
 | The kernel's and modules' log (boot, `klog`, self-tests, LinuxSubsystem's first-call and unanswered-call lines) | The serial port |
-| A `$.AppsUnix` application's output | `$XDG_RUNTIME_DIR/<App>.log`, else `$HOME/.cache/appsunix/<App>.log`, else `/tmp/<App>-<uid>.log` (`Sources/Ports/apps/UnixGUI/launch`) |
+| A `$.Apps.Linux` application's output | `$XDG_RUNTIME_DIR/<App>.log`, else `$HOME/.cache/appsunix/<App>.log`, else `/tmp/<App>-<uid>.log` (`Sources/Ports/apps/UnixGUI/launch`) |
 | A Windows desktop program's output | `$HOME/.cache/appswin/<name>.log` (`!Win.bin.winrun`) |
 | WaylandServer protocol trace for a client | Set `WaylandServer$Trace` to the client's name (`Sources/Desktop/WaylandServer/c/server`) |
 

@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""winappcore: $.AppsWin applications from Windows programs (Doc.Plans.
+"""winappcore: $.Apps.Windows applications from Windows programs (Doc.Plans.
 WindowsSubsystem 3.3 and 8), in Python alone, so the same code runs on the
 host (mkwinapp) and on the machine (bin/winapps, !AppStore's winstore),
 which has Python 3 but no PIL:
@@ -24,7 +24,7 @@ which has Python 3 but no PIL:
   win_to_posix   C:\\a\\b in a prefix as its POSIX name (case-insensitive,
                  as Windows names are)
   app_name       a shortcut's name as a RISC OS application name
-  make_app       $.AppsWin.!App: !Run, !Boot, !Help, the !Sprites files,
+  make_app       $.Apps.Windows.!App: !Run, !Boot, !Help, the !Sprites files,
                  bin/winapp and WinApp (what it runs and for whom)
 
 An image is (width, height, [row of (r, g, b, a)]), as purepy has them.
@@ -525,7 +525,7 @@ def refresh_icons(app_dir, prefix, user):
 
 
 def make_app(out_dir, name, image, info, help_text=""):
-    """$.AppsWin.!<name> in out_dir (which must exist): the sprites from
+    """$.Apps.Windows.!<name> in out_dir (which must exist): the sprites from
     image, WinApp from info, and
       portable (info["Source"] == "portable"): the program is in !App.prog,
         info["Program"] its leaf name there; bin/winapp runs it;

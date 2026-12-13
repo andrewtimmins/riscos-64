@@ -21,9 +21,9 @@ means the 32-bit release used as the reference for compatibility.
 | 1 | [Choosing a path](01-ChoosingAPath.md) | The five ways to bring a program to RiscOS-64, with their trade-offs and what users see |
 | 2 | [The POSIX environment](02-POSIXEnvironment.md) | CLib (musl plus the RISC OS layer), the system-call map, files on the one VFS, processes and threads, signals, sockets, terminals, the environment, typed file names, conformance |
 | 3 | [The SDK](03-SDK.md) | The cross toolchain, specs files, CLib, KernelLib, OSLib-style headers, C++, building native programs and modules, the native compiler |
-| 4 | [Porting Linux software](04-PortingLinuxSoftware.md) | Sources/Ports: recipes, mkpkg and mkrepo, static and shared linking, packaging into $.AppsUnix, the integration libraries (audio, printing, notifications, theming) |
+| 4 | [Porting Linux software](04-PortingLinuxSoftware.md) | Sources/Ports: recipes, mkpkg and mkrepo, static and shared linking, packaging into $.Apps.Linux, the integration libraries (audio, printing, notifications, theming) |
 | 5 | [The Linux subsystem](05-LinuxSubsystem.md) | How unmodified Linux AArch64 binaries run: the kernel's claim, LinuxSubsystem and its helper, the glibc front door, the Unix tree, /proc and /dev, Debian applications, Wayland, GPU, audio; OS_Subsystem and LinuxSubsystem SWIs |
-| 6 | [The Windows subsystem](06-WindowsSubsystem.md) | WindowsSubsystem, Wine from Debian, *WinRun, $.AppsWin, the Configure Wine page, the AppStore's Windows section, frames, audio, limitations |
+| 6 | [The Windows subsystem](06-WindowsSubsystem.md) | WindowsSubsystem, Wine from Debian, *WinRun, $.Apps.Windows, the Configure Wine page, the AppStore's Windows section, frames, audio, limitations |
 | 7 | [Programmer notes and FAQ](07-ProgrammerNotes.md) | Which path for which program, performance, look and feel, debugging |
 
 ## SWIs, commands and errors in this volume

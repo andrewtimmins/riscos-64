@@ -23,7 +23,7 @@ for drags in Off On; do
   python3 meas.py "Mali frame+present drags=$drags" "WimpCompose Check Off" | grep -v "$F\|Check"
 done
 $RD "WimpEffects Drags On"
-$RD 'Filer_Run ADFS::HardDisc.$.AppsUnix.!GLGears'; sleep 6
+$RD 'Filer_Run ADFS::HardDisc.$.Apps.Linux.!GLGears'; sleep 6
 python3 gears.py "GLGears Mali frame+present check" "WimpCompose Check On" | grep -v 'Composition\|Windows'
 python3 gears.py "GLGears Mali frame+present" "WimpCompose Check Off" | grep -v 'Composition\|Windows\|Profile:\|CPU  Samp'
 python3 gears.py "GLGears RGA" "WimpCompose Engine Default Windows Off Frame Off Present Off" | grep -v 'Composition\|Windows\|Profile:\|CPU  Samp\|Frame\|Present'

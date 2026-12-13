@@ -3,7 +3,7 @@
 # One timed start through t.sh on the board (as andy, in the desktop),
 # waits for its files, fetches them, ends the program's tasks and prints
 # the summary (sum.py).  <dir/!App> is under ADFS::HardDisc.$, e.g.
-# AppsUnix/!Galculator or AppsWin/!NotepadPP.  Results in $STARTS_OUT.
+# Apps/Linux/!Galculator or Apps/Windows/!NotepadPP.  Results in $STARTS_OUT.
 here=$(cd "$(dirname "$0")" && pwd)
 RD=$here/../rd
 H=$1 TAG=$2 AD=$3 APP=$4 PROG=$5 SECS=$6 MODE=${7:-sys}

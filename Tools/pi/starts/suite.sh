@@ -17,10 +17,10 @@ one() {
 }
 for a in $APPS; do
   case $a in
-    gcalc) args=("AppsUnix/!Galculator" Galculator galculator 20) ;;
-    mpad) args=("AppsUnix/!Mousepad" Mousepad mousepad 25) ;;
-    chr) args=("AppsUnix/!Chromium" Chromium chromium 70) ;;
-    npp) args=("AppsWin/!NotepadPP" NotepadPP winapp 60) ;;
+    gcalc) args=("Apps/Linux/!Galculator" Galculator galculator 20) ;;
+    mpad) args=("Apps/Linux/!Mousepad" Mousepad mousepad 25) ;;
+    chr) args=("Apps/Linux/!Chromium" Chromium chromium 70) ;;
+    npp) args=("Apps/Windows/!NotepadPP" NotepadPP winapp 60) ;;
   esac
   killwine; $RD $H cmd DropCaches >/dev/null 2>&1; sleep 2
   one $P-$a-cold "${args[@]}"; killwine; sleep 2

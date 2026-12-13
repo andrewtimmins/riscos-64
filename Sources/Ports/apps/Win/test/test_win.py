@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Host tests for Windows programs' desktop side (Doc.Plans.WindowsSubsystem
-8): shell links, icons to sprites, $.AppsWin applications from shortcuts
+8): shell links, icons to sprites, $.Apps.Windows applications from shortcuts
 (winapps sync, made and removed), and !AppStore's Windows catalogue.
 
   python3 -I test_win.py [download dir]
@@ -271,13 +271,13 @@ class Names(unittest.TestCase):
 
 
 class Sync(unittest.TestCase):
-    """winapps sync: an installer's shortcut makes $.AppsWin.!App, its
+    """winapps sync: an installer's shortcut makes $.Apps.Windows.!App, its
     uninstaller's removal of shortcut and program removes it."""
 
     def setUp(self):
         self.t = tempfile.mkdtemp()
         self.prefix = os.path.join(self.t, "home", ".wine")
-        self.appswin = os.path.join(self.t, "AppsWin")
+        self.appswin = os.path.join(self.t, "Apps", "Windows")
         os.makedirs(self.prefix)
         open(os.path.join(self.prefix, "system.reg"), "w").close()
         os.environ.update(WINEPREFIX=self.prefix, WIN_APPSWIN=self.appswin, HOME=os.path.join(self.t, "home"))
@@ -336,7 +336,7 @@ class Sync(unittest.TestCase):
 
     def test_appswin_targets_skipped(self):
         open(os.path.join(self.menu, "Foo", "7-Zip.lnk"), "wb").write(
-            make_lnk("Z:\\ADFS\\HardDisc\\AppsWin\\!7Zip\\prog\\7zFM.exe"))
+            make_lnk("Z:\\ADFS\\HardDisc\\Apps\\Windows\\!7Zip\\prog\\7zFM.exe"))
         self.wa.cmd_sync(None)
         self.assertEqual(sorted(os.listdir(self.appswin)), ["!FooEditor"])
 
@@ -368,8 +368,8 @@ class Catalogue(unittest.TestCase):
         os.remove(f.name)
 
     def test_windows_name(self):
-        self.assertEqual(winstore.windows_name("/ADFS/HardDisc/AppsWin/!7Zip/prog"),
-                         "Z:\\ADFS\\HardDisc\\AppsWin\\!7Zip\\prog")
+        self.assertEqual(winstore.windows_name("/ADFS/HardDisc/Apps/Windows/!7Zip/prog"),
+                         "Z:\\ADFS\\HardDisc\\Apps\\Windows\\!7Zip\\prog")
 
     @unittest.skipUnless(DL, "no download directory")
     def test_checksums(self):
