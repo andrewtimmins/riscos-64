@@ -1,0 +1,373 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* modguard.c: a module's fault ends the module, not the machine
+ * (h.modguard; Doc.Plans.Security 3.3 a). */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cpu.h"
+#include "kmessages.h"
+#include "log.h"
+#include "modcall.h"
+#include "modguard.h"
+#include "module.h"
+#include "oserror.h"
+#include "riscoslock.h"
+#include "sched.h"
+#include "spinlock.h"
+#include "stdio.h"
+#include "string.h"
+#include "thread.h"
+
+#define FLAG_V        (1ull << 28)
+#define DAIF_MASK     (0xFull << 6)
+#define DAIF_IF       (3ull << 6)
+#define FAILED_MAX    8u
+#define RESTARTS      3u                  /* in RESTART_WINDOW_S, then it stays stopped */
+#define RESTART_WINDOW_S 600u
+#define HANG_SECONDS  8u                  /* under the watchdog's 10 s (c.watchdog) */
+
+typedef uint64_t call_fn(uint64_t, uint64_t, uint64_t);
+uint64_t modguard_try(modguard_t *g, call_fn *fn, uint64_t a, uint64_t b, uint64_t c);
+void     modguard_resume(void);
+
+/* The modules stopped: their images, read without a lock by every call
+ * (base 0 is a free slot; base is written last, cleared first). */
+typedef struct {
+  volatile uint64_t base;
+  uint64_t          size;
+  char              title[32];
+  os_error_t        error;
+  uint64_t          esr, far, offset;
+  bool              hang;
+  volatile bool     to_report;           /* the restart thread has not said it yet */
+} failed_t;
+
+static failed_t     failed[FAILED_MAX];
+static spinlock_t   lock = SPINLOCK_INIT;
+static volatile unsigned stopped_count;
+static char         last_title[32];
+static thread_t    *restarter;
+
+/* Restarts per module, by title, in the last RESTART_WINDOW_S. */
+static struct {
+  char     title[32];
+  uint64_t at[RESTARTS];                 /* monotonic ns, 0 unused */
+} history[FAILED_MAX];
+
+static int failed_at(uint64_t address)
+{
+  for (unsigned i = 0; i < FAILED_MAX; i++) {
+    uint64_t base = __atomic_load_n(&failed[i].base, __ATOMIC_ACQUIRE);
+    if (base != 0 && address >= base && address < base + failed[i].size)
+      return (int)i;
+  }
+  return -1;
+}
+
+bool modguard_failed(uint64_t base)
+{
+  return failed_at(base) >= 0;
+}
+
+bool modguard_forget(uint64_t base)
+{
+  int i = failed_at(base);
+
+  if (i < 0)
+    return false;
+  __atomic_store_n(&failed[i].base, 0, __ATOMIC_RELEASE);
+  return true;
+}
+
+unsigned modguard_count(const char **last)
+{
+  *last = last_title;
+  return stopped_count;
+}
+
+/* --- the calls ---------------------------------------------------------- */
+
+static void begin(modguard_t *g, thread_t *t, uint64_t entry)
+{
+  g->prev = t->modguard;
+  g->entry = entry;
+  __asm__ volatile("mrs %0, daif" : "=r"(g->daif));
+  g->spinlocks = spinlock_held(NULL);
+  g->riscos_depth = riscos_lock_held() ? riscos_lock_depth() : 0;
+  g->faulted = false;
+  g->hang = false;
+  __atomic_store_n(&t->modguard, g, __ATOMIC_RELEASE);
+}
+
+/* After the call.  If it faulted, the CPU comes here with interrupts
+ * masked (modguard_recover): the spinlock count first, then the RISC OS
+ * lock, then the interrupts as they were. */
+static void end(modguard_t *g, thread_t *t)
+{
+  __atomic_store_n(&t->modguard, g->prev, __ATOMIC_RELEASE);
+  if (!g->faulted)
+    return;
+  spinlock_held_set(g->spinlocks);
+  __asm__ volatile("msr daif, %0" : : "r"(g->daif) : "memory");
+  riscos_lock_set_depth(g->riscos_depth);
+  if (restarter != NULL)
+    sched_wake(restarter);
+}
+
+static const os_error_t *error_for(uint64_t entry)
+{
+  int i = failed_at(entry);
+
+  return i >= 0 ? &failed[i].error : NULL;
+}
+
+uint64_t module_entry(uint64_t entry, uint64_t regs[13])
+{
+  thread_t  *t = thread_self();
+  modguard_t g;
+  uint64_t   r;
+  const os_error_t *e = error_for(entry);
+
+  if (e != NULL) {
+    regs[0] = (uint64_t)(uintptr_t)e;
+    return FLAG_V;
+  }
+  if (t == NULL)
+    return module_entry_raw(entry, regs);
+  begin(&g, t, entry);
+  r = modguard_try(&g, (call_fn *)(uintptr_t)module_entry_raw, entry, (uint64_t)(uintptr_t)regs, 0);
+  end(&g, t);
+  if (g.faulted) {
+    regs[0] = (uint64_t)(uintptr_t)error_for(g.elr);
+    if (regs[0] == 0)
+      regs[0] = (uint64_t)(uintptr_t)kernel_error(0x1E5, "ModuleStopped:A module has stopped after a fault");
+    return FLAG_V;
+  }
+  return r;
+}
+
+/* A vector's claimant that has stopped passes the call on. */
+int claimant_entry(uint64_t entry, uint64_t r12, uint64_t regs[10])
+{
+  thread_t  *t = thread_self();
+  modguard_t g;
+  uint64_t   r;
+
+  if (error_for(entry) != NULL)
+    return 0;
+  if (t == NULL)
+    return claimant_entry_raw(entry, r12, regs);
+  begin(&g, t, entry);
+  r = modguard_try(&g, (call_fn *)(uintptr_t)claimant_entry_raw, entry, r12, (uint64_t)(uintptr_t)regs);
+  end(&g, t);
+  return g.faulted ? 0 : (int)r;
+}
+
+uint64_t vector_entry(uint64_t entry, uint64_t r12, uint64_t regs[10])
+{
+  thread_t  *t = thread_self();
+  modguard_t g;
+  uint64_t   r;
+
+  if (error_for(entry) != NULL)
+    return 0;
+  if (t == NULL)
+    return vector_entry_raw(entry, r12, regs);
+  begin(&g, t, entry);
+  r = modguard_try(&g, (call_fn *)(uintptr_t)vector_entry_raw, entry, r12, (uint64_t)(uintptr_t)regs);
+  end(&g, t);
+  return g.faulted ? 0 : r;
+}
+
+/* --- the fault ---------------------------------------------------------- */
+
+/* Mark the module holding pc failed; false if no slot. */
+static bool mark(uint64_t pc, const exception_frame_t *frame, bool hang)
+{
+  uint64_t    base, size, state;
+  const char *title;
+  failed_t   *f = NULL;
+
+  if (!module_image_at(pc, &base, &size, &title))
+    return false;
+  state = spinlock_acquire(&lock);
+  if (failed_at(pc) >= 0) {
+    spinlock_release(&lock, state);
+    return true;                          /* a second thread in it */
+  }
+  for (unsigned i = 0; i < FAILED_MAX && f == NULL; i++)
+    if (failed[i].base == 0 && !failed[i].to_report)
+      f = &failed[i];
+  if (f == NULL) {
+    spinlock_release(&lock, state);
+    return false;
+  }
+  f->size = size;
+  snprintf(f->title, sizeof f->title, "%s", title);
+  f->error.errnum = 0x1E5;
+  snprintf(f->error.errmess, sizeof f->error.errmess, "%s has stopped after a %s", f->title,
+           hang ? "hang" : "fault");
+  f->esr = frame->esr;
+  f->far = frame->far;
+  f->offset = pc - base;
+  f->hang = hang;
+  f->to_report = true;
+  snprintf(last_title, sizeof last_title, "%s", f->title);
+  stopped_count++;
+  __atomic_store_n(&f->base, base, __ATOMIC_RELEASE);
+  spinlock_release(&lock, state);
+  return true;
+}
+
+/* Send the interrupted code (frame) back to g's recovery point. */
+static void redirect(exception_frame_t *frame, modguard_t *g, bool hang)
+{
+  g->esr = frame->esr;
+  g->far = frame->far;
+  g->elr = frame->elr;
+  g->hang = hang;
+  g->faulted = true;
+  frame->x[0] = (uint64_t)(uintptr_t)g;
+  frame->elr = (uint64_t)(uintptr_t)modguard_resume;
+  frame->spsr = (frame->spsr & ~DAIF_MASK) | DAIF_IF;     /* masked until end() */
+}
+
+bool modguard_recover(exception_frame_t *frame, unsigned kind)
+{
+  thread_t   *t = thread_self();
+  modguard_t *g;
+
+  if (EXC_TYPE(kind) != EXC_TYPE_SYNC || EXC_GROUP(kind) != EXC_GROUP_EL1_SPX ||
+      (kind & EXC_OVERFLOW) || t == NULL ||
+      (g = __atomic_load_n(&t->modguard, __ATOMIC_ACQUIRE)) == NULL)
+    return false;
+  /* The PC must be in a native module: a fault in the kernel or the HAL,
+   * even on a module's behalf, is the machine's.  And the CPU must hold
+   * no spinlock but the ones it held at the call and the module's own. */
+  if (spinlock_held(NULL) < g->spinlocks || !mark(frame->elr, frame, false))
+    return false;
+  redirect(frame, g, false);
+  return true;
+}
+
+void modguard_tick(exception_frame_t *frame)
+{
+  thread_t   *t = thread_self();
+  modguard_t *g;
+  uint64_t    held, freq;
+
+  if (t == NULL || (g = __atomic_load_n(&t->modguard, __ATOMIC_ACQUIRE)) == NULL ||
+      (frame->spsr & 0xF) != 5 || (held = riscos_lock_held_for()) == 0)
+    return;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+  if (held < freq * HANG_SECONDS || !module_native_image(frame->elr) ||
+      spinlock_held(NULL) < g->spinlocks)
+    return;
+  /* Only the module's own code, holding the lock at the call already:
+   * one that took the lock itself and loops is its own business only if
+   * it can be ended here. */
+  if (!mark(frame->elr, frame, true))
+    return;
+  redirect(frame, g, true);
+}
+
+/* --- the restarts ------------------------------------------------------- */
+
+static bool may_restart(const char *title)
+{
+  uint64_t now = clock_monotonic_ns(), window = (uint64_t)RESTART_WINDOW_S * 1000000000ull;
+  unsigned slot = FAILED_MAX, recent = 0, oldest = 0;
+
+  for (unsigned i = 0; i < FAILED_MAX; i++)
+    if (strcmp(history[i].title, title) == 0) {
+      slot = i;
+      break;
+    }
+  if (slot == FAILED_MAX) {
+    for (unsigned i = 0; i < FAILED_MAX && slot == FAILED_MAX; i++)
+      if (history[i].title[0] == '\0')
+        slot = i;
+    if (slot == FAILED_MAX)
+      slot = 0;
+    memset(&history[slot], 0, sizeof history[slot]);
+    snprintf(history[slot].title, sizeof history[slot].title, "%s", title);
+  }
+  for (unsigned k = 0; k < RESTARTS; k++) {
+    if (history[slot].at[k] != 0 && now - history[slot].at[k] < window)
+      recent++;
+    if (history[slot].at[k] < history[slot].at[oldest])
+      oldest = k;
+  }
+  if (recent >= RESTARTS)
+    return false;
+  history[slot].at[oldest] = now;
+  return true;
+}
+
+static void restart_thread(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    for (unsigned i = 0; i < FAILED_MAX; i++) {
+      failed_t *f = &failed[i];
+      char      title[32];
+
+      if (!f->to_report)
+        continue;
+      snprintf(title, sizeof title, "%s", f->title);
+      if (f->hang)
+        klog("modules: %s held the RISC OS lock for %u s at %s+&%lX: it has stopped, and its "
+             "entries are not called; the machine goes on", title, HANG_SECONDS, title,
+             (unsigned long)f->offset);
+      else
+        klog("modules: %s has stopped after a fault at %s+&%lX (ESR &%08lX, FAR &%lX): its "
+             "entries are not called; the machine goes on", title, title,
+             (unsigned long)f->offset, (unsigned long)f->esr, (unsigned long)f->far);
+      f->to_report = false;
+      if (__atomic_load_n(&f->base, __ATOMIC_ACQUIRE) == 0)
+        continue;                         /* *RMKill or *RMReInit got there first */
+      if (!may_restart(title)) {
+        klog("modules: %s has stopped %u times in %u minutes: it stays stopped "
+             "(*RMReInit %s starts it again)", title, RESTARTS, RESTART_WINDOW_S / 60, title);
+        continue;
+      }
+      klog("modules: starting %s again", title);
+      riscos_lock_acquire();
+      {
+        const os_error_t *e = module_reinit(title);
+        if (e != NULL)
+          klog("modules: %s could not be started again: %s", title, e->errmess);
+        else
+          klog("modules: %s is running again", title);
+      }
+      riscos_lock_release();
+    }
+    sched_sleep(clock_monotonic_ns() + 250000000ull);
+  }
+}
+
+void modguard_start(void)
+{
+  restarter = thread_create("module restarts", restart_thread, NULL, THREAD_PRIORITIES - 2,
+                            THREAD_ANY_CPU);
+  klog("modules: a module that faults or hangs is stopped and started again, at most %u "
+       "times in %u minutes; the machine goes on%s", RESTARTS, RESTART_WINDOW_S / 60,
+       restarter == NULL ? " (no restart thread: stopped only)" : "");
+}
