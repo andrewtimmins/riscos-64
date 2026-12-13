@@ -1,0 +1,1179 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Crypt: the module (Doc.Plans.FSFeatures 3, Doc.Interface.Discs
+ * "Encryption").  A whole disc encrypted as LUKS2 (c.luks2) is unlocked
+ * with its passphrase or recovery key: the volume key goes to the kernel's
+ * key store (OS_VFS KeyAdd) and is wiped here, and the disc's data area is
+ * given to the block layer as a device of its own, "Crypt0", which any
+ * format driver mounts.  Its reads and writes go to the disc through the
+ * block layer (OS_VFS BlockRead and BlockWrite) and through the key store
+ * (KeyCrypt), so the key never comes back into this module.
+ *
+ * The device is always 512-byte sectors, whatever the LUKS2 segment's
+ * sector size, so every format mounts it: a write that covers part of a
+ * 4096-byte unit reads the unit, changes it and writes it back, under the
+ * volume's lock.
+ *
+ * Locks.  One for the table of volumes (table_lock), held briefly; one for
+ * each volume (vol_t.lock) across its I/O and header changes.  Neither is
+ * held across adding or removing a block device (the kernel reads the new
+ * device's partitions through our read). */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "cipher.h"
+#include "fcntl.h"
+#include "kernel.h"
+#include "modlog.h"
+#include "swis.h"
+#include "threads.h"
+#include "unistd.h"
+#include "vfs.h"
+
+#include "CryptHdr.h"
+#include "crypt.h"
+#include "luks2.h"
+
+#define GID_WHEEL   10u
+#define MAX_VOLS    8
+#define IO_MOST     256u                 /* 512-byte sectors in one request to the disc */
+
+typedef struct {
+  bool           used, live;
+  unsigned       number;               /* CryptN */
+  char           name[16];             /* "Crypt0" */
+  char           disc[16];             /* the device it is on */
+  long           disc_dev;
+  uint64_t       disc_sectors;
+  luks_t        *l;
+  uint64_t       key;                  /* the key store's handle */
+  uint32_t       owner;
+  bool           read_only;
+  void          *device;               /* the block layer's, while added */
+  block_driver_t driver;
+  mtx_t          lock;
+  uint8_t       *bounce;               /* IO_MOST sectors */
+} vol_t;
+
+static vol_t vols[MAX_VOLS];
+static mtx_t table_lock;
+
+/* --- errors, as RAID makes them: a block per calling thread --------------------------- */
+
+#define ERROR_SLOTS 32
+static struct {
+  volatile uint32_t tid;
+  _kernel_oserror   e;
+}                        error_slots[ERROR_SLOTS];
+static volatile unsigned error_next;
+
+static _kernel_oserror *error_block(void)
+{
+  long     self = 0;
+  uint32_t tid, none;
+  unsigned i;
+
+  (void)_swix(OS_Thread, _IN(0) | _OUT(0), 4L, &self);
+  tid = (uint32_t)self != 0 ? (uint32_t)self : 0xFFFFFFFFu;
+  for (i = 0; i < ERROR_SLOTS; i++)
+    if (__atomic_load_n(&error_slots[i].tid, __ATOMIC_ACQUIRE) == tid)
+      return &error_slots[i].e;
+  for (i = 0; i < ERROR_SLOTS; i++) {
+    none = 0;
+    if (__atomic_compare_exchange_n(&error_slots[i].tid, &none, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return &error_slots[i].e;
+  }
+  i = __atomic_fetch_add(&error_next, 1u, __ATOMIC_RELAXED) % ERROR_SLOTS;
+  __atomic_store_n(&error_slots[i].tid, tid, __ATOMIC_RELEASE);
+  return &error_slots[i].e;
+}
+
+static _kernel_oserror *fail(unsigned number, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static _kernel_oserror *fail(unsigned number, const char *fmt, ...)
+{
+  _kernel_oserror *e = error_block();
+  va_list          ap;
+
+  e->errnum = (int)number;
+  va_start(ap, fmt);
+  vsnprintf(e->errmess, sizeof e->errmess, fmt, ap);
+  va_end(ap);
+  return e;
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[260];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+/* --- who ---------------------------------------------------------------------------- */
+
+static void caller_ids(uint32_t *uid, bool *admin)
+{
+  uint32_t ids[6 + 32];
+
+  memset(ids, 0, sizeof ids);
+  *uid = 0xFFFFFFFEu;
+  *admin = false;
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return;
+  *uid = ids[1];
+  *admin = ids[1] == 0 || ids[4] == GID_WHEEL;
+  for (unsigned i = 6; i < sizeof ids / sizeof ids[0]; i++)
+    if (ids[i] == GID_WHEEL)
+      *admin = true;
+}
+
+/* Whether this processor has the Armv8 AES instructions: ID_AA64ISAR0_EL1's
+ * AES field (bits 4 to 7), read here at EL1.  The choice is by the CPU's own
+ * registers, never by the board's name (Doc.Plans.FSFeatures D2). */
+static bool cpu_has_aes(void)
+{
+  uint64_t isar0;
+
+  __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+  return ((isar0 >> 4) & 0xF) != 0;
+}
+
+/* --- the machine, for the engine ------------------------------------------------------- */
+
+typedef struct {
+  long     dev;
+  uint64_t sectors;
+} disc_t;
+
+static bool d_read(void *arg, uint64_t sector, uint32_t count, void *buf)
+{
+  disc_t *d = arg;
+
+  while (count > 0) {
+    uint32_t n = count < IO_MOST ? count : IO_MOST;
+
+    if (_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockRead, d->dev, (long)sector, (long)n, buf) != NULL)
+      return false;
+    sector += n;
+    count -= n;
+    buf = (uint8_t *)buf + (size_t)n * 512;
+  }
+  return true;
+}
+
+static bool d_write(void *arg, uint64_t sector, uint32_t count, const void *buf)
+{
+  disc_t *d = arg;
+
+  while (count > 0) {
+    uint32_t n = count < IO_MOST ? count : IO_MOST;
+
+    if (_swix(OS_VFS, _INR(0, 4), (long)VFS_BlockWrite, d->dev, (long)sector, (long)n, buf) != NULL)
+      return false;
+    sector += n;
+    count -= n;
+    buf = (const uint8_t *)buf + (size_t)n * 512;
+  }
+  return true;
+}
+
+static bool d_random(void *arg, void *out, size_t n)
+{
+  int    fd = open("/dev/urandom", O_RDONLY);
+  size_t got = 0;
+
+  (void)arg;
+  if (fd < 0)
+    return false;
+  while (got < n) {
+    ssize_t r = read(fd, (uint8_t *)out + got, n - got);
+
+    if (r <= 0)
+      break;
+    got += (size_t)r;
+  }
+  close(fd);
+  return got == n;
+}
+
+/* Argon2's memory: a dynamic area of its own, made for the derivation and
+ * gone after it (its pages are wiped by argon2id before it returns). */
+static struct {
+  long area;
+  void *base;
+} kdf_area;
+
+static void *d_alloc(void *arg, size_t bytes)
+{
+  long  number = 0;
+  void *base = NULL;
+
+  (void)arg;
+  if (_swix(OS_DynamicArea, _INR(0, 8) | _OUT(1) | _OUT(3), 0L, -1L, (long)bytes, -1L, 0x80L, (long)bytes, 0L, 0L,
+            "Crypt key derivation", &number, &base) != NULL)
+    return NULL;
+  kdf_area.area = number;
+  kdf_area.base = base;
+  return base;
+}
+
+static void d_release(void *arg, void *p, size_t bytes)
+{
+  (void)arg;
+  (void)bytes;
+  if (p == kdf_area.base && kdf_area.area != 0)
+    (void)_swix(OS_DynamicArea, _INR(0, 1), 1L, kdf_area.area);
+  kdf_area.area = 0;
+  kdf_area.base = NULL;
+}
+
+static mtx_t kdf_lock;               /* one derivation at a time: they are large */
+
+static long find_device(const char *name)
+{
+  long d = 0;
+
+  if (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_FindBlock, name, &d) != NULL)
+    return 0;
+  return d;
+}
+
+static _kernel_oserror *disc_of(const char *name, disc_t *d, luks_io_t *io)
+{
+  block_info_t info;
+
+  memset(d, 0, sizeof *d);
+  if ((d->dev = find_device(name)) == 0)
+    return fail(CRYPT_E_BAD_ARG, "There is no device %s", name);
+  if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, d->dev, &info) != NULL)
+    return fail(CRYPT_E_IO, "%s cannot be read", name);
+  if (info.sector_size != 512)
+    return fail(CRYPT_E_FORMAT, "%s has sectors of %u bytes: only 512-byte devices are encrypted here", name,
+                (unsigned)info.sector_size);
+  d->sectors = info.sectors;
+  memset(io, 0, sizeof *io);
+  io->arg = d;
+  io->sectors = info.sectors;
+  io->read = d_read;
+  io->write = d_write;
+  io->random = d_random;
+  io->alloc = d_alloc;
+  io->release = d_release;
+  return NULL;
+}
+
+/* --- the unlocked disc as a block device --------------------------------------------------- */
+
+static uint32_t keycrypt_flags(bool decrypt)
+{
+  return (decrypt ? VFS_KEYCRYPT_DECRYPT : 0u) | VFS_KEYCRYPT_SECTOR512;
+}
+
+/* Units [first, first + n) of the data area, read and decrypted into buf. */
+static bool units_read(vol_t *v, uint64_t first, uint32_t n, uint8_t *buf)
+{
+  uint32_t ss = v->l->sector_size, per = ss / 512;
+  disc_t   d = { v->disc_dev, v->disc_sectors };
+
+  if (!d_read(&d, v->l->data_offset / 512 + first * per, n * per, buf))
+    return false;
+  return _swix(OS_VFS, _INR(0, 7), (long)VFS_KeyCrypt, (long)v->key, (long)keycrypt_flags(true),
+               (long)(v->l->iv_tweak + first * per), buf, (long)n * ss, (long)ss, 0L) == NULL;
+}
+
+/* buf encrypted in place, then written as units [first, first + n). */
+static bool units_write(vol_t *v, uint64_t first, uint32_t n, uint8_t *buf)
+{
+  uint32_t ss = v->l->sector_size, per = ss / 512;
+  disc_t   d = { v->disc_dev, v->disc_sectors };
+
+  if (_swix(OS_VFS, _INR(0, 7), (long)VFS_KeyCrypt, (long)v->key, (long)keycrypt_flags(false),
+            (long)(v->l->iv_tweak + first * per), buf, (long)n * ss, (long)ss, 0L) != NULL)
+    return false;
+  return d_write(&d, v->l->data_offset / 512 + first * per, n * per, buf);
+}
+
+static const void *b_read(void *h, uint64_t sector, uint32_t count, void *to)
+{
+  vol_t   *v = h;
+  bool     ok = true;
+  uint32_t per;
+
+  mtx_lock(&v->lock);
+  if (!v->live) {
+    mtx_unlock(&v->lock);
+    return fail(CRYPT_E_IO, "%s is locked", v->name);
+  }
+  per = v->l->sector_size / 512;
+  while (ok && count > 0) {
+    uint64_t unit = sector / per;
+    uint32_t skip = (uint32_t)(sector % per), units = (skip + count + per - 1) / per, take;
+
+    if (units > IO_MOST / per)
+      units = IO_MOST / per;
+    take = units * per - skip;
+    if (take > count)
+      take = count;
+    ok = units_read(v, unit, units, v->bounce);
+    if (ok)
+      memcpy(to, v->bounce + (size_t)skip * 512, (size_t)take * 512);
+    sector += take;
+    count -= take;
+    to = (uint8_t *)to + (size_t)take * 512;
+  }
+  mtx_unlock(&v->lock);
+  return ok ? NULL : fail(CRYPT_E_IO, "%s could not be read from %s", v->name, v->disc);
+}
+
+static const void *b_write(void *h, uint64_t sector, uint32_t count, const void *from)
+{
+  vol_t   *v = h;
+  bool     ok = true;
+  uint32_t per;
+
+  mtx_lock(&v->lock);
+  if (!v->live || v->read_only) {
+    mtx_unlock(&v->lock);
+    return fail(CRYPT_E_IO, v->live ? "%s is unlocked read-only" : "%s is locked", v->name);
+  }
+  per = v->l->sector_size / 512;
+  while (ok && count > 0) {
+    uint64_t unit = sector / per;
+    uint32_t skip = (uint32_t)(sector % per), units = (skip + count + per - 1) / per, take;
+
+    if (units > IO_MOST / per)
+      units = IO_MOST / per;
+    take = units * per - skip;
+    if (take > count)
+      take = count;
+    /* a unit only partly written is read first (a 4096-byte LUKS2 sector) */
+    if (skip != 0 || (skip + take) % per != 0)
+      ok = units_read(v, unit, units, v->bounce);
+    if (ok) {
+      memcpy(v->bounce + (size_t)skip * 512, from, (size_t)take * 512);
+      ok = units_write(v, unit, units, v->bounce);
+    }
+    sector += take;
+    count -= take;
+    from = (const uint8_t *)from + (size_t)take * 512;
+  }
+  mtx_unlock(&v->lock);
+  return ok ? NULL : fail(CRYPT_E_IO, "%s could not be written to %s", v->name, v->disc);
+}
+
+static bool b_describe(void *h, block_description_t *to)
+{
+  vol_t *v = h;
+
+  (void)v;
+  memset(to, 0, sizeof *to);
+  to->interface = BLOCK_INTERFACE_VIRTUAL;
+  to->connection = BLOCK_CONNECTION_VIRTUAL;
+  to->media = BLOCK_MEDIA_UNKNOWN;
+  return true;
+}
+
+static bool b_identify(void *h, block_identity_t *to)
+{
+  vol_t *v = h;
+
+  memset(to, 0, sizeof *to);
+  snprintf(to->maker, sizeof to->maker, "LUKS2");
+  snprintf(to->model, sizeof to->model, "Encrypted disc on %s", v->disc);
+  snprintf(to->serial, sizeof to->serial, "%.39s", v->l->uuid);
+  snprintf(to->details, sizeof to->details, "Cipher\t%s\nSector size\t%u\nUnlocked by\t%u\n",
+           luks_cipher_name(v->l->cipher), (unsigned)v->l->sector_size, (unsigned)v->owner);
+  return true;
+}
+
+/* --- the volumes ------------------------------------------------------------------------ */
+
+static vol_t *vol_by_name(const char *name)
+{
+  for (int i = 0; i < MAX_VOLS; i++)
+    if (vols[i].used && (strcasecmp(vols[i].name, name) == 0 || strcasecmp(vols[i].disc, name) == 0))
+      return &vols[i];
+  return NULL;
+}
+
+static void vol_free(vol_t *v)
+{
+  if (v->l != NULL) {
+    cipher_wipe(v->l, sizeof *v->l);
+    free(v->l);
+  }
+  free(v->bounce);
+  v->l = NULL;
+  v->bounce = NULL;
+  v->used = false;
+}
+
+static _kernel_oserror *do_open(const char *name, const char *pass, size_t passlen, uint32_t flags, char *made)
+{
+  disc_t           d;
+  luks_io_t        io;
+  luks_t          *l;
+  vol_t           *v = NULL;
+  uint8_t          key[LUKS_KEY_MAX], uu[16];
+  const char      *why;
+  _kernel_oserror *e;
+  char             digits[56];
+  size_t           dn;
+  long             handle = 0, dev = 0;
+  char             label[48];
+  bool             admin;
+  uint32_t         uid;
+
+  caller_ids(&uid, &admin);
+  mtx_lock(&table_lock);
+  if (vol_by_name(name) != NULL) {
+    mtx_unlock(&table_lock);
+    return fail(CRYPT_E_OPEN, "%s is already unlocked", name);
+  }
+  for (int i = 0; i < MAX_VOLS; i++)
+    if (!vols[i].used) {
+      v = &vols[i];
+      memset(v->name, 0, sizeof v->name);
+      memset(v->disc, 0, sizeof v->disc);
+      v->l = NULL;
+      v->bounce = NULL;
+      v->device = NULL;
+      v->key = 0;
+      v->used = true;
+      v->live = false;
+      v->number = (unsigned)i;
+      break;
+    }
+  mtx_unlock(&table_lock);
+  if (v == NULL)
+    return fail(CRYPT_E_FULL, "Too many encrypted discs are unlocked");
+  if ((e = disc_of(name, &d, &io)) != NULL) {
+    vol_free(v);
+    return e;
+  }
+  if ((l = malloc(sizeof *l)) == NULL || (v->bounce = malloc(IO_MOST * 512)) == NULL) {
+    free(l);
+    vol_free(v);
+    return fail(CRYPT_E_NO_MEMORY, "Not enough memory to unlock %s", name);
+  }
+  v->l = l;
+  if ((why = luks_read(&io, l)) != NULL) {
+    vol_free(v);
+    return fail(CRYPT_E_NOT_LUKS, "%s: %s", name, why);
+  }
+  mtx_lock(&kdf_lock);
+  dn = luks_recovery_normal(pass, digits, sizeof digits);
+  why = dn != 0 ? luks_unlock(&io, l, -1, digits, dn, key, NULL) : "x";
+  if (why != NULL)
+    why = luks_unlock(&io, l, -1, pass, passlen, key, NULL);
+  mtx_unlock(&kdf_lock);
+  cipher_wipe(digits, sizeof digits);
+  if (why != NULL) {
+    vol_free(v);
+    return fail(strcmp(why, "The passphrase is not right") == 0 ? CRYPT_E_PASS : CRYPT_E_FORMAT, "%s: %s", name, why);
+  }
+  luks_uuid_bytes(l, uu);
+  snprintf(label, sizeof label, "%s (encrypted disc)", name);
+  e = _swix(OS_VFS, _INR(0, 6) | _OUT(0), (long)VFS_KeyAdd, key, (long)l->key_bytes,
+            (long)(l->cipher == LUKS_CIPHER_ADIANTUM ? VFS_KEY_ADIANTUM : VFS_KEY_AES_XTS), (long)VFS_KEY_EVERYONE, uu,
+            label, &handle);
+  cipher_wipe(key, sizeof key);
+  if (e != NULL) {
+    vol_free(v);
+    return e;
+  }
+  v->key = (uint64_t)handle;
+  snprintf(v->disc, sizeof v->disc, "%s", name);
+  v->disc_dev = d.dev;
+  v->disc_sectors = d.sectors;
+  v->owner = uid;
+  v->read_only = (flags & CRYPT_OPEN_READ_ONLY) != 0;
+  {
+    uint64_t data = l->data_size != 0 ? l->data_size : d.sectors * 512 - l->data_offset;
+
+    memset(&v->driver, 0, sizeof v->driver);
+    v->driver.version = BLOCK_DRIVER_VERSION;
+    v->driver.flags = BLOCK_UNCACHED | (v->read_only ? BLOCK_READ_ONLY : 0u);
+    v->driver.name = "Crypt";
+    v->driver.handle = v;
+    v->driver.sectors = data / 512;
+    v->driver.sector_size = 512;
+    v->driver.read = b_read;
+    v->driver.write = v->read_only ? NULL : b_write;
+    v->driver.identify = b_identify;
+    v->driver.describe = b_describe;
+  }
+  v->live = true;
+  if ((e = _swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_AddBlock, &v->driver, &dev)) != NULL) {
+    v->live = false;
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_KeyRemove, (long)v->key);
+    vol_free(v);
+    return e;
+  }
+  v->device = (void *)(intptr_t)dev;
+  {
+    block_info_t info;
+
+    if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, dev, &info) == NULL)
+      snprintf(v->name, sizeof v->name, "%s", info.name);
+    else
+      snprintf(v->name, sizeof v->name, "Crypt%u", v->number);
+  }
+  say("Crypt: %s unlocked as %s (%s, %u-byte sectors)%s", name, v->name, luks_cipher_name(l->cipher),
+      (unsigned)l->sector_size, v->read_only ? ", read-only" : "");
+  if (made != NULL)
+    snprintf(made, 16, "%s", v->name);
+  return NULL;
+}
+
+/* Locks v: its device taken out of the block layer (what was mounted on it
+ * dismounted by the kernel), its key given back to the key store. */
+static void close_vol(vol_t *v, const char *why)
+{
+  void *dev = v->device;
+
+  if (dev != NULL)
+    (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_RemoveBlock, dev);
+  mtx_lock(&v->lock);
+  v->live = false;
+  v->device = NULL;
+  mtx_unlock(&v->lock);
+  (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_KeyRemove, (long)v->key);
+  say("Crypt: %s (%s) locked%s%s", v->name, v->disc, why != NULL ? ": " : "", why != NULL ? why : "");
+  mtx_lock(&table_lock);
+  vol_free(v);
+  mtx_unlock(&table_lock);
+}
+
+static _kernel_oserror *do_close(const char *name)
+{
+  vol_t *v;
+
+  mtx_lock(&table_lock);
+  v = vol_by_name(name);
+  mtx_unlock(&table_lock);
+  if (v == NULL || !v->live)
+    return fail(CRYPT_E_OPEN, "%s is not an unlocked encrypted disc", name);
+  close_vol(v, NULL);
+  return NULL;
+}
+
+static uint32_t cipher_choice(uint32_t asked)
+{
+  if (asked == CRYPT_CIPHER_ADIANTUM)
+    return LUKS_CIPHER_ADIANTUM;
+  if (asked == CRYPT_CIPHER_AES_XTS)
+    return LUKS_CIPHER_AES_XTS;
+  return cpu_has_aes() ? LUKS_CIPHER_AES_XTS : LUKS_CIPHER_ADIANTUM;
+}
+
+/* Argon2id for passphrases: 64 MiB, 4 passes, 4 lanes (computed one after
+ * another here; Linux spreads them over its CPUs). */
+static const luks_kdf_t passphrase_kdf = { LUKS_KDF_ARGON2ID, 4, 65536, 4, 0 };
+
+static _kernel_oserror *do_format(const char *name, const char *pass, size_t passlen, uint32_t cipher,
+                                  const char *label, char *recovery)
+{
+  disc_t      d;
+  luks_io_t   io;
+  luks_t     *l;
+  uint8_t     key[LUKS_KEY_MAX];
+  const char *why;
+  char        rec[64];
+  bool        admin;
+  uint32_t    uid;
+  _kernel_oserror *e;
+
+  caller_ids(&uid, &admin);
+  if (!admin)
+    return fail(CRYPT_E_NOT_ADMIN, "Only an administrator may encrypt a disc");
+  if (passlen == 0)
+    return fail(CRYPT_E_BAD_ARG, "A passphrase is needed");
+  if (vol_by_name(name) != NULL)
+    return fail(CRYPT_E_OPEN, "%s is unlocked: lock it first", name);
+  if ((e = disc_of(name, &d, &io)) != NULL)
+    return e;
+  if ((l = malloc(sizeof *l)) == NULL)
+    return fail(CRYPT_E_NO_MEMORY, "Not enough memory");
+  if (recovery != NULL && !luks_recovery_make(&io, rec)) {
+    free(l);
+    return fail(CRYPT_E_IO, "No random numbers for the recovery key");
+  }
+  mtx_lock(&kdf_lock);
+  why = luks_format(&io, l, cipher_choice(cipher), 512, label, pass, passlen, &passphrase_kdf,
+                    recovery != NULL ? rec : NULL, key);
+  mtx_unlock(&kdf_lock);
+  cipher_wipe(key, sizeof key);
+  if (why == NULL)
+    say("Crypt: %s made an encrypted disc (LUKS2, %s), UUID %s", name, luks_cipher_name(l->cipher), l->uuid);
+  cipher_wipe(l, sizeof *l);
+  free(l);
+  if (why != NULL)
+    return fail(CRYPT_E_FORMAT, "%s: %s", name, why);
+  if (recovery != NULL)
+    snprintf(recovery, 64, "%s", rec);
+  cipher_wipe(rec, sizeof rec);
+  return NULL;
+}
+
+static void fill_info(const char *disc, const luks_t *l, const vol_t *v, crypt_info_t *out, uint64_t sectors)
+{
+  memset(out, 0, sizeof *out);
+  snprintf(out->device, sizeof out->device, "%s", disc);
+  if (v != NULL && v->live)
+    snprintf(out->opened, sizeof out->opened, "%s", v->name);
+  snprintf(out->uuid, sizeof out->uuid, "%s", l->uuid);
+  snprintf(out->label, sizeof out->label, "%s", l->label);
+  out->cipher = l->cipher == LUKS_CIPHER_ADIANTUM ? CRYPT_CIPHER_ADIANTUM : CRYPT_CIPHER_AES_XTS;
+  out->sector_size = l->sector_size;
+  out->bytes = l->data_size != 0 ? l->data_size : sectors * 512 - l->data_offset;
+  out->read_only = v != NULL && v->read_only;
+  out->owner = v != NULL && v->live ? v->owner : 0xFFFFFFFFu;
+  for (int k = 0; k < LUKS_SLOTS; k++)
+    out->slot[k] = !l->slot[k].used ? 0
+                   : l->slot[k].role == LUKS_ROLE_RECOVERY ? CRYPT_SLOT_RECOVERY
+                   : l->slot[k].role == LUKS_ROLE_ESCROW ? CRYPT_SLOT_ESCROW : CRYPT_SLOT_PASSPHRASE;
+}
+
+static _kernel_oserror *do_examine(const char *name, crypt_info_t *out, bool *is)
+{
+  disc_t           d;
+  luks_io_t        io;
+  luks_t          *l;
+  _kernel_oserror *e;
+  vol_t           *v;
+
+  *is = false;
+  mtx_lock(&table_lock);
+  v = vol_by_name(name);
+  mtx_unlock(&table_lock);
+  if (v != NULL && v->live) {
+    mtx_lock(&v->lock);
+    fill_info(v->disc, v->l, v, out, v->disc_sectors);
+    mtx_unlock(&v->lock);
+    *is = true;
+    return NULL;
+  }
+  if ((e = disc_of(name, &d, &io)) != NULL)
+    return e;
+  if (!luks_probe(&io))
+    return NULL;
+  if ((l = malloc(sizeof *l)) == NULL)
+    return fail(CRYPT_E_NO_MEMORY, "Not enough memory");
+  if (luks_read(&io, l) == NULL) {
+    fill_info(name, l, NULL, out, d.sectors);
+    *is = true;
+  }
+  free(l);
+  return NULL;
+}
+
+/* Key slot changes: the header read again, the volume key found with pass. */
+static _kernel_oserror *with_key(const char *name, const char *pass, size_t passlen, int *opened_by,
+                                 _kernel_oserror *(*fn)(luks_io_t *io, luks_t *l, const uint8_t *key, void *arg),
+                                 void *arg)
+{
+  disc_t           d;
+  luks_io_t        io;
+  luks_t          *l;
+  uint8_t          key[LUKS_KEY_MAX];
+  const char      *why;
+  _kernel_oserror *e;
+  char             digits[56];
+  size_t           dn;
+  vol_t           *v;
+  const char      *disc = name;
+
+  mtx_lock(&table_lock);
+  if ((v = vol_by_name(name)) != NULL)
+    disc = v->disc;
+  mtx_unlock(&table_lock);
+  if ((e = disc_of(disc, &d, &io)) != NULL)
+    return e;
+  if ((l = malloc(sizeof *l)) == NULL)
+    return fail(CRYPT_E_NO_MEMORY, "Not enough memory");
+  if ((why = luks_read(&io, l)) != NULL) {
+    free(l);
+    return fail(CRYPT_E_NOT_LUKS, "%s: %s", disc, why);
+  }
+  mtx_lock(&kdf_lock);
+  dn = luks_recovery_normal(pass, digits, sizeof digits);
+  why = dn != 0 ? luks_unlock(&io, l, -1, digits, dn, key, opened_by) : "x";
+  if (why != NULL)
+    why = luks_unlock(&io, l, -1, pass, passlen, key, opened_by);
+  cipher_wipe(digits, sizeof digits);
+  if (why != NULL)
+    e = fail(strcmp(why, "The passphrase is not right") == 0 ? CRYPT_E_PASS : CRYPT_E_FORMAT, "%s: %s", disc, why);
+  else
+    e = fn(&io, l, key, arg);
+  mtx_unlock(&kdf_lock);
+  cipher_wipe(key, sizeof key);
+  /* an unlocked volume's copy of the header follows the disc's */
+  if (e == NULL && v != NULL) {
+    mtx_lock(&v->lock);
+    if (v->live && v->l != NULL)
+      *v->l = *l;
+    mtx_unlock(&v->lock);
+  }
+  cipher_wipe(l, sizeof *l);
+  free(l);
+  return e;
+}
+
+typedef struct {
+  const char *pass;
+  size_t      passlen;
+  int         slot;
+  int         role;
+  char       *recovery;
+} keyop_t;
+
+static _kernel_oserror *op_add(luks_io_t *io, luks_t *l, const uint8_t *key, void *arg)
+{
+  keyop_t    *k = arg;
+  const char *why = luks_add_slot(io, l, key, k->pass, k->passlen, &passphrase_kdf, k->role, &k->slot);
+
+  return why != NULL ? fail(CRYPT_E_FORMAT, "%s", why) : NULL;
+}
+
+static _kernel_oserror *op_remove(luks_io_t *io, luks_t *l, const uint8_t *key, void *arg)
+{
+  keyop_t    *k = arg;
+  int         left = 0;
+  const char *why;
+
+  (void)key;
+  for (int s = 0; s < LUKS_SLOTS; s++)
+    if (l->slot[s].used && s != k->slot)
+      left++;
+  if (k->slot < 0 || k->slot >= LUKS_SLOTS || !l->slot[k->slot].used)
+    return fail(CRYPT_E_BAD_ARG, "There is no key slot %d", k->slot);
+  if (left == 0)
+    return fail(CRYPT_E_BAD_ARG, "That is the last key: the disc could never be opened again");
+  why = luks_kill_slot(io, l, k->slot);
+  return why != NULL ? fail(CRYPT_E_FORMAT, "%s", why) : NULL;
+}
+
+static _kernel_oserror *op_recovery(luks_io_t *io, luks_t *l, const uint8_t *key, void *arg)
+{
+  keyop_t    *k = arg;
+  char        rec[64], digits[56];
+  const char *why;
+  luks_kdf_t  quick = { LUKS_KDF_PBKDF2, 0, 0, 0, 1000 };
+  int         made = -1;
+
+  if (!luks_recovery_make(io, rec))
+    return fail(CRYPT_E_IO, "No random numbers for the recovery key");
+  (void)luks_recovery_normal(rec, digits, sizeof digits);
+  why = luks_add_slot(io, l, key, digits, 48, &quick, LUKS_ROLE_RECOVERY, &made);
+  cipher_wipe(digits, sizeof digits);
+  if (why != NULL)
+    return fail(CRYPT_E_FORMAT, "%s", why);
+  /* the old recovery keys stop working */
+  for (int s = 0; s < LUKS_SLOTS; s++)
+    if (s != made && l->slot[s].used && l->slot[s].role == LUKS_ROLE_RECOVERY)
+      (void)luks_kill_slot(io, l, s);
+  snprintf(k->recovery, 64, "%s", rec);
+  cipher_wipe(rec, sizeof rec);
+  return NULL;
+}
+
+/* --- SWIs ------------------------------------------------------------------------------- */
+
+static bool copy_str(const char *from, char *to, size_t size)
+{
+  if (from == NULL)
+    return false;
+  snprintf(to, size, "%s", from);
+  return true;
+}
+
+_kernel_oserror *crypt_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *crypt_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  char dev[16];
+
+  (void)pw;
+  if (swi_offset != 3 && !copy_str((const char *)r->r[0], dev, sizeof dev))
+    return fail(CRYPT_E_BAD_ARG, "A device is needed");
+  switch (swi_offset) {
+  case 0: {                                  /* Open */
+    static char made[MAX_VOLS][16];
+    _kernel_oserror *e;
+    char  name[16];
+
+    e = do_open(dev, (const char *)r->r[1], (size_t)r->r[2], (uint32_t)r->r[3], name);
+    if (e == NULL) {
+      vol_t *v = vol_by_name(name);
+      char  *keep = made[v != NULL ? v->number : 0];
+
+      snprintf(keep, 16, "%s", name);
+      r->r[0] = (long)keep;
+    }
+    return e;
+  }
+  case 1:
+    return do_close(dev);
+  case 2:
+    return do_format(dev, (const char *)r->r[1], (size_t)r->r[2], (uint32_t)r->r[3], (const char *)r->r[4],
+                     (char *)r->r[5]);
+  case 3: {                                  /* Status */
+    crypt_info_t *out = (crypt_info_t *)r->r[1];
+    long          from = r->r[0];
+
+    r->r[0] = 0;
+    for (long i = from; i < MAX_VOLS; i++) {
+      vol_t *v = &vols[i];
+
+      mtx_lock(&v->lock);
+      if (v->used && v->live) {
+        fill_info(v->disc, v->l, v, out, v->disc_sectors);
+        r->r[0] = i + 1;
+      }
+      mtx_unlock(&v->lock);
+      if (r->r[0] != 0)
+        break;
+    }
+    return NULL;
+  }
+  case 4: {                                  /* Examine */
+    bool             is = false;
+    _kernel_oserror *e = do_examine(dev, (crypt_info_t *)r->r[1], &is);
+
+    r->r[0] = is ? 1 : 0;
+    return e;
+  }
+  case 5: {                                  /* AddKey */
+    keyop_t          k = { (const char *)r->r[3], (size_t)r->r[4], -1, LUKS_ROLE_PASSPHRASE, NULL };
+    _kernel_oserror *e;
+
+    if (k.passlen == 0)
+      return fail(CRYPT_E_BAD_ARG, "A new passphrase is needed");
+    e = with_key(dev, (const char *)r->r[1], (size_t)r->r[2], NULL, op_add, &k);
+    if (e == NULL)
+      r->r[0] = k.slot;
+    return e;
+  }
+  case 6: {                                  /* RemoveKey */
+    keyop_t k = { NULL, 0, (int)r->r[3], 0, NULL };
+    bool    admin;
+    uint32_t uid;
+
+    caller_ids(&uid, &admin);
+    return with_key(dev, (const char *)r->r[1], (size_t)r->r[2], NULL, op_remove, &k);
+  }
+  case 7: {                                  /* Recovery */
+    keyop_t k = { NULL, 0, -1, 0, (char *)r->r[3] };
+
+    if (k.recovery == NULL)
+      return fail(CRYPT_E_BAD_ARG, "A buffer for the recovery key is needed");
+    return with_key(dev, (const char *)r->r[1], (size_t)r->r[2], NULL, op_recovery, &k);
+  }
+  default:
+    return fail(CRYPT_E_BAD_SWI, "No such Crypt SWI");
+  }
+}
+
+/* --- commands ---------------------------------------------------------------------------- */
+
+static void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void out(const char *fmt, ...)
+{
+  char    line[300];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  (void)_swix(OS_Write0, _IN(0), line);
+  (void)_swix(OS_NewLine, 0);
+}
+
+/* A passphrase typed at the prompt, not shown. */
+static bool ask(const char *prompt, char *buf, size_t size)
+{
+  size_t n = 0;
+
+  (void)_swix(OS_Write0, _IN(0), prompt);
+  for (;;) {
+    long c = 0, carry = 0;
+
+    if (_swix(OS_ReadC, _OUT(0) | _OUT(_FLAGS), &c, &carry) != NULL || (carry & 2) != 0)
+      return false;                        /* Escape */
+    if (c == 13 || c == 10)
+      break;
+    if ((c == 8 || c == 127) && n > 0) {
+      n--;
+      continue;
+    }
+    if (c >= 32 && n + 1 < size)
+      buf[n++] = (char)c;
+  }
+  buf[n] = 0;
+  (void)_swix(OS_NewLine, 0);
+  return n > 0;
+}
+
+static int split(const char *args, char tok[8][64])
+{
+  int n = 0;
+
+  while (*args != 0 && n < 8) {
+    size_t i = 0;
+
+    while (*args == ' ')
+      args++;
+    if (*args < ' ')
+      break;
+    while (*args > ' ' && i + 1 < sizeof tok[0])
+      tok[n][i++] = *args++;
+    tok[n][i] = 0;
+    n++;
+    while (*args > ' ')
+      args++;
+  }
+  return n;
+}
+
+static void show_info(const crypt_info_t *i)
+{
+  char slots[100];
+  int  at = 0;
+
+  slots[0] = 0;
+  for (int k = 0; k < 32; k++)
+    if (i->slot[k] != 0)
+      at += snprintf(slots + at, sizeof slots - (size_t)at, "%s%d %s", at == 0 ? "" : ", ", k,
+                     i->slot[k] == CRYPT_SLOT_RECOVERY ? "recovery" : i->slot[k] == CRYPT_SLOT_ESCROW ? "escrow"
+                                                                                                    : "passphrase");
+  out("%-8s %s, %s, %u-byte sectors, %llu MB", i->device, i->opened[0] != 0 ? i->opened : "locked",
+      i->cipher == CRYPT_CIPHER_ADIANTUM ? "Adiantum" : "AES-XTS", (unsigned)i->sector_size,
+      (unsigned long long)(i->bytes / 1000000));
+  out("         UUID %s; key slots %s", i->uuid, slots);
+}
+
+_kernel_oserror *crypt_command(const char *args, int argc, int cmd_no, void *pw);
+_kernel_oserror *crypt_command(const char *args, int argc, int cmd_no, void *pw)
+{
+  char             tok[8][64], pass[256];
+  int              n = split(args, tok);
+  _kernel_oserror *e = NULL;
+
+  (void)argc;
+  (void)pw;
+  switch (cmd_no) {
+  case 0: {                                  /* CryptStatus: the unlocked, then the locked found */
+    crypt_info_t info;
+    long         dev = 0;
+    bool         any = false;
+
+    while (_swix(OS_VFS, _INR(0, 1) | _OUT(0), (long)VFS_NextBlock, dev, &dev) == NULL && dev != 0) {
+      block_info_t bi;
+      bool         is = false;
+
+      if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, dev, &bi) != NULL || strncmp(bi.kind, "Crypt", 5) == 0)
+        continue;
+      if (do_examine(bi.name, &info, &is) == NULL && is) {
+        show_info(&info);
+        any = true;
+      }
+    }
+    if (!any)
+      out("No encrypted discs found");
+    return NULL;
+  }
+  case 1: {                                  /* CryptOpen */
+    bool ro = false;
+    char made[16];
+
+    pass[0] = 0;
+    for (int i = 1; i < n; i++) {
+      if (strcasecmp(tok[i], "-ReadOnly") == 0)
+        ro = true;
+      else
+        snprintf(pass, sizeof pass, "%s", tok[i]);
+    }
+    if (pass[0] == 0 && !ask("Passphrase or recovery key: ", pass, sizeof pass))
+      return fail(CRYPT_E_BAD_ARG, "No passphrase given");
+    e = do_open(tok[0], pass, strlen(pass), ro ? CRYPT_OPEN_READ_ONLY : 0u, made);
+    cipher_wipe(pass, sizeof pass);
+    if (e == NULL)
+      out("%s unlocked as %s", tok[0], made);
+    return e;
+  }
+  case 2:
+    return do_close(tok[0]);
+  case 3: {                                  /* CryptFormat */
+    uint32_t cipher = CRYPT_CIPHER_AUTO;
+    bool     yes = false;
+    char     label[48] = "", again[256], rec[64];
+
+    pass[0] = 0;
+    for (int i = 1; i < n; i++) {
+      if (strcasecmp(tok[i], "-Yes") == 0)
+        yes = true;
+      else if (strcasecmp(tok[i], "-Cipher") == 0 && i + 1 < n) {
+        i++;
+        cipher = strcasecmp(tok[i], "AES") == 0 ? CRYPT_CIPHER_AES_XTS
+                 : strcasecmp(tok[i], "Adiantum") == 0 ? CRYPT_CIPHER_ADIANTUM : 99u;
+        if (cipher == 99u)
+          return fail(CRYPT_E_BAD_ARG, "The cipher is Adiantum or AES");
+      } else if (strcasecmp(tok[i], "-Label") == 0 && i + 1 < n)
+        snprintf(label, sizeof label, "%s", tok[++i]);
+      else
+        snprintf(pass, sizeof pass, "%s", tok[i]);
+    }
+    if (!yes)
+      return fail(CRYPT_E_BAD_ARG, "Everything on %s will be erased: repeat the command with -Yes to go ahead", tok[0]);
+    if (pass[0] == 0) {
+      if (!ask("New passphrase: ", pass, sizeof pass) || !ask("Again: ", again, sizeof again))
+        return fail(CRYPT_E_BAD_ARG, "No passphrase given");
+      if (strcmp(pass, again) != 0) {
+        cipher_wipe(pass, sizeof pass);
+        cipher_wipe(again, sizeof again);
+        return fail(CRYPT_E_BAD_ARG, "The two passphrases are not the same");
+      }
+      cipher_wipe(again, sizeof again);
+    }
+    out("Encrypting %s (%s)...", tok[0], cipher_choice(cipher) == LUKS_CIPHER_ADIANTUM ? "Adiantum" : "AES-XTS");
+    e = do_format(tok[0], pass, strlen(pass), cipher, label, rec);
+    cipher_wipe(pass, sizeof pass);
+    if (e == NULL) {
+      out("%s is an encrypted disc now.  Its recovery key, the only way in without the passphrase:", tok[0]);
+      out("    %s", rec);
+      out("Write it down and keep it away from the disc.  *CryptOpen %s, then format the CryptN device.", tok[0]);
+      cipher_wipe(rec, sizeof rec);
+    }
+    return e;
+  }
+  case 4: {                                  /* CryptKey */
+    keyop_t k;
+    char    rec[64], newp[256];
+
+    memset(&k, 0, sizeof k);
+    if (!ask("A passphrase or recovery key that opens it now: ", pass, sizeof pass))
+      return fail(CRYPT_E_BAD_ARG, "No passphrase given");
+    if (strcasecmp(tok[1], "-Add") == 0) {
+      if (!ask("New passphrase: ", newp, sizeof newp)) {
+        cipher_wipe(pass, sizeof pass);
+        return fail(CRYPT_E_BAD_ARG, "No passphrase given");
+      }
+      k.pass = newp;
+      k.passlen = strlen(newp);
+      k.role = LUKS_ROLE_PASSPHRASE;
+      e = with_key(tok[0], pass, strlen(pass), NULL, op_add, &k);
+      cipher_wipe(newp, sizeof newp);
+      if (e == NULL)
+        out("Added as key slot %d", k.slot);
+    } else if (strcasecmp(tok[1], "-Remove") == 0 && n >= 3) {
+      k.slot = atoi(tok[2]);
+      e = with_key(tok[0], pass, strlen(pass), NULL, op_remove, &k);
+    } else if (strcasecmp(tok[1], "-Recovery") == 0) {
+      k.recovery = rec;
+      e = with_key(tok[0], pass, strlen(pass), NULL, op_recovery, &k);
+      if (e == NULL) {
+        out("The new recovery key (the old one no longer works):");
+        out("    %s", rec);
+      }
+      cipher_wipe(rec, sizeof rec);
+    } else
+      e = fail(CRYPT_E_BAD_ARG, "Syntax: *CryptKey <device> -Add | -Remove <slot> | -Recovery");
+    cipher_wipe(pass, sizeof pass);
+    return e;
+  }
+  default:
+    return fail(CRYPT_E_BAD_SWI, "No such Crypt command");
+  }
+}
+
+/* --- the module ------------------------------------------------------------------------- */
+
+void crypt_service(int service, _kernel_swi_regs *r, void *pw);
+void crypt_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  switch (service) {
+  case 0x81C40: {                          /* Service_BlockDeviceAdded: say if it is encrypted */
+    block_info_t bi;
+    disc_t       d;
+    luks_io_t    io;
+
+    if (_swix(OS_VFS, _INR(0, 2), (long)VFS_BlockInfo, r->r[2], &bi) != NULL || strncmp(bi.kind, "Crypt", 5) == 0 ||
+        bi.sector_size != 512)
+      break;
+    memset(&io, 0, sizeof io);
+    d.dev = (long)r->r[2];
+    d.sectors = bi.sectors;
+    io.arg = &d;
+    io.read = d_read;
+    if (luks_probe(&io))
+      say("Crypt: %s is an encrypted disc (LUKS2), locked: *CryptOpen %s, or the Discs page, unlocks it", bi.name,
+          bi.name);
+    break;
+  }
+  case 0x81C41:                            /* Service_BlockDeviceRemoved: its disc gone, it is locked */
+    for (int i = 0; i < MAX_VOLS; i++)
+      if (vols[i].used && vols[i].live && vols[i].disc_dev == (long)r->r[2])
+        close_vol(&vols[i], "its disc was removed");
+    break;
+  case 0x45:                               /* Service_PreReset: every key wiped */
+    for (int i = 0; i < MAX_VOLS; i++)
+      if (vols[i].used && vols[i].live)
+        (void)_swix(OS_VFS, _INR(0, 1), (long)VFS_KeyRemove, (long)vols[i].key);
+    break;
+  default:
+    break;
+  }
+}
+
+_kernel_oserror *crypt_init(const char *tail, int podule, void *pw);
+_kernel_oserror *crypt_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  mtx_init(&table_lock, mtx_plain);
+  mtx_init(&kdf_lock, mtx_plain);
+  for (int i = 0; i < MAX_VOLS; i++)
+    mtx_init(&vols[i].lock, mtx_plain);
+  say("Crypt: LUKS2 encrypted discs; this processor %s the AES instructions, so new discs use %s",
+      cpu_has_aes() ? "has" : "lacks", cpu_has_aes() ? "AES-XTS" : "Adiantum");
+  return NULL;
+}
+
+_kernel_oserror *crypt_final(int fatal, int podule, void *pw);
+_kernel_oserror *crypt_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  for (int i = 0; i < MAX_VOLS; i++)
+    if (vols[i].used && vols[i].live)
+      close_vol(&vols[i], "the module is going");
+  return NULL;
+}

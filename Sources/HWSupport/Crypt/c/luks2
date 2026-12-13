@@ -1,0 +1,937 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* LUKS2's on-disc format (h.luks2), from the LUKS2 On-Disk Format
+ * Specification.  The binary header (4096 bytes, big-endian numbers) is
+ *
+ *     0 magic "LUKS\xba\xbe" (the second copy "SKUL\xba\xbe")   6 version 2
+ *     8 hdr_size   16 seqid   24 label[48]   72 checksum_alg[32] "sha256"
+ *   104 salt[64]  168 uuid[40]  208 subsystem[48]  256 hdr_offset
+ *   448 csum[64]: SHA-256 of the binary header (csum zeroed) and its JSON
+ *       area, hdr_size bytes in all.
+ *
+ * then the JSON area, NUL-padded, to hdr_size; the second copy at
+ * hdr_size.  A key slot's area holds the volume key split by the
+ * anti-forensic splitter (stripes copies, mixed with the hash), encrypted
+ * by the area's cipher in 512-byte sectors numbered from 0 under the key
+ * the KDF derives from the passphrase.  The digest is PBKDF2 of the volume
+ * key, so a candidate key is known right or wrong. */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cipher.h"
+#include "json.h"
+#include "luks2.h"
+
+#define BIN_SIZE 4096u
+#define JSON_VALUES 600
+
+/* --- small helpers ----------------------------------------------------------------- */
+
+static uint64_t be64(const uint8_t *p)
+{
+  uint64_t v = 0;
+
+  for (int i = 0; i < 8; i++)
+    v = v << 8 | p[i];
+  return v;
+}
+
+static void put_be64(uint8_t *p, uint64_t v)
+{
+  for (int i = 7; i >= 0; i--, v >>= 8)
+    p[i] = (uint8_t)v;
+}
+
+const char *luks_cipher_name(uint32_t cipher)
+{
+  return cipher == LUKS_CIPHER_ADIANTUM ? "xchacha12,aes-adiantum-plain64" : "aes-xts-plain64";
+}
+
+uint32_t luks_cipher_key_bytes(uint32_t cipher)
+{
+  return cipher == LUKS_CIPHER_ADIANTUM ? 32u : 64u;
+}
+
+static uint32_t cipher_of(const char *name, uint32_t key_bytes)
+{
+  if (strcmp(name, "aes-xts-plain64") == 0 && (key_bytes == 32 || key_bytes == 64))
+    return LUKS_CIPHER_AES_XTS;
+  if (strcmp(name, "xchacha12,aes-adiantum-plain64") == 0 && key_bytes == 32)
+    return LUKS_CIPHER_ADIANTUM;
+  return 0;
+}
+
+/* 512-byte sectors numbered from first, in place: a key slot's area. */
+static void area_crypt(uint32_t cipher, const uint8_t *key, uint32_t keylen, bool decrypt, uint8_t *buf,
+                       size_t n)
+{
+  if (cipher == LUKS_CIPHER_ADIANTUM) {
+    adiantum_t *a = malloc(sizeof *a);
+    uint8_t     tweak[32];
+
+    if (a == NULL)
+      return;
+    adiantum_setkey(a, key);
+    for (size_t s = 0; s * 512 < n; s++) {
+      memset(tweak, 0, sizeof tweak);
+      for (int i = 0; i < 8; i++)
+        tweak[i] = (uint8_t)((uint64_t)s >> (8 * i));
+      adiantum_crypt(a, decrypt, tweak, buf + s * 512, 512);
+    }
+    cipher_wipe(a, sizeof *a);
+    free(a);
+  } else {
+    xts_t x;
+
+    xts_setkey(&x, key, keylen);
+    for (size_t s = 0; s * 512 < n; s++)
+      xts_crypt(&x, decrypt, s, buf + s * 512, 512);
+    cipher_wipe(&x, sizeof x);
+  }
+}
+
+/* The anti-forensic splitter's diffusion (LUKS1's, with SHA-256): each
+ * hash-sized block i of buf becomes H(be32(i) || block), the last cut to
+ * what is left. */
+static void diffuse(uint8_t *buf, size_t n)
+{
+  uint8_t h[32];
+
+  for (size_t i = 0; i * 32 < n; i++) {
+    sha256_t s;
+    uint8_t  be[4] = { (uint8_t)(i >> 24), (uint8_t)(i >> 16), (uint8_t)(i >> 8), (uint8_t)i };
+    size_t   len = n - i * 32 < 32 ? n - i * 32 : 32;
+
+    sha256_init(&s);
+    sha256_update(&s, be, 4);
+    sha256_update(&s, buf + i * 32, len);
+    sha256_final(&s, h);
+    memcpy(buf + i * 32, h, len);
+  }
+  cipher_wipe(h, sizeof h);
+}
+
+static void af_merge(const uint8_t *material, uint32_t key_bytes, uint32_t stripes, uint8_t *key)
+{
+  uint8_t d[LUKS_KEY_MAX];
+
+  memset(d, 0, sizeof d);
+  for (uint32_t i = 0; i + 1 < stripes; i++) {
+    for (uint32_t k = 0; k < key_bytes; k++)
+      d[k] ^= material[(size_t)i * key_bytes + k];
+    diffuse(d, key_bytes);
+  }
+  for (uint32_t k = 0; k < key_bytes; k++)
+    key[k] = d[k] ^ material[(size_t)(stripes - 1) * key_bytes + k];
+  cipher_wipe(d, sizeof d);
+}
+
+static bool af_split(const luks_io_t *io, const uint8_t *key, uint32_t key_bytes, uint32_t stripes,
+                     uint8_t *material)
+{
+  uint8_t d[LUKS_KEY_MAX];
+
+  if (!io->random(io->arg, material, (size_t)(stripes - 1) * key_bytes))
+    return false;
+  memset(d, 0, sizeof d);
+  for (uint32_t i = 0; i + 1 < stripes; i++) {
+    for (uint32_t k = 0; k < key_bytes; k++)
+      d[k] ^= material[(size_t)i * key_bytes + k];
+    diffuse(d, key_bytes);
+  }
+  for (uint32_t k = 0; k < key_bytes; k++)
+    material[(size_t)(stripes - 1) * key_bytes + k] = d[k] ^ key[k];
+  cipher_wipe(d, sizeof d);
+  return true;
+}
+
+static bool pbkdf2(const char *hash, const void *pw, size_t pwlen, const void *salt, size_t saltlen,
+                   uint32_t iterations, uint8_t *out, size_t outlen)
+{
+  if (strcmp(hash, "sha256") == 0)
+    pbkdf2_sha256(pw, pwlen, salt, saltlen, iterations, out, outlen);
+  else if (strcmp(hash, "sha512") == 0)
+    pbkdf2_sha512(pw, pwlen, salt, saltlen, iterations, out, outlen);
+  else
+    return false;
+  return true;
+}
+
+static const char *derive(const luks_io_t *io, const luks_slot_t *s, const void *pass, size_t passlen,
+                          uint8_t *out)
+{
+  if (s->kdf == LUKS_KDF_PBKDF2)
+    return pbkdf2(s->kdf_hash, pass, passlen, s->salt, s->salt_len, s->iterations, out, s->area_key_bytes)
+             ? NULL
+             : "the key slot's hash is not one this can do";
+  if (s->kdf == LUKS_KDF_ARGON2ID) {
+    argon2_params_t p;
+    size_t          bytes = (size_t)s->memory_kib * 1024;
+    void           *mem = io->alloc != NULL ? io->alloc(io->arg, bytes) : NULL;
+    bool            ok;
+
+    if (mem == NULL)
+      return "not enough memory to open the key slot (Argon2id wants more than there is)";
+    memset(&p, 0, sizeof p);
+    p.pw = pass;
+    p.pwlen = passlen;
+    p.salt = s->salt;
+    p.saltlen = s->salt_len;
+    p.t = s->time;
+    p.m_kib = s->memory_kib;
+    p.lanes = s->cpus;
+    if (io->progress != NULL)
+      io->progress(io->arg, "Argon2id");
+    ok = argon2id(&p, mem, out, s->area_key_bytes);
+    io->release(io->arg, mem, bytes);
+    return ok ? NULL : "the key slot's Argon2id parameters are not usable";
+  }
+  return "the key slot uses Argon2i, which this cannot do";
+}
+
+/* --- reading -------------------------------------------------------------------------- */
+
+bool luks_probe(const luks_io_t *io)
+{
+  uint8_t buf[512];
+
+  if (!io->read(io->arg, 0, 1, buf))
+    return false;
+  return memcmp(buf, "LUKS\xba\xbe", 6) == 0 && buf[6] == 0 && (buf[7] == 2 || buf[7] == 1);
+}
+
+/* One copy at byte offset off: its binary header and JSON checked. */
+static bool read_copy(const luks_io_t *io, uint64_t off, uint8_t **out, uint64_t *hdr_size)
+{
+  uint8_t  bin[BIN_SIZE], *all, sum[32], want[32];
+  uint64_t size;
+  sha256_t s;
+
+  if (!io->read(io->arg, off / 512, BIN_SIZE / 512, bin))
+    return false;
+  if (memcmp(bin, off == 0 ? "LUKS\xba\xbe" : "SKUL\xba\xbe", 6) != 0 || bin[6] != 0 || bin[7] != 2)
+    return false;
+  size = be64(bin + 8);
+  if (size < BIN_SIZE + 4096 || size > 4u * 1024 * 1024 || size % 4096 != 0 || be64(bin + 256) != off ||
+      strncmp((const char *)bin + 72, "sha256", 32) != 0)
+    return false;
+  if ((all = malloc((size_t)size + 1)) == NULL)
+    return false;
+  memcpy(all, bin, BIN_SIZE);
+  if (!io->read(io->arg, (off + BIN_SIZE) / 512, (uint32_t)((size - BIN_SIZE) / 512), all + BIN_SIZE)) {
+    free(all);
+    return false;
+  }
+  memcpy(want, all + 448, 32);
+  memset(all + 448, 0, 64);
+  sha256_init(&s);
+  sha256_update(&s, all, (size_t)size);
+  sha256_final(&s, sum);
+  memcpy(all + 448, want, 32);
+  if (memcmp(sum, want, 32) != 0) {
+    free(all);
+    return false;
+  }
+  all[size] = 0;
+  *out = all;
+  *hdr_size = size;
+  return true;
+}
+
+static bool b64(const json_t *j, int v, uint8_t *out, uint32_t size, uint32_t *len)
+{
+  size_t n;
+
+  if (v < 0 || j->v[v].type != JSON_STRING)
+    return false;
+  n = base64_decode(j->v[v].text, j->v[v].len, out, size);
+  if (n == (size_t)-1)
+    return false;
+  *len = (uint32_t)n;
+  return true;
+}
+
+static bool u32_of(const json_t *j, int v, uint32_t *out)
+{
+  uint64_t n;
+
+  if (!json_u64(j, v, &n) || n > 0xFFFFFFFFu)
+    return false;
+  *out = (uint32_t)n;
+  return true;
+}
+
+/* A member named by a number ("0".."31"), or -1. */
+static int index_of(const json_t *j, int m)
+{
+  int n = 0;
+
+  if (j->v[m].keylen == 0 || j->v[m].keylen > 2)
+    return -1;
+  for (size_t i = 0; i < j->v[m].keylen; i++) {
+    if (j->v[m].key[i] < '0' || j->v[m].key[i] > '9')
+      return -1;
+    n = n * 10 + (j->v[m].key[i] - '0');
+  }
+  return n;
+}
+
+static const char *parse_slot(const json_t *j, int m, luks_slot_t *s)
+{
+  int  af = json_get(j, m, "af"), area = json_get(j, m, "area"), kdf = json_get(j, m, "kdf");
+  char text[64];
+
+  memset(s, 0, sizeof *s);
+  s->priority = -1;
+  if (!json_is(j, json_get(j, m, "type"), "luks2"))
+    return "a key slot is not of type luks2 (a reencryption is in progress)";
+  if (!u32_of(j, json_get(j, m, "key_size"), &s->key_bytes) || s->key_bytes == 0 || s->key_bytes > LUKS_KEY_MAX)
+    return "a key slot's key size is not usable";
+  if (!json_is(j, json_get(j, af, "type"), "luks1") || !u32_of(j, json_get(j, af, "stripes"), &s->stripes) ||
+      s->stripes == 0 || s->stripes > 100000 || !json_string(j, json_get(j, af, "hash"), s->af_hash, sizeof s->af_hash) ||
+      strcmp(s->af_hash, "sha256") != 0)
+    return "a key slot's splitter is not luks1 with sha256";
+  if (!json_is(j, json_get(j, area, "type"), "raw") || !json_u64(j, json_get(j, area, "offset"), &s->area_offset) ||
+      !json_u64(j, json_get(j, area, "size"), &s->area_size) ||
+      !json_string(j, json_get(j, area, "encryption"), text, sizeof text) ||
+      !u32_of(j, json_get(j, area, "key_size"), &s->area_key_bytes) ||
+      (s->area_cipher = cipher_of(text, s->area_key_bytes)) == 0 ||
+      s->area_size < (uint64_t)s->key_bytes * s->stripes || s->area_offset % 512 != 0)
+    return "a key slot's area is encrypted with a cipher this cannot do";
+  if (!json_string(j, json_get(j, kdf, "type"), text, sizeof text))
+    return "a key slot has no KDF";
+  if (strcmp(text, "pbkdf2") == 0) {
+    s->kdf = LUKS_KDF_PBKDF2;
+    if (!json_string(j, json_get(j, kdf, "hash"), s->kdf_hash, sizeof s->kdf_hash) ||
+        !u32_of(j, json_get(j, kdf, "iterations"), &s->iterations) || s->iterations == 0)
+      return "a key slot's PBKDF2 is not complete";
+  } else if (strcmp(text, "argon2id") == 0 || strcmp(text, "argon2i") == 0) {
+    s->kdf = strcmp(text, "argon2id") == 0 ? LUKS_KDF_ARGON2ID : LUKS_KDF_ARGON2I;
+    if (!u32_of(j, json_get(j, kdf, "time"), &s->time) || !u32_of(j, json_get(j, kdf, "memory"), &s->memory_kib) ||
+        !u32_of(j, json_get(j, kdf, "cpus"), &s->cpus) || s->time == 0 || s->cpus == 0 ||
+        s->memory_kib > 4u * 1024 * 1024)
+      return "a key slot's Argon2 is not complete";
+  } else
+    return "a key slot's KDF is not one this knows";
+  if (!b64(j, json_get(j, kdf, "salt"), s->salt, sizeof s->salt, &s->salt_len))
+    return "a key slot's salt is not base64";
+  {
+    uint64_t p;
+
+    if (json_u64(j, json_get(j, m, "priority"), &p))
+      s->priority = (int)p;
+  }
+  s->used = true;
+  return NULL;
+}
+
+static const char *parse(luks_t *l, const char *text, size_t len)
+{
+  json_t        j;
+  json_value_t *values = malloc(sizeof(json_value_t) * JSON_VALUES);
+  const char   *why = NULL;
+  int           seg, dig, m, n;
+  char          s[64];
+
+  if (values == NULL)
+    return "no memory for the header";
+  j.v = values;
+  j.max = JSON_VALUES;
+  if (!json_parse(&j, text, len)) {
+    free(values);
+    return "the header's JSON area is not JSON";
+  }
+#define FAIL(w) do { why = (w); goto done; } while (0)
+  /* config */
+  m = json_get(&j, 0, "config");
+  if (!json_u64(&j, json_get(&j, m, "json_size"), &l->json_size) ||
+      !json_u64(&j, json_get(&j, m, "keyslots_size"), &l->keyslots_size))
+    FAIL("the header has no config");
+  if (json_get(&j, m, "requirements") >= 0) {
+    int r = json_path(&j, m, "requirements", "mandatory", NULL);
+
+    if (r >= 0 && j.v[r].first >= 0)
+      FAIL("the disc needs a feature this does not have (its header lists requirements)");
+  }
+  /* the segment */
+  m = json_get(&j, 0, "segments");
+  n = 0;
+  for (int e = m >= 0 ? j.v[m].first : -1; e >= 0; e = j.v[e].next)
+    n++;
+  if (n != 1)
+    FAIL(n == 0 ? "the disc has no data segment" : "the disc has more than one segment (a reencryption?)");
+  seg = j.v[m].first;
+  if (!json_is(&j, json_get(&j, seg, "type"), "crypt") || json_get(&j, seg, "integrity") >= 0)
+    FAIL("the disc's segment is not a plain crypt segment");
+  if (!json_u64(&j, json_get(&j, seg, "offset"), &l->data_offset) ||
+      !json_u64(&j, json_get(&j, seg, "iv_tweak"), &l->iv_tweak) ||
+      !u32_of(&j, json_get(&j, seg, "sector_size"), &l->sector_size) ||
+      (l->sector_size != 512 && l->sector_size != 1024 && l->sector_size != 2048 && l->sector_size != 4096) ||
+      !json_string(&j, json_get(&j, seg, "encryption"), s, sizeof s))
+    FAIL("the disc's segment is not complete");
+  if (json_is(&j, json_get(&j, seg, "size"), "dynamic"))
+    l->data_size = 0;
+  else if (!json_u64(&j, json_get(&j, seg, "size"), &l->data_size))
+    FAIL("the disc's segment has no size");
+  /* the digest */
+  m = json_get(&j, 0, "digests");
+  n = 0;
+  for (int e = m >= 0 ? j.v[m].first : -1; e >= 0; e = j.v[e].next)
+    n++;
+  if (n != 1)
+    FAIL("the disc has more than one digest");
+  dig = j.v[m].first;
+  if (!json_is(&j, json_get(&j, dig, "type"), "pbkdf2") ||
+      !json_string(&j, json_get(&j, dig, "hash"), l->digest_hash, sizeof l->digest_hash) ||
+      !u32_of(&j, json_get(&j, dig, "iterations"), &l->digest_iterations) ||
+      !b64(&j, json_get(&j, dig, "salt"), l->digest_salt, sizeof l->digest_salt, &l->digest_salt_len) ||
+      !b64(&j, json_get(&j, dig, "digest"), l->digest, sizeof l->digest, &l->digest_len) || l->digest_len == 0)
+    FAIL("the disc's digest is not PBKDF2");
+  /* the key slots */
+  m = json_get(&j, 0, "keyslots");
+  for (int e = m >= 0 ? j.v[m].first : -1; e >= 0; e = j.v[e].next) {
+    int k = index_of(&j, e);
+
+    if (k < 0 || k >= LUKS_SLOTS)
+      FAIL("a key slot's number is out of range");
+    if ((why = parse_slot(&j, e, &l->slot[k])) != NULL)
+      goto done;
+  }
+  l->key_bytes = 0;
+  for (int k = 0; k < LUKS_SLOTS; k++)
+    if (l->slot[k].used) {
+      l->key_bytes = l->slot[k].key_bytes;
+      break;
+    }
+  if (l->key_bytes == 0) {
+    /* no key slot: the cipher's own length */
+    l->key_bytes = strcmp(s, "xchacha12,aes-adiantum-plain64") == 0 ? 32 : 64;
+  }
+  if ((l->cipher = cipher_of(s, l->key_bytes)) == 0)
+    FAIL("the disc is encrypted with a cipher this cannot do (aes-xts-plain64 and xchacha12,aes-adiantum-plain64 only)");
+  /* tokens: ours give the slots' roles; the rest are kept */
+  m = json_get(&j, 0, "tokens");
+  for (int e = m >= 0 ? j.v[m].first : -1; e >= 0; e = j.v[e].next) {
+    int id = index_of(&j, e);
+
+    if (json_is(&j, json_get(&j, e, "type"), "riscos-role")) {
+      char role[24];
+      int  ks = json_get(&j, e, "keyslots");
+
+      if (!json_string(&j, json_get(&j, e, "role"), role, sizeof role))
+        continue;
+      for (int k = ks >= 0 ? j.v[ks].first : -1; k >= 0; k = j.v[k].next) {
+        uint64_t slot;
+
+        if (json_u64(&j, k, &slot) && slot < LUKS_SLOTS)
+          l->slot[slot].role = strcmp(role, "recovery") == 0 ? LUKS_ROLE_RECOVERY
+                               : strcmp(role, "escrow") == 0 ? LUKS_ROLE_ESCROW
+                                                             : LUKS_ROLE_PASSPHRASE;
+      }
+    } else if (id >= 0 && l->nforeign < LUKS_FOREIGN_TOKENS && j.v[e].len < sizeof l->foreign[0]) {
+      l->foreign_id[l->nforeign] = id;
+      memcpy(l->foreign[l->nforeign], j.v[e].text, j.v[e].len);
+      l->foreign[l->nforeign][j.v[e].len] = 0;
+      l->nforeign++;
+    } else
+      FAIL("the disc's header has tokens too large to keep");
+  }
+#undef FAIL
+done:
+  free(values);
+  return why;
+}
+
+const char *luks_read(const luks_io_t *io, luks_t *l)
+{
+  uint8_t    *a = NULL, *b = NULL, *use;
+  uint64_t    sa = 0, sb = 0, size;
+  const char *why;
+
+  memset(l, 0, sizeof *l);
+  (void)read_copy(io, 0, &a, &sa);
+  /* the second copy is at hdr_size: the first's, or each size LUKS2 allows */
+  if (a != NULL)
+    (void)read_copy(io, sa, &b, &sb);
+  else {
+    static const uint64_t sizes[] = { 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304 };
+
+    for (size_t i = 0; b == NULL && i < sizeof sizes / sizeof sizes[0]; i++)
+      (void)read_copy(io, sizes[i], &b, &sb);
+  }
+  if (a == NULL && b == NULL)
+    return "no LUKS2 header with a right checksum (not LUKS2, or both copies damaged)";
+  if (a != NULL && (b == NULL || be64(a + 16) >= be64(b + 16))) {
+    use = a;
+    size = sa;
+  } else {
+    use = b;
+    size = sb;
+  }
+  l->hdr_size = size;
+  l->seqid = be64(use + 16);
+  memcpy(l->label, use + 24, 47);
+  memcpy(l->uuid, use + 168, 39);
+  memcpy(l->subsystem, use + 208, 47);
+  why = parse(l, (const char *)use + BIN_SIZE, (size_t)(size - BIN_SIZE));
+  free(a);
+  free(b);
+  return why;
+}
+
+/* --- opening ---------------------------------------------------------------------------- */
+
+static const char *try_slot(const luks_io_t *io, const luks_t *l, int k, const void *pass, size_t passlen,
+                            uint8_t *key)
+{
+  const luks_slot_t *s = &l->slot[k];
+  uint8_t            area_key[LUKS_KEY_MAX], digest[64];
+  size_t             material = (size_t)s->key_bytes * s->stripes, bytes = (material + 511) / 512 * 512;
+  uint8_t           *buf;
+  const char        *why;
+
+  if (s->kdf == LUKS_KDF_ARGON2I)
+    return "the key slot uses Argon2i, which this cannot do";
+  if ((buf = malloc(bytes)) == NULL)
+    return "no memory to open the key slot";
+  if (!io->read(io->arg, s->area_offset / 512, (uint32_t)(bytes / 512), buf)) {
+    free(buf);
+    return "the disc could not be read";
+  }
+  if ((why = derive(io, s, pass, passlen, area_key)) != NULL) {
+    free(buf);
+    return why;
+  }
+  area_crypt(s->area_cipher, area_key, s->area_key_bytes, true, buf, bytes);
+  af_merge(buf, s->key_bytes, s->stripes, key);
+  cipher_wipe(buf, bytes);
+  free(buf);
+  cipher_wipe(area_key, sizeof area_key);
+  if (l->digest_len > sizeof digest ||
+      !pbkdf2(l->digest_hash, key, s->key_bytes, l->digest_salt, l->digest_salt_len, l->digest_iterations, digest,
+              l->digest_len))
+    return "the disc's digest uses a hash this cannot do";
+  if (!cipher_equal(digest, l->digest, l->digest_len)) {
+    cipher_wipe(key, s->key_bytes);
+    return "The passphrase is not right";
+  }
+  return NULL;
+}
+
+const char *luks_unlock(const luks_io_t *io, const luks_t *l, int slot, const void *pass, size_t passlen,
+                        uint8_t *key, int *opened)
+{
+  const char *why = "The disc has no key slots";
+
+  for (int k = 0; k < LUKS_SLOTS; k++) {
+    if (!l->slot[k].used || (slot >= 0 && k != slot))
+      continue;
+    why = try_slot(io, l, k, pass, passlen, key);
+    if (why == NULL) {
+      if (opened != NULL)
+        *opened = k;
+      return NULL;
+    }
+    if (strcmp(why, "The passphrase is not right") != 0 && slot >= 0)
+      return why;
+  }
+  return why;
+}
+
+/* --- writing ----------------------------------------------------------------------------- */
+
+static size_t put(char *out, size_t size, size_t at, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+
+static size_t put(char *out, size_t size, size_t at, const char *fmt, ...)
+{
+  va_list ap;
+  int     n;
+
+  if (at >= size)
+    return size;
+  va_start(ap, fmt);
+  n = vsnprintf(out + at, size - at, fmt, ap);
+  va_end(ap);
+  return n < 0 ? size : at + (size_t)n;
+}
+
+static size_t put_b64(char *out, size_t size, size_t at, const uint8_t *p, size_t n)
+{
+  char text[100];
+
+  base64_encode(p, n, text, sizeof text);
+  return put(out, size, at, "\"%s\"", text);
+}
+
+static const char *kdf_name(int kdf)
+{
+  return kdf == LUKS_KDF_PBKDF2 ? "pbkdf2" : kdf == LUKS_KDF_ARGON2I ? "argon2i" : "argon2id";
+}
+
+/* The JSON area's text, as cryptsetup lays it out (without the spaces). */
+static bool build_json(const luks_t *l, char *out, size_t size)
+{
+  size_t at = 0;
+  bool   first = true;
+
+  at = put(out, size, at, "{\"keyslots\":{");
+  for (int k = 0; k < LUKS_SLOTS; k++) {
+    const luks_slot_t *s = &l->slot[k];
+
+    if (!s->used)
+      continue;
+    at = put(out, size, at, "%s\"%d\":{\"type\":\"luks2\",\"key_size\":%u,\"af\":{\"type\":\"luks1\",\"stripes\":%u,"
+                            "\"hash\":\"%s\"},\"area\":{\"type\":\"raw\",\"offset\":\"%llu\",\"size\":\"%llu\","
+                            "\"encryption\":\"%s\",\"key_size\":%u},\"kdf\":{\"type\":\"%s\",",
+             first ? "" : ",", k, s->key_bytes, s->stripes, s->af_hash, (unsigned long long)s->area_offset,
+             (unsigned long long)s->area_size, luks_cipher_name(s->area_cipher), s->area_key_bytes, kdf_name(s->kdf));
+    if (s->kdf == LUKS_KDF_PBKDF2)
+      at = put(out, size, at, "\"hash\":\"%s\",\"iterations\":%u,\"salt\":", s->kdf_hash, s->iterations);
+    else
+      at = put(out, size, at, "\"time\":%u,\"memory\":%u,\"cpus\":%u,\"salt\":", s->time, s->memory_kib, s->cpus);
+    at = put_b64(out, size, at, s->salt, s->salt_len);
+    at = put(out, size, at, "}");
+    if (s->priority >= 0)
+      at = put(out, size, at, ",\"priority\":%d", s->priority);
+    at = put(out, size, at, "}");
+    first = false;
+  }
+  at = put(out, size, at, "},\"tokens\":{");
+  first = true;
+  {
+    int next_id = 0;
+
+    for (int i = 0; i < l->nforeign; i++) {
+      at = put(out, size, at, "%s\"%d\":%s", first ? "" : ",", l->foreign_id[i], l->foreign[i]);
+      if (l->foreign_id[i] >= next_id)
+        next_id = l->foreign_id[i] + 1;
+      first = false;
+    }
+    for (int role = LUKS_ROLE_RECOVERY; role <= LUKS_ROLE_ESCROW; role++) {
+      bool any = false;
+
+      for (int k = 0; k < LUKS_SLOTS; k++)
+        if (l->slot[k].used && l->slot[k].role == role)
+          any = true;
+      if (!any)
+        continue;
+      at = put(out, size, at, "%s\"%d\":{\"type\":\"riscos-role\",\"role\":\"%s\",\"keyslots\":[", first ? "" : ",",
+               next_id++, role == LUKS_ROLE_RECOVERY ? "recovery" : "escrow");
+      any = false;
+      for (int k = 0; k < LUKS_SLOTS; k++)
+        if (l->slot[k].used && l->slot[k].role == role) {
+          at = put(out, size, at, "%s\"%d\"", any ? "," : "", k);
+          any = true;
+        }
+      at = put(out, size, at, "]}");
+      first = false;
+    }
+  }
+  at = put(out, size, at, "},\"segments\":{\"0\":{\"type\":\"crypt\",\"offset\":\"%llu\",\"size\":",
+           (unsigned long long)l->data_offset);
+  if (l->data_size == 0)
+    at = put(out, size, at, "\"dynamic\"");
+  else
+    at = put(out, size, at, "\"%llu\"", (unsigned long long)l->data_size);
+  at = put(out, size, at, ",\"iv_tweak\":\"%llu\",\"encryption\":\"%s\",\"sector_size\":%u}},",
+           (unsigned long long)l->iv_tweak, luks_cipher_name(l->cipher), l->sector_size);
+  at = put(out, size, at, "\"digests\":{\"0\":{\"type\":\"pbkdf2\",\"keyslots\":[");
+  first = true;
+  for (int k = 0; k < LUKS_SLOTS; k++)
+    if (l->slot[k].used) {
+      at = put(out, size, at, "%s\"%d\"", first ? "" : ",", k);
+      first = false;
+    }
+  at = put(out, size, at, "],\"segments\":[\"0\"],\"hash\":\"%s\",\"iterations\":%u,\"salt\":", l->digest_hash,
+           l->digest_iterations);
+  at = put_b64(out, size, at, l->digest_salt, l->digest_salt_len);
+  at = put(out, size, at, ",\"digest\":");
+  at = put_b64(out, size, at, l->digest, l->digest_len);
+  at = put(out, size, at, "}},\"config\":{\"json_size\":\"%llu\",\"keyslots_size\":\"%llu\"}}",
+           (unsigned long long)l->json_size, (unsigned long long)l->keyslots_size);
+  return at < size;
+}
+
+const char *luks_write(const luks_io_t *io, luks_t *l)
+{
+  uint8_t   *all;
+  size_t     size = (size_t)l->hdr_size;
+  uint8_t    sum[32];
+  sha256_t   s;
+
+  if ((all = calloc(1, size)) == NULL)
+    return "no memory for the header";
+  if (!build_json(l, (char *)all + BIN_SIZE, size - BIN_SIZE)) {
+    free(all);
+    return "the header's JSON does not fit its area";
+  }
+  l->seqid++;
+  for (int copy = 0; copy < 2; copy++) {
+    uint64_t off = copy == 0 ? 0 : l->hdr_size;
+
+    memset(all, 0, BIN_SIZE);
+    memcpy(all, copy == 0 ? "LUKS\xba\xbe" : "SKUL\xba\xbe", 6);
+    all[7] = 2;
+    put_be64(all + 8, l->hdr_size);
+    put_be64(all + 16, l->seqid);
+    memcpy(all + 24, l->label, strlen(l->label) < 47 ? strlen(l->label) : 47);
+    memcpy(all + 72, "sha256", 6);
+    if (!io->random(io->arg, all + 104, 64)) {
+      free(all);
+      return "no random numbers for the header";
+    }
+    memcpy(all + 168, l->uuid, strlen(l->uuid) < 39 ? strlen(l->uuid) : 39);
+    memcpy(all + 208, l->subsystem, strlen(l->subsystem) < 47 ? strlen(l->subsystem) : 47);
+    put_be64(all + 256, off);
+    sha256_init(&s);
+    sha256_update(&s, all, size);
+    sha256_final(&s, sum);
+    memcpy(all + 448, sum, 32);
+    if (!io->write(io->arg, off / 512, (uint32_t)(size / 512), all)) {
+      free(all);
+      return "the header could not be written";
+    }
+  }
+  free(all);
+  return NULL;
+}
+
+void luks_uuid_bytes(const luks_t *l, uint8_t out[16])
+{
+  int n = 0;
+
+  memset(out, 0, 16);
+  for (const char *p = l->uuid; *p != 0 && n < 32; p++) {
+    int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10
+          : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+
+    if (d < 0)
+      continue;
+    out[n / 2] = (uint8_t)(out[n / 2] << 4 | d);
+    n++;
+  }
+}
+
+/* A free stretch of the key slots' area for size bytes, or 0. */
+static uint64_t free_area(const luks_t *l, uint64_t size)
+{
+  uint64_t start = 2 * l->hdr_size, end = 2 * l->hdr_size + l->keyslots_size;
+
+  for (uint64_t at = start; at + size <= end; at += 4096) {
+    bool clash = false;
+
+    for (int k = 0; k < LUKS_SLOTS && !clash; k++)
+      if (l->slot[k].used && at < l->slot[k].area_offset + l->slot[k].area_size &&
+          l->slot[k].area_offset < at + size)
+        clash = true;
+    if (!clash)
+      return at;
+  }
+  return 0;
+}
+
+const char *luks_add_slot(const luks_io_t *io, luks_t *l, const uint8_t *key, const void *pass,
+                          size_t passlen, const luks_kdf_t *kdf, int role, int *made)
+{
+  luks_slot_t *s = NULL;
+  int          k;
+  size_t       material, bytes;
+  uint8_t     *buf, area_key[LUKS_KEY_MAX];
+  const char  *why;
+
+  for (k = 0; k < LUKS_SLOTS; k++)
+    if (!l->slot[k].used) {
+      s = &l->slot[k];
+      break;
+    }
+  if (s == NULL)
+    return "every key slot is in use";
+  memset(s, 0, sizeof *s);
+  s->key_bytes = l->key_bytes;
+  s->stripes = LUKS_STRIPES;
+  strcpy(s->af_hash, "sha256");
+  material = (size_t)s->key_bytes * s->stripes;
+  bytes = (material + 511) / 512 * 512;
+  s->area_size = (material + 4095) / 4096 * 4096;
+  if ((s->area_offset = free_area(l, s->area_size)) == 0)
+    return "there is no room left for another key slot";
+  s->area_cipher = l->cipher;
+  s->area_key_bytes = l->key_bytes;
+  s->kdf = kdf->kdf;
+  s->priority = -1;
+  s->role = role;
+  if (s->kdf == LUKS_KDF_PBKDF2) {
+    strcpy(s->kdf_hash, "sha256");
+    s->iterations = kdf->iterations < 1000 ? 1000 : kdf->iterations;
+  } else {
+    s->time = kdf->time < 1 ? 1 : kdf->time;
+    s->memory_kib = kdf->memory_kib < 32 ? 32 : kdf->memory_kib;
+    s->cpus = kdf->cpus < 1 ? 1 : kdf->cpus;
+  }
+  s->salt_len = 32;
+  if (!io->random(io->arg, s->salt, 32))
+    return "no random numbers for the key slot";
+  if ((buf = calloc(1, (size_t)s->area_size)) == NULL)
+    return "no memory for the key slot";
+  s->used = true;                       /* derive needs it whole */
+  if ((why = derive(io, s, pass, passlen, area_key)) != NULL || !af_split(io, key, s->key_bytes, s->stripes, buf)) {
+    s->used = false;
+    free(buf);
+    return why != NULL ? why : "no random numbers for the key slot";
+  }
+  /* the rest of the area random, so nothing tells how much of it is used */
+  if (s->area_size > material && !io->random(io->arg, buf + material, (size_t)s->area_size - material)) {
+    s->used = false;
+    free(buf);
+    return "no random numbers for the key slot";
+  }
+  area_crypt(s->area_cipher, area_key, s->area_key_bytes, false, buf, bytes);
+  cipher_wipe(area_key, sizeof area_key);
+  if (!io->write(io->arg, s->area_offset / 512, (uint32_t)(s->area_size / 512), buf)) {
+    s->used = false;
+    cipher_wipe(buf, (size_t)s->area_size);
+    free(buf);
+    return "the key slot could not be written";
+  }
+  cipher_wipe(buf, (size_t)s->area_size);
+  free(buf);
+  if ((why = luks_write(io, l)) != NULL)
+    return why;
+  if (made != NULL)
+    *made = k;
+  return NULL;
+}
+
+const char *luks_kill_slot(const luks_io_t *io, luks_t *l, int slot)
+{
+  luks_slot_t *s;
+  uint8_t     *buf;
+
+  if (slot < 0 || slot >= LUKS_SLOTS || !l->slot[slot].used)
+    return "there is no such key slot";
+  s = &l->slot[slot];
+  if ((buf = malloc((size_t)s->area_size)) == NULL)
+    return "no memory";
+  if (!io->random(io->arg, buf, (size_t)s->area_size) ||
+      !io->write(io->arg, s->area_offset / 512, (uint32_t)(s->area_size / 512), buf)) {
+    free(buf);
+    return "the key slot could not be wiped";
+  }
+  free(buf);
+  memset(s, 0, sizeof *s);
+  return luks_write(io, l);
+}
+
+bool luks_recovery_make(const luks_io_t *io, char *out)
+{
+  uint8_t r[48];
+  size_t  o = 0;
+
+  if (!io->random(io->arg, r, sizeof r))
+    return false;
+  for (int i = 0; i < 48; i++) {
+    /* 250 of each byte's 256 values map evenly onto the ten digits; the
+     * rest are redrawn */
+    while (r[i] >= 250)
+      if (!io->random(io->arg, &r[i], 1))
+        return false;
+    out[o++] = (char)('0' + r[i] % 10);
+    if (i % 6 == 5 && i != 47)
+      out[o++] = '-';
+  }
+  out[o] = 0;
+  cipher_wipe(r, sizeof r);
+  return true;
+}
+
+size_t luks_recovery_normal(const char *typed, char *out, size_t size)
+{
+  size_t n = 0;
+
+  for (; *typed != 0; typed++) {
+    if (*typed >= '0' && *typed <= '9') {
+      if (n + 1 >= size)
+        return 0;
+      out[n++] = *typed;
+    } else if (*typed != ' ' && *typed != '-')
+      return 0;
+  }
+  out[n] = 0;
+  return n == 48 ? n : 0;
+}
+
+const char *luks_format(const luks_io_t *io, luks_t *l, uint32_t cipher, uint32_t sector_size,
+                        const char *label, const void *pass, size_t passlen, const luks_kdf_t *kdf,
+                        const char *recovery, uint8_t *key)
+{
+  uint8_t     u[16], *zero;
+  const char *why;
+  char        digits[56];
+
+  if (io->sectors * 512 < LUKS_DATA_OFFSET + 1024 * 1024)
+    return "the disc is too small to encrypt (it needs more than 17 MB)";
+  memset(l, 0, sizeof *l);
+  l->hdr_size = LUKS_HDR_SIZE;
+  l->json_size = LUKS_HDR_SIZE - BIN_SIZE;
+  l->keyslots_size = LUKS_DATA_OFFSET - 2 * LUKS_HDR_SIZE;
+  l->data_offset = LUKS_DATA_OFFSET;
+  l->data_size = 0;
+  l->sector_size = sector_size;
+  l->iv_tweak = 0;
+  l->cipher = cipher;
+  l->key_bytes = luks_cipher_key_bytes(cipher);
+  snprintf(l->label, sizeof l->label, "%s", label != NULL ? label : "");
+  if (!io->random(io->arg, u, sizeof u) || !io->random(io->arg, key, l->key_bytes))
+    return "no random numbers";
+  u[6] = (uint8_t)((u[6] & 0x0F) | 0x40);           /* a version 4 (random) UUID */
+  u[8] = (uint8_t)((u[8] & 0x3F) | 0x80);
+  snprintf(l->uuid, sizeof l->uuid, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[0],
+           u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+  strcpy(l->digest_hash, "sha256");
+  l->digest_iterations = 100000;
+  l->digest_salt_len = 32;
+  l->digest_len = 32;
+  if (!io->random(io->arg, l->digest_salt, 32))
+    return "no random numbers";
+  pbkdf2_sha256(key, l->key_bytes, l->digest_salt, 32, l->digest_iterations, l->digest, 32);
+  /* the old headers and key slots go: zeros over the metadata area */
+  if ((zero = calloc(1, 1024 * 1024)) == NULL)
+    return "no memory";
+  for (uint64_t off = 0; off < LUKS_DATA_OFFSET; off += 1024 * 1024)
+    if (!io->write(io->arg, off / 512, 2048, zero)) {
+      free(zero);
+      return "the disc could not be written";
+    }
+  free(zero);
+  if ((why = luks_add_slot(io, l, key, pass, passlen, kdf, LUKS_ROLE_PASSPHRASE, NULL)) != NULL)
+    return why;
+  if (recovery != NULL) {
+    luks_kdf_t quick = { LUKS_KDF_PBKDF2, 0, 0, 0, 1000 };
+
+    if (luks_recovery_normal(recovery, digits, sizeof digits) == 0)
+      return "the recovery key is not 48 digits";
+    /* 48 random digits are about 159 bits: a slow KDF adds nothing */
+    why = luks_add_slot(io, l, key, digits, 48, &quick, LUKS_ROLE_RECOVERY, NULL);
+    cipher_wipe(digits, sizeof digits);
+    if (why != NULL)
+      return why;
+  }
+  return NULL;
+}
