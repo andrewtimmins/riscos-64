@@ -52,7 +52,7 @@ A package named "win:<id>" is a Windows program from wincatalogue
 The packaging is debcore's, the same code the host tool mkdebapp runs (one
 code base: Doc.Plans.AppStore 3).  Where things are:
 
-  AppsUnix   APPSTORE_APPS (ADFS::HardDisc.$.AppsUnix)
+  AppsUnix   APPSTORE_APPS (!AppStore sets it: <Boot$Dir>.^.AppsUnix)
   shared     /opt/unixgui/lib/aarch64-linux-gnu: a Debian library more
              than one application needs, once (the loader looks there,
              CLib dynlink.c), counted in the database
@@ -76,7 +76,21 @@ for d in (os.path.join(HERE, "debcore"), os.path.join(HERE, "..", "mkdebapp")):
         break
 
 DATA = os.environ.get("APPSTORE_DATA", "/opt/unixgui/appstore")
-APPS = os.environ.get("APPSTORE_APPS", "/ADFS/HardDisc/AppsUnix")
+def apps_dir():
+    """AppsUnix: APPSTORE_APPS, which !AppStore sets from the boot disc
+    (<Boot$Dir>.^.AppsUnix); else the first boot disc of these that has
+    one.  It was the Pinebook's ADFS::HardDisc alone, and a Pi, whose boot
+    disc is FatFS::HardDisc, installed nowhere (12/12/2026)."""
+    e = os.environ.get("APPSTORE_APPS")
+    if e:
+        return e
+    for d in ("/FatFS/HardDisc/AppsUnix", "/ADFS/HardDisc/AppsUnix", "/SDFS/HardDisc/AppsUnix"):
+        if os.path.isdir(d):
+            return d
+    return "/ADFS/HardDisc/AppsUnix"
+
+
+APPS = apps_dir()
 SHARED = os.environ.get("APPSTORE_SHARED", "/opt/unixgui/lib/aarch64-linux-gnu")
 DB = os.path.join(DATA, "installed.json")
 INSTALLED = os.path.join(DATA, "installed")
@@ -108,11 +122,36 @@ def fail(msg):
 
 
 def load_db():
+    """The installed list, less any application whose directory is not
+    there: a list copied from another machine (a !UnixGUI copied whole) or
+    an application deleted by hand is not installed (12/12/2026: a Pi 5
+    with the Pinebook's list said Chromium was installed).  Written back
+    when it changed, so the window's plain list agrees."""
     try:
         with open(DB) as f:
-            return json.load(f)
+            db = json.load(f)
     except (OSError, ValueError):
         return {"apps": {}, "libs": {}}
+    db.setdefault("apps", {})
+    db.setdefault("libs", {})
+    gone = [k for k, v in db["apps"].items() if not app_present(k, v)]
+    if gone:
+        for k in gone:
+            del db["apps"][k]
+        try:
+            save_db(db)
+        except OSError:
+            pass
+    return db
+
+
+def app_present(name, entry):
+    """Is the application's directory there: AppsUnix.!name on this
+    machine, or where it was recorded?  (A Windows one is winstore's.)"""
+    if entry.get("package", "").startswith("win:"):
+        return True
+    return os.path.isdir(os.path.join(APPS, "!" + name)) or \
+        bool(entry.get("dir")) and os.path.isdir(entry["dir"])
 
 
 def save_db(db):

@@ -302,6 +302,55 @@ class T(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env)
         return r.returncode, r.stdout
 
+    def test_installed_list_checked(self):
+        """An installed list from another machine names only what is here
+        (12/12/2026: a Pi 5 with the Pinebook's list claimed Chromium)."""
+        os.makedirs(self.p("data"), exist_ok=True)
+        os.makedirs(self.p("apps/!Here"), exist_ok=True)
+        db = {"apps": {"Here": {"package": "here", "version": "1", "dir": "/ADFS/HardDisc/AppsUnix/!Here"},
+                       "Chromium": {"package": "chromium", "version": "130",
+                                    "dir": "/ADFS/HardDisc/AppsUnix/!Chromium"}},
+              "libs": {}}
+        json.dump(db, open(self.p("data/installed.json"), "w"))
+        rc, out = self.worker("installed")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("INSTALLED\tHere\there\t1", out)
+        self.assertNotIn("Chromium", out)
+        self.assertNotIn("Chromium", open(self.p("data/installed")).read())
+
+    def test_404_refreshes_index_once(self):
+        """A package file gone from the mirror: the index fetched again once,
+        and the file the new index names fetched instead."""
+        import urllib.error
+        import debcore
+        calls = []
+
+        class A(debcore.Archive):
+            def __init__(self, refresh=False):
+                calls.append(refresh)
+                v = "2" if refresh else "1"
+                self.pk = {"x": {"Filename": "pool/x_%s.deb" % v, "Version": v, "SHA256": "", "Size": "1"}}
+                self.base = {"x": "http://mirror"}
+
+        fetched = []
+
+        def fetch(url, dest):
+            fetched.append(url)
+            if url.endswith("x_1.deb"):
+                raise urllib.error.HTTPError(url, 404, "Not Found", None, None)
+            open(dest, "wb").write(b"deb")
+
+        old = (debcore.fetch, debcore.sha256, debcore.CACHE)
+        debcore.fetch, debcore.CACHE = fetch, self.p("")
+        debcore.sha256 = lambda p: ""
+        try:
+            path = A().deb("x")
+        finally:
+            debcore.fetch, debcore.sha256, debcore.CACHE = old
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(fetched, ["http://mirror/pool/x_1.deb", "http://mirror/pool/x_2.deb"])
+        self.assertTrue(path.endswith("x_2.deb"))
+
     def test_worker_refusals(self):
         rc, out = self.worker("inspect", make_deb(self.p("x.deb"), control=CONTROL.replace("arm64", "amd64")))
         self.assertEqual(rc, 1)
