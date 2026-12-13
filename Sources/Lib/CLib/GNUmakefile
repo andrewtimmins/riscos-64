@@ -381,7 +381,7 @@ $(TESTOUT)/%$(comma)e1f: $(TESTOUT)/%.elf
 # the SDK with its own tests and installed into it, in the order they need
 # each other.  Making the SDK again starts it afresh, so they go in again.
 # C++ (gmake cxx) comes first, for HarfBuzz.
-PORTS := zlib bzip2 libpng libjpeg freetype libxml2 openssl curl harfbuzz
+PORTS := zlib bzip2 libpng libjpeg freetype libxml2 openssl curl harfbuzz libffi wayland
 
 ports: sdk cxx
 	@for p in $(PORTS); do $(MAKE) -C ../$$p install || exit 1; done
