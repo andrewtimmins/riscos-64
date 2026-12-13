@@ -24,8 +24,9 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wshadow -Wstrict-prototypes -Iwork/inc -D_DEFAULT_SOURCE -fsanitize=address,undefined
 
-all: work/weathertest work/systest
+all: work/weathertest work/systest work/panelstest
 	@mkdir -p work/shots
+	./work/panelstest
 	./work/weathertest
 	./work/systest
 	python3 -I cardrender work/shots
@@ -53,6 +54,27 @@ work/inc/syscards.h: ../h/syscards
 # The Battery, System and Network widgets (c.syscards).
 work/systest: systest.c ../c/syscards work/inc/syscards.h work/inc/wxcard.h work/inc/weather.h
 	$(CC) $(CFLAGS) -o $@ systest.c -x c ../c/syscards -lm
+
+# The panels' plain C: the placement and Panels files (c.panelfile), the
+# declared lists' checker and layout (c.paneldecl), the registry
+# (c.panelreg), with KernelLib's property lists (c.fsx).
+KLIB := ../../../Lib/KernelLib
+PANEL_HEADERS := work/inc/panelfile.h work/inc/paneldecl.h work/inc/panelreg.h work/inc/pinpanels.h work/inc/fsx.h
+
+work/inc/%.h: ../h/%
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/pinpanels.h: $(KLIB)/h/pinpanels
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/fsx.h: $(KLIB)/h/fsx
+	@mkdir -p work/inc
+	cp $< $@
+
+work/panelstest: panelstest.c ../c/panelfile ../c/paneldecl ../c/panelreg $(KLIB)/c/fsx $(PANEL_HEADERS)
+	$(CC) $(CFLAGS) -o $@ panelstest.c -x c ../c/panelfile -x c ../c/paneldecl -x c ../c/panelreg -x c $(KLIB)/c/fsx
 
 clean:
 	rm -rf work

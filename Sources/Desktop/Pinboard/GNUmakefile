@@ -38,8 +38,13 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
 all: $(WORK)/Pinboard
 
+# With KernelLib's two portable headers the task needs too (the panels'
+# numbers, h.pinpanels, and the property lists, h.fsx), which the SDK's
+# headers do not have.
 headers:
 	$(call link_headers,$(WORK)/inc)
+	@ln -sf $(abspath $(KERNELLIB))/h/pinpanels $(WORK)/inc/pinpanels.h
+	@ln -sf $(abspath $(KERNELLIB))/h/fsx $(WORK)/inc/fsx.h
 
 libraries: $(LIBRARIES)
 
@@ -76,7 +81,12 @@ TASK_OBJS := $(OBJ)/sdk/startloop.o $(OBJ)/sdk/messages.o $(OBJ)/sdk/help.o $(OB
              $(OBJ)/sdk/drag.o $(OBJ)/sdk/menu.o $(OBJ)/sdk/menuselect.o $(OBJ)/sdk/tidy.o \
              $(OBJ)/sdk/tail.o $(OBJ)/sdk/bufferi.o $(OBJ)/sdk/desktop.o $(OBJ)/sdk/wallpaper.o \
              $(OBJ)/sdk/widgets.o $(OBJ)/sdk/look.o $(OBJ)/sdk/weather.o $(OBJ)/sdk/wxcard.o \
-             $(OBJ)/sdk/syscards.o
+             $(OBJ)/sdk/syscards.o $(OBJ)/sdk/panels.o $(OBJ)/sdk/paneldraw.o $(OBJ)/sdk/panelreg.o \
+             $(OBJ)/sdk/paneldecl.o $(OBJ)/sdk/panelfile.o $(OBJ)/sdk/fsx.o
+
+$(OBJ)/sdk/fsx.o: $(KERNELLIB)/c/fsx $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/PinboardTask: $(TASK_OBJS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(TASK_OBJS)
@@ -106,11 +116,15 @@ include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
 
-$(WORK)/Pinboard.elf: $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o \
-                   $(OBJ)/resources.s.o $(TOOLS)/mk/module.ld $(LIBRARIES)
-	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
-	      $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o $(OBJ)/resources.s.o \
-	      $(LIBRARIES) $(LIBGCC)
+# The panels (Doc.Interface.PinboardPanels): the SWIs (c.modpanels) on the
+# registry (c.panelreg), the declared lists' checker (c.paneldecl) and the
+# Panels files (c.panelfile), with KernelLib's property lists (c.fsx, in
+# the library).
+MOD_OBJS := $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o $(OBJ)/modpanels.o $(OBJ)/panelreg.o \
+            $(OBJ)/paneldecl.o $(OBJ)/panelfile.o $(OBJ)/resources.s.o
+
+$(WORK)/Pinboard.elf: $(MOD_OBJS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(MOD_OBJS) $(LIBRARIES) $(LIBGCC)
 
 $(WORK)/Pinboard: $(WORK)/Pinboard.elf | tools
 	$(BIN)/modlink -o $@ $<

@@ -634,6 +634,7 @@ static void pinboard(void)
 
   load_messages("PinSetup");
   memset(&m, 0, sizeof m);
+  m.panel_sel = -1;
   snprintf(m.theme_leaf[0], 32, "Modern.Backdrop");
   snprintf(m.theme_name[0], 48, "Modern (light)");
   snprintf(m.theme_leaf[1], 32, "ModernDark.Backdrop");
@@ -767,7 +768,8 @@ static void pinboard(void)
     d.wall = PW_PAIR;
     snprintf(d.light, sizeof d.light, "ADFS::HardDisc.$.Pictures.Day");
     snprintf(d.dark, sizeof d.dark, "ADFS::HardDisc.$.Pictures.Night");
-    d.widget[0] = true;
+    pp_panels_builtin(&m);
+    d.panel_on[0] = true;
     pp_desk_file("[Classic]\nFolder 1\nMenu 1\n[Modern]\nStacks 0\n", &d, desk, sizeof desk);
     CHECK(strstr(desk, "[Classic]\nFolder 1\nMenu 1\n") != NULL && strstr(desk, "Stacks 0") == NULL);
     CHECK(strstr(desk, "[Modern]\n") != NULL && strstr(desk, "Stacks 1\n") != NULL &&
@@ -781,27 +783,57 @@ static void pinboard(void)
     pp_defaults(&c);
     pp_desk_read(desk, &c);
     CHECK(!c.modern && c.folder && c.menu && !c.stacks && c.wall == PW_BACKDROP);
-    pp_widgets_file("[Classic]\nNotes 1 5 6\n[Modern]\nClock 0 900 1000\nNotes 1 10 20\n", &d, wid, sizeof wid);
+    /* The placement file (Doc.Plans.PinboardPanels 11): this style's
+     * section written in the panels' form, the other kept as it was;
+     * today's lines read as Pinboard.<name>, so nobody's layout moves. */
+    pp_widgets_file("[Classic]\nNotes 1 5 6\n[Modern]\nClock 0 900 1000\nNotes 1 10 20\n", &m, &d, wid, sizeof wid);
     CHECK(strstr(wid, "[Classic]\nNotes 1 5 6\n") != NULL);
-    CHECK(strstr(wid, "[Modern]\nClock 1 900 1000\n") != NULL && strstr(wid, "Notes 0 10 20\n") != NULL &&
-          strstr(wid, "Weather 0 -1 -1\n") != NULL);
+    CHECK(strstr(wid, "[Modern]\nPinboard.Clock 1 1 primary 900 1000 - -\n") != NULL &&
+          strstr(wid, "Pinboard.Notes 1 0 primary 10 20 - -\n") != NULL && strstr(wid, "Pinboard.Weather") == NULL);
     c.modern = true;
-    pp_widgets_read(wid, &c);
-    CHECK(c.widget[0] && !c.widget[6]);
+    pp_widgets_read(wid, &m, &c);
+    CHECK(c.panel_on[0] && !c.panel_on[6]);
     c.modern = false;
-    pp_widgets_read(wid, &c);
-    CHECK(!c.widget[0] && c.widget[6]);
+    pp_widgets_read(wid, &m, &c);
+    CHECK(!c.panel_on[0] && c.panel_on[6]);
     /* The one Battery and network card ("Status", until 07/12/2026) is
      * the Battery, System and Network cards, the battery where it was. */
     memset(&c, 0, sizeof c);
     c.modern = true;
-    pp_widgets_read("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &c);
-    CHECK(c.widget[0] && c.widget[2] && c.widget[3] && c.widget[4] && !c.widget[6]);
-    pp_widgets_file("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &c, wid, sizeof wid);
-    CHECK(strstr(wid, "Battery 1 300 400\n") != NULL && strstr(wid, "System 1 -1 -1\n") != NULL &&
-          strstr(wid, "Network 1 -1 -1\n") != NULL && strstr(wid, "Status") == NULL);
-    pp_widgets_read("[Modern]\nStatus 1 300 400\nBattery 0 -1 -1\n", &c);
-    CHECK(!c.widget[2] && !c.widget[3]);
+    pp_widgets_read("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &m, &c);
+    CHECK(c.panel_on[0] && c.panel_on[2] && c.panel_on[3] && c.panel_on[4] && !c.panel_on[6]);
+    pp_widgets_file("[Modern]\nClock 1 -1 -1\nStatus 1 300 400\nNotes 0 -1 -1\n", &m, &c, wid, sizeof wid);
+    CHECK(strstr(wid, "Pinboard.Battery 1 1 primary 300 400 - -\n") != NULL &&
+          strstr(wid, "Pinboard.System 1 1 primary - - - -\n") != NULL &&
+          strstr(wid, "Pinboard.Network 1 1 primary - - - -\n") != NULL && strstr(wid, "Status") == NULL);
+    pp_widgets_read("[Modern]\nStatus 1 300 400\nBattery 0 -1 -1\n", &m, &c);
+    CHECK(!c.panel_on[2] && !c.panel_on[3]);
+    /* Another provider's types (from the Pinboard, Pinboard_PanelEnumerate):
+     * a second instance of a type with Multiple, and an instance of a type
+     * the page has no row for kept as it was. */
+    {
+      int row = pp_panel_add(&m, "PanelDemo.Status", "Demo status", "PanelDemo", 1,
+                             PINPANEL_INFO_RUNNING | PINPANEL_INFO_SETTINGS, 2);
+      int clock = pp_panel_add(&m, "PanelDemo.Clock", "Demo clock", "PanelDemo", 1,
+                               PINPANEL_INFO_RUNNING | PINPANEL_INFO_DRAWN | PINPANEL_INFO_MULTIPLE | PINPANEL_INFO_SETTINGS,
+                               3);
+      int again;
+
+      memset(&c, 0, sizeof c);
+      c.modern = true;
+      pp_widgets_read("[Modern]\nPinboard.Clock 1 1 primary - - - -\nPanelDemo.Clock 1 1 primary 100 900 400 400\n"
+                      "Other.Thing 1 1 primary 5 6 - -\n", &m, &c);
+      CHECK(c.panel_on[0] && c.panel_on[clock] && !c.panel_on[row] && pp_panel_row(&m, "Other.Thing", 1) < 0);
+      again = pp_panel_more(&m, &c, clock);
+      CHECK(again == clock + 1 && m.panels[again].number == 2 && c.panel_on[again]);
+      CHECK(pp_panel_more(&m, &c, row) == row && c.panel_on[row] && pp_panel_more(&m, &c, row) < 0);
+      pp_widgets_file("[Modern]\nPinboard.Clock 1 1 primary - - - -\nPanelDemo.Clock 1 1 primary 100 900 400 400\n"
+                      "Other.Thing 1 1 primary 5 6 - -\n", &m, &c, wid, sizeof wid);
+      CHECK(strstr(wid, "PanelDemo.Clock 1 1 primary 100 900 400 400\n") != NULL &&
+            strstr(wid, "Other.Thing 1 1 primary 5 6 - -\n") != NULL &&
+            strstr(wid, "PanelDemo.Clock 2 1 primary - - - -\n") != NULL &&
+            strstr(wid, "PanelDemo.Status 1 1 primary - - - -\n") != NULL);
+    }
     {
       uint32_t rgb = 0;
       char     t[16];
@@ -816,8 +848,22 @@ static void pinboard(void)
     shot("pinboard-desktop", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Show the files in my Desktop folder") && showed("Keep them arranged"));
     m.section = PP_SEC_WIDGETS;
+    /* The mock-up's state (Doc.Plans.PinboardPanels 10): the clock, the
+     * weather and the system card on, PanelDemo's status card on and two
+     * of its clocks, the second clock selected. */
+    for (int i = 0; i < m.npanels; i++)
+      m.page.panel_on[i] = false;
+    m.page.panel_on[0] = m.page.panel_on[1] = m.page.panel_on[3] = true;
+    m.page.panel_on[pp_panel_row(&m, "PanelDemo.Status", 1)] = true;
+    m.page.panel_on[pp_panel_row(&m, "PanelDemo.Clock", 1)] = true;
+    m.page.panel_on[pp_panel_row(&m, "PanelDemo.Clock", 2)] = true;
+    m.now = m.page;
+    m.panel_sel = pp_panel_row(&m, "PanelDemo.Clock", 2);
+    m.panels[m.panel_sel].handle = 7;
     shot("pinboard-widgets", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Clock and calendar") && showed("Weather for") && showed("Celsius") && !showed("Found:"));
+    CHECK(showed("Demo clock 2") && showed("PanelDemo") && showed("The desktop") && showed("Settings..."));
+    m.panel_sel = -1;
     /* The weather card's place as a name, its units, and the place the
      * Pinboard found for it (Choices:Pinboard.Weather; Andy, 06/12/2026:
      * the card did nothing, and wanted two numbers for its place). */
@@ -825,7 +871,7 @@ static void pinboard(void)
       static char   again[4096];
       pp_settings_t w = d;
 
-      w.widget[1] = true;
+      w.panel_on[1] = true;
       snprintf(w.place, sizeof w.place, "Leeds, UK");
       w.fahrenheit = true;
       pp_desk_file(NULL, &w, desk, sizeof desk);
