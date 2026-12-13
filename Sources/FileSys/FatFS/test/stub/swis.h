@@ -5,6 +5,7 @@
 #include "kernel.h"
 #define OS_VFS   0x80
 #define OS_Clock 0x7B
+#define OS_Thread 0x82  /* only fat_lock's yield, never reached single-threaded */
 #define _FLAGS     0x10
 #define _IN(i)     (1U << (i))
 #define _INR(i,j)  (~0U << (i) ^ ~0U << ((j) + 1))
