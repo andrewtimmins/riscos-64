@@ -49,7 +49,7 @@ MODS := \
   HWSupport/VirtioNet:VirtioNet HWSupport/VirtioInput:VirtioInput Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver Programmer/RemoteDebug:RemoteDebug \
   Video/Render/VDU:VDU Video/Render/SprExtend:SprExtend Video/Render/Hourglass:Hourglass \
   Video/Render/ScrBlank:ScreenBlanker Video/UserI/ScrModes:ScreenModes Video/HWSupport/RKVideo:RKVideo \
-  Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
+  Video/Render/CPUEngine:CPUEngine Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs Desktop/FilerAct:FilerAct \
   FileSys/ResFiler:ResFiler Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \

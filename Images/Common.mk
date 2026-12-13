@@ -78,9 +78,10 @@ COMMON_SOUND := \
   HWSupport/Sound/Percussion:Percussion HWSupport/Sound/SharedSound:SharedSound \
   HWSupport/Sound/SoundStream:SoundStream
 
-# The renderers and the desktop, then USB and what sits on it.
+# The CPU's 2D engine (registered before the Wimp first looks), the
+# renderers and the desktop, then USB and what sits on it.
 COMMON_DESKTOP := \
-  Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
+  Video/Render/CPUEngine:CPUEngine Video/Render/Colours:ColourTrans Video/Render/Draw:Draw Video/Render/Fonts/FontManager:FontManager \
   Desktop/Wimp:Wimp Desktop/DragASprite:DragASprite Desktop/DragAnObject:DragAnObject \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs \
   FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct FileSys/ResFiler:ResFiler \

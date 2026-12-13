@@ -1,0 +1,629 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: CPUEngine, the CPU's 2D engine (Doc.Interface.
+ * Graphics2DEngines, "The CPU's engine").
+ *
+ * The registry's (OS_ScreenMode 80) last engine, at the lowest priority,
+ * so that a GPU's is always used first: the Wimp's fills, blends, scales,
+ * shadows, chains and present (the copy between banks) drawn by the CPUs
+ * when there is no GPU engine, or none ready.  It answers the same
+ * reasons with the same block (Lib.KernelLib h.gfxengine) on
+ * CPUEngine_Engine (&833C0):
+ *
+ *   0 Info    -> R0 bit 0 ready, bit 1 chains, bit 2 COPY; R1 the
+ *                generation; R2 the code in use and the CPUs ("NEON, 4
+ *                CPUs"), this engine's own
+ *   1 Attach  R1 address, R2 bytes, R3 stride, R4 width, R5 height ->
+ *                R0 a handle.  Memory every thread sees and the caller may
+ *                write: a framestore bank (OS_Screen 23), the Wimp's
+ *                window buffers, or the shared space as OS_ValidateAddress
+ *                allows it the caller; never a task's own pages, which the
+ *                other CPUs' workers cannot see.
+ *   2 Detach  R1 the handle
+ *   3 Draw    R1 the job, drawn before it returns; job_us set
+ *   4 Add     R1 the job, onto the open chain (512 at most)
+ *   5 Submit  the chain drawn, in order -> R0 its fence
+ *   6 Wait    R1 the fence -> R0 the chain's us (already done)
+ *
+ * A job, or a chain, is cut into bands of the destination's rows, each
+ * drawn by the calling thread or one of the module's workers on the
+ * other CPUs (KernelLib h.bands, OS_Worker), every job of a chain in
+ * order within a band (c.exec): so each pixel sees them in the order
+ * given.  A band's rows are drawn by the variant chosen at the start from
+ * the CPUs' feature registers (OS_SIMD 4, never a board's name): SVE2,
+ * else NEON, else plain C (c.rows, c.rowsneon, c.rowssve), each giving
+ * the same bytes (test.cpuetest); *CPUEngine Variant forces one.  What
+ * it refuses (a SCALE with the source's alpha, a source that is the
+ * destination) the Wimp draws itself, as for any engine. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#include "bands.h"
+#include "kernel.h"
+#include "modlog.h"
+#include "services.h"
+#include "simd.h"
+#include "swis.h"
+#include "threads.h"
+#include "gfxengine.h"
+
+#include "CPUEngineHdr.h"
+#include "cpueng.h"
+
+#define SURFACES   256u
+#define CHAIN_MOST 512u
+#define BAND_PIXELS 32768u                /* below two bands' worth, the caller alone */
+#define PRIORITY   (-1000)                /* the registry's last: any GPU's first */
+
+static _kernel_oserror err_handle  = { 0x833C0, "CPUEngine: no such surface" };
+static _kernel_oserror err_memory  = { 0x833C1, "CPUEngine: that memory may not be given to the CPU engine" };
+static _kernel_oserror err_refused = { 0x833C2, "CPUEngine: not done by the CPU engine" };
+static _kernel_oserror err_reason  = { 0x833C3, "CPUEngine: unknown reason" };
+static _kernel_oserror err_full    = { 0x833C4, "CPUEngine: too many surfaces" };
+static _kernel_oserror err_chain   = { 0x833C5, "CPUEngine: the chain is full" };
+static _kernel_oserror err_variant = { 0x833C6, "CPUEngine: these CPUs cannot run that code" };
+static _kernel_oserror err_syntax  = { 0x833C7, "Syntax: *CPUEngine [Variant Auto|C|NEON|SVE2 | On | Off | Bench]" };
+static _kernel_oserror err_nomem   = { 0x833C8, "CPUEngine: not enough memory" };
+
+static mtx_t             lock;            /* the reasons, one caller at a time */
+static cpue_surface_t    surfaces[SURFACES + 1];   /* handles 1 to SURFACES */
+static uint32_t          generation;
+static bands_t          *pool;
+static const cpue_rows_t *rows = &cpue_rows_c;
+static int               best = SIMD_VARIANT_C, forced = -1;
+static long              registered;
+static bool              wanted = true;   /* *CPUEngine Off clears it */
+static char              said[48];
+static gfxengine_job_t   chain[CHAIN_MOST];
+static unsigned          chain_n;
+static uint64_t          fence, fence_us;
+static unsigned long     n_jobs, n_draws, n_chains, n_refused, n_shared, n_alone;
+static uint64_t          n_px, us_all;
+
+/* Scratch for each band drawn at once: one for each CPU that may draw. */
+#define SCRATCH_MOST 16u
+static cpue_scratch_t   *scratch[SCRATCH_MOST];
+static unsigned          scratch_n;
+static volatile uint32_t scratch_busy;
+
+static const cpue_rows_t *variant_rows(int v)
+{
+  return v == SIMD_VARIANT_SVE2 ? &cpue_rows_sve2 : v == SIMD_VARIANT_NEON ? &cpue_rows_neon
+                                                                            : &cpue_rows_c;
+}
+
+static void describe(void)
+{
+  unsigned cores = bands_cores(pool);
+
+  snprintf(said, sizeof said, "%s, %u CPU%s", rows->name, cores, cores == 1 ? "" : "s");
+}
+
+static const cpue_surface_t *lookup(uint32_t h)
+{
+  return h >= 1 && h <= SURFACES && surfaces[h].base != NULL ? &surfaces[h] : NULL;
+}
+
+static uint64_t ticks(void)
+{
+  uint64_t t;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+  return t;
+}
+
+static uint64_t ticks_us(uint64_t t)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f == 0 ? 0 : t * 1000000u / f;
+}
+
+/* --- the bands ------------------------------------------------------------------------ */
+
+typedef struct {
+  const gfxengine_job_t *jobs;
+  unsigned               n;
+  int32_t                y0, y1;
+  const cpue_rows_t     *rows;
+} work_t;
+
+static cpue_scratch_t *scratch_take(unsigned *slot)
+{
+  for (;;)
+    for (unsigned i = 0; i < scratch_n; i++) {
+      uint32_t was = __atomic_load_n(&scratch_busy, __ATOMIC_ACQUIRE);
+
+      if ((was & (1u << i)) == 0 &&
+          __atomic_compare_exchange_n(&scratch_busy, &was, was | 1u << i, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE)) {
+        *slot = i;
+        return scratch[i];
+      }
+    }
+}
+
+static void scratch_give(unsigned slot)
+{
+  __atomic_and_fetch(&scratch_busy, ~(1u << slot), __ATOMIC_RELEASE);
+}
+
+/* Band k of n: its share of the rows, on whichever CPU took it, inside an
+ * FP/SIMD claim for the vector variants (the plain C if it is refused). */
+static void band(void *ctx, unsigned k, unsigned n)
+{
+  const work_t      *w = ctx;
+  int64_t            span = (int64_t)w->y1 - w->y0;
+  int32_t            a = (int32_t)(w->y0 + span * k / n), b = (int32_t)(w->y0 + span * (k + 1) / n);
+  const cpue_rows_t *r = w->rows;
+  bool               claimed = false;
+  unsigned           slot;
+  cpue_scratch_t    *t;
+
+  if (b <= a)
+    return;
+  if (r->simd) {
+    claimed = _kernel_simd_begin() == 0;
+    if (!claimed)
+      r = &cpue_rows_c;
+  }
+  t = scratch_take(&slot);
+  cpue_band(w->jobs, w->n, a, b, lookup, r, t);
+  scratch_give(slot);
+  if (claimed)
+    _kernel_simd_end();
+}
+
+/* jobs[0..n), each already checked, drawn in order: under the lock. */
+static void run(const gfxengine_job_t *jobs, unsigned n)
+{
+  work_t   w = { jobs, n, INT32_MAX, INT32_MIN, rows };
+  uint64_t px = 0;
+  unsigned bands;
+
+  for (unsigned i = 0; i < n; i++) {
+    int32_t  a, b;
+    uint64_t p;
+
+    if (cpue_job_rows(&jobs[i], lookup, &a, &b, &p)) {
+      w.y0 = a < w.y0 ? a : w.y0;
+      w.y1 = b > w.y1 ? b : w.y1;
+      px += p;
+    }
+  }
+  if (w.y1 <= w.y0)
+    return;
+  n_px += px;
+  bands = bands_for(pool, px, BAND_PIXELS);
+  if ((int64_t)bands > (int64_t)w.y1 - w.y0)
+    bands = (unsigned)(w.y1 - w.y0);
+  if (bands > scratch_n)
+    bands = scratch_n;
+  if (bands <= 1) {
+    n_alone++;
+    band(&w, 0, 1);
+  } else {
+    n_shared++;
+    bands_run(pool, band, &w, bands);
+  }
+}
+
+/* --- surfaces ------------------------------------------------------------------------- */
+
+static bool in_shared(uint64_t at, uint64_t bytes)
+{
+  uint64_t end = at + bytes;
+
+  return (at >= 0x80000000ull && end <= 0x100000000ull) ||
+         (at >= 0x00007F0000000000ull && end <= 0x00007F8000000000ull);
+}
+
+/* Whether [at, at + bytes) is memory every thread sees and the caller may
+ * write (see the top). */
+static bool allowed(uint64_t at, uint64_t bytes)
+{
+  long base = 0, size = 0, phys = 0, kind = 0, number = 0, flags = 0;
+
+  if (at + bytes < at)
+    return false;
+  if (_swix(OS_Screen, _IN(0) | _OUTR(0, 2), 23L, &base, &size, &phys) == NULL &&
+      at >= (uint64_t)base && at + bytes <= (uint64_t)base + (uint64_t)size)
+    return true;
+  if (_swix(OS_DynamicArea, _INR(0, 1) | _OUTR(0, 1), 20L, (long)at, &kind, &number) == NULL &&
+      kind == 0) {
+    const char *name = NULL;
+    long        da_base = 0, da_size = 0;
+
+    if (_swix(OS_DynamicArea, _INR(0, 1) | _OUT(2) | _OUT(3) | _OUT(8), 2L, number, &da_size,
+              &da_base, &name) == NULL && name != NULL && strcmp(name, "Window buffers") == 0 &&
+        at >= (uint64_t)da_base && at + bytes <= (uint64_t)da_base + (uint64_t)da_size)
+      return true;
+  }
+  if (!in_shared(at, bytes))
+    return false;
+  if (_swix(OS_ValidateAddress, _INR(0, 1) | _OUT(_FLAGS), (long)at, (long)(at + bytes), &flags) !=
+      NULL)
+    return false;
+  return (flags & _C) == 0;
+}
+
+/* --- the reasons ---------------------------------------------------------------------- */
+
+static _kernel_oserror *attach(_kernel_swi_regs *r)
+{
+  uint64_t at = (uint64_t)(uintptr_t)r->r[1], bytes = (uint32_t)r->r[2];
+  uint32_t stride = (uint32_t)r->r[3], w = (uint32_t)r->r[4], h = (uint32_t)r->r[5];
+
+  if (bytes == 0 || w == 0 || h == 0 || w > CPUE_MAX_SIDE || h > CPUE_MAX_SIDE || (at & 3u) != 0 ||
+      (stride & 3u) != 0 || stride < w * 4u || (uint64_t)stride * h > bytes || !allowed(at, bytes))
+    return &err_memory;
+  for (uint32_t i = 1; i <= SURFACES; i++)
+    if (surfaces[i].base == NULL) {
+      surfaces[i].base = (uint8_t *)(uintptr_t)at;
+      surfaces[i].bytes = (uint32_t)bytes;
+      surfaces[i].stride = stride;
+      surfaces[i].width = w;
+      surfaces[i].height = h;
+      surfaces[i].shared = true;
+      r->r[0] = (long)i;
+      return NULL;
+    }
+  return &err_full;
+}
+
+static _kernel_oserror *reason(_kernel_swi_regs *r)
+{
+  switch ((uint32_t)r->r[0]) {
+    case GFXENGINE_INFO:
+      r->r[0] = (registered != 0 ? 1 : 0) | 2 | 4;
+      r->r[1] = (long)generation;
+      r->r[2] = (long)(uintptr_t)said;
+      return NULL;
+    case GFXENGINE_ATTACH:
+      return attach(r);
+    case GFXENGINE_DETACH:
+      if (lookup((uint32_t)r->r[1]) == NULL)
+        return &err_handle;
+      surfaces[(uint32_t)r->r[1]].base = NULL;
+      return NULL;
+    case GFXENGINE_DRAW: {
+      gfxengine_job_t *d = (gfxengine_job_t *)(uintptr_t)r->r[1];
+      uint64_t         t0;
+
+      if (d == NULL || ((uintptr_t)d & 3u) != 0)
+        return &err_reason;
+      if (!cpue_job_ok(d, lookup)) {
+        n_refused++;
+        return &err_refused;
+      }
+      t0 = ticks();
+      run(d, 1);
+      d->job_us = (uint32_t)ticks_us(ticks() - t0);
+      us_all += d->job_us;
+      n_jobs++;
+      n_draws++;
+      return NULL;
+    }
+    case GFXENGINE_ADD: {
+      const gfxengine_job_t *d = (const gfxengine_job_t *)(uintptr_t)r->r[1];
+
+      if (d == NULL || ((uintptr_t)d & 3u) != 0)
+        return &err_reason;
+      if (!cpue_job_ok(d, lookup)) {
+        n_refused++;
+        return &err_refused;
+      }
+      if (chain_n == CHAIN_MOST)
+        return &err_chain;
+      chain[chain_n++] = *d;
+      return NULL;
+    }
+    case GFXENGINE_SUBMIT: {
+      uint64_t t0 = ticks();
+
+      run(chain, chain_n);
+      n_jobs += chain_n;
+      n_chains++;
+      chain_n = 0;
+      fence_us = ticks_us(ticks() - t0);
+      us_all += fence_us;
+      r->r[0] = (long)++fence;
+      return NULL;
+    }
+    case GFXENGINE_WAIT:
+      r->r[0] = (uint64_t)r->r[1] == fence ? (long)fence_us : 0;
+      return NULL;
+    default:
+      return &err_reason;
+  }
+}
+
+_kernel_oserror *cpue_swi(int swi_offset, _kernel_swi_regs *r, void *pw);
+_kernel_oserror *cpue_swi(int swi_offset, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)pw;
+  if (swi_offset != 0)
+    return &err_reason;
+  mtx_lock(&lock);
+  e = reason(r);
+  mtx_unlock(&lock);
+  return e;
+}
+
+/* --- the registry --------------------------------------------------------------------- */
+
+static void announce(bool on)
+{
+  gfxengine_t b;
+
+  if (registered != 0)
+    (void)_swix(OS_ScreenMode, _INR(0, 1), (long)ScreenMode_DeregisterEngine, registered);
+  registered = 0;
+  if (!on)
+    return;
+  memset(&b, 0, sizeof b);
+  b.size = sizeof b;
+  b.flags = GFXENGINE_CHAINS | GFXENGINE_COPY | GFXENGINE_MMU;
+  b.ops = GFXENGINE_OP_FILL | GFXENGINE_OP_BLEND | GFXENGINE_OP_BLEND_ALPHA | GFXENGINE_OP_SCALE |
+          GFXENGINE_OP_SHADOW | GFXENGINE_OP_COPY | GFXENGINE_OP_SWAP_RB;
+  b.max_side = CPUE_MAX_SIDE;
+  b.limit = ~(uint64_t)0;
+  b.clips = GFXENGINE_JOB_CLIPS;
+  b.swi = CPUEngine_Engine;
+  b.priority = PRIORITY;
+  strcpy(b.name, "CPU");
+  if (_swix(OS_ScreenMode, _INR(0, 1) | _OUT(0), (long)ScreenMode_RegisterEngine, &b,
+            &registered) != NULL)
+    registered = 0;
+}
+
+void cpue_service(int service, _kernel_swi_regs *r, void *pw);
+void cpue_service(int service, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service == Service_EngineChanged && r->r[2] == GFXENGINE_REGISTRY_UP && wanted) {
+    registered = 0;
+    announce(true);
+  }
+}
+
+/* --- *CPUEngine ----------------------------------------------------------------------- */
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[240];
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(line, sizeof line, fmt, args);
+  va_end(args);
+  modlog_say(line);
+}
+
+static void choose(int v)
+{
+  rows = variant_rows(v);
+  generation++;
+  describe();
+}
+
+/* Each operation over a w x h surface, by each variant the CPUs can run,
+ * on the caller alone and then across the CPUs. */
+static _kernel_oserror *bench(void)
+{
+  enum { W = 1280, H = 720 };
+  static const char *names[] = { "fill 50%", "blend 50%", "copy", "blend src alpha",
+                                 "copy swap", "scale x2", "shadow 16" };
+  uint32_t        *a = malloc((size_t)W * H * 4u), *b = malloc((size_t)W * H * 4u);
+  const cpue_rows_t *was = rows;
+  uint32_t         ha = 0, hb = 0;
+
+  if (a == NULL || b == NULL) {
+    free(a);
+    free(b);
+    return &err_nomem;
+  }
+  for (uint32_t i = 0; i < (uint32_t)W * H; i++) {
+    a[i] = i * 2654435761u;
+    b[i] = i * 40503u ^ 0x80FF00FFu;
+  }
+  for (uint32_t i = 1; i <= SURFACES && (ha == 0 || hb == 0); i++)
+    if (surfaces[i].base == NULL) {
+      surfaces[i] = (cpue_surface_t){ (uint8_t *)(ha == 0 ? a : b), W * H * 4u, W * 4u, W, H, true };
+      if (ha == 0)
+        ha = i;
+      else
+        hb = i;
+    }
+  say("CPUEngine bench: %u x %u, ns a pixel, best of 3; one CPU, then %u", W, H, bands_cores(pool));
+  for (int v = SIMD_VARIANT_C; v <= best; v++) {
+    for (unsigned t = 0; t < sizeof names / sizeof names[0]; t++) {
+      gfxengine_job_t j;
+      uint64_t        one = ~0ull, all = ~0ull;
+
+      memset(&j, 0, sizeof j);
+      j.dst = ha; j.src = hb;
+      j.rect[2] = W; j.rect[3] = H;
+      switch (t) {
+        case 0: j.op = GFXENGINE_JOB_FILL; j.alpha = 128; j.colour = 0x336699; break;
+        case 1: j.op = GFXENGINE_JOB_BLEND; j.alpha = 128; break;
+        case 2: j.op = GFXENGINE_JOB_BLEND; j.alpha = 255; break;
+        case 3: j.op = GFXENGINE_JOB_BLEND; j.alpha = 255; j.flags = GFXENGINE_JOB_SRC_ALPHA; break;
+        case 4: j.op = GFXENGINE_JOB_BLEND; j.alpha = 255; j.flags = GFXENGINE_JOB_SWAP_RB; break;
+        case 5: j.op = GFXENGINE_JOB_SCALE; j.alpha = 255; j.sw = (W / 2) << 16; j.sh = (H / 2) << 16; break;
+        default: j.op = GFXENGINE_JOB_SHADOW; j.alpha = 128; j.size = 16;
+                 j.rect[0] = 100; j.rect[1] = 100; j.rect[2] = W - 100; j.rect[3] = H - 100;
+                 j.clip_count = 1; j.clips[0][2] = W; j.clips[0][3] = H; break;
+      }
+      rows = variant_rows(v);
+      for (int k = 0; k < 3; k++) {
+        work_t   w = { &j, 1, 0, H, rows };
+        uint64_t t0 = ticks(), t1;
+
+        band(&w, 0, 1);
+        t1 = ticks();
+        one = t1 - t0 < one ? t1 - t0 : one;
+        t0 = ticks();
+        run(&j, 1);
+        t1 = ticks();
+        all = t1 - t0 < all ? t1 - t0 : all;
+      }
+      {
+        /* ns a pixel in hundredths, without floating point (-mgeneral-regs-only). */
+        uint64_t a1 = ticks_us(one * 100000u) / ((uint64_t)W * H);
+        uint64_t a2 = ticks_us(all * 100000u) / ((uint64_t)W * H);
+
+        say("  %-5s %-16s %5llu.%02llu  %5llu.%02llu", rows->name, names[t],
+            (unsigned long long)(a1 / 100u), (unsigned long long)(a1 % 100u),
+            (unsigned long long)(a2 / 100u), (unsigned long long)(a2 % 100u));
+      }
+    }
+  }
+  rows = was;
+  surfaces[ha].base = NULL;
+  surfaces[hb].base = NULL;
+  free(a);
+  free(b);
+  return NULL;
+}
+
+_kernel_oserror *cpue_command(const char *arg, int argc, int cmd_no, void *pw);
+_kernel_oserror *cpue_command(const char *arg, int argc, int cmd_no, void *pw)
+{
+  char             w1[16] = "", w2[16] = "";
+  _kernel_oserror *e = NULL;
+
+  (void)cmd_no;
+  (void)pw;
+  if (argc > 0) {
+    const char *p = arg;
+
+    for (unsigned k = 0; k < 2; k++) {
+      char    *to = k == 0 ? w1 : w2;
+      unsigned n = 0;
+
+      while (*p == ' ')
+        p++;
+      while (*p > ' ' && n < 15u)
+        to[n++] = *p++;
+      to[n] = 0;
+      while (*p > ' ')
+        p++;
+    }
+  }
+  mtx_lock(&lock);
+  if (argc == 0) {
+    unsigned used = 0;
+    uint64_t caps2 = 0;
+    unsigned vl = 0;
+    uint64_t caps = _kernel_simd_module_features(&caps2, &vl);
+
+    for (uint32_t i = 1; i <= SURFACES; i++)
+      used += surfaces[i].base != NULL;
+    say("CPUEngine: %s; %s (%s), priority %d, CPUEngine_Engine &%X",
+        registered != 0 ? "registered as the 2D engine \"CPU\"" : "not registered (*CPUEngine On)",
+        said, forced < 0 ? "chosen from the CPUs' features" : "forced by *CPUEngine Variant",
+        PRIORITY, (unsigned)CPUEngine_Engine);
+    say("  the CPUs have: Advanced SIMD %s, SVE %s, SVE2 %s%s (OS_SIMD 4); the best: %s",
+        (caps & SIMD_ASIMD) != 0 ? "yes" : "no", (caps & SIMD_SVE) != 0 ? "yes" : "no",
+        (caps2 & SIMD2_SVE2) != 0 ? "yes" : "no", vl != 0 ? ", vectors" : "",
+        variant_rows(best)->name);
+    if (vl != 0)
+      say("  SVE vectors of %u bits", vl * 8u);
+    say("  %u surfaces; %lu jobs in %lu Draws and %lu chains, %llu pixels, %llu us in all; "
+        "%lu refused (the Wimp drew them)", used, n_jobs, n_draws, n_chains,
+        (unsigned long long)n_px, (unsigned long long)us_all, n_refused);
+    say("  %lu shared across the CPUs, %lu drawn by the caller alone", n_shared, n_alone);
+  } else if (strcasecmp(w1, "Variant") == 0) {
+    int v = strcasecmp(w2, "C") == 0 ? SIMD_VARIANT_C : strcasecmp(w2, "NEON") == 0 ? SIMD_VARIANT_NEON
+            : strcasecmp(w2, "SVE2") == 0 ? SIMD_VARIANT_SVE2 : strcasecmp(w2, "Auto") == 0 ? -1 : -2;
+
+    if (v == -2)
+      e = &err_syntax;
+    else if (v > best)
+      e = &err_variant;
+    else {
+      forced = v;
+      choose(v < 0 ? best : v);
+      say("CPUEngine: %s", said);
+    }
+  } else if (strcasecmp(w1, "On") == 0 && argc == 1) {
+    wanted = true;
+    announce(true);
+  } else if (strcasecmp(w1, "Off") == 0 && argc == 1) {
+    wanted = false;
+    announce(false);
+  } else if (strcasecmp(w1, "Bench") == 0 && argc == 1) {
+    e = bench();
+  } else {
+    e = &err_syntax;
+  }
+  mtx_unlock(&lock);
+  return e;
+}
+
+/* --- start and end -------------------------------------------------------------------- */
+
+_kernel_oserror *cpue_init(const char *tail, int podule, void *pw);
+_kernel_oserror *cpue_init(const char *tail, int podule, void *pw)
+{
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  mtx_init(&lock, mtx_plain);
+  pool = bands_start("CPUEngine bands");
+  for (scratch_n = 0; scratch_n < bands_cores(pool) && scratch_n < SCRATCH_MOST; scratch_n++)
+    if ((scratch[scratch_n] = malloc(sizeof (cpue_scratch_t))) == NULL)
+      break;
+  if (scratch_n == 0) {
+    bands_stop(pool);
+    pool = NULL;
+    return &err_nomem;
+  }
+  best = _kernel_simd_variant();
+  generation = (uint32_t)ticks() | 1u;
+  choose(best);
+  announce(true);
+  say("CPUEngine: %s (from the CPUs' feature registers); %s", said,
+      registered != 0 ? "registered as a 2D engine at the lowest priority (OS_ScreenMode 80)"
+                      : "NOTICE: the 2D engine registry refused it");
+  return NULL;
+}
+
+_kernel_oserror *cpue_final(int fatal, int podule, void *pw);
+_kernel_oserror *cpue_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  announce(false);
+  bands_stop(pool);
+  pool = NULL;
+  for (unsigned i = 0; i < scratch_n; i++)
+    free(scratch[i]);
+  scratch_n = 0;
+  return NULL;
+}
