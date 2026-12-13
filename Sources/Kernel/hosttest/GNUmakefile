@@ -27,6 +27,7 @@
 #   lz4test     c.lz4: compressed memory's compressor, round trips of pages
 #   hyptest     c.hypdecode and c.stage2: the hypervisor's syndrome decoding and its tables
 #   lsesstest   h.loginrule: where a task's login session comes from, who sets it
+#   seektest    h.sourceseek: a sized source's seek (a PRIME descriptor), Linux's dma-buf rules
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -34,7 +35,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -84,6 +85,10 @@ work/ticktest: ticktest.c ../c/tick ../h/tick $(wildcard ticks/*.h) | work/inc
 
 work/hyptest: hyptest.c ../c/hypdecode ../c/stage2 ../h/hypdecode ../h/stage2 ../../Arch/AArch64/h/hyp | work/inc
 	$(CC) $(CFLAGS) -D_POSIX_C_SOURCE=200809L -o $@ hyptest.c -x c ../c/hypdecode ../c/stage2 -x none
+
+work/seektest: seektest.c ../h/sourceseek | work/inc
+	@ln -sf $(KH)/sourceseek work/inc/sourceseek.h
+	$(CC) $(CFLAGS) -o $@ seektest.c
 
 work/lsesstest: lsesstest.c ../h/loginrule | work/inc
 	@ln -sf $(KH)/loginrule work/inc/loginrule.h
