@@ -66,3 +66,17 @@ work/v7e/v7etest,e1f: work/v7e/v7etest
 	$(STRIP) -o $@ $<
 
 .PHONY: v7etest
+
+# The render path (c.v7rnd, h.v7rshaders), compute for SCALE: run on the
+# Pi 5 as v7etest is (Doc.Plans.Pi5GPU 12).
+v7rtest: work/v7e/v7rtest,e1f
+
+work/v7e/v7rtest: v7rtest.c ../c/v7rnd ../c/v7eng ../c/qpu ../h/v7rnd ../h/v7rshaders ../h/v7eng ../h/v7shaders ../h/engine
+	@mkdir -p work/v7e/inc
+	for h in engine v7eng v7shaders v7rnd v7rshaders qpu vc4_qpu_defines; do ln -sf ../../../../h/$$h work/v7e/inc/$$h.h; done
+	$(CC) -O2 -Wall -Wextra -Werror -Iwork/v7e/inc -o $@ v7rtest.c -x c ../c/v7rnd -x c ../c/v7eng -x c ../c/qpu
+
+work/v7e/v7rtest,e1f: work/v7e/v7rtest
+	$(STRIP) -o $@ $<
+
+.PHONY: v7rtest
