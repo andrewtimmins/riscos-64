@@ -220,6 +220,19 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	    test/adfs-$$fmt.pattern test/adfs-$$fmt.input; \
 	  python3 test/checkadfs $(WORK)/$$img.img $$fmt; \
 	done
+	# CDFS (Doc.Interface.Discs, "Optical discs"): an ISO image made here,
+	# as the disc in a USB CD-ROM drive (QEMU's usb-bot with a scsi-cd: SCSI
+	# MMC, 2048-byte sectors, READ TOC), mounted, read, listed by
+	# *CDDevices, and ejected.  Needs genisoimage on the host.
+	@rm -rf $(WORK)/cdtree && mkdir -p $(WORK)/cdtree/Dir && \
+	  printf "This disc was made on the host for RiscOS-64's CDFS test.\n" \
+	    > $(WORK)/cdtree/ReadMe.txt && printf 'prog' > $(WORK)/cdtree/Prog,ff8 && \
+	  head -c 100000 /dev/zero > $(WORK)/cdtree/Dir/Zeros && \
+	  genisoimage -quiet -R -J -V RISCOS64CD -o $(WORK)/cdfs.iso $(WORK)/cdtree
+	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	  -drive if=none,id=cd,file=$(WORK)/cdfs.iso,format=raw,media=cdrom,readonly=on \
+	  -device usb-bot,id=bot -device scsi-cd,bus=bot.0,drive=cd" sh test/boot \
+	  $(WORK)/test-prompt/kernel8.img test/cdfs.pattern test/cdfs.input
 	@set -e; for t in $(FAULT_TESTS); do \
 	  QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot $(WORK)/test-$$t/kernel8.img \
 	    test/$$t.pattern; \
