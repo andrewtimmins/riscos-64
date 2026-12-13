@@ -112,7 +112,7 @@ TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
              $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o \
              $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o $(OBJ)/sdk/binicon.o \
-             $(OBJ)/sdk/toolbar.o $(OBJ)/sdk/fsx.o
+             $(OBJ)/sdk/toolbar.o $(OBJ)/sdk/fsx.o $(OBJ)/sdk/safeboot.o
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 

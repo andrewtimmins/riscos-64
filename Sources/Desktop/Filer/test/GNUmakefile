@@ -21,10 +21,11 @@
 WORK := work
 
 .PHONY: all clean
-all: $(WORK)/thumbtest $(WORK)/bintest
+all: $(WORK)/thumbtest $(WORK)/bintest $(WORK)/safebootest
 	python3 mkgifs $(WORK)
 	$(WORK)/thumbtest $(WORK)
 	$(WORK)/bintest
+	$(WORK)/safebootest
 
 $(WORK)/inc/thumbname.h: ../h/thumbname
 	@mkdir -p $(WORK)/inc
@@ -41,6 +42,11 @@ $(WORK)/thumbtest: c/thumbtest ../c/thumbname ../c/gif $(WORK)/inc/thumbname.h $
 $(WORK)/bintest: c/bintest ../h/binpath
 	@mkdir -p $(WORK)
 	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ -x c c/bintest
+
+# Which lines of a !Boot the Filer runs on sight from elsewhere (h.safeboot).
+$(WORK)/safebootest: c/safebootest ../h/safeboot
+	@mkdir -p $(WORK)
+	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ -x c c/safebootest
 
 clean:
 	rm -rf $(WORK)
