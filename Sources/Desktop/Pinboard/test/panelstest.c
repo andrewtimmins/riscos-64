@@ -259,6 +259,14 @@ static void registry(void)
                     &clock) == 0);
   CHECK(pr_register(&r, &task, PINPANEL_REG_INPROC, "Fake", "Pinboard", NULL, NULL, &demo) ==
         PinPanel_ErrBadHandle);
+  /* a second session's Pinboard registers its own too */
+  {
+    pr_caller_t pinboard2 = { &s2, 2, false, true };
+    int32_t     again;
+
+    CHECK(pr_register(&r, &pinboard2, PINPANEL_REG_INPROC | PINPANEL_REG_DRAWN, "Clock", "Pinboard", NULL, NULL,
+                      &again) == 0 && again == clock);
+  }
   /* a task's, in its session only */
   CHECK(pr_register(&r, &task, 0, "Status", "Demo", NULL, NULL, &demo) == 0);
   CHECK(pr_register(&r, &task, 0, "Bad.Name", "Demo", NULL, NULL, &demo2) == PinPanel_ErrBadName);
