@@ -1,0 +1,308 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* module.c: VEncSoft, VideoEncode's software H.264 engine (Doc.Plans.
+ * VideoEngines 4).
+ *
+ * One HAL device, a venc_engine_t (VideoEncode h.vencengine), flagged
+ * VENC_ENGINE_SOFTWARE so VideoEncode takes it only where no hardware
+ * engine can: the Pi 5 and the RK3399 (whose VEPU2 is not driven yet).
+ * A session is an OpenH264 encoder (c.swenc) and an input buffer the
+ * front end converts the program's pictures into (I420 or NV12, at the
+ * pitch layout gives); encode runs in the caller's thread, inside a claim
+ * of the SIMD unit, and returns the picture's access unit.  Sessions are
+ * independent, so several encode on several CPUs at once. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "time.h"
+
+#include "VEncSoftHdr.h"
+#include "swenc.h"
+#include "vencengine.h"
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+#define FOURCC_NV12 VDEC_FOURCC('N', 'V', '1', '2')
+#define FOURCC_YU12 VDEC_FOURCC('Y', 'U', '1', '2')
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static void say_line(const char *line) { modlog_say(line); }
+
+static uint64_t now_us(void)
+{
+  struct timespec t;
+  timespec_get(&t, TIME_UTC);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+typedef struct session {
+  swenc_t  *enc;
+  uint32_t  width, height, stride, rows, bytes, fourcc;
+  uint8_t  *input;                        /* the front end converts into this */
+  uint8_t  *chroma;                       /* NV12's chroma as I420's U and V */
+  uint32_t  pictures;
+  uint64_t  us, out_bytes;
+  struct session *next;
+} session_t;
+
+static volatile uint32_t open_sessions;
+static bool              added;
+
+static void layout_of(const venc_engine_params_t *p, uint32_t *stride, uint32_t *rows,
+                      uint32_t *bytes)
+{
+  *stride = (p->width + 31u) & ~31u;
+  *rows = (p->height + 15u) & ~15u;
+  *bytes = *stride * *rows * 3u / 2u;
+}
+
+static void e_layout(venc_engine_t *e, const venc_engine_params_t *p, uint32_t *stride, uint32_t *rows,
+                     uint32_t *bytes)
+{
+  (void)e;
+  layout_of(p, stride, rows, bytes);
+}
+
+static void *e_open(venc_engine_t *e, const venc_engine_params_t *p, const char **why)
+{
+  session_t     *s;
+  swenc_params_t q;
+  (void)e;
+  if (p->fourcc != FOURCC_YU12 && p->fourcc != FOURCC_NV12) {
+    *why = "VEncSoft takes YU12 or NV12";
+    return NULL;
+  }
+  if ((s = calloc(1, sizeof *s)) == NULL) {
+    *why = "no memory";
+    return NULL;
+  }
+  s->width = p->width;
+  s->height = p->height;
+  s->fourcc = p->fourcc;
+  layout_of(p, &s->stride, &s->rows, &s->bytes);
+  s->input = malloc(s->bytes);
+  if (p->fourcc == FOURCC_NV12)
+    s->chroma = malloc(s->stride * s->rows / 2u);
+  if (s->input == NULL || (p->fourcc == FOURCC_NV12 && s->chroma == NULL)) {
+    free(s->input);
+    free(s->chroma);
+    free(s);
+    *why = "no memory for the input";
+    return NULL;
+  }
+  memset(&q, 0, sizeof q);
+  q.width = p->width;
+  q.height = p->height;
+  q.bitrate = p->bitrate;
+  q.fps_milli = p->fps_milli;
+  q.gop = p->gop;
+  q.baseline = (p->flags & 1u) != 0;
+  q.level31 = (p->flags & 2u) != 0;
+  if (_kernel_simd_begin() != 0)
+    *why = "the SIMD unit was refused";
+  else {
+    s->enc = swenc_open(&q, say_line, why);
+    _kernel_simd_end();
+  }
+  if (s->enc == NULL) {
+    free(s->input);
+    free(s->chroma);
+    free(s);
+    return NULL;
+  }
+  __atomic_add_fetch(&open_sessions, 1u, __ATOMIC_RELAXED);
+  say("VEncSoft: a session opened, %ux%u %s, %u bit/s, an IDR every %u", (unsigned)p->width,
+      (unsigned)p->height, q.baseline ? "Constrained Baseline" : "Main", (unsigned)p->bitrate,
+      (unsigned)p->gop);
+  return s;
+}
+
+static void e_close(venc_engine_t *e, void *session)
+{
+  session_t *s = session;
+  (void)e;
+  if (s == NULL)
+    return;
+  if (_kernel_simd_begin() == 0) {
+    swenc_close(s->enc);
+    _kernel_simd_end();
+  }
+  say("VEncSoft: a session closed: %u pictures, %llu KB, %llu ms of CPU", (unsigned)s->pictures,
+      (unsigned long long)(s->out_bytes / 1024u), (unsigned long long)(s->us / 1000u));
+  free(s->input);
+  free(s->chroma);
+  free(s);
+  __atomic_sub_fetch(&open_sessions, 1u, __ATOMIC_RELAXED);
+}
+
+static uint8_t *e_input(venc_engine_t *e, void *session, uint32_t *bytes)
+{
+  session_t *s = session;
+  (void)e;
+  if (s == NULL) {
+    *bytes = 0;
+    return NULL;
+  }
+  *bytes = s->bytes;
+  return s->input;
+}
+
+static int e_encode(venc_engine_t *e, void *session, const venc_buf_t *src, uint32_t bytes,
+                    int64_t pts_us, bool force_key, const uint8_t **au, uint32_t *au_bytes, bool *key,
+                    uint32_t *us)
+{
+  session_t     *s = session;
+  const uint8_t *y, *u, *v;
+  uint64_t       t0 = now_us();
+  int            r;
+  (void)e;
+  if (s == NULL)
+    return -EINVAL;
+  y = src != NULL ? (const uint8_t *)src->logical + src->offset : s->input;
+  if (bytes < s->bytes)
+    return -EINVAL;
+  if (_kernel_simd_begin() != 0)
+    return -EBUSY;
+  if (s->fourcc == FOURCC_NV12) {
+    /* NV12's interleaved chroma into I420's planes (OpenH264 takes I420). */
+    const uint8_t *c = y + s->stride * s->rows;
+    uint8_t       *cu = s->chroma, *cv = s->chroma + (s->stride / 2u) * (s->rows / 2u);
+    for (uint32_t r2 = 0; r2 < s->rows / 2u; r2++)
+      for (uint32_t k = 0; k < s->stride / 2u; k++) {
+        cu[r2 * (s->stride / 2u) + k] = c[r2 * s->stride + 2u * k];
+        cv[r2 * (s->stride / 2u) + k] = c[r2 * s->stride + 2u * k + 1u];
+      }
+    u = cu;
+    v = cv;
+  } else {
+    u = y + s->stride * s->rows;
+    v = u + (s->stride / 2u) * (s->rows / 2u);
+  }
+  r = swenc_encode(s->enc, y, u, v, s->stride, s->stride / 2u, pts_us, force_key, au, au_bytes, key);
+  _kernel_simd_end();
+  *us = (uint32_t)(now_us() - t0);
+  s->us += *us;
+  if (r != 0)
+    return -EIO;
+  s->pictures++;
+  s->out_bytes += *au_bytes;
+  return 0;
+}
+
+static void e_describe(venc_engine_t *e, void (*out)(const char *line))
+{
+  char line[120];
+  (void)e;
+  snprintf(line, sizeof line, "  OpenH264 2.7.0 on the CPU (NEON): %u session%s open",
+           (unsigned)open_sessions, open_sessions == 1 ? "" : "s");
+  out(line);
+}
+
+static int  dev_activate(hal_device_t *d) { (void)d; return 1; }
+static void dev_deactivate(hal_device_t *d) { (void)d; }
+static void dev_reset(hal_device_t *d) { (void)d; }
+static int  dev_sleep(hal_device_t *d, int state) { (void)d; (void)state; return 0; }
+
+static venc_engine_t engine = {
+  .dev = {
+    .type = HALDeviceType_Video | HALDeviceVideo_Encoder,
+    .id = HALDeviceID_VEnc_Software,
+    .location = 0,
+    .version = 0x00010000u,
+    .description = "H.264 encoding on the CPU (OpenH264)",
+    .activate = dev_activate,
+    .deactivate = dev_deactivate,
+    .reset = dev_reset,
+    .sleep = dev_sleep,
+    .device = -1,
+  },
+  .version = VENC_ENGINE_VERSION,
+  .flags = VENC_ENGINE_SOFTWARE,
+  .codecs = VENC_CODEC_H264,
+  .max_width = 4096,
+  .max_height = 2304,
+  .name = "CPU H.264 (OpenH264)",
+  .short_name = "CPU H.264",
+  .layout = e_layout,
+  .open = e_open,
+  .close = e_close,
+  .input = e_input,
+  .encode = e_encode,
+  .encode_ahead = NULL,
+  .describe = e_describe,
+};
+
+_kernel_oserror *ves_init(const char *tail, int podule, void *pw);
+_kernel_oserror *ves_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  (void)tail;
+  (void)podule;
+  (void)pw;
+  if ((_kernel_simd_features() & SIMD_ASIMD) == 0) {
+    say("VEncSoft: this CPU has no Advanced SIMD, which OpenH264 is built for: not offered");
+    return NULL;
+  }
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL) {
+    say("VEncSoft: the engine could not be added: %s", e->errmess);
+    return e;
+  }
+  added = true;
+  say("VEncSoft: H.264 encoding on the CPU (OpenH264 2.7.0), for machines no encoder is driven on");
+  return NULL;
+}
+
+/* VideoEncode closes its sessions on this engine at the Service_Hardware
+ * the removal makes; a session still open stops the module going. */
+_kernel_oserror *ves_final(int fatal, int podule, void *pw);
+_kernel_oserror *ves_final(int fatal, int podule, void *pw)
+{
+  static const struct { uint32_t n; char m[48]; } busy = { 0u, "VEncSoft is encoding: close its sessions first" };
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove);
+  added = false;
+  if (open_sessions != 0) {
+    if (_swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd) == NULL)
+      added = true;
+    return (_kernel_oserror *)(void *)&busy;
+  }
+  return NULL;
+}

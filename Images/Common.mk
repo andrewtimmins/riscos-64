@@ -74,7 +74,8 @@ COMMON_PCI := HWSupport/PCI:PCI
 # of every board alike: for a release image until Andy has decided the
 # H.264 patent pool question (Doc.Plans.VideoEngines 4).
 VIDEO_SOFT_CODECS ?= 1
-COMMON_VIDEO_SOFT := $(if $(filter 1,$(VIDEO_SOFT_CODECS)),Video/HWSupport/VDecSoft:VDecSoft)
+COMMON_VIDEO_SOFT := $(if $(filter 1,$(VIDEO_SOFT_CODECS)),Video/HWSupport/VDecSoft:VDecSoft \
+                       Video/HWSupport/VEncSoft:VEncSoft)
 
 # The sound system above the controllers, in 5.30's order (SoundDMA_HAL,
 # SoundControl, SoundChannels, SoundScheduler, the voices), then SharedSound
