@@ -106,11 +106,15 @@ include $(TOOLS)/mk/resources.mk
 
 all: $(RES_SOURCES)
 
-$(WORK)/Pinboard.elf: $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o \
-                   $(OBJ)/resources.s.o $(TOOLS)/mk/module.ld $(LIBRARIES)
-	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
-	      $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o $(OBJ)/resources.s.o \
-	      $(LIBRARIES) $(LIBGCC)
+# The panels (Doc.Interface.PinboardPanels): the SWIs (c.modpanels) on the
+# registry (c.panelreg), the declared lists' checker (c.paneldecl) and the
+# Panels files (c.panelfile), with KernelLib's property lists (c.fsx, in
+# the library).
+MOD_OBJS := $(OBJ)/PinboardHdr.o $(OBJ)/module.o $(OBJ)/bufferi.o $(OBJ)/modpanels.o $(OBJ)/panelreg.o \
+            $(OBJ)/paneldecl.o $(OBJ)/panelfile.o $(OBJ)/resources.s.o
+
+$(WORK)/Pinboard.elf: $(MOD_OBJS) $(TOOLS)/mk/module.ld $(LIBRARIES)
+	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ $(MOD_OBJS) $(LIBRARIES) $(LIBGCC)
 
 $(WORK)/Pinboard: $(WORK)/Pinboard.elf | tools
 	$(BIN)/modlink -o $@ $<
