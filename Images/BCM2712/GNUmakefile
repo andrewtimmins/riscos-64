@@ -56,7 +56,7 @@ BOARD    := BCM2712
 # framestore at the firmware's one mode.  VideoCore for *HVS and its
 # reports (each asks the HAL, and says so when the firmware has the
 # display).  HDMI1Display, HDMI 1 as a further display when the HAL has
-# taken it, which otherwise refuses to start with one line saying why.
+# taken it, which otherwise starts driving nothing, with one line saying why.
 BOARD_DISPLAY := Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
                  Video/HWSupport/HDMI1Display:HDMI1Display
 # V3D, the V3D 7.1's driver when HAL_GPU says so (Doc.Plans.Pi5GPU 3.1).
@@ -64,12 +64,13 @@ BOARD_DISPLAY := Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore
 # VideoEngines); H.264 decode and all encoding are Common.mk's software
 # engines (VDecSoft, VEncSoft), as the Pi 5 has no block for them.
 # RP1Camera, the CAM/DISP connectors' camera engine (HAL_Camera, Camera
-# h.camengine), refusing with a line in the log when no sensor answers.
+# h.camengine), which starts with no camera plugged in (one line in the
+# log) and finds one when a program asks for cameras.
 BOARD_GPU := Video/HWSupport/V3D:V3D Video/HWSupport/VDecRPIVID:VDecRPIVID \
              HWSupport/RP1Camera:RP1Camera
 # HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), and
 # RP1Sound on the header's I2S where an overlay or a boot word names a codec
-# (HAL c.audio; without one it refuses to start, a line in the log).  No
+# (HAL c.audio; without one it starts with no device, a line in the log).  No
 # BCMSound: the Pi 5 has no jack.
 BOARD_SOUND := HWSupport/Sound/HDMIAudio:HDMIAudio HWSupport/Sound/RP1Sound:RP1Sound
 # Ethernet (EtherGEM, RP1's GEM), before Wi-Fi and the stack.
