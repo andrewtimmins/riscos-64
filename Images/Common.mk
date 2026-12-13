@@ -125,8 +125,14 @@ COMMON_LATE := \
 # as on 5.30), PerfTest (*RMLoaded for a measurement).
 COMMON_BUILD := Networking/NetTime:NetTime Utilities/PerfTest:PerfTest
 
-COMMON_ROM := $(COMMON_CORE) $(COMMON_PCI) $(COMMON_VIDEO_SOFT) $(COMMON_SOUND) $(COMMON_DESKTOP) \
-              $(COMMON_LATE)
+# The video front ends (Doc.Plans.VideoEngines): one build for every board,
+# after BOARD_GPU's engine modules (VDec*, VEnc*) and the software ones,
+# which they find as HAL devices; a board with no engine has /dev/video10
+# say ENODEV.
+COMMON_VIDEO := Video/HWSupport/VideoDecode:VideoDecode Video/HWSupport/VideoEncode:VideoEncode
+
+COMMON_ROM := $(COMMON_CORE) $(COMMON_PCI) $(COMMON_VIDEO_SOFT) $(COMMON_VIDEO) $(COMMON_SOUND) \
+              $(COMMON_DESKTOP) $(COMMON_LATE)
 
 # --- the exceptions: Images/Parity.exceptions -------------------------------
 
@@ -139,6 +145,7 @@ common_keep = $(foreach m,$(1),$(if $(filter $(word 2,$(subst :, ,$(m))),$(COMMO
 
 ROM_LIST := $(call common_keep,$(COMMON_CORE)) $(BOARD_DISPLAY) \
             $(call common_keep,$(COMMON_PCI)) $(BOARD_GPU) $(call common_keep,$(COMMON_VIDEO_SOFT)) \
+            $(call common_keep,$(COMMON_VIDEO)) \
             $(BOARD_SOUND) $(call common_keep,$(COMMON_SOUND)) \
             $(call common_keep,$(COMMON_DESKTOP)) $(BOARD_NET) \
             $(call common_keep,$(COMMON_LATE)) $(BOARD_LATE)

@@ -1,0 +1,304 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* VDecHantro: the Hantro VDPU2 decoder (the RK3399 VPU's) as a VideoDecode
+ * engine (Doc.Plans.VideoEngines 2): stateless H.264, MPEG-2 and VP8.  The
+ * block is found through HAL_VideoCodec; the engine is a HAL device
+ * (OS_Hardware 2, HALDeviceType_Video + HALDeviceVideo_Decoder) whose
+ * record is VideoDecode's h.vdecengine vdec_engine_t.  On a machine with
+ * no such block the module refuses to start, quietly in the log. */
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "modlog.h"
+
+#include "VDecHantroHdr.h"
+#include "vdecengine.h"
+#include "hantro.h"
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+/* Contiguous, uncached memory below 4 GB (PCI_RAMAlloc), the block's. */
+typedef struct {
+  void    *logical;
+  uint32_t phys, bytes;
+} dma_t;
+
+static bool dma_alloc(dma_t *d, uint32_t bytes)
+{
+  void *log = NULL;
+  long  phys = 0;
+  memset(d, 0, sizeof *d);
+  if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)bytes, 4096L, 0L, &log, &phys) != NULL ||
+      log == NULL)
+    return false;
+  if ((uint64_t)phys + bytes > 0x100000000ull) {
+    (void)_swix(PCI_RAMFree, _IN(0), log);
+    return false;
+  }
+  d->logical = log;
+  d->phys = (uint32_t)phys;
+  d->bytes = bytes;
+  memset(log, 0, bytes);
+  return true;
+}
+
+static void dma_free(dma_t *d)
+{
+  if (d->logical != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  memset(d, 0, sizeof *d);
+}
+
+/* One block, one picture at a time. */
+static volatile uint32_t block_word;
+
+static void block_lock(void)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&block_word, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&block_word, 2L, 100000000L);
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void block_unlock(void)
+{
+  if (__atomic_fetch_sub(&block_word, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&block_word, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&block_word, 1L);
+  }
+}
+
+/* A stream's own: the auxiliary table (H.264's, or MPEG-2's quantiser
+ * matrices, or VP8's probabilities) and VP8's segment map. */
+typedef struct {
+  uint32_t codec;
+  dma_t    table, segmap;
+} session_t;
+
+static vdec_engine_t engine;
+static bool          added, opened;
+static const char   *open_failed;
+
+static int e_activate(hal_device_t *d)
+{
+  (void)d;
+  block_lock();
+  if (!opened) {
+    open_failed = hantro_open();
+    opened = open_failed == NULL;
+    if (!opened)
+      modlog_say(open_failed);
+  }
+  block_unlock();
+  return opened;
+}
+
+static void e_deactivate(hal_device_t *d)
+{
+  (void)d;
+  block_lock();
+  if (opened)
+    hantro_close();
+  opened = false;
+  block_unlock();
+}
+
+static void *e_open(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t height, uint32_t depth,
+                    const char **why)
+{
+  session_t *s;
+  (void)e;
+  (void)width;
+  (void)height;
+  if (depth > 8u) {
+    *why = "the VPU decodes 8 bits a sample only";
+    return NULL;
+  }
+  if ((s = calloc(1, sizeof *s)) == NULL) {
+    *why = "no memory";
+    return NULL;
+  }
+  s->codec = codec;
+  if (!dma_alloc(&s->table, 4096u) || (codec == VDEC_CODEC_VP8 && !dma_alloc(&s->segmap, 8192u))) {
+    dma_free(&s->table);
+    free(s);
+    *why = "no contiguous memory for the engine's tables (PCI_RAMAlloc)";
+    return NULL;
+  }
+  return s;
+}
+
+static void e_close(vdec_engine_t *e, void *session)
+{
+  session_t *s = session;
+  (void)e;
+  if (s == NULL)
+    return;
+  dma_free(&s->table);
+  dma_free(&s->segmap);
+  free(s);
+}
+
+static uint32_t e_buffer_bytes(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t h, uint32_t depth)
+{
+  uint32_t mbs = ((w + 15u) / 16u) * ((h + 15u) / 16u);
+  (void)e;
+  (void)depth;
+  if (codec == VDEC_CODEC_MPEG2)
+    return HANTRO_MPEG2_BUFFER_BYTES(mbs);
+  if (codec == VDEC_CODEC_VP8)
+    return HANTRO_VP8_BUFFER_BYTES(mbs);
+  return HANTRO_H264_BUFFER_BYTES(mbs);
+}
+
+static uint32_t e_pitch(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t depth)
+{
+  (void)e;
+  (void)codec;
+  (void)depth;
+  return (w + 15u) & ~15u;                      /* NV12 at the coded width */
+}
+
+static uint32_t phys32(const vdec_buf_t *b)
+{
+  return b->logical != NULL || b->phys != 0 ? (uint32_t)(b->phys + b->offset) : 0u;
+}
+
+static int e_decode(vdec_engine_t *e, void *session, vdec_job_t *j)
+{
+  session_t *s = session;
+  uint32_t   status = 0, us = 0, refs[H264_DPB];
+  int        r;
+
+  (void)e;
+  if (s == NULL || !opened)
+    return VDEC_NO_ENGINE;
+  if (j->stream.phys + j->length + 64u > 0x100000000ull)
+    return VDEC_ERROR;
+  block_lock();
+  switch (j->codec) {
+    case VDEC_CODEC_H264:
+      for (unsigned i = 0; i < H264_DPB; i++)
+        refs[i] = phys32(&j->refs[i]);
+      r = hantro_h264_decode(j->u.h264.pic, j->u.h264.state, (uint32_t)j->stream.phys, j->length,
+                             phys32(&j->out), refs, s->table.phys, s->table.logical, &status, &us);
+      break;
+    case VDEC_CODEC_MPEG2:
+      r = hantro_mpeg2_decode(j->u.mpeg2.seq, j->u.mpeg2.pic, (uint32_t)j->stream.phys, j->length,
+                              phys32(&j->out), phys32(&j->refs[0]), phys32(&j->refs[1]),
+                              s->table.phys, s->table.logical, &status, &us);
+      break;
+    case VDEC_CODEC_VP8:
+      if (j->u.vp8.frame->key)
+        memset(s->segmap.logical, 0, s->segmap.bytes);
+      r = hantro_vp8_decode(j->u.vp8.frame, j->u.vp8.state, (uint32_t)j->stream.phys, phys32(&j->out),
+                            phys32(&j->refs[0]), phys32(&j->refs[1]), phys32(&j->refs[2]),
+                            s->table.phys, s->table.logical, s->segmap.phys, &status, &us);
+      break;
+    default:
+      r = 1;
+      break;
+  }
+  block_unlock();
+  j->status = status;
+  j->us = us;
+  return r == 0 ? VDEC_DONE : r == 2 ? VDEC_TIMEOUT : VDEC_ERROR;
+}
+
+static void e_describe(vdec_engine_t *e, void (*say)(const char *line))
+{
+  (void)e;
+  (void)say;
+  hantro_describe();
+}
+
+static void device_set_up(void)
+{
+  memset(&engine, 0, sizeof engine);
+  engine.dev.type = HALDeviceType_Video + HALDeviceVideo_Decoder;
+  engine.dev.id = HALDeviceID_VDec_Hantro;
+  engine.dev.location = 1u << 28;               /* HALDeviceBus_Sys */
+  engine.dev.version = VDEC_ENGINE_VERSION << 16;
+  engine.dev.description = "Hantro VDPU2 video decoder";
+  engine.dev.activate = e_activate;
+  engine.dev.deactivate = e_deactivate;
+  engine.dev.device = -1;
+  engine.version = VDEC_ENGINE_VERSION;
+  engine.flags = VDEC_ENGINE_FIELDS;
+  engine.codecs = VDEC_CODEC_H264 | VDEC_CODEC_MPEG2 | VDEC_CODEC_VP8;
+  engine.max_width = 1920;
+  engine.max_height = 1088;
+  engine.capture_fourcc = VDEC_NV12;
+  engine.name = "RK3399 VPU (VDPU2)";
+  engine.open = e_open;
+  engine.close = e_close;
+  engine.buffer_bytes = e_buffer_bytes;
+  engine.pitch = e_pitch;
+  engine.decode = e_decode;
+  engine.describe = e_describe;
+}
+
+_kernel_oserror *vdh_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vdh_init(const char *tail, int podule, void *pw)
+{
+  static _kernel_oserror none = { 0x82213, "VDecHantro: this machine has no Hantro VDPU2 decoder" };
+  _kernel_oserror       *e;
+  const char            *why;
+
+  (void)tail;
+  (void)podule;
+  if ((why = hantro_probe()) != NULL) {
+    modlog_say(why);
+    return &none;
+  }
+  hantro_irq_setup(pw);
+  device_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL)
+    return e;
+  added = true;
+  return NULL;
+}
+
+_kernel_oserror *vdh_final(int fatal, int podule, void *pw);
+_kernel_oserror *vdh_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  /* VideoDecode refuses the removal while a stream uses the engine. */
+  if (added && (e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove)) != NULL)
+    return e;
+  added = false;
+  e_deactivate(&engine.dev);
+  return NULL;
+}
