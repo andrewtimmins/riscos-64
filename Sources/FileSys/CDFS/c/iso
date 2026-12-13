@@ -1,0 +1,788 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ISO 9660 (h.cdfs), with what has been added to it since 1988.
+ *
+ * The volume descriptors start at block 16 of the session: a primary one
+ * (type 1) with the root directory's record, supplementary ones (type 2),
+ * of which Joliet's is the one with the escape sequence "%/@", "%/C" or
+ * "%/E" and UCS-2 names, a boot record (type 0) for El Torito, and a
+ * terminator (type 255) (ECMA-119 8; Joliet 1995).
+ *
+ * A directory is records end to end, none crossing a block: length,
+ * where the object is and how long, its date, flags, its name, and after
+ * the name the system use area.  The first two records are the directory
+ * itself and its parent.  A file bigger than one record can describe
+ * (4 GB, level 3) is several records of the same name, all but the last
+ * flagged multi-extent.
+ *
+ * The system use area holds SUSP's entries (IEEE P1281): two letters, a
+ * length, a version, and a continuation area (CE) when there is more
+ * than a record holds.  Rock Ridge (IEEE P1282) puts a POSIX name (NM),
+ * mode, owner and links (PX), times (TF) and symbolic links (SL) there,
+ * and moves a directory deeper than ISO 9660's eight levels to a
+ * directory of its own, leaving a file in its place that points to it
+ * (CL), while the moved one is marked (RE) and not listed where it
+ * went.  Acorn's field is something else again: the last 32 bytes of a
+ * record, "ARCHIMEDES", the load and execution addresses and the
+ * attributes, whose bit 8 says the name starts "!" where ISO 9660 could
+ * only hold "_" (RISC OS 5.30 CDFS Doc.Notes, "Description of data laid
+ * on an ISO ARCHY disc").
+ *
+ * Which names a tree is read with: Rock Ridge's where the primary tree
+ * has them, else Joliet's where there is a Joliet tree, else ISO 9660's
+ * own with the version (";1") and a lone final "." taken off.
+ *
+ * An object's number: a directory's is its first block, and every
+ * record that names it (its own ".", its entry in its parent, a CL
+ * pointing at it) gives the same; anything else's is the byte on the
+ * disc where its record starts.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cdfs.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "string.h"
+
+#define FLAG_HIDDEN     0x01u
+#define FLAG_DIRECTORY  0x02u
+#define FLAG_ASSOCIATED 0x04u
+#define FLAG_MULTI      0x80u
+
+/* How far a chain of continuation areas is followed. */
+#define CE_MOST 16u
+
+static uint32_t le16(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8;
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* A record: its bytes, copied out of its block. */
+typedef struct {
+  uint8_t  raw[256];
+  unsigned length;
+  uint64_t at;                            /* its byte on the disc */
+} record_t;
+
+/* The record at byte at, or length 0 where there is none (padding at a
+ * block's end). */
+static _kernel_oserror *record_at(cdfs_volume_t *v, uint64_t at, record_t *r)
+{
+  uint8_t          block[CDFS_BLOCK];
+  unsigned         within = (unsigned)(at % CDFS_BLOCK);
+  _kernel_oserror *e;
+
+  r->length = 0;
+  r->at = at;
+  if ((e = cdfs_block(v, at / CDFS_BLOCK, block)) != NULL)
+    return e;
+  r->length = block[within];
+  if (r->length == 0)
+    return NULL;
+  if (r->length < 34u || within + r->length > CDFS_BLOCK || 33u + block[within + 32] > r->length)
+    return &cdfs_err_broken;
+  memcpy(r->raw, block + within, r->length);
+  return NULL;
+}
+
+static uint32_t extent_of(const record_t *r)
+{
+  return le32(r->raw + 2);
+}
+
+static uint32_t size_of(const record_t *r)
+{
+  return le32(r->raw + 10);
+}
+
+/* Is this "." or ".."? */
+static bool is_dot(const record_t *r)
+{
+  return r->raw[32] == 1 && (r->raw[33] == 0 || r->raw[33] == 1);
+}
+
+/* --- the system use area ------------------------------------------------- */
+
+/* Where it starts in the record: after the name and the byte that pads
+ * an even name, and after SP's LEN_SKP (but not in the root's ".", where
+ * SP itself is). */
+static unsigned su_start(const cdfs_volume_t *v, const record_t *r, bool skip)
+{
+  unsigned n = r->raw[32];
+
+  return 33u + n + ((n & 1u) == 0 ? 1u : 0u) + (skip ? v->susp_skip : 0u);
+}
+
+/* What a record's Rock Ridge entries say. */
+typedef struct {
+  bool     nm;
+  char     name[VFS_NAME_MAX + 1];
+  unsigned name_length;
+  bool     px;
+  uint32_t mode, links, uid, gid;
+  bool     sl;
+  char     link[1024];
+  unsigned link_length;
+  bool     link_open;                     /* the last component continues */
+  bool     cl, re, zf;
+  uint32_t child;
+  bool     has_mtime, has_atime, has_ctime, has_btime;
+  int64_t  mtime, atime, ctime, btime;
+  bool     sp;
+  unsigned skip;
+  bool     rr;                            /* any Rock Ridge entry at all */
+} rock_t;
+
+static void add_link(rock_t *k, const char *s, unsigned n)
+{
+  while (n-- != 0 && k->link_length + 1u < sizeof k->link)
+    k->link[k->link_length++] = *s++;
+}
+
+static void entry(rock_t *k, const uint8_t *p, unsigned len)
+{
+  if (len < 4u)
+    return;
+  if (p[0] == 'S' && p[1] == 'P' && len >= 7u && p[4] == 0xBEu && p[5] == 0xEFu) {
+    k->sp = true;
+    k->skip = p[6];
+  } else if (p[0] == 'N' && p[1] == 'M' && len >= 5u) {
+    if ((p[4] & 6u) != 0)                 /* "." or "..": not a name */
+      return;
+    for (unsigned i = 5; i < len && k->name_length + 1u < sizeof k->name; i++)
+      k->name[k->name_length++] = (char)p[i];
+    k->name[k->name_length] = 0;
+    k->nm = true;
+    k->rr = true;
+  } else if (p[0] == 'P' && p[1] == 'X' && len >= 36u) {
+    k->px = true;
+    k->mode = le32(p + 4);
+    k->links = le32(p + 12);
+    k->uid = le32(p + 20);
+    k->gid = le32(p + 28);
+    k->rr = true;
+  } else if (p[0] == 'S' && p[1] == 'L' && len >= 5u) {
+    /* Components, each flags, length, text; a component flagged
+     * "continue" goes on in the next one (or the next SL). */
+    unsigned at = 5;
+
+    k->sl = true;
+    k->rr = true;
+    while (at + 2u <= len) {
+      unsigned flags = p[at], n = p[at + 1];
+
+      if (at + 2u + n > len)
+        break;
+      if (!k->link_open && k->link_length != 0 &&
+          !(k->link_length == 1 && k->link[0] == '/'))
+        add_link(k, "/", 1);
+      if ((flags & 8u) != 0)
+        k->link_length = 0, add_link(k, "/", 1);
+      else if ((flags & 2u) != 0)
+        add_link(k, ".", 1);
+      else if ((flags & 4u) != 0)
+        add_link(k, "..", 2);
+      else
+        add_link(k, (const char *)p + at + 2, n);
+      k->link_open = (flags & 1u) != 0;
+      at += 2u + n;
+    }
+    k->link[k->link_length] = 0;
+  } else if (p[0] == 'T' && p[1] == 'F' && len >= 5u) {
+    unsigned flags = p[4], size = (flags & 0x80u) != 0 ? 17u : 7u, at = 5;
+    bool    *has[4] = { &k->has_btime, &k->has_mtime, &k->has_atime, &k->has_ctime };
+    int64_t *when[4] = { &k->btime, &k->mtime, &k->atime, &k->ctime };
+
+    k->rr = true;
+    for (unsigned bit = 0; bit < 4; bit++)
+      if ((flags & (1u << bit)) != 0) {
+        if (at + size > len)
+          return;
+        *when[bit] = size == 17u ? cdfs_time17(p + at) : cdfs_time7(p + at);
+        *has[bit] = true;
+        at += size;
+      }
+  } else if (p[0] == 'C' && p[1] == 'L' && len >= 12u) {
+    k->cl = true;
+    k->child = le32(p + 4);
+    k->rr = true;
+  } else if (p[0] == 'R' && p[1] == 'E') {
+    k->re = true;
+    k->rr = true;
+  } else if (p[0] == 'Z' && p[1] == 'F') {
+    k->zf = true;
+  } else if ((p[0] == 'R' && p[1] == 'R') || (p[0] == 'P' && p[1] == 'N') ||
+             (p[0] == 'E' && p[1] == 'R')) {
+    k->rr = true;
+  }
+}
+
+/* Every entry of a system use area, and of its continuation areas. */
+static _kernel_oserror *su_walk(cdfs_volume_t *v, const uint8_t *area, unsigned length,
+                                rock_t *k)
+{
+  uint8_t         *more = NULL;
+  _kernel_oserror *e = NULL;
+
+  for (unsigned hops = 0; hops <= CE_MOST; hops++) {
+    unsigned at = 0;
+    uint64_t next = 0;
+    uint32_t next_length = 0;
+
+    while (at + 4u <= length) {
+      unsigned n = area[at + 2];
+
+      if (n < 4u || at + n > length)
+        break;
+      if (area[at] == 'S' && area[at + 1] == 'T')
+        break;                            /* the end of the entries */
+      if (area[at] == 'C' && area[at + 1] == 'E' && n >= 28u) {
+        next = (uint64_t)le32(area + at + 4) * CDFS_BLOCK + le32(area + at + 12);
+        next_length = le32(area + at + 20);
+      } else {
+        entry(k, area + at, n);
+      }
+      at += n;
+    }
+    if (next == 0 || next_length == 0 || next_length > CDFS_BLOCK)
+      break;
+    if (more == NULL && (more = cdfs_alloc(CDFS_BLOCK)) == NULL) {
+      e = &cdfs_err_memory;
+      break;
+    }
+    if ((e = cdfs_read_bytes(v, next, more, next_length)) != NULL)
+      break;
+    area = more;
+    length = next_length;
+  }
+  if (more != NULL)
+    cdfs_free(more);
+  return e;
+}
+
+static _kernel_oserror *rock_of(cdfs_volume_t *v, const record_t *r, bool root_dot, rock_t *k)
+{
+  unsigned start;
+
+  memset(k, 0, sizeof *k);
+  if (!v->rock && !root_dot)
+    return NULL;
+  start = su_start(v, r, !root_dot);
+  if (start >= r->length)
+    return NULL;
+  return su_walk(v, r->raw + start, r->length - start, k);
+}
+
+/* --- names -------------------------------------------------------------- */
+
+/* ISO 9660's own: the version and a lone final "." off. */
+static void iso_name(const record_t *r, char *to, size_t size)
+{
+  unsigned n = r->raw[32], k = 0;
+
+  for (unsigned i = 0; i < n && k + 1u < size; i++) {
+    char c = (char)r->raw[33 + i];
+
+    if (c == ';')
+      break;
+    to[k++] = c;
+  }
+  if (k > 1 && to[k - 1] == '.')
+    k--;
+  to[k] = 0;
+}
+
+/* Joliet's: UCS-2, big-endian; anything beyond Latin-1 is "_". */
+static void joliet_name(const record_t *r, char *to, size_t size)
+{
+  unsigned n = r->raw[32] / 2u, k = 0;
+
+  for (unsigned i = 0; i < n && k + 1u < size; i++) {
+    uint32_t c = (uint32_t)r->raw[33 + 2 * i] << 8 | r->raw[34 + 2 * i];
+
+    if (c == ';')
+      break;
+    to[k++] = c > 0xFFu ? '_' : (char)c;
+  }
+  if (k > 1 && to[k - 1] == '.')
+    k--;
+  to[k] = 0;
+}
+
+/* --- objects -------------------------------------------------------------- */
+
+/* The size of a file that may be several records: this one's and every
+ * one after it while they are flagged multi-extent.  *after is the byte
+ * after the last of them. */
+static _kernel_oserror *whole_size(cdfs_volume_t *v, const record_t *first, uint64_t *size,
+                                   uint64_t *after)
+{
+  record_t         r = *first;
+  _kernel_oserror *e;
+
+  *size = size_of(&r);
+  *after = r.at + r.length;
+  for (unsigned guard = 0; (r.raw[25] & FLAG_MULTI) != 0 && guard < 65536u; guard++) {
+    uint64_t at = *after;
+
+    if ((e = record_at(v, at, &r)) != NULL)
+      return e;
+    if (r.length == 0) {                  /* on into the next block */
+      at = (at / CDFS_BLOCK + 1u) * CDFS_BLOCK;
+      if ((e = record_at(v, at, &r)) != NULL)
+        return e;
+      if (r.length == 0)
+        return &cdfs_err_broken;
+    }
+    *size += size_of(&r);
+    *after = r.at + r.length;
+  }
+  return NULL;
+}
+
+/* An object out of its record.  root_dot: the root directory's own "."
+ * record, whose system use area starts with SP and is not skipped. */
+static _kernel_oserror *object_of(cdfs_volume_t *v, const record_t *r, bool root_dot,
+                                  cdfs_object_t *o)
+{
+  rock_t           k;
+  uint64_t         after = 0;
+  uint8_t          flags = r->raw[25];
+  _kernel_oserror *e;
+
+  memset(o, 0, sizeof *o);
+  if ((e = rock_of(v, r, root_dot, &k)) != NULL)
+    return e;
+  if (v->names == CDFS_NAMES_ROCK && k.nm) {
+    memcpy(o->name, k.name, k.name_length + 1u);
+    cdfs_utf8_to_latin1(o->name);
+  }
+  else if (v->names == CDFS_NAMES_JOLIET)
+    joliet_name(r, o->name, sizeof o->name);
+  else
+    iso_name(r, o->name, sizeof o->name);
+  o->mtime = o->ctime = o->atime = cdfs_time7(r->raw + 18);
+  o->links = 1;
+
+  if ((flags & FLAG_DIRECTORY) != 0) {
+    o->kind = VFS_DIRECTORY;
+    o->ino = CDFS_INO(CDFS_INO_ISO_DIR, extent_of(r));
+    o->size = size_of(r);
+  } else if (k.cl) {
+    o->kind = VFS_DIRECTORY;              /* moved deeper than eight: it is there */
+    o->ino = CDFS_INO(CDFS_INO_ISO_DIR, k.child);
+  } else {
+    o->kind = k.sl ? VFS_SYMLINK : VFS_FILE;
+    o->ino = CDFS_INO(CDFS_INO_ISO_ENTRY, r->at);
+    if ((e = whole_size(v, r, &o->size, &after)) != NULL)
+      return e;
+    if (k.sl) {
+      cdfs_utf8_to_latin1(k.link);
+      o->size = strlen(k.link);
+    }
+  }
+  o->hidden = k.re || (flags & FLAG_ASSOCIATED) != 0;
+  if (k.px) {
+    o->posix = o->owner = true;
+    o->mode = k.mode;
+    o->uid = k.uid;
+    o->gid = k.gid;
+    o->links = k.links != 0 ? k.links : 1u;
+  }
+  if (k.has_mtime)
+    o->mtime = k.mtime;
+  if (k.has_atime)
+    o->atime = k.atime;
+  if (k.has_ctime)
+    o->ctime = k.ctime;
+  if (k.has_btime) {
+    o->btime = k.btime;
+    o->has_btime = true;
+  }
+  /* Acorn's field: the record's last 32 bytes. */
+  if (r->length >= 33u + r->raw[32] + 32u &&
+      memcmp(r->raw + r->length - 32u, "ARCHIMEDES", 10) == 0) {
+    const uint8_t *a = r->raw + r->length - 32u + 10u;
+    uint32_t       attributes = le32(a + 8);
+
+    o->acorn = true;
+    o->load = le32(a);
+    o->exec = le32(a + 4);
+    o->access = attributes & 0xFFu;
+    if ((attributes & 0x100u) != 0 && o->name[0] == '_')
+      o->name[0] = '!';
+  }
+  return NULL;
+}
+
+/* A directory's own record: its "." */
+static _kernel_oserror *dot_of(cdfs_volume_t *v, uint32_t lba, record_t *r)
+{
+  _kernel_oserror *e = record_at(v, (uint64_t)lba * CDFS_BLOCK, r);
+
+  if (e == NULL && (r->length == 0 || !is_dot(r) || (r->raw[25] & FLAG_DIRECTORY) == 0))
+    e = &cdfs_err_broken;
+  return e;
+}
+
+uint64_t cdfs_iso_root(const cdfs_volume_t *v)
+{
+  return CDFS_INO(CDFS_INO_ISO_DIR, v->root_lba);
+}
+
+_kernel_oserror *cdfs_iso_object(cdfs_volume_t *v, uint64_t ino, cdfs_object_t *o)
+{
+  record_t         r;
+  _kernel_oserror *e;
+
+  if (CDFS_INO_KIND(ino) == CDFS_INO_ISO_DIR) {
+    uint32_t lba = (uint32_t)CDFS_INO_LOW(ino);
+
+    if ((e = dot_of(v, lba, &r)) != NULL)
+      return e;
+    if ((e = object_of(v, &r, lba == v->root_lba, o)) != NULL)
+      return e;
+    o->kind = VFS_DIRECTORY;
+    o->ino = ino;
+    o->name[0] = 0;
+    o->hidden = false;
+    return NULL;
+  }
+  if (CDFS_INO_KIND(ino) != CDFS_INO_ISO_ENTRY)
+    return &cdfs_err_not_found;
+  if ((e = record_at(v, CDFS_INO_LOW(ino), &r)) != NULL)
+    return e;
+  if (r.length == 0)
+    return &cdfs_err_broken;
+  return object_of(v, &r, false, o);
+}
+
+_kernel_oserror *cdfs_iso_next(cdfs_volume_t *v, uint64_t dir, uint64_t *index,
+                               cdfs_object_t *o, bool *end)
+{
+  record_t         r;
+  uint32_t         lba, size;
+  _kernel_oserror *e;
+
+  *end = false;
+  if (CDFS_INO_KIND(dir) != CDFS_INO_ISO_DIR)
+    return &cdfs_err_not_found;
+  lba = (uint32_t)CDFS_INO_LOW(dir);
+  if ((e = dot_of(v, lba, &r)) != NULL)
+    return e;
+  size = size_of(&r);
+  if ((uint64_t)lba + (size + CDFS_BLOCK - 1u) / CDFS_BLOCK > v->blocks)
+    return &cdfs_err_broken;
+  for (;;) {
+    uint64_t at = (uint64_t)lba * CDFS_BLOCK + *index, after = 0;
+
+    if (*index >= size) {
+      *end = true;
+      return NULL;
+    }
+    if ((e = record_at(v, at, &r)) != NULL)
+      return e;
+    if (r.length == 0) {                  /* the rest of the block is padding */
+      *index = (*index / CDFS_BLOCK + 1u) * CDFS_BLOCK;
+      continue;
+    }
+    *index += r.length;
+    if (is_dot(&r))
+      continue;
+    if ((e = object_of(v, &r, false, o)) != NULL)
+      return e;
+    /* The other records of a file of several are not more files. */
+    if ((r.raw[25] & FLAG_MULTI) != 0) {
+      uint64_t whole = 0;
+
+      if ((e = whole_size(v, &r, &whole, &after)) != NULL)
+        return e;
+      *index = after - (uint64_t)lba * CDFS_BLOCK;
+    }
+    if (o->hidden)
+      continue;
+    return NULL;
+  }
+}
+
+/* A file's extents: the record at the ino, and those after it while they
+ * are flagged multi-extent.  Each in turn; *found false past the last. */
+_kernel_oserror *cdfs_iso_read(cdfs_volume_t *v, uint64_t ino, uint64_t offset, void *to,
+                               uint64_t length, uint64_t *done)
+{
+  record_t         r;
+  rock_t           k;
+  uint64_t         at, start = 0;
+  uint8_t         *out = to;
+  _kernel_oserror *e;
+
+  *done = 0;
+  if (CDFS_INO_KIND(ino) != CDFS_INO_ISO_ENTRY)
+    return &cdfs_err_not_found;
+  at = CDFS_INO_LOW(ino);
+  if ((e = record_at(v, at, &r)) != NULL)
+    return e;
+  if (r.length == 0)
+    return &cdfs_err_broken;
+  if ((e = rock_of(v, &r, false, &k)) != NULL)
+    return e;
+  if (k.zf)
+    return &cdfs_err_compressed;
+  for (unsigned guard = 0; guard < 65536u && length != 0; guard++) {
+    uint64_t extent = (uint64_t)extent_of(&r) * CDFS_BLOCK, size = size_of(&r);
+
+    if (extent / CDFS_BLOCK + (size + CDFS_BLOCK - 1u) / CDFS_BLOCK > v->blocks)
+      return &cdfs_err_broken;
+    if (offset < start + size) {
+      uint64_t within = offset - start, piece = size - within;
+
+      if (piece > length)
+        piece = length;
+      if ((e = cdfs_read_bytes(v, extent + within, out, piece)) != NULL)
+        return e;
+      out += piece;
+      *done += piece;
+      offset += piece;
+      length -= piece;
+    }
+    start += size;
+    if ((r.raw[25] & FLAG_MULTI) == 0)
+      break;
+    at = r.at + r.length;
+    if ((e = record_at(v, at, &r)) != NULL)
+      return e;
+    if (r.length == 0) {
+      at = (at / CDFS_BLOCK + 1u) * CDFS_BLOCK;
+      if ((e = record_at(v, at, &r)) != NULL)
+        return e;
+      if (r.length == 0)
+        return &cdfs_err_broken;
+    }
+  }
+  return NULL;
+}
+
+_kernel_oserror *cdfs_iso_link(cdfs_volume_t *v, uint64_t ino, char *to, uint64_t size,
+                               uint64_t *length)
+{
+  record_t         r;
+  rock_t           k;
+  _kernel_oserror *e;
+
+  if (CDFS_INO_KIND(ino) != CDFS_INO_ISO_ENTRY)
+    return &cdfs_err_not_link;
+  if ((e = record_at(v, CDFS_INO_LOW(ino), &r)) != NULL)
+    return e;
+  if (r.length == 0)
+    return &cdfs_err_broken;
+  if ((e = rock_of(v, &r, false, &k)) != NULL)
+    return e;
+  if (!k.sl)
+    return &cdfs_err_not_link;
+  cdfs_utf8_to_latin1(k.link);
+  k.link_length = (unsigned)strlen(k.link);
+  *length = k.link_length;
+  if (size != 0) {
+    uint64_t n = k.link_length < size ? k.link_length : size;
+
+    memcpy(to, k.link, n);
+  }
+  return NULL;
+}
+
+/* --- the volume descriptors ---------------------------------------------- */
+
+/* The label: d-characters, or UCS-2 on Joliet's descriptor. */
+static void label_of(const uint8_t *vd, bool joliet, char *to, size_t size)
+{
+  unsigned k = 0;
+
+  if (joliet) {
+    for (unsigned i = 0; i < 16 && k + 1u < size; i++) {
+      uint32_t c = (uint32_t)vd[40 + 2 * i] << 8 | vd[41 + 2 * i];
+
+      to[k++] = c > 0xFFu ? '_' : (char)c;
+    }
+  } else {
+    for (unsigned i = 0; i < 32 && k + 1u < size; i++)
+      to[k++] = (char)vd[40 + i];
+  }
+  while (k > 0 && (to[k - 1] == ' ' || to[k - 1] == 0))
+    k--;
+  to[k] = 0;
+}
+
+/* El Torito's catalogue: the validation entry, the default entry, then
+ * sections of further entries. */
+static void boot_catalogue(cdfs_volume_t *v, uint32_t lba)
+{
+  uint8_t  c[CDFS_BLOCK];
+  uint32_t sum = 0;
+  uint8_t  platform;
+  unsigned at;
+
+  if (lba >= v->blocks || cdfs_block(v, lba, c) != NULL)
+    return;
+  if (c[0] != 1u || c[30] != 0x55u || c[31] != 0xAAu)
+    return;
+  for (unsigned i = 0; i < 32; i += 2)
+    sum += le16(c + i);
+  if ((sum & 0xFFFFu) != 0)
+    return;
+  v->catalogue = lba;
+  platform = c[1];
+  /* The default entry. */
+  if (c[32] == 0x88u || c[32] == 0x00u) {
+    cdfs_boot_t *b = &v->boots[v->nboots++];
+
+    b->platform = platform;
+    b->bootable = c[32] == 0x88u;
+    b->media = c[33] & 0x0Fu;
+    b->sectors = (uint16_t)le16(c + 38);
+    b->lba = le32(c + 40);
+  }
+  /* Sections: a header (0x90, or 0x91 for the last), its entries. */
+  at = 64;
+  while (at + 32u <= CDFS_BLOCK && (c[at] == 0x90u || c[at] == 0x91u)) {
+    bool     last = c[at] == 0x91u;
+    unsigned count = le16(c + at + 2);
+
+    platform = c[at + 1];
+    at += 32;
+    for (unsigned i = 0; i < count && at + 32u <= CDFS_BLOCK; at += 32) {
+      if (c[at] == 0x44u)                 /* an extension of the entry before */
+        continue;
+      if (v->nboots < CDFS_BOOTS) {
+        cdfs_boot_t *b = &v->boots[v->nboots++];
+
+        b->platform = platform;
+        b->bootable = c[at] == 0x88u;
+        b->media = c[at + 1] & 0x0Fu;
+        b->sectors = (uint16_t)le16(c + at + 6);
+        b->lba = le32(c + at + 8);
+      }
+      i++;
+    }
+    if (last)
+      break;
+  }
+}
+
+_kernel_oserror *cdfs_iso_mount(cdfs_volume_t *v)
+{
+  uint8_t          vd[CDFS_BLOCK];
+  bool             primary = false, joliet = false, terminated = false;
+  uint32_t         proot = 0, psize = 0, jroot = 0, jsize = 0, space = 0, catalogue = 0;
+  char             plabel[64] = "", jlabel[64] = "";
+  _kernel_oserror *e;
+
+  v->nboots = 0;
+  v->catalogue = 0;
+  for (uint32_t i = 0; i < 64u && !terminated; i++) {
+    uint64_t lba = (uint64_t)v->session + 16u + i;
+
+    if (lba >= v->blocks)
+      break;
+    if ((e = cdfs_block(v, lba, vd)) != NULL)
+      return e;
+    if (memcmp(vd + 1, "CD001", 5) != 0) {
+      if (i == 0)
+        return &cdfs_err_broken;          /* not ISO 9660 */
+      break;                              /* UDF's descriptors follow on a bridge disc */
+    }
+    switch (vd[0]) {
+      case 0:
+        if (memcmp(vd + 7, "EL TORITO SPECIFICATION", 23) == 0)
+          catalogue = le32(vd + 0x47);
+        break;
+      case 1:
+        if (!primary && le16(vd + 128) == CDFS_BLOCK) {
+          primary = true;
+          proot = le32(vd + 156 + 2);
+          psize = le32(vd + 156 + 10);
+          space = le32(vd + 80);
+          label_of(vd, false, plabel, sizeof plabel);
+        }
+        break;
+      case 2:
+        if (!joliet && vd[88] == '%' && vd[89] == '/' &&
+            (vd[90] == '@' || vd[90] == 'C' || vd[90] == 'E') && le16(vd + 128) == CDFS_BLOCK) {
+          joliet = true;
+          jroot = le32(vd + 156 + 2);
+          jsize = le32(vd + 156 + 10);
+          label_of(vd, true, jlabel, sizeof jlabel);
+        }
+        break;
+      case 255:
+        terminated = true;
+        break;
+      default:
+        break;
+    }
+  }
+  if (!primary || proot >= v->blocks || psize == 0)
+    return &cdfs_err_broken;
+  (void)space;
+
+  /* Rock Ridge: SP in the root's "." and Rock Ridge's entries after it. */
+  v->rock = false;
+  v->susp_skip = 0;
+  v->names = CDFS_NAMES_ISO;
+  v->root_lba = proot;
+  v->root_size = psize;
+  {
+    record_t r;
+    rock_t   k;
+
+    if ((e = dot_of(v, proot, &r)) != NULL)
+      return e;
+    v->rock = true;                       /* so that rock_of looks */
+    if (rock_of(v, &r, true, &k) == NULL && k.sp) {
+      v->susp_skip = k.skip;
+      if (k.rr || k.px || k.nm || k.has_mtime)
+        v->names = CDFS_NAMES_ROCK;
+    }
+    v->rock = v->names == CDFS_NAMES_ROCK;
+  }
+  if (!v->rock && joliet && jroot < v->blocks && jsize != 0) {
+    v->names = CDFS_NAMES_JOLIET;
+    v->root_lba = jroot;
+    v->root_size = jsize;
+  }
+  {
+    record_t r;
+
+    if ((e = dot_of(v, v->root_lba, &r)) != NULL)
+      return e;
+  }
+  memcpy(v->label, joliet && jlabel[0] != 0 ? jlabel : plabel, sizeof v->label);
+  snprintf(v->what, sizeof v->what, "%s%s",
+           v->names == CDFS_NAMES_ROCK ? "ISO 9660 with Rock Ridge"
+           : v->names == CDFS_NAMES_JOLIET ? "ISO 9660 with Joliet" : "ISO 9660",
+           joliet && v->names == CDFS_NAMES_ROCK ? " (and Joliet)" : "");
+  if (catalogue != 0)
+    boot_catalogue(v, catalogue);
+  return NULL;
+}
