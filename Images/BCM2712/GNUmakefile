@@ -40,7 +40,7 @@ ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 # The firmware loads kernel_2712.img at config.txt's kernel_address, &80000
 # (config.txt, [pi5]); TF-A's BL31 is below it (reserved-memory atf@0).
 BASE     := 0x80000
-KOFFSET  := 0x40000
+KOFFSET  := 0x80000   # Kernel h.halapi OS_IMAGE_OFFSET
 # QEMU -M virt: RAM from &40000000, the image at text_offset &80000 in it.
 SMOKEBASE := 0x40080000
 

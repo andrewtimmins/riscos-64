@@ -36,7 +36,7 @@ ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 # Where the image runs: QEMU virt's RAM starts at &40000000, and -kernel
 # puts an arm64 Image at the RAM base + its header's text_offset (&80000).
 BASE     := 0x40080000
-KOFFSET  := 0x40000
+KOFFSET  := 0x80000   # Kernel h.halapi OS_IMAGE_OFFSET
 
 S := ../../Sources
 # Directory and module file name of each ROM module, in ROM order.

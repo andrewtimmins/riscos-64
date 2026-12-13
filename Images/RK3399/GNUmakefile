@@ -43,7 +43,7 @@ ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 # header's text_offset (HAL_RK3399 s.start) is &80000 and the image is not
 # moved.  The kernel goes OS_IMAGE_OFFSET after the HAL (Kernel h.halapi).
 BASE     := 0x2080000
-KOFFSET  := 0x40000
+KOFFSET  := 0x80000   # Kernel h.halapi OS_IMAGE_OFFSET
 
 # The RK3399's own drivers, in Images/Common.mk's slots (the generic
 # modules and their order are Common.mk's, the same on every board).

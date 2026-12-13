@@ -40,7 +40,7 @@ ROMLINK  := $(TOOLS)/$(WORK)/bin/romlink
 # HDMI itself (06/11: &224A0); 256 KB when the window planes, HDMI audio
 # and the Wi-Fi and Bluetooth bring-up came together (08/11: &304E0).
 BASE     := 0x80000
-KOFFSET  := 0x40000
+KOFFSET  := 0x80000   # Kernel h.halapi OS_IMAGE_OFFSET
 
 QEMU     ?= qemu-system-aarch64
 # A keyboard and a mouse, because the board has them: the SoC's one USB
