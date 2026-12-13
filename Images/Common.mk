@@ -68,6 +68,14 @@ COMMON_CORE := \
 # PCI's memory SWIs (contiguous, uncached memory) on every board, a bus or not.
 COMMON_PCI := HWSupport/PCI:PCI
 
+# The software video engines (Doc.Plans.VideoEngines 4): H.264 decode and
+# encode on the CPU (OpenH264), which VideoDecode and VideoEncode choose
+# only where no hardware engine can.  VIDEO_SOFT_CODECS=0 leaves them out
+# of every board alike: for a release image until Andy has decided the
+# H.264 patent pool question (Doc.Plans.VideoEngines 4).
+VIDEO_SOFT_CODECS ?= 1
+COMMON_VIDEO_SOFT := $(if $(filter 1,$(VIDEO_SOFT_CODECS)),Video/HWSupport/VDecSoft:VDecSoft)
+
 # The sound system above the controllers, in 5.30's order (SoundDMA_HAL,
 # SoundControl, SoundChannels, SoundScheduler, the voices), then SharedSound
 # and SoundStream (Doc.Plans.Audio).
@@ -116,7 +124,8 @@ COMMON_LATE := \
 # as on 5.30), PerfTest (*RMLoaded for a measurement).
 COMMON_BUILD := Networking/NetTime:NetTime Utilities/PerfTest:PerfTest
 
-COMMON_ROM := $(COMMON_CORE) $(COMMON_PCI) $(COMMON_SOUND) $(COMMON_DESKTOP) $(COMMON_LATE)
+COMMON_ROM := $(COMMON_CORE) $(COMMON_PCI) $(COMMON_VIDEO_SOFT) $(COMMON_SOUND) $(COMMON_DESKTOP) \
+              $(COMMON_LATE)
 
 # --- the exceptions: Images/Parity.exceptions -------------------------------
 
@@ -128,7 +137,7 @@ common_keep = $(foreach m,$(1),$(if $(filter $(word 2,$(subst :, ,$(m))),$(COMMO
 # --- the ROM ---------------------------------------------------------------
 
 ROM_LIST := $(call common_keep,$(COMMON_CORE)) $(BOARD_DISPLAY) \
-            $(call common_keep,$(COMMON_PCI)) $(BOARD_GPU) \
+            $(call common_keep,$(COMMON_PCI)) $(BOARD_GPU) $(call common_keep,$(COMMON_VIDEO_SOFT)) \
             $(BOARD_SOUND) $(call common_keep,$(COMMON_SOUND)) \
             $(call common_keep,$(COMMON_DESKTOP)) $(BOARD_NET) \
             $(call common_keep,$(COMMON_LATE)) $(BOARD_LATE)

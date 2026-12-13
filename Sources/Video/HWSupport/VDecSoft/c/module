@@ -1,0 +1,576 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* module.c: VDecSoft, VideoDecode's software H.264 engine (Doc.Plans.
+ * VideoEngines 4).
+ *
+ * It adds one HAL device, a vdec_engine_t (VideoDecode h.vdecengine),
+ * stateful as the Pi 3's VideoCore is: the front end feeds it the stream
+ * as the program gives it (access units, Annex B), gives it CAPTURE
+ * buffers, and is called back with each picture in display order, in
+ * V4L2's YU12 at the pitch this engine asks for.  Flagged
+ * VDEC_ENGINE_SOFTWARE, so VideoDecode picks it only where no hardware
+ * engine has H.264 at the size: on the Pi 5 always, elsewhere for what
+ * the block cannot do.
+ *
+ * Each stream has a session: an OpenH264 decoder (c.swh264), four input
+ * slots the stream is copied into, the CAPTURE buffers, and a worker
+ * (OS_Worker) that decodes an access unit whenever one is waiting and a
+ * CAPTURE buffer is free, inside a claim of the SIMD unit (OpenH264 is
+ * built for it).  Several streams decode on several CPUs; one stream on
+ * one.  The calls the front end makes never wait for the decoder. */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "modlog.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "time.h"
+
+#include "VDecSoftHdr.h"
+#include "swh264.h"
+#include "vdecengine.h"
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+#define SESSIONS 8u
+#define INPUTS   4u
+#define CAPS     32u
+
+/* --- a lock (OS_Futex), as VideoDecode's --------------------------------- */
+
+typedef struct {
+  volatile uint32_t state;
+} lock_t;
+
+static void lock(lock_t *m)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&m->state, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&m->state, 2L, 100000000L);
+    c = __atomic_exchange_n(&m->state, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void unlock(lock_t *m)
+{
+  if (__atomic_fetch_sub(&m->state, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&m->state, 1L);
+  }
+}
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+static void say_line(const char *line) { modlog_say(line); }
+
+/* --- sessions ------------------------------------------------------------- */
+
+typedef struct {
+  uint8_t *data;
+  uint32_t length, size;
+  int64_t  pts;
+  uint32_t order;                         /* fed in this order */
+  bool     full, busy;
+} input_t;
+
+typedef struct {
+  vdec_buf_t mem;
+  bool       free;                        /* given, not yet written */
+} cap_t;
+
+typedef struct {
+  bool              used;
+  void             *owner;
+  const vdec_host_t *host;
+  long              worker;
+  lock_t            lock;
+  swh264_t         *dec;
+  uint32_t          width, height, pitch;
+  input_t           in[INPUTS];
+  uint32_t          next_order;
+  cap_t             cap[CAPS];
+  unsigned          ncaps;
+  bool              drain, drained, failed, stopping;
+  uint32_t          pictures, errors;
+  uint64_t          us;
+} session_t;
+
+static session_t sessions[SESSIONS];
+static lock_t    table_lock;
+static void     *private_word;
+static bool      added;
+
+static session_t *find(void *owner)
+{
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].owner == owner)
+      return &sessions[i];
+  return NULL;
+}
+
+static uint64_t now_us(void)
+{
+  struct timespec t;
+  timespec_get(&t, TIME_UTC);
+  return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+/* OpenH264 is built with the SIMD registers: every call into it is made
+ * inside a claim.  False if the claim was refused. */
+static bool claim(void) { return _kernel_simd_begin() == 0; }
+static void release(void) { _kernel_simd_end(); }
+
+/* --- the worker ------------------------------------------------------------ */
+
+static int free_cap(session_t *s)
+{
+  for (unsigned i = 0; i < s->ncaps; i++)
+    if (s->cap[i].free && s->cap[i].mem.logical != NULL)
+      return (int)i;
+  return -1;
+}
+
+static input_t *oldest_input(session_t *s)
+{
+  input_t *best = NULL;
+  for (unsigned i = 0; i < INPUTS; i++)
+    if (s->in[i].full && !s->in[i].busy && (best == NULL || s->in[i].order < best->order))
+      best = &s->in[i];
+  return best;
+}
+
+static uint32_t picture_bytes(const session_t *s)
+{
+  return s->pitch * s->height * 3u / 2u;
+}
+
+/* A picture into CAPTURE buffer c (with the session's lock not held). */
+static void put(session_t *s, int c, const swh264_picture_t *pic)
+{
+  uint8_t *dst = (uint8_t *)s->cap[c].mem.logical + s->cap[c].mem.offset;
+  swh264_to_i420(pic, dst, s->pitch, s->height);
+}
+
+/* Decodes while there is an access unit waiting and a CAPTURE buffer to
+ * put a picture in; then the drain.  Called by OS_Worker, never twice at
+ * once for one session. */
+static void work(session_t *s)
+{
+  for (;;) {
+    input_t         *in;
+    int              c;
+    swh264_picture_t pic;
+    bool             got = false, ok;
+    uint64_t         t0;
+
+    lock(&s->lock);
+    if (s->stopping || s->failed) {
+      unlock(&s->lock);
+      return;
+    }
+    c = free_cap(s);
+    in = oldest_input(s);
+    if (c < 0 || (in == NULL && (!s->drain || s->drained))) {
+      unlock(&s->lock);
+      return;
+    }
+    if (in != NULL)
+      in->busy = true;
+    unlock(&s->lock);
+
+    t0 = now_us();
+    ok = claim();
+    if (ok) {
+      if (in != NULL) {
+        if (swh264_decode(s->dec, in->data, in->length, in->pts, &pic, &got) != 0)
+          s->errors++;
+      } else
+        swh264_flush(s->dec, &pic, &got);
+      if (got)
+        put(s, c, &pic);
+      release();
+    }
+    s->us += now_us() - t0;
+
+    lock(&s->lock);
+    if (in != NULL)
+      in->busy = in->full = false;
+    if (!ok)
+      s->failed = true;
+    if (got) {
+      s->cap[c].free = false;
+      s->pictures++;
+    } else if (in == NULL && ok) {
+      s->cap[c].free = false;              /* the empty last buffer */
+      s->drained = true;
+    }
+    unlock(&s->lock);
+
+    if (!ok) {
+      say("VDecSoft: the SIMD unit was refused: the stream stops");
+      s->host->frame(s->owner, (unsigned)c, 0, 0, true);
+      return;
+    }
+    if (in != NULL)
+      s->host->ready(s->owner);
+    if (got)
+      s->host->frame(s->owner, (unsigned)c, picture_bytes(s), pic.pts, false);
+    else if (in == NULL)
+      s->host->frame(s->owner, (unsigned)c, 0, 0, true);
+  }
+}
+
+_kernel_oserror *vds_work(_kernel_swi_regs *r, void *pw);
+_kernel_oserror *vds_work(_kernel_swi_regs *r, void *pw)
+{
+  long handle = r->r[0];
+  (void)pw;
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].worker == handle) {
+      work(&sessions[i]);
+      break;
+    }
+  return NULL;
+}
+
+static void wake(session_t *s)
+{
+  if (s->worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 1L, s->worker);
+}
+
+/* --- the engine's calls ------------------------------------------------------ */
+
+static uint32_t pitch_of(uint32_t width)
+{
+  return (width + 31u) & ~31u;
+}
+
+static void *e_open(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t height, uint32_t depth,
+                    const char **why)
+{
+  (void)e;
+  (void)width;
+  (void)height;
+  if (codec != VDEC_CODEC_H264 || depth != 8u) {
+    *why = "VDecSoft decodes 8-bit H.264 only";
+    return NULL;
+  }
+  return &private_word;                    /* stateful: the session is made by start */
+}
+
+static void e_close(vdec_engine_t *e, void *session)
+{
+  (void)e;
+  (void)session;
+}
+
+static uint32_t e_buffer_bytes(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t height,
+                               uint32_t depth)
+{
+  (void)e;
+  (void)codec;
+  (void)depth;
+  return pitch_of(width) * ((height + 15u) & ~15u) * 3u / 2u;
+}
+
+static uint32_t e_pitch(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t depth)
+{
+  (void)e;
+  (void)codec;
+  (void)depth;
+  return pitch_of(width);
+}
+
+static int e_start(vdec_engine_t *e, void *owner, const vdec_host_t *host, uint32_t codec,
+                   uint32_t width, uint32_t height, unsigned capture_buffers, uint32_t capture_bytes)
+{
+  session_t  *s = NULL;
+  const char *why = NULL;
+  (void)e;
+  if (codec != VDEC_CODEC_H264)
+    return -EINVAL;
+  if (capture_bytes < pitch_of(width) * height * 3u / 2u)
+    return -ENOSPC;
+  lock(&table_lock);
+  if (find(owner) == NULL)
+    for (unsigned i = 0; i < SESSIONS && s == NULL; i++)
+      if (!sessions[i].used) {
+        s = &sessions[i];
+        memset(s, 0, sizeof *s);
+        s->used = true;                    /* held while it is set up */
+        s->owner = NULL;
+      }
+  unlock(&table_lock);
+  if (s == NULL)
+    return -EBUSY;
+  s->host = host;
+  s->width = width;
+  s->height = height;
+  s->pitch = pitch_of(width);
+  s->ncaps = capture_buffers < CAPS ? capture_buffers : CAPS;
+  if (!claim())
+    why = "the SIMD unit was refused";
+  else {
+    s->dec = swh264_open(say_line, &why);
+    release();
+  }
+  if (s->dec == NULL ||
+      _swix(OS_Worker, _INR(0, 4) | _OUT(0), 0L, vds_work_entry, private_word, "VDecSoft", -1L,
+            &s->worker) != NULL) {
+    say("VDecSoft: a stream could not start: %s", why != NULL ? why : "no worker");
+    if (s->dec != NULL && claim()) {
+      swh264_close(s->dec);
+      release();
+    }
+    s->used = false;
+    return -ENOMEM;
+  }
+  s->owner = owner;                        /* now find() sees it */
+  say("VDecSoft: a stream started, %ux%u, %u CAPTURE buffers", (unsigned)width,
+      (unsigned)height, s->ncaps);
+  return 0;
+}
+
+static int e_feed(vdec_engine_t *e, void *owner, const uint8_t *data, uint32_t length,
+                  int64_t pts_us)
+{
+  session_t *s = find(owner);
+  int        r = -EAGAIN;
+  (void)e;
+  if (s == NULL)
+    return -EIO;
+  lock(&s->lock);
+  if (s->failed)
+    r = -EIO;
+  else
+    for (unsigned i = 0; i < INPUTS && r == -EAGAIN; i++) {
+      input_t *in = &s->in[i];
+      if (in->full || in->busy)
+        continue;
+      if (in->size < length + 64u) {
+        uint8_t *p = realloc(in->data, length + 64u);
+        if (p == NULL) {
+          r = -ENOMEM;
+          break;
+        }
+        in->data = p;
+        in->size = length + 64u;
+      }
+      memcpy(in->data, data, length);
+      memset(in->data + length, 0, 64u);  /* OpenH264 reads a little past the end */
+      in->length = length;
+      in->pts = pts_us;
+      in->order = s->next_order++;
+      in->full = true;
+      r = 0;
+    }
+  unlock(&s->lock);
+  if (r == 0)
+    wake(s);
+  return r;
+}
+
+static void e_give(vdec_engine_t *e, void *owner, unsigned index, const vdec_buf_t *mem)
+{
+  session_t *s = find(owner);
+  (void)e;
+  if (s == NULL || index >= s->ncaps)
+    return;
+  lock(&s->lock);
+  s->cap[index].mem = *mem;
+  s->cap[index].free = true;
+  unlock(&s->lock);
+  wake(s);
+}
+
+static void e_drain(vdec_engine_t *e, void *owner)
+{
+  session_t *s = find(owner);
+  (void)e;
+  if (s == NULL)
+    return;
+  lock(&s->lock);
+  s->drain = true;
+  unlock(&s->lock);
+  wake(s);
+}
+
+static void session_end(session_t *s)
+{
+  lock(&s->lock);
+  s->stopping = true;
+  unlock(&s->lock);
+  if (s->worker != 0)
+    (void)_swix(OS_Worker, _INR(0, 1), 2L, s->worker);   /* waits for it */
+  s->worker = 0;
+  if (s->dec != NULL && claim()) {
+    swh264_close(s->dec);
+    release();
+  }
+  s->dec = NULL;
+  for (unsigned i = 0; i < INPUTS; i++)
+    free(s->in[i].data);
+  say("VDecSoft: a stream stopped: %u pictures, %u errors, %llu ms of CPU", (unsigned)s->pictures,
+      (unsigned)s->errors, (unsigned long long)(s->us / 1000u));
+  lock(&table_lock);
+  memset(s, 0, sizeof *s);
+  unlock(&table_lock);
+}
+
+static void e_stop(vdec_engine_t *e, void *owner)
+{
+  session_t *s = find(owner);
+  (void)e;
+  if (s != NULL)
+    session_end(s);
+}
+
+static bool e_running(vdec_engine_t *e, void *owner)
+{
+  session_t *s = find(owner);
+  (void)e;
+  return s != NULL && !s->failed;
+}
+
+static uint32_t e_colour(vdec_engine_t *e, void *owner)
+{
+  (void)e;
+  (void)owner;
+  return 0;                                /* the front end's SPS parse knows */
+}
+
+static void e_describe(vdec_engine_t *e, void (*out)(const char *line))
+{
+  char     line[120];
+  unsigned n = 0;
+  (void)e;
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].owner != NULL) {
+      session_t *s = &sessions[i];
+      n++;
+      snprintf(line, sizeof line, "  stream %u: %ux%u, %u pictures, %u errors, %llu ms of CPU", n,
+               (unsigned)s->width, (unsigned)s->height, (unsigned)s->pictures,
+               (unsigned)s->errors, (unsigned long long)(s->us / 1000u));
+      out(line);
+    }
+  snprintf(line, sizeof line, "  OpenH264 2.7.0 on the CPU (NEON): %u stream%s now", n,
+           n == 1 ? "" : "s");
+  out(line);
+}
+
+/* --- the HAL device -------------------------------------------------------- */
+
+static int  dev_activate(hal_device_t *d) { (void)d; return 1; }
+static void dev_deactivate(hal_device_t *d) { (void)d; }
+static void dev_reset(hal_device_t *d) { (void)d; }
+static int  dev_sleep(hal_device_t *d, int state) { (void)d; (void)state; return 0; }
+
+static vdec_engine_t engine = {
+  .dev = {
+    .type = HALDeviceType_Video | HALDeviceVideo_Decoder,
+    .id = HALDeviceID_VDec_Software,
+    .location = 0,
+    .version = 0x00010000u,
+    .description = "H.264 decoding on the CPU (OpenH264)",
+    .activate = dev_activate,
+    .deactivate = dev_deactivate,
+    .reset = dev_reset,
+    .sleep = dev_sleep,
+    .device = -1,
+  },
+  .version = VDEC_ENGINE_VERSION,
+  .flags = VDEC_ENGINE_STATEFUL | VDEC_ENGINE_SOFTWARE,
+  .codecs = VDEC_CODEC_H264,
+  .max_width = 4096,
+  .max_height = 2304,
+  .capture_fourcc = VDEC_YU12,
+  .name = "CPU H.264 (OpenH264)",
+  .open = e_open,
+  .close = e_close,
+  .buffer_bytes = e_buffer_bytes,
+  .pitch = e_pitch,
+  .decode = NULL,
+  .start = e_start,
+  .feed = e_feed,
+  .give = e_give,
+  .drain = e_drain,
+  .stop = e_stop,
+  .running = e_running,
+  .colour = e_colour,
+  .describe = e_describe,
+};
+
+/* --- the module --------------------------------------------------------------- */
+
+_kernel_oserror *vds_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vds_init(const char *tail, int podule, void *pw)
+{
+  _kernel_oserror *e;
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  if ((_kernel_simd_features() & SIMD_ASIMD) == 0) {
+    say("VDecSoft: this CPU has no Advanced SIMD, which OpenH264 is built for: not offered");
+    return NULL;
+  }
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL) {
+    say("VDecSoft: the engine could not be added: %s", e->errmess);
+    return e;
+  }
+  added = true;
+  say("VDecSoft: H.264 on the CPU (OpenH264 2.7.0), for streams no video block takes");
+  return NULL;
+}
+
+_kernel_oserror *vds_final(int fatal, int podule, void *pw);
+_kernel_oserror *vds_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (added)
+    (void)_swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove);
+  added = false;
+  /* VideoDecode stops its streams on this engine at the Service_Hardware
+   * the removal makes; any left are ended here. */
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].owner != NULL)
+      session_end(&sessions[i]);
+  return NULL;
+}
