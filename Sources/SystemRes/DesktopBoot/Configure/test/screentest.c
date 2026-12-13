@@ -165,6 +165,33 @@ int main(void)
   CHECK(screen_parse_brightness("") == -1);
   CHECK(screen_parse_brightness(NULL) == -1);
 
+  /* screen_mdf_has_rate, against 5.30's own Generic (1920 x 1080 at 24,
+   * 25 and 30 Hz only; the card's "F60" after it was refused). */
+  {
+    static char mdf[65536];
+    FILE       *f = fopen("../../HardDisc4/!Boot/Resources/Configure/Monitors/Other/Generic,fff",
+                          "r");
+    size_t      got = 0;
+
+    CHECK(f != NULL);
+    if (f != NULL) {
+      got = fread(mdf, 1, sizeof mdf - 1, f);
+      fclose(f);
+    }
+    mdf[got] = 0;
+    CHECK(got > 0);
+    CHECK(!screen_mdf_has_rate(mdf, 1920, 1080, 60));
+    CHECK(screen_mdf_has_rate(mdf, 1920, 1080, 30));
+    CHECK(screen_mdf_has_rate(mdf, 1920, 1080, 24));
+    CHECK(screen_mdf_has_rate(mdf, 640, 480, 59));   /* CVT-R: 59.46 Hz */
+    CHECK(!screen_mdf_has_rate(mdf, 1920, 1200, 75));
+  }
+  CHECK(screen_mdf_has_rate("startmode\r\n x_res: 100\r\n y_res:10\r\n pixel_rate:60\r\n"
+                            " h_timings:0,0,0,100,0,0\r\n v_timings:0,0,0,10,0,0\r\nendmode\r\n",
+                            100, 10, 60));
+  CHECK(!screen_mdf_has_rate("x_res:100\ny_res:10\npixel_rate:60\n", 100, 10, 60));
+  CHECK(!screen_mdf_has_rate(NULL, 100, 10, 60));
+
   if (failed != 0) {
     printf("screentest: %d failed\n", failed);
     return 1;
