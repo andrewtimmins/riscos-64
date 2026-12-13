@@ -60,10 +60,10 @@ BOARD    := BCM2712
 BOARD_DISPLAY := Video/HWSupport/BCM2712Video:BCMVideo Video/HWSupport/VideoCore:VideoCore \
                  Video/HWSupport/HDMI1Display:HDMI1Display
 # V3D, the V3D 7.1's driver when HAL_GPU says so (Doc.Plans.Pi5GPU 3.1).
-# The HEVC block's engine, VDecRPIVID, comes from tpi5media (Doc.Plans.
-# VideoEngines); until then VideoDecode (Common.mk) finds no engine here and
-# VideoEncode says there is no encoder (the Pi 5 has none).
-BOARD_GPU := Video/HWSupport/V3D:V3D
+# VDecRPIVID, the HEVC block's engine (HAL_VideoCodec, Doc.Plans.
+# VideoEngines); H.264 decode and all encoding are Common.mk's software
+# engines (VDecSoft, VEncSoft), as the Pi 5 has no block for them.
+BOARD_GPU := Video/HWSupport/V3D:V3D Video/HWSupport/VDecRPIVID:VDecRPIVID
 # HDMIAudio on a port the firmware runs (HAL c.hdmiaudio, dma40), and
 # RP1Sound on the header's I2S where an overlay or a boot word names a codec
 # (HAL c.audio; without one it refuses to start, a line in the log).  No

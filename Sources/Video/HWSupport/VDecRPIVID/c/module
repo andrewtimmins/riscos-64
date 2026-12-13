@@ -1,0 +1,633 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* module.c: VDecRPIVID, the BCM2712's HEVC decoder (h.rpivid) as a
+ * VideoDecode engine (Doc.Plans.VideoEngines 2; Doc.Plans.Pi5GPU 3.7):
+ * stateless HEVC Main and Main 10, NV12 or P010 out.  Until 13/12/2026
+ * this was VideoDecode's c.rpiengine, built only for the Pi 5; now a
+ * module of its own that finds the block through HAL_VideoCodec (where
+ * its registers and interrupt controller are, its interrupt, power and
+ * clock, the IOMMU left in bypass: the HAL's), refuses quietly where
+ * there is none, and adds a HAL device whose record is VideoDecode's
+ * h.vdecengine vdec_engine_t.
+ *
+ * Each picture: the slice segments made into the block's form
+ * (c.rpivid's rpivid_slice), phase 1 (the command FIFO, rpivid_build)
+ * into the PU and coefficient buffers, grown and run again when the block
+ * says they ran out, then phase 2 into the CAPTURE buffer's SAND frame,
+ * which the CPU turns into the NV12 or P010 the program reads at the
+ * start of the same buffer (h.rpivid's layout).  The sequences are facts
+ * from the Raspberry Pi kernel's hevc_dec (hevc_d_h265.c, hevc_d_hw.c:
+ * GPL-2.0, nothing copied). */
+
+#include <errno.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "dmacache.h"
+#include "kernel.h"
+#include "modlog.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "VDecRPIVIDHdr.h"
+#include "rpivid.h"
+#include "vdecengine.h"
+
+#define OSHW_DeviceAdd    2
+#define OSHW_DeviceRemove 3
+
+/* Kernel h.halapi */
+#define EntryNo_HAL_IRQEnable  1
+#define EntryNo_HAL_IRQDisable 2
+#define EntryNo_HAL_IRQClear   3
+#define EntryNo_HAL_VideoCodec 154
+#define HAL_VCODEC_RPIVID      3u
+typedef struct {
+  uint32_t kind, flags;
+  uint64_t base;
+  uint32_t length;
+  int32_t  device;
+  uint64_t base2;
+  uint32_t length2, max_address;
+  char     name[32];
+} hal_video_codec_t;
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  char    line[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  modlog_say(line);
+}
+
+/* --- memory the block reads and writes: PCI_RAMAlloc, below 4 GB ------------- */
+
+typedef struct {
+  void    *logical;
+  uint64_t phys;
+  uint32_t bytes;
+} dma_t;
+
+static bool dma_alloc(dma_t *d, uint32_t bytes)
+{
+  void *log = NULL;
+  long  phys = 0;
+  memset(d, 0, sizeof *d);
+  if (_swix(PCI_RAMAlloc, _INR(0, 2) | _OUTR(0, 1), (long)bytes, 4096L, 0L, &log, &phys) != NULL ||
+      log == NULL)
+    return false;
+  d->logical = log;
+  d->phys = (uint64_t)phys;
+  d->bytes = bytes;
+  return true;
+}
+
+static void dma_free(dma_t *d)
+{
+  if (d->logical != NULL)
+    (void)_swix(PCI_RAMFree, _IN(0), d->logical);
+  memset(d, 0, sizeof *d);
+}
+
+static bool ensure(dma_t *d, uint32_t bytes)
+{
+  if (d->logical != NULL && d->bytes >= bytes)
+    return true;
+  dma_free(d);
+  return dma_alloc(d, (bytes + 4095u) & ~4095u);
+}
+
+/* --- the block ------------------------------------------------------------------ */
+
+static hal_video_codec_t   block;
+static unsigned            block_n;
+static volatile uint32_t  *regs, *intc;
+static volatile uint32_t   irq_word, irq_bits;
+static bool                irq_claimed, powered;
+static void               *private_word;
+static uint32_t            said_version, said_ictrl;
+static uint64_t            n_irqs, n_polled, n_decodes, n_errors, n_grown;
+static dma_t               pu, coeff;
+
+static long hal(long entry, long a0, long a1, long a2)
+{
+  long result = 0;
+  if (_swix(OS_Hardware, _INR(0, 2) | _INR(8, 9) | _OUT(0), a0, a1, a2, 0L, entry, &result) != NULL)
+    return 0;
+  return result;
+}
+
+static volatile uint32_t *map(uint64_t phys, uint32_t length)
+{
+  long at = 0;
+  if (_swix(OS_Memory, _INR(0, 2) | _OUT(3), 13L, (long)phys, (long)length, &at) != NULL)
+    return NULL;
+  return (volatile uint32_t *)(uintptr_t)at;
+}
+
+static uint64_t ticks(void)
+{
+  uint64_t v;
+  __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
+  return v;
+}
+
+static uint64_t tick_rate(void)
+{
+  uint64_t f;
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return f != 0 ? f : 54000000u;
+}
+
+static void wr(uint32_t off, uint32_t v) { regs[off / 4u] = v; }
+static uint32_t rd(uint32_t off) { return regs[off / 4u]; }
+
+/* The HAL's HEVC block of the BCM2712's kind, mapped.  NULL, or why not. */
+static const char *probe(void)
+{
+  for (unsigned n = 0; n < 16u; n++) {
+    hal_video_codec_t b;
+    memset(&b, 0, sizeof b);
+    if (hal(EntryNo_HAL_VideoCodec, 0, (long)n, (long)(uintptr_t)&b) != 1)
+      break;
+    if (b.kind != HAL_VCODEC_RPIVID)
+      continue;
+    block = b;
+    block_n = n;
+    if ((regs = map(b.base, b.length)) == NULL)
+      return "VDecRPIVID: the HEVC block's registers could not be mapped";
+    if (b.base2 == 0 || (intc = map(b.base2, b.length2)) == NULL)
+      return "VDecRPIVID: the HEVC block's interrupt controller could not be mapped";
+    return NULL;
+  }
+  return "VDecRPIVID: this machine has no HEVC block of the BCM2712's kind (HAL_VideoCodec)";
+}
+
+extern void vdr_irq_entry(void);
+
+/* The block's interrupt: ACTIVE1 (phase 1 done) or ACTIVE2 (phase 2);
+ * the bits written back clear them (hevc_d_hw.c's handler). */
+int vdr_irq(_kernel_swi_regs *r, void *pw);
+int vdr_irq(_kernel_swi_regs *r, void *pw)
+{
+  uint32_t ictrl;
+  (void)r;
+  (void)pw;
+  if (!powered || intc == NULL)
+    return 1;
+  ictrl = intc[0];
+  if ((ictrl & (RPI_IC_ACTIVE1_INT | RPI_IC_ACTIVE2_INT)) == 0)
+    return 1;                                       /* pass it on */
+  intc[0] = ictrl & ~RPI_IC_SET_ZERO;
+  __atomic_or_fetch(&irq_bits, ictrl & (RPI_IC_ACTIVE1_INT | RPI_IC_ACTIVE2_INT), __ATOMIC_RELEASE);
+  hal(EntryNo_HAL_IRQClear, block.device, 0, 0);
+  n_irqs++;
+  __atomic_add_fetch(&irq_word, 1u, __ATOMIC_RELEASE);
+  (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&irq_word, 0x7FFFFFFFL);
+  return 0;
+}
+
+static const char *power_up(void)
+{
+  if (powered)
+    return NULL;
+  if (hal(EntryNo_HAL_VideoCodec, 1, (long)block_n, 0) != 1)
+    return "VDecRPIVID: the HAL could not power the HEVC block";
+  said_version = rd(RPI_VERSION);
+  /* Both phases' interrupts on, anything pending cleared (hevc_d_hw.c's
+   * probe). */
+  intc[0] = RPI_IC_ACTIVE1_EN | RPI_IC_ACTIVE2_EN;
+  said_ictrl = intc[0];
+  intc[0] = said_ictrl;
+  powered = true;
+  if (block.device >= 0 &&
+      _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)block.device, vdr_irq_entry, private_word) == NULL) {
+    irq_claimed = true;
+    hal(EntryNo_HAL_IRQEnable, block.device, 0, 0);
+  }
+  say("VDecRPIVID: %s version &%08X, interrupt %d %s", block.name, (unsigned)said_version,
+      (int)block.device, irq_claimed ? "claimed" : "not claimed (polled)");
+  return NULL;
+}
+
+static void power_down(void)
+{
+  if (irq_claimed) {
+    hal(EntryNo_HAL_IRQDisable, block.device, 0, 0);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), (long)block.device, vdr_irq_entry, private_word);
+    irq_claimed = false;
+  }
+  if (powered)
+    (void)hal(EntryNo_HAL_VideoCodec, 2, (long)block_n, 0);
+  powered = false;
+  dma_free(&pu);
+  dma_free(&coeff);
+}
+
+/* Waits for bit (ACTIVE1 or ACTIVE2), half a second at most; polls the
+ * controller if there is no interrupt or it is late. */
+static bool wait_for(uint32_t bit, uint64_t t0)
+{
+  uint64_t limit = tick_rate() / 2u;
+
+  for (;;) {
+    uint32_t seen = __atomic_load_n(&irq_word, __ATOMIC_ACQUIRE);
+
+    if ((__atomic_fetch_and(&irq_bits, ~bit, __ATOMIC_ACQ_REL) & bit) != 0)
+      return true;
+    if (!irq_claimed || ticks() - t0 > limit / 8u) {
+      uint32_t ictrl = intc[0];
+      if ((ictrl & bit) != 0) {
+        intc[0] = ictrl & ~RPI_IC_SET_ZERO;
+        n_polled++;
+        return true;
+      }
+    }
+    if (ticks() - t0 > limit)
+      return false;
+    if (irq_claimed)
+      (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&irq_word, (long)seen, 5000000L);
+  }
+}
+
+/* One picture: 0 done, 1 the block's error, 2 timed out, 3 out of memory. */
+static int run(const rpivid_job_t *job, uint64_t cmds_phys, uint64_t out_phys, uint32_t w, uint32_t h,
+               const uint64_t refs[16], uint32_t *status, uint32_t *us)
+{
+  uint32_t d = job->depth;
+  uint64_t t0 = ticks(), sand = out_phys + RPIVID_PIC_BYTES(w, h, d);
+  uint32_t y_stride = 128u * (h * 3u / 2u), col_stride = RPIVID_COL_STRIDE(w);
+  size_t   pu_want = RPIVID_PU_BYTES(w, h), coeff_want = RPIVID_COEFF_BYTES(w, h);
+  int      r = 0;
+
+  *status = 0;
+  n_decodes++;
+  if (pu.bytes > pu_want)
+    pu_want = pu.bytes;
+  if (coeff.bytes > coeff_want)
+    coeff_want = coeff.bytes;
+  /* Phase 1, run again with larger buffers while it runs out. */
+  for (unsigned attempt = 0;; attempt++) {
+    uint32_t pu_stride, coeff_stride, cfnum, cfstatus, st;
+
+    if (!ensure(&pu, (uint32_t)pu_want) || !ensure(&coeff, (uint32_t)coeff_want)) {
+      n_errors++;
+      return 3;
+    }
+    pu_stride = (pu.bytes / job->ctb_h) & ~63u;
+    coeff_stride = (coeff.bytes / job->ctb_h) & ~63u;
+    wr(RPI_PUWBASE, RPIVID_ADDR(pu.phys));
+    wr(RPI_PUWSTRIDE, RPIVID_LEN(pu_stride));
+    wr(RPI_COEFFWBASE, RPIVID_ADDR(coeff.phys));
+    wr(RPI_COEFFWSTRIDE, RPIVID_LEN(coeff_stride));
+    wr(RPI_CFNUM, job->n);
+    __atomic_and_fetch(&irq_bits, ~RPI_IC_ACTIVE1_INT, __ATOMIC_ACQ_REL);
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr(RPI_CFBASE, RPIVID_ADDR(cmds_phys));                 /* starts phase 1 */
+    if (!wait_for(RPI_IC_ACTIVE1_INT, ticks())) {
+      *status = rd(RPI_STATUS);
+      n_errors++;
+      r = 2;
+      break;
+    }
+    /* Phase 1 succeeded if it read every command (hevc_d's check_status). */
+    cfstatus = rd(RPI_CFSTATUS);
+    cfnum = rd(RPI_CFNUM);
+    st = rd(RPI_STATUS);
+    *status = st;
+    if (cfstatus == cfnum)
+      break;
+    st &= RPI_STATUS_PU_EXHAUSTED | RPI_STATUS_COEFF_EXHAUSTED;
+    if (st == 0 || attempt >= 4u) {
+      n_errors++;
+      r = 1;
+      break;
+    }
+    n_grown++;
+    if ((st & RPI_STATUS_PU_EXHAUSTED) != 0)
+      pu_want = rpivid_grow(pu.bytes);
+    if ((st & RPI_STATUS_COEFF_EXHAUSTED) != 0)
+      coeff_want = rpivid_grow(coeff.bytes);
+  }
+  if (r == 0) {
+    uint32_t pu_stride = (pu.bytes / job->ctb_h) & ~63u, coeff_stride = (coeff.bytes / job->ctb_h) & ~63u;
+
+    wr(RPI_PURBASE, RPIVID_ADDR(pu.phys));
+    wr(RPI_PURSTRIDE, RPIVID_LEN(pu_stride));
+    wr(RPI_COEFFRBASE, RPIVID_ADDR(coeff.phys));
+    wr(RPI_COEFFRSTRIDE, RPIVID_LEN(coeff_stride));
+    wr(RPI_OUTYBASE, RPIVID_ADDR(sand));
+    wr(RPI_OUTCBASE, RPIVID_ADDR(sand + 128u * h));
+    wr(RPI_OUTYSTRIDE, RPIVID_LEN(y_stride));
+    wr(RPI_OUTCSTRIDE, RPIVID_LEN(y_stride));
+    for (unsigned i = 0; i < 16; i++) {
+      uint64_t b = (refs[i] != 0 ? refs[i] : out_phys) + RPIVID_PIC_BYTES(w, h, d);
+      wr(RPI_REFS + 16u * i, RPIVID_ADDR(b));
+      wr(RPI_REFS + 16u * i + 4u, RPIVID_LEN(y_stride));
+      wr(RPI_REFS + 16u * i + 8u, RPIVID_ADDR(b + 128u * h));
+      wr(RPI_REFS + 16u * i + 12u, RPIVID_LEN(y_stride));
+    }
+    wr(RPI_CONFIG2, job->config2);
+    wr(RPI_FRAMESIZE, job->framesize);
+    wr(RPI_CURRPOC, job->currpoc);
+    wr(RPI_COLSTRIDE, RPIVID_LEN(col_stride));
+    wr(RPI_MVSTRIDE, RPIVID_LEN(col_stride));
+    wr(RPI_MVBASE, job->write_mvs ? RPIVID_ADDR(sand + RPIVID_SAND_BYTES(w, h, d)) : 0u);
+    wr(RPI_COLBASE, job->col_ref >= 0 && refs[job->col_ref] != 0
+                      ? RPIVID_ADDR(refs[job->col_ref] + RPIVID_PIC_BYTES(w, h, d) + RPIVID_SAND_BYTES(w, h, d))
+                      : 0u);
+    __atomic_and_fetch(&irq_bits, ~RPI_IC_ACTIVE2_INT, __ATOMIC_ACQ_REL);
+    __asm__ volatile("dsb sy" ::: "memory");
+    wr(RPI_NUMROWS, job->ctb_h);                            /* starts phase 2 */
+    if (!wait_for(RPI_IC_ACTIVE2_INT, ticks())) {
+      *status = rd(RPI_STATUS2);
+      n_errors++;
+      r = 2;
+    }
+  }
+  *us = (uint32_t)((ticks() - t0) * 1000000u / tick_rate());
+  return r;
+}
+
+/* One block, one picture at a time. */
+static volatile uint32_t block_word;
+
+static void block_lock(void)
+{
+  uint32_t c = 0;
+  if (__atomic_compare_exchange_n(&block_word, &c, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    return;
+  if (c != 2)
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  while (c != 0) {
+    (void)_swix(OS_Futex, _INR(0, 3), 0x100L, (long)(uintptr_t)&block_word, 2L, 100000000L);
+    c = __atomic_exchange_n(&block_word, 2u, __ATOMIC_ACQUIRE);
+  }
+}
+
+static void block_unlock(void)
+{
+  if (__atomic_fetch_sub(&block_word, 1u, __ATOMIC_RELEASE) != 1) {
+    __atomic_store_n(&block_word, 0u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&block_word, 1L);
+  }
+}
+
+/* --- the engine ---------------------------------------------------------------- */
+
+/* A stream's own: the segments in the block's form, the tile maps and the
+ * command FIFO (64K commands, 512 KB). */
+typedef struct {
+  rpivid_slice_t *rslices;
+  rpivid_job_t    job;
+  dma_t           cmds;
+} session_t;
+
+static vdec_engine_t engine;
+static bool          added;
+
+static int e_activate(hal_device_t *d)
+{
+  const char *e;
+  (void)d;
+  block_lock();
+  e = power_up();
+  block_unlock();
+  if (e != NULL)
+    modlog_say(e);
+  return e == NULL;
+}
+
+static void e_deactivate(hal_device_t *d)
+{
+  (void)d;
+  block_lock();
+  power_down();
+  block_unlock();
+}
+
+static void *e_open(vdec_engine_t *e, uint32_t codec, uint32_t width, uint32_t height, uint32_t depth,
+                    const char **why)
+{
+  session_t *s;
+  (void)e;
+  (void)width;
+  (void)height;
+  if (codec != VDEC_CODEC_HEVC || depth > 10u) {
+    *why = "the HEVC block decodes HEVC Main and Main 10 only";
+    return NULL;
+  }
+  if ((s = calloc(1, sizeof *s)) == NULL ||
+      (s->rslices = calloc(HEVC_MAX_SLICES, sizeof *s->rslices)) == NULL ||
+      (s->job.rs_to_ts = calloc(2u * RPIVID_MAX_CTBS, sizeof *s->job.rs_to_ts)) == NULL ||
+      !dma_alloc(&s->cmds, 512u * 1024u)) {
+    if (s != NULL) {
+      free(s->rslices);
+      free(s->job.rs_to_ts);
+      free(s);
+    }
+    *why = "no memory for the HEVC block's commands";
+    return NULL;
+  }
+  s->job.ts_to_rs = s->job.rs_to_ts + RPIVID_MAX_CTBS;
+  s->job.cmds = s->cmds.logical;
+  s->job.max = s->cmds.bytes / sizeof(rpivid_cmd_t);
+  return s;
+}
+
+static void e_close(vdec_engine_t *e, void *session)
+{
+  session_t *s = session;
+  (void)e;
+  if (s == NULL)
+    return;
+  dma_free(&s->cmds);
+  free(s->rslices);
+  free(s->job.rs_to_ts);
+  free(s);
+}
+
+/* The coded size h.rpivid's layout is made for: width to 64, height to 16. */
+static void e_coded(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t h, uint32_t *cw, uint32_t *ch)
+{
+  (void)e;
+  (void)codec;
+  *cw = (w + 63u) & ~63u;
+  *ch = (h + 15u) & ~15u;
+}
+
+static uint32_t e_buffer_bytes(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t h, uint32_t depth)
+{
+  (void)e;
+  (void)codec;
+  return (RPIVID_BUFFER_BYTES(w, h, depth) + 4095u) & ~4095u;
+}
+
+/* The program's picture: NV12 at the coded width, or P010 at twice it. */
+static uint32_t e_pitch(vdec_engine_t *e, uint32_t codec, uint32_t w, uint32_t depth)
+{
+  (void)e;
+  (void)codec;
+  return depth > 8u ? w * 2u : w;
+}
+
+static int e_decode(vdec_engine_t *e, void *session, vdec_job_t *j)
+{
+  session_t  *s = session;
+  const char *why;
+  uint64_t    refs[16];
+  uint32_t    status = 0, us = 0, w = j->width, h = j->height, pic_bytes;
+  uint8_t    *base = (uint8_t *)j->out.logical + j->out.offset;
+  int         r;
+
+  (void)e;
+  if (s == NULL || j->codec != VDEC_CODEC_HEVC)
+    return VDEC_ERROR;
+  if (j->n_slices > HEVC_MAX_SLICES)
+    return VDEC_ERROR;
+  /* Each segment in the block's form: where its data starts in the raw
+   * NAL unit (after its header, emulation prevention bytes counted), as
+   * the block reads from there and removes them itself. */
+  for (unsigned i = 0; i < j->n_slices; i++) {
+    const uint8_t      *nal = (const uint8_t *)j->stream.logical + j->slices[i].offset;
+    const hevc_slice_t *sl = &j->u.hevc.slice[i];
+    uint32_t            raw = rpivid_raw_bytes(nal, j->slices[i].bytes, sl->header_bits / 8u);
+    if (!rpivid_slice(&s->rslices[i], sl, &j->u.hevc.refs[i], i > 0 ? &s->rslices[i - 1] : NULL) ||
+        raw >= j->slices[i].bytes) {
+      modlog_say("VDecRPIVID: an HEVC slice header that could not all be read");
+      return VDEC_ERROR;
+    }
+    s->rslices[i].data_offset = j->slices[i].offset + raw;
+    s->rslices[i].data_bytes = j->slices[i].bytes - raw;
+  }
+  if ((why = rpivid_build(&s->job, j->u.hevc.pic, s->rslices, j->n_slices, j->stream.phys)) != NULL) {
+    say("VDecRPIVID: HEVC: %s", why);
+    return VDEC_ERROR;
+  }
+  for (unsigned i = 0; i < 16; i++)
+    refs[i] = i < j->u.hevc.pic->n_refs ? j->refs[i].phys : 0u;
+  block_lock();
+  if ((why = power_up()) != NULL) {
+    block_unlock();
+    modlog_say(why);
+    return VDEC_NO_ENGINE;
+  }
+  r = run(&s->job, s->cmds.phys, j->out.phys + j->out.offset, w, h, refs, &status, &us);
+  block_unlock();
+  /* The block's SAND frame into the NV12 or P010 the program reads, by
+   * the CPU: what the block wrote read fresh, what the CPU wrote cleaned
+   * to RAM (the front end invalidates the buffer after the job). */
+  pic_bytes = RPIVID_PIC_BYTES(w, h, j->depth);
+  dmacache_range(DMACACHE_FROM_DONE, (uintptr_t)base + pic_bytes, RPIVID_SAND_BYTES(w, h, j->depth));
+  if (r == 0 && j->depth > 8u)
+    rpivid_sand30_to_p010(base + pic_bytes, (uint16_t *)(void *)base, w, h);
+  else if (r == 0)
+    rpivid_sand_to_nv12(base + pic_bytes, base, w, h);
+  dmacache_range(DMACACHE_TO_DEVICE, (uintptr_t)base, pic_bytes);
+  j->status = status;
+  j->us = us;
+  return r == 0 ? VDEC_DONE : r == 2 ? VDEC_TIMEOUT : VDEC_ERROR;
+}
+
+static void e_describe(vdec_engine_t *e, void (*out)(const char *line))
+{
+  char line[160];
+  (void)e;
+  snprintf(line, sizeof line, "  %s at &%llX (HEVC Main and Main 10); %s, version &%08X", block.name,
+           (unsigned long long)block.base, powered ? "powered" : "off", (unsigned)said_version);
+  out(line);
+  snprintf(line, sizeof line, "  interrupt %d %s; %llu pictures (%llu errors), %llu interrupts, "
+           "%llu polled, %llu buffer growths", (int)block.device,
+           irq_claimed ? "claimed" : "not claimed (polled)", (unsigned long long)n_decodes,
+           (unsigned long long)n_errors, (unsigned long long)n_irqs, (unsigned long long)n_polled,
+           (unsigned long long)n_grown);
+  out(line);
+  snprintf(line, sizeof line, "  PU buffer %u KB, coefficient buffer %u KB",
+           (unsigned)(pu.bytes / 1024u), (unsigned)(coeff.bytes / 1024u));
+  out(line);
+}
+
+static void device_set_up(void)
+{
+  memset(&engine, 0, sizeof engine);
+  engine.dev.type = HALDeviceType_Video + HALDeviceVideo_Decoder;
+  engine.dev.id = HALDeviceID_VDec_RPIVID;
+  engine.dev.location = 1u << 28;               /* HALDeviceBus_Sys */
+  engine.dev.version = VDEC_ENGINE_VERSION << 16;
+  engine.dev.description = "Raspberry Pi HEVC video decoder";
+  engine.dev.activate = e_activate;
+  engine.dev.deactivate = e_deactivate;
+  engine.dev.device = block.device;
+  engine.version = VDEC_ENGINE_VERSION;
+  engine.flags = VDEC_ENGINE_10BIT;
+  engine.codecs = VDEC_CODEC_HEVC;
+  engine.max_width = 4096;
+  engine.max_height = 2304;
+  engine.capture_fourcc = VDEC_NV12;
+  engine.name = block.name;
+  engine.open = e_open;
+  engine.close = e_close;
+  engine.buffer_bytes = e_buffer_bytes;
+  engine.pitch = e_pitch;
+  engine.coded = e_coded;
+  engine.decode = e_decode;
+  engine.describe = e_describe;
+}
+
+_kernel_oserror *vdr_init(const char *tail, int podule, void *pw);
+_kernel_oserror *vdr_init(const char *tail, int podule, void *pw)
+{
+  static _kernel_oserror none = { 0x82213, "VDecRPIVID: this machine has no HEVC block of its kind" };
+  _kernel_oserror       *e;
+  const char            *why;
+
+  (void)tail;
+  (void)podule;
+  private_word = pw;
+  if ((why = probe()) != NULL) {
+    modlog_say(why);
+    return &none;
+  }
+  device_set_up();
+  if ((e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceAdd)) != NULL)
+    return e;
+  added = true;
+  say("VDecRPIVID: %s at &%llX, interrupt %d: HEVC Main and Main 10", block.name,
+      (unsigned long long)block.base, (int)block.device);
+  return NULL;
+}
+
+_kernel_oserror *vdr_final(int fatal, int podule, void *pw);
+_kernel_oserror *vdr_final(int fatal, int podule, void *pw)
+{
+  _kernel_oserror *e;
+
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  if (added && (e = _swix(OS_Hardware, _IN(0) | _IN(8), &engine, (long)OSHW_DeviceRemove)) != NULL)
+    return e;
+  added = false;
+  e_deactivate(&engine.dev);
+  return NULL;
+}
