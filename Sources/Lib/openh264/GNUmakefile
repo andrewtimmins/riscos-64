@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# OpenH264 2.4.1 (upstream/, Cisco's release, BSD-2-Clause:
+# OpenH264 2.7.0 (upstream/, Cisco's release, BSD-2-Clause:
 # upstream/LICENSE), built for the software H.264 engines (Doc.Plans.
 # VideoEngines 4): three archives for modules,
 #
