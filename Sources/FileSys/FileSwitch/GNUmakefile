@@ -16,8 +16,8 @@
 # is (cmhg, the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/FileSwitch
-#   gmake test     the host tests of what a copy carries (c.metaplan) and of
-#                  links' names (c.linkname)
+#   gmake test     the host tests of what a copy carries (c.metaplan), of
+#                  links' names (c.linkname) and of the storm rule (c.storm)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -29,7 +29,7 @@ WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject fsutils \
             openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run \
-            bootopt upcall fsmodule natives metaplan fsmeta linkname
+            bootopt upcall fsmodule natives metaplan fsmeta linkname changes storm
 OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o $(OBJ)/fsentry.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
@@ -101,9 +101,17 @@ $(WORK)/linktest: test/c/linktest c/linkname h/linkname
 	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
 	   -x c test/c/linktest -x c c/linkname
 
-test: $(WORK)/metatest $(WORK)/linktest
+# The storm rule for changes made outside FileSwitch (c.storm, plain C).
+$(WORK)/stormtest: test/c/stormtest c/storm h/storm
+	@mkdir -p $(WORK)/hostinc
+	cp h/storm $(WORK)/hostinc/storm.h
+	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
+	   -x c test/c/stormtest -x c c/storm
+
+test: $(WORK)/metatest $(WORK)/linktest $(WORK)/stormtest
 	$(WORK)/metatest
 	$(WORK)/linktest
+	$(WORK)/stormtest
 
 -include $(wildcard $(OBJ)/*.d)
 
