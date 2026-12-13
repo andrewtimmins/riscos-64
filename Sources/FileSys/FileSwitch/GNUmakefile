@@ -16,6 +16,7 @@
 # is (cmhg, the C library, GNU ld with Tools.mk.module/ld, then modlink).
 #
 #   gmake          build work/FileSwitch
+#   gmake test     the host test of what a copy carries (c.metaplan)
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
@@ -27,7 +28,7 @@ WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module commands vfscall fserror memory fsdirs fspath filetype fsobject fsutils \
             openfile fscat convert osfile osfind osargs osbytes osgbpb fscontrol variables run \
-            bootopt upcall fsmodule natives
+            bootopt upcall fsmodule natives metaplan fsmeta
 OBJECTS  := $(OBJ)/FileSwitchHdr.o $(OBJ)/resources.s.o $(OBJ)/vectors.s.o $(OBJ)/fsentry.s.o \
             $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES)))
 
@@ -37,7 +38,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/i
 # relinked when one of them has changed.
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all headers libraries tools clean FORCE
+.PHONY: all headers libraries tools clean test FORCE
 .SECONDARY:
 
 all: $(WORK)/FileSwitch
@@ -84,6 +85,17 @@ $(WORK)/FileSwitch: $(WORK)/FileSwitch.elf | tools
 RES_NAME  := FileSwitch
 RES_FILES := Messages
 include $(TOOLS)/mk/resources.mk
+
+# The host test: which of an object's description goes where, by what the
+# destination holds (c.metaplan, plain C).
+$(WORK)/metatest: test/c/metatest c/metaplan h/metaplan
+	@mkdir -p $(WORK)/hostinc
+	cp h/metaplan $(WORK)/hostinc/metaplan.h
+	cc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/hostinc -o $@ \
+	   -x c test/c/metatest -x c c/metaplan
+
+test: $(WORK)/metatest
+	$(WORK)/metatest
 
 -include $(wildcard $(OBJ)/*.d)
 
