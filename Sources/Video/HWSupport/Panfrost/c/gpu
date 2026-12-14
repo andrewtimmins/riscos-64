@@ -47,7 +47,12 @@
 #include "mali.h"
 
 #define QUEUE           128u
-#define JOB_TIMEOUT_NS  3000000000LL
+/* As Linux's panfrost_job.c (JOB_TIMEOUT_MS 500), and as the V3D
+ * module's hang time: a job that has not ended in half a second is
+ * stopped, failed and the GPU reset.  It was 3 s until 14/12/2026, which
+ * left the 2D engine refusing every draw (the Wimp drawing with the CPU)
+ * for that long after one lost interrupt. */
+#define JOB_TIMEOUT_NS  500000000LL
 #define STATUS_TIMEOUT  0x10000u          /* ours: the job ran too long */
 
 typedef struct {
@@ -77,6 +82,10 @@ static uint64_t    busy_ns, counted_from;
 static volatile uint32_t mmu_pending;
 static bool        reset_wanted;
 static struct mutex reset_lock;
+/* *PanfrostHang: job-done interrupts to drop, as if lost, so that the
+ * timeout's recovery (reset_if_wanted) can be shown on the board. */
+static volatile uint32_t drop_done;
+static uint64_t    dropped_done, timeouts;
 
 static inline uint32_t rd(uint32_t off)
 {
@@ -175,6 +184,26 @@ static bool power_cores(void)
 	return ok;
 }
 
+static void reset_if_wanted(void);
+
+/* Interrupts masked and both job slots hard-stopped, waiting up to 10 ms
+ * for them to stop: before the reset at start, and at Service_PreReset,
+ * so that no job of ours goes on into the next OS. */
+static void quiesce(void)
+{
+	wr(GPU_INT_MASK, 0);
+	wr(JOB_INT_MASK, 0);
+	wr(MMU_INT_MASK, 0);
+	for (unsigned slot = 0; slot < 2; slot++) {
+		wr(JS_COMMAND_NEXT(slot), 0u);              /* JS_COMMAND_NOP: nothing queued after */
+		if (rd(JS_STATUS(slot)) == JS_STATUS_ACTIVE)
+			wr(JS_COMMAND(slot), JS_CMD_HARD_STOP);
+	}
+	for (unsigned i = 0; i < 1000u && (rd(JS_STATUS(0)) == JS_STATUS_ACTIVE ||
+					   rd(JS_STATUS(1)) == JS_STATUS_ACTIVE); i++)
+		pf_delay_us(10u);
+}
+
 /* Soft reset (hard if that does not finish), cores on, the address space
  * and the interrupts set again.  Interrupts from the GPU stay off until
  * the end. */
@@ -265,6 +294,25 @@ bool pf_gpu_start(uint64_t base, uint32_t length, void *pw)
 		return false;
 	}
 	started = true;
+	/* What the GPU was doing when this OS found it.  The RK3399's PSCI
+	 * reset (TF-A's CRU global reset) resets the GPU with the rest, but a
+	 * start after a module reinitialisation, or by a loader that did not
+	 * reset the SoC, can find a job slot still running, an interrupt
+	 * raised or the address space enabled, on page tables that are no
+	 * longer ours.  The slots are hard-stopped before the soft reset, so
+	 * nothing the old OS gave the GPU goes on writing to memory, and it
+	 * is said. */
+	{
+		uint32_t js0 = rd(JS_STATUS(0)), js1 = rd(JS_STATUS(1));
+		uint32_t gpu_raw = rd(GPU_INT_RAWSTAT), job_raw = rd(JOB_INT_RAWSTAT);
+
+		if (js0 == JS_STATUS_ACTIVE || js1 == JS_STATUS_ACTIVE || job_raw != 0 ||
+		    (gpu_raw & ~GPU_IRQ_RESET_DONE) != 0)
+			pf_log("Panfrost: found in use at start: JS0 &%X, JS1 &%X, job interrupts &%X, "
+			       "GPU interrupts &%X; slots stopped and the GPU reset", (unsigned)js0,
+			       (unsigned)js1, (unsigned)job_raw, (unsigned)gpu_raw);
+		quiesce();
+	}
 	if (!reset_and_start())
 		pf_log("Panfrost: the GPU did not start cleanly; jobs may fail");
 	return true;
@@ -274,10 +322,40 @@ void pf_gpu_stop(void)
 {
 	if (!started)
 		return;
-	wr(GPU_INT_MASK, 0);
-	wr(JOB_INT_MASK, 0);
-	wr(MMU_INT_MASK, 0);
+	quiesce();
 	started = false;
+}
+
+/* Service_PreReset: the machine is about to reset (*Reboot, *TryBoot, a
+ * watchdog's own reset passes no service).  Nothing of ours left running
+ * on the GPU, and its interrupts off, so a loader or OS that starts
+ * without resetting the SoC finds it idle; then soft reset, which also
+ * turns its MMU's address space off. */
+void pf_gpu_prereset(void)
+{
+	if (!started)
+		return;
+	quiesce();
+	wr(GPU_INT_CLEAR, 0xFFFFFFFFu);
+	wr(GPU_CMD, GPU_CMD_SOFT_RESET);
+	(void)wait_bits(GPU_INT_RAWSTAT, GPU_IRQ_RESET_DONE, GPU_IRQ_RESET_DONE, 100000u);
+	started = false;
+}
+
+/* *PanfrostHang: the next n job-done interrupts dropped (acknowledged at
+ * the GPU, the job left "running"), as a lost interrupt would be. */
+void pf_gpu_drop_done(unsigned n)
+{
+	__atomic_store_n(&drop_done, n, __ATOMIC_RELEASE);
+}
+
+/* A look for a job that has run over its time, from those that find the
+ * GPU busy without waiting for it (the 2D engine refusing a draw while a
+ * late job has not ended): without it, a job whose interrupt was lost,
+ * with nobody waiting, would keep the engine refusing for good. */
+void pf_gpu_check(void)
+{
+	reset_if_wanted();
 }
 
 bool pf_gpu_running(void)
@@ -396,6 +474,7 @@ static void reset_if_wanted(void)
 		       (unsigned long long)queue[q_head].jc, slot, JOB_TIMEOUT_NS / 1000000LL,
 		       (unsigned)rd(JS_STATUS(slot)), (unsigned)rd(JS_HEAD_LO(slot)));
 		wr(JS_COMMAND(slot), JS_CMD_HARD_STOP);
+		timeouts++;
 		finish_running(STATUS_TIMEOUT);
 	}
 	want = reset_wanted;
@@ -483,6 +562,12 @@ void pf_gpu_irq(int which)
 		if (stat == 0)
 			return;
 		wr(JOB_INT_CLEAR, stat);
+		if (__atomic_load_n(&drop_done, __ATOMIC_ACQUIRE) != 0 &&
+		    (stat & (JOB_IRQ_DONE(0) | JOB_IRQ_DONE(1))) != 0) {
+			__atomic_sub_fetch(&drop_done, 1u, __ATOMIC_ACQ_REL);
+			dropped_done++;                     /* *PanfrostHang: as if it never came */
+			return;
+		}
 		spin_lock(&job_lock);
 		if (running) {
 			unsigned slot = (queue[q_head].reqs & 1u) != 0 ? 0u : 1u;
@@ -589,7 +674,7 @@ bool pf_gpu_usage(uint64_t *busy, uint64_t *total)
 
 void pf_gpu_info(void (*out)(const char *line))
 {
-	char line[240];
+	char line[320];
 
 	if (!started) {
 		out("Panfrost: the GPU is not started (*PanfrostLog says why)");
@@ -604,11 +689,13 @@ void pf_gpu_info(void (*out)(const char *line))
 	out(line);
 	snprintf(line, sizeof line,
 		 "  jobs submitted %llu, done %llu, failed %llu; queued %u; resets %llu; heap faults "
-		 "grown %llu, other faults %llu; interrupts job %llu, MMU %llu, GPU %llu",
+		 "grown %llu, other faults %llu; interrupts job %llu, MMU %llu, GPU %llu; "
+		 "jobs over time %llu, done interrupts dropped (*PanfrostHang) %llu",
 		 (unsigned long long)(next_seqno - 1u), (unsigned long long)jobs_done,
 		 (unsigned long long)jobs_failed, q_count, (unsigned long long)resets,
 		 (unsigned long long)faults_grown, (unsigned long long)faults_bad,
-		 (unsigned long long)irqs[0], (unsigned long long)irqs[1], (unsigned long long)irqs[2]);
+		 (unsigned long long)irqs[0], (unsigned long long)irqs[1], (unsigned long long)irqs[2],
+		 (unsigned long long)timeouts, (unsigned long long)dropped_done);
 	out(line);
 	snprintf(line, sizeof line, "  JS0 status &%X head &%08X, JS1 status &%X head &%08X, "
 		 "AS0 status &%X fault &%08X", (unsigned)rd(JS_STATUS(0)), (unsigned)rd(JS_HEAD_LO(0)),
