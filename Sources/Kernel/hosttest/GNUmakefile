@@ -29,6 +29,8 @@
 #   lsesstest   h.loginrule: where a task's login session comes from, who sets it
 #   seektest    h.sourceseek: a sized source's seek (a PRIME descriptor), Linux's dma-buf rules
 #   fsfeedtest  c.fsfeed: the queue of changes made outside FileSwitch (OS_VFS 89)
+#   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
+#               against a module's own lock, every interleaving of the 14/12 hang
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -36,7 +38,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -57,6 +59,7 @@ work/inc:
 	@ln -sf $(KH)/stage2 work/inc/stage2.h
 	@ln -sf $(abspath ../../Arch/AArch64/h/hyp) work/inc/hyp.h
 	@ln -sf $(KH)/loginrule work/inc/loginrule.h
+	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -114,3 +117,7 @@ work/fsfeedtest: fsfeedtest.c ../c/fsfeed ../h/fsfeed $(KLH)/vfs | work/inc
 
 clean:
 	rm -rf work
+
+work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
+	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
+	$(CC) $(CFLAGS) -o $@ tickerlocktest.c
