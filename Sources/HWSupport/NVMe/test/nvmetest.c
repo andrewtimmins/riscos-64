@@ -439,6 +439,56 @@ int main(void)
     CHECK(nvme_get_log(&n, 6, 566, log) != NULL);    /* not a whole number of words */
   }
 
+  /* 14. A call of 1 MB less a part page, in scattered pages: split into
+   * commands of MDTS (128 KB) cut at pages, eight in at once (14/12/2026),
+   * and with MDTS 16 KB and a first piece part way into a page. */
+  for (unsigned pass = 0, mdts = 5; pass < 2; pass++, mdts = 2) {
+    enum { PAGES = 256 };
+    static nvme_seg_t seg[PAGES];
+    uint8_t   *pages[PAGES], *whole = aligned_alloc(4096, PAGES * 4096);
+    unsigned   first_off = mdts == 2 ? 1024u : 0u;
+    uint32_t   bytes = 0;
+    uint64_t   before;
+
+    reset_sim(9, mdts, 0);
+    CHECK(nvme_start(&n, &plat, &m) == NULL);
+    for (unsigned i = 0; i < PAGES; i++) {
+      pages[i] = aligned_alloc(4096, 4096);
+      for (unsigned k = 0; k < 4096; k++)
+        pages[i][k] = (uint8_t)(i * 31u + k * 7u + mdts);
+    }
+    for (unsigned i = 0; i < PAGES; i++) {
+      seg[i].phys = (uint64_t)(uintptr_t)pages[(i * 97u) % PAGES] + (i == 0 ? first_off : 0u);
+      seg[i].bytes = 4096u - (i == 0 ? first_off : 0u);
+      bytes += seg[i].bytes;
+    }
+    before = sim->writes;
+    CHECK(nvme_write_segments(&n, 64, bytes / 512u, seg, PAGES) == NULL);
+    CHECK(sim->writes - before == (bytes + (4096u << mdts) - 1u) / (4096u << mdts) ||
+          sim->writes - before == (bytes + (4096u << mdts) - 1u) / (4096u << mdts) + 1u);
+    {
+      nvme_seg_t one = { (uint64_t)(uintptr_t)whole, bytes };
+      uint32_t   at = 0;
+      CHECK(nvme_read_segments(&n, 64, bytes / 512u, &one, 1) == NULL);
+      for (unsigned i = 0; i < PAGES; i++) {
+        CHECK(memcmp(whole + at, (void *)(uintptr_t)seg[i].phys, seg[i].bytes) == 0);
+        at += seg[i].bytes;
+      }
+    }
+    CHECK(n.in_flight == 0 && n.errors == 0);
+    for (unsigned i = 0; i < NVME_SLOTS; i++)
+      CHECK(!n.slot[i].used);
+    /* A failure part way: an error, and every command over. */
+    sim->fail_next_write = true;
+    CHECK(nvme_write_segments(&n, 64, bytes / 512u, seg, PAGES) != NULL);
+    CHECK(n.in_flight == 0);
+    for (unsigned i = 0; i < NVME_SLOTS; i++)
+      CHECK(!n.slot[i].used);
+    for (unsigned i = 0; i < PAGES; i++)
+      free(pages[i]);
+    free(whole);
+  }
+
   /* 10. Registers that do not answer. */
   reset_sim(9, 5, 0);
   sim->reg[0] = sim->reg[1] = 0xFFFFFFFFu;
