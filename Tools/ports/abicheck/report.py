@@ -28,6 +28,48 @@ MODE_TITLE = {"current": "today's runtime (CLib, !Unix.lib, !UnixGUI.lib with th
               "debian": "CLib with Debian 13's own shared libraries for everything else"}
 
 
+# A feature of our build that exports the name: turn it on (Debian's configure option).
+FEATURE = [
+    (r"xmlNanoHTTP", "libxml2", "turn on HTTP in our libxml2 build (--with-http, as Debian)"),
+    (r"xmlNanoFTP", "libxml2", "turn on FTP in our libxml2 build (--with-ftp, as Debian)"),
+    (r"(xmlTextReader|xmlReader)", "libxml2", "turn on the reader in our libxml2 build (--with-reader)"),
+    (r"xmlSchematron", "libxml2", "turn on Schematron in our libxml2 build (--with-schematron)"),
+    (r"(xmlCatalog|xmlLoadCatalog)", "libxml2", "turn on catalogues in our libxml2 build (--with-catalog)"),
+    (r"(xmlXInclude)", "libxml2", "turn on XInclude in our libxml2 build (--with-xinclude)"),
+    (r"htmlDoc|htmlRead|htmlParse|htmlCtxt", "libxml2", "turn on HTML in our libxml2 build (--with-html)"),
+    (r"hb_graphite2_", "harfbuzz", "turn on Graphite in our HarfBuzz build (-Dgraphite2=enabled, as Debian)"),
+    (r"hb_icu_", "harfbuzz", "turn on ICU in our HarfBuzz build (-Dicu=enabled, as Debian)"),
+    (r"hb_ft_", "harfbuzz", "turn on FreeType in our HarfBuzz build (-Dfreetype=enabled)"),
+    (r"hb_glib_", "harfbuzz", "turn on GLib in our HarfBuzz build (-Dglib=enabled)"),
+    (r"hb_gobject_|hb_gobject", "harfbuzz", "build HarfBuzz's GObject library (-Dgobject=enabled)"),
+    (r"cairo_xlib_", "cairo", "turn on Xlib in our cairo build (-Dxlib=enabled, as Debian)"),
+    (r"cairo_xcb_", "cairo", "turn on XCB in our cairo build (-Dxcb=enabled, as Debian)"),
+    (r"cairo_(ps|pdf|svg|script)_", "cairo", "turn on that surface in our cairo build (as Debian)"),
+    (r"gdk_x11_|gdk_x11", "gtk", "turn on the X11 backend in our GTK build (-Dx11-backend=true, as Debian)"),
+    (r"gdk_wayland_", "gtk", "turn on the Wayland backend in our GTK build"),
+    (r"pango_xft_", "pango", "turn on Xft in our Pango build (as Debian)"),
+    (r"FcConfig|FcPattern|FcFont", "fontconfig", "check our fontconfig build matches Debian's version"),
+    (r"g_unix_|g_desktop_app_info", "gio", "turn on the Unix parts of our GIO build (as Debian)"),
+    (r"(SSL|TLS|DTLS|EVP|OSSL)_", "ssl", "turn on that OpenSSL feature in our build (Debian's Configure options)"),
+    (r"curl_", "curl", "turn on that feature in our curl build (Debian's configure options)"),
+    (r"archive_", "archive", "turn on that format or filter in our libarchive build (as Debian)"),
+    (r"sqlite3_", "sqlite", "turn on that SQLite option in our build (Debian's -DSQLITE_ENABLE_* set)"),
+    (r"png_", "png", "turn on that libpng feature in our build (as Debian)"),
+    (r"(TIFF|_TIFF)", "tiff", "turn on that libtiff codec in our build (as Debian)"),
+    (r"(jpeg_|jpeg)", "jpeg", "match Debian's libjpeg-turbo build (jpeg8 ABI, TurboJPEG)"),
+    (r"(xkb_x11|xkb_)", "xkbcommon", "build libxkbcommon's X11 part (as Debian)"),
+    (r"(gst_)", "gst", "turn on that GStreamer feature in our build (as Debian)"),
+]
+
+
+def feature_fix(name, owner):
+    import re
+    for rx, lib, fix in FEATURE:
+        if lib in owner and re.match(rx, name):
+            return fix
+    return None
+
+
 def fix_for(g, ours, stubs):
     k = g["kind"]
     if k == "glibcver":
@@ -39,7 +81,9 @@ def fix_for(g, ours, stubs):
                 return "CLib: add the glibc-compat symbol (libdebstubs has a stub today)"
             return "CLib: add the glibc-compat symbol"
         if o in ours:
-            return "rebuild %s with Debian's configure options (or take Debian's own build)" % o
+            f = feature_fix(g["what"], o)
+            return f or ("turn on the feature that exports it in our %s build (rebuild with Debian's configure "
+                         "options); else a stub that fails cleanly" % o)
         if o == "?":
             return "unknown owner: add a stub that fails cleanly, or find which library exports it"
         return "%s: library is Debian's here; check its build" % o
