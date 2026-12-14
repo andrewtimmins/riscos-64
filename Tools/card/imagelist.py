@@ -111,3 +111,51 @@ def listing(image):
     """The image's HardDisc (its last partition), listed."""
     start, _size, ptype = partitions(image)[-1]
     return g_listing(image, start) if ptype.endswith(G_TYPE) else fat_listing(image, start)
+
+
+def each_file(image):
+    """Every file of the image's HardDisc: (path, file type, bytes), one at a
+    time (Tools/card/auditimage).  Paths as listing() gives them."""
+    start, _size, ptype = partitions(image)[-1]
+    if not ptype.endswith(G_TYPE):
+        tmp = tempfile.mkdtemp(prefix="imagelist-", dir=os.path.dirname(os.path.abspath(image)))
+        try:
+            env = dict(os.environ, MTOOLS_SKIP_CHECK="1", LC_ALL="C.UTF-8")
+            subprocess.run(["mcopy", "-i", "%s@@%d" % (image, start * 512), "-s", "-m", "-n", "::/*", tmp],
+                           check=True, env=env, stdout=subprocess.DEVNULL)
+            for d, _ds, fs in os.walk(tmp):
+                for x in fs:
+                    rel = os.path.relpath(os.path.join(d, x), tmp)
+                    parts = [gdisc.riscos_name(p)[0].replace("/", ".") for p in rel.split(os.sep)]
+                    with open(os.path.join(d, x), "rb") as fh:
+                        yield "/".join(parts), gdisc.riscos_name(x)[1], fh.read()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        return
+    with open(image, "rb") as f:
+        c = gdisc.Checker(f, start * 512).load()
+        c.check_map()
+        stack = [(c.root, "")]
+        while stack:
+            address, prefix = stack.pop()
+            head = c.object_read(address, 32)
+            size = struct.unpack_from("<I", head, 8)[0]
+            b = c.object_read(address, size)
+            entries_at = struct.unpack_from("<H", b, 2)[0]
+            count = struct.unpack_from("<I", b, 12)[0]
+            heap_at = entries_at + count * 64
+            for i in range(count):
+                raw = b[entries_at + i * 64:entries_at + i * 64 + 64]
+                length, addr, tw = struct.unpack_from("<QII", raw, 0)
+                at, nlen, _flags = struct.unpack_from("<IHH", raw, 56)
+                path = prefix + gdisc.name_decode(b[heap_at + at:heap_at + at + nlen]).replace("/", ".")
+                kind = (tw >> 12) & 0xF
+                if kind == gdisc.KIND_LINKED:
+                    node = c.object_read(addr, 80)[16:]
+                    length, addr, tw = struct.unpack_from("<QII", node, 0)
+                    kind = (tw >> 12) & 0xF
+                if kind == gdisc.KIND_DIR:
+                    stack.append((addr, path + "/"))
+                elif kind == gdisc.KIND_FILE:
+                    yield path, tw & 0xFFF, c.object_read(addr, length) if length else b""
+
