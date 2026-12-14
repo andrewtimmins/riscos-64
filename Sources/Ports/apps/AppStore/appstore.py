@@ -109,6 +109,20 @@ SCOPE = "everyone" if os.environ.get("APPSTORE_SCOPE") == "everyone" else "me"
 import appstore_paths  # noqa: E402
 
 
+
+def stage_dir(apps):
+    """Where an application is made before it is renamed into place: the
+    AppStore's own data folder when that is on the same disc as apps (so
+    the final rename is one step and nothing half-made shows among the
+    person's applications), else apps' own hidden .appstore-new."""
+    try:
+        data = os.environ.get("APPSTORE_DATA", "")
+        if data and os.path.isdir(data) and os.stat(data).st_dev == os.stat(apps).st_dev:
+            return os.path.join(data, "stage")
+    except OSError:
+        pass
+    return os.path.join(apps, ".appstore-new")
+
 def apps_dir():
     """Apps.Linux: APPSTORE_APPS, which !AppStore sets from the boot disc
     (<Boot$Dir>.^.Apps.Linux); else that name made whole by rostool.  It
@@ -272,6 +286,18 @@ def marks():
     return m
 
 
+def ours():
+    """package -> our own port's application name (the "ours" list)."""
+    m = {}
+    p = os.path.join(HERE, "ours")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            f = line.split()
+            if len(f) >= 2 and not line.startswith("#"):
+                m[f[0]] = f[1]
+    return m
+
+
 def riscos(posix):
     """/FS/Disc/a/b.c as FS::Disc.$.a.b/c (Kernel c.ospath).  rostool asks
     the kernel first, so a name under /home (or any of the root's other
@@ -353,6 +379,7 @@ def cmd_refresh():
 def cmd_list(refresh):
     ar = archive(refresh)
     mk = marks()
+    own = ours()
     inst = {}
     for scope in ("everyone", "me") if USER_APPS else ("everyone",):
         inst.update({v["package"]: (k, v) for k, v in load_db(scope)["apps"].items()})
@@ -365,6 +392,13 @@ def cmd_list(refresh):
         iname, iv = inst.get(n, ("", None))
         ver = iv["version"] if iv else ""
         upd = "yes" if iv and iv["version"] != f["Version"] else ""
+        port = own.get(n)
+        if port and not iv:
+            # Our own port stands for Debian's build: one entry, Works here,
+            # installed when the card's !App is there; never Debian's beside it.
+            mark, why = "works", "RiscOS-64's own port, !%s" % port
+            if any(os.path.isdir(os.path.join(d, "!" + port)) for d in (SYS_APPS, USER_APPS) if d):
+                iname, ver = port, "ours"
         out("APP", n, f["Version"], (mark + (": " + why if why else "")) if mark else "untested",
             iname, ver, upd, f.get("Description", ""), f.get("Installed-Size", "0"))
     try:
@@ -510,6 +544,13 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     mk = marks()
     name = name or (mk.get(package, ("", "", ""))[1] or None)
     db = load_db()
+    port = ours().get(package)
+    if port and not deb and not any(v["package"] == package for v in db["apps"].values()):
+        if any(os.path.isdir(os.path.join(d, "!" + port)) for d in (SYS_APPS, USER_APPS) if d):
+            out("DONE !%s is RiscOS-64's own port of %s, installed already" % (port, package))
+            return
+        fail("%s is RiscOS-64's own port, !%s, which comes with the card (Apps.Linux); the AppStore does "
+             "not install Debian's build of it" % (package, port))
     # A name Apps.Linux already has for an application the AppStore did not
     # install (our own port, say) gets "D" for Debian's (InkscapeD), as the
     # sweep named them (debcore, avoid).
@@ -523,7 +564,7 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     work = os.path.join(CACHE, "work")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(APPS, exist_ok=True)
-    stage = os.path.join(APPS, ".appstore-new")
+    stage = stage_dir(APPS)
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     a = argparse.Namespace(package=package, name=name, out=stage, entry=None, with_=[], without=[], ours=[],
@@ -612,8 +653,16 @@ def remove(name, quiet=False, scope=None):
     rostool("cli", "Unset %s$Dir" % name)
     out("STAGE Removing !%s" % name)
     out("FILE " + riscos(d))
-    out("PROGRESS deleting !%s" % name)
-    shutil.rmtree(d, ignore_errors=True)
+    # Only what the AppStore made is deleted: a Debian application has its
+    # DebianPackages list.  An application in its place that has none (our
+    # own port, put there after: !AbiWord and !GIMP on the Pi 5 were
+    # deleted so, 14/12/2026) is left, and only the record goes.
+    if app.get("package", "").startswith("win:") or os.path.exists(os.path.join(d, "DebianPackages")) \
+            or not os.path.exists(d):
+        out("PROGRESS deleting !%s" % name)
+        shutil.rmtree(d, ignore_errors=True)
+    else:
+        out("PROGRESS !%s there now is not the AppStore's (no DebianPackages): kept, only its record removed" % name)
     for so in app.get("shared", []):
         users = [u for u in db["libs"].get(so, []) if u != name]
         if users:
@@ -661,7 +710,7 @@ def updates():
 
 def cancelled(signum, frame):
     """Cancel in the window (SIGTERM): what was half made is deleted."""
-    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(CACHE, "work")):
+    for d in (stage_dir(APPS), os.path.join(CACHE, "work")):
         shutil.rmtree(d, ignore_errors=True)
     out("ERROR cancelled: nothing was installed")
     sys.exit(1)
