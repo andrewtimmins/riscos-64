@@ -1162,6 +1162,29 @@ def build(a):
                     continue
                 stage(root, p, os.path.join(A, "lib", so))
                 kept.append(so)
+    # A library a carried one needs that Debian keeps in a private directory
+    # of the multiarch lib, found there through its RUNPATH: libproxy.so.1
+    # (0.5) needs libpxbackend-1.0.so from /usr/lib/aarch64-linux-gnu/libproxy,
+    # a directory LIB_DROP leaves out (it held 0.4's plug-ins).  Without it
+    # every program that loads libproxy ended at once (Falkon on the Pi 5,
+    # 14/12/2026: exit 127).  Carried in lib by its soname, where the
+    # application's LD_LIBRARY_PATH (and !UnixGUI's shared lib) finds it.
+    subs = {}
+    for f in glob.glob(os.path.join(root, MULTI, "*", "*.so*")):
+        if not os.path.isdir(f):
+            r = resolve(root, f)
+            i = elf_info(r) if r else None
+            if i and i[0]:
+                subs.setdefault(i[0], f)
+    todo = list(kept)
+    while todo:
+        i = elf_info(os.path.join(A, "lib", todo.pop()))
+        for so in i[1] if i else []:
+            if so in subs and so not in provided and not os.path.exists(os.path.join(A, "lib", so)):
+                stage(root, subs[so], os.path.join(A, "lib", so))
+                kept.append(so)
+                todo.append(so)
+                note("%s: from %s, which its RUNPATH names" % (so, os.path.dirname(os.path.relpath(subs[so], root))))
     for so, pkg, f in borrowed:
         shutil.copy(f, os.path.join(A, "lib", so))
         kept.append(so)
