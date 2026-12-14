@@ -1952,6 +1952,7 @@ static void security(void)
   load_messages("SecSetup");
   memset(&m, 0, sizeof m);
   m.admin = m.available = m.rd_loaded = m.key_set = true;
+  snprintf(m.key_file, sizeof m.key_file, "SDFS::RISCOS.$.!Boot.Choices.Boot.RDKey");
   /* A Pi as shipped: every protection on, signing off; one old program. */
   sc_from_word(0x3Fu, &m.now);
   CHECK(sc_word(&m.now) == 0x3Fu && m.now.signing == SC_SIGN_OFF && m.now.on[SC_MODGUARD]);
