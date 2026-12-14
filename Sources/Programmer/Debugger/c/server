@@ -1,0 +1,871 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* server.c: the GDB remote protocol's server side, for any number of
+ * debugging sessions at once (h.server).  A session is bytes in (feed)
+ * and bytes out (take), with its own OS_Debug handle, breakpoints and
+ * stopped threads, so the transport is the caller's: a program's SWIs
+ * (Debugger_Send and Debugger_Receive, which the source-level debugger,
+ * DebugLib, uses), the console's serial line (*GDB), or TCP (*GDBServer).
+ *
+ * All-stop, as GDB expects: when one thread stops, OS_Debug 15 stops the
+ * rest, and they all go on together.  A breakpoint is a BRK planted over
+ * the task's instruction, hidden from reads; carrying on from one steps
+ * its own instruction first, with the BRK back behind it.  A watchpoint
+ * is the CPU's (OS_Debug 9) on each thread; it stops before the write, so
+ * the server steps the write and reports the stop after it, with the new
+ * value there to see.
+ *
+ * Extended-remote: vRun starts a program stopped at its first instruction
+ * (OS_Process 1 attribute bit 11), vAttach takes one that is running. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+
+#include "debugger.h"
+#include "server.h"
+
+#define BRK_MASK 0xFFE0001Fu      /* BRK #imm */
+
+static const char hexd[] = "0123456789abcdef";
+
+static int hexv(int c)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f')
+    return (c | 0x20) - 'a' + 10;
+  return -1;
+}
+
+static uint64_t hex_number(const char **p)
+{
+  uint64_t v = 0;
+  int      d;
+  while ((d = hexv(**p)) >= 0) {
+    v = v * 16 + (unsigned)d;
+    (*p)++;
+  }
+  return v;
+}
+
+static void hex_of(char *to, const void *from, size_t n)
+{
+  const uint8_t *b = from;
+  for (size_t i = 0; i < n; i++) {
+    *to++ = hexd[b[i] >> 4];
+    *to++ = hexd[b[i] & 0xF];
+  }
+  *to = '\0';
+}
+
+static size_t bytes_of(void *to, const char *from, size_t most)
+{
+  uint8_t *b = to;
+  size_t   n = 0;
+  while (n < most && hexv(from[0]) >= 0 && hexv(from[1]) >= 0) {
+    b[n++] = (uint8_t)(hexv(from[0]) * 16 + hexv(from[1]));
+    from += 2;
+  }
+  return n;
+}
+
+/* --- Output ------------------------------------------------------------ */
+
+static void out_bytes(server_t *s, const char *b, size_t n)
+{
+  if (s->outlen + n > sizeof s->out)
+    n = sizeof s->out - s->outlen;        /* the reader has gone away */
+  memcpy(s->out + s->outlen, b, n);
+  s->outlen += n;
+}
+
+static void reply(server_t *s, const char *text)
+{
+  unsigned sum = 0;
+  char     tail[3];
+  for (const char *p = text; *p != '\0'; p++)
+    sum += (unsigned char)*p;
+  out_bytes(s, "$", 1);
+  out_bytes(s, text, strlen(text));
+  tail[0] = '#';
+  tail[1] = hexd[(sum >> 4) & 0xF];
+  tail[2] = hexd[sum & 0xF];
+  out_bytes(s, tail, 3);
+}
+
+/* --- The task ---------------------------------------------------------- */
+
+static _kernel_oserror *read_task(server_t *s, uint64_t a, void *to, unsigned n)
+{
+  return _swix(OS_Debug, _INR(0, 4) | _IN(8), 6L, (long)s->task, (long)a, (long)(uintptr_t)to,
+               (long)n, (long)s->handle);
+}
+
+static _kernel_oserror *write_task(server_t *s, uint64_t a, const void *from, unsigned n)
+{
+  return _swix(OS_Debug, _INR(0, 4) | _IN(8), 7L, (long)s->task, (long)a,
+               (long)(uintptr_t)from, (long)n, (long)s->handle);
+}
+
+static _kernel_oserror *get_regs(server_t *s, unsigned thread, uint8_t regs[REG_BLOCK])
+{
+  return _swix(OS_Debug, _INR(0, 2) | _IN(8), 3L, (long)thread, regs, (long)s->handle);
+}
+
+static _kernel_oserror *put_regs(server_t *s, unsigned thread, uint8_t regs[REG_BLOCK])
+{
+  return _swix(OS_Debug, _INR(0, 2) | _IN(8), 4L, (long)thread, regs, (long)s->handle);
+}
+
+static uint64_t pc_of(server_t *s, unsigned thread)
+{
+  uint8_t  regs[REG_BLOCK];
+  uint64_t pc = 0;
+  if (get_regs(s, thread, regs) == NULL)
+    memcpy(&pc, regs + REG_PC, 8);
+  return pc;
+}
+
+static void set_pc(server_t *s, unsigned thread, uint64_t pc)
+{
+  uint8_t regs[REG_BLOCK];
+  if (get_regs(s, thread, regs) == NULL) {
+    memcpy(regs + REG_PC, &pc, 8);
+    (void)put_regs(s, thread, regs);
+  }
+}
+
+static server_bp_t *bp_at(server_t *s, uint64_t a)
+{
+  for (unsigned i = 0; i < s->nbps; i++)
+    if (s->bps[i].address == a)
+      return &s->bps[i];
+  return NULL;
+}
+
+/* The task's own instructions where breakpoints are planted. */
+static void hide_bps(server_t *s, uint64_t a, uint8_t *b, unsigned n)
+{
+  for (unsigned i = 0; i < s->nbps; i++) {
+    uint64_t at = s->bps[i].address;
+    for (unsigned k = 0; k < 4; k++)
+      if (at + k >= a && at + k < a + n)
+        b[at + k - a] = (uint8_t)(s->bps[i].was >> (8 * k));
+  }
+}
+
+/* Threads: the list of those stopped is the kernel's (OS_Debug 16). */
+static unsigned next_thread(server_t *s, unsigned after, unsigned *state, char name[24])
+{
+  long next = 0, st = 0;
+  if (_swix(OS_Debug, _INR(0, 3) | _IN(8) | _OUTR(0, 1), 16L, (long)s->task, (long)after,
+            (long)(uintptr_t)name, (long)s->handle, &next, &st) != NULL)
+    return 0;
+  if (state != NULL)
+    *state = (unsigned)st;
+  return (unsigned)next;
+}
+
+static _kernel_oserror *resume(server_t *s, unsigned thread, bool step, int sig)
+{
+  /* A BRK of the task's own where it stands: past it, or it would run it
+   * again for ever. */
+  uint64_t pc = pc_of(s, thread);
+  uint32_t op = 0;
+  if (bp_at(s, pc) == NULL && read_task(s, pc, &op, 4) == NULL && (op & BRK_MASK) == DEBUGGER_BRK)
+    set_pc(s, thread, pc + 4);
+  return _swix(OS_Debug, _INR(0, 3) | _IN(8), 8L, (long)thread, step ? 1L : 0L, (long)sig,
+               (long)s->handle);
+}
+
+/* Every thread stopped at a debug event carries on. */
+static void resume_all(server_t *s)
+{
+  unsigned t = 0, state;
+  char     name[24];
+  while ((t = next_thread(s, t, &state, name)) != 0)
+    if (state == 2)
+      (void)resume(s, t, false, t == s->thread ? s->signal_to_give : 0);
+  s->signal_to_give = 0;
+}
+
+static void set_watches(server_t *s, unsigned thread, bool on)
+{
+  for (unsigned i = 0; i < s->nwatch; i++) {
+    server_watch_t *w = &s->watch[i];
+    if (on) {
+      long n = 0;
+      if (_swix(OS_Debug, _INR(0, 4) | _IN(8) | _OUT(0), 9L, (long)thread, (long)w->what,
+                (long)w->address, (long)w->length, (long)s->handle, &n) == NULL)
+        w->point[thread % SERVER_THREADS] = (int)n;
+    } else if (w->point[thread % SERVER_THREADS] >= 0) {
+      (void)_swix(OS_Debug, _INR(0, 2) | _IN(8), 10L, (long)thread,
+                  (long)w->point[thread % SERVER_THREADS], (long)s->handle);
+      w->point[thread % SERVER_THREADS] = -1;
+    }
+  }
+}
+
+/* --- Stop replies ------------------------------------------------------ */
+
+static void stop_reply(server_t *s)
+{
+  char r[96];
+  if (s->watch_hit != 0)
+    snprintf(r, sizeof r, "T%02xthread:%x;watch:%llx;", s->last_signal, s->thread,
+             (unsigned long long)s->watch_hit);
+  else
+    snprintf(r, sizeof r, "T%02xthread:%x;", s->last_signal, s->thread);
+  reply(s, r);
+}
+
+static void now_stopped(server_t *s, unsigned thread, int sig)
+{
+  s->running = false;
+  s->thread = thread;
+  s->last_signal = sig;
+  /* The rest of the task stops too (all-stop). */
+  (void)_swix(OS_Debug, _INR(0, 2) | _IN(8), 15L, (long)s->task, 0L, (long)s->handle);
+  stop_reply(s);
+}
+
+/* One debug event while running: what it means. */
+static void event(server_t *s, unsigned task, unsigned thread, unsigned why, int sig,
+                  uint64_t where)
+{
+  if (task != s->task)
+    return;
+  if (why == 4) {                         /* it ended: R3 its return code */
+    char r[16];
+    s->running = false;
+    s->ended = true;
+    s->exit_code = sig;
+    snprintf(r, sizeof r, "W%02x", s->exit_code & 0xFF);
+    reply(s, r);
+    return;
+  }
+  /* The step over a planted breakpoint or a watched write is done: the
+   * BRK or the watchpoint goes back, and on as asked. */
+  if (s->over.active && thread == s->over.thread && why == 1) {
+    s->over.active = false;
+    if (s->over.bp != 0) {
+      uint32_t brk = DEBUGGER_BRK;
+      (void)write_task(s, s->over.bp, &brk, 4);
+    }
+    if (s->over.watch)
+      set_watches(s, thread, true);
+    if (s->over.report_watch) {
+      s->watch_hit = s->over.report_watch;
+      now_stopped(s, thread, 5);
+      return;
+    }
+    if (s->over.then_continue) {
+      (void)resume(s, thread, false, 0);
+      resume_all(s);
+      return;
+    }
+    now_stopped(s, thread, 5);            /* the one instruction asked for */
+    return;
+  }
+  s->watch_hit = 0;
+  switch (why) {
+  case 0: {                               /* a BRK */
+    server_bp_t *b = bp_at(s, where);
+    if (b != NULL)
+      set_pc(s, thread, where);           /* back on the planted one */
+    now_stopped(s, thread, 5);
+    return;
+  }
+  case 1:                                 /* a step */
+    now_stopped(s, thread, 5);
+    return;
+  case 2:                                 /* a watchpoint: step the write, then say */
+    s->over.active = true;
+    s->over.thread = thread;
+    s->over.bp = 0;
+    s->over.watch = true;
+    s->over.then_continue = false;
+    s->over.report_watch = where != 0 ? where : 1;
+    set_watches(s, thread, false);
+    (void)resume(s, thread, true, 0);
+    return;
+  case 3:                                 /* a fault: the signal it raises */
+    now_stopped(s, thread, sig != 0 ? sig : 11);
+    return;
+  case 5:                                 /* interrupted */
+    if (s->starting) {
+      s->starting = false;
+      now_stopped(s, thread, 5);
+      return;
+    }
+    if (s->pause_asked) {
+      s->pause_asked = false;
+      now_stopped(s, thread, 2);
+      return;
+    }
+    /* Stopped late for an all-stop that has since gone on: on with it. */
+    (void)resume(s, thread, false, 0);
+    return;
+  default:
+    now_stopped(s, thread, 5);
+    return;
+  }
+}
+
+bool server_poll(server_t *s, unsigned centiseconds)
+{
+  bool any = false;
+  while (s->running && s->handle != 0) {
+    long task = 0, thread = 0, why = 0, sig = 0, where = 0;
+    if (_swix(OS_Debug, _INR(0, 1) | _IN(8) | _OUTR(0, 4), 2L,
+              (long)centiseconds * 10000000L, (long)s->handle, &task, &thread, &why, &sig,
+              &where) != NULL || task == 0)
+      break;
+    event(s, (unsigned)task, (unsigned)thread, (unsigned)why, (int)sig, (uint64_t)where);
+    any = true;
+    centiseconds = 0;                     /* the rest only if already waiting */
+  }
+  /* Stopped and waiting: absorb the other threads' late stops. */
+  if (!s->running && s->handle != 0 && !s->ended) {
+    long task = 0, thread = 0, why = 0, sig = 0, where = 0;
+    while (_swix(OS_Debug, _INR(0, 1) | _IN(8) | _OUTR(0, 4), 2L, 0L, (long)s->handle, &task,
+                 &thread, &why, &sig, &where) == NULL && task != 0) {
+      if ((unsigned)why == 4) {
+        s->ended = true;
+        reply(s, "W00");
+        break;
+      }
+      /* Another thread now stopped too: it stays; one on a planted
+       * breakpoint goes back onto it, to take it when it carries on. */
+      if ((unsigned)why == 0 && bp_at(s, (uint64_t)where) != NULL)
+        set_pc(s, (unsigned)thread, (uint64_t)where);
+    }
+  }
+  return any;
+}
+
+/* --- Starting and attaching -------------------------------------------- */
+
+static bool attach_to(server_t *s, unsigned task)
+{
+  long handle = 0;
+  if (_swix(OS_Debug, _INR(0, 1) | _IN(8) | _OUT(0), 0L, (long)task, (long)s->handle, &handle) !=
+      NULL)
+    return false;
+  s->handle = (unsigned)handle;
+  s->task = task;
+  s->ended = false;
+  s->nbps = 0;
+  s->nwatch = 0;
+  return true;
+}
+
+/* vRun;<program>[;<argument>...]: started stopped at its first
+ * instruction, and attached before it takes it. */
+static void run(server_t *s, const char *p)
+{
+  char     line[1024], arg[512];
+  size_t   n;
+  long     id = 0, code = 0;
+  uint32_t attr[18];
+
+  n = bytes_of(line, p, sizeof line - 1);
+  line[n] = '\0';
+  p += n * 2;
+  while (*p == ';' && strlen(line) + 2 < sizeof line) {
+    p++;
+    n = bytes_of(arg, p, sizeof arg - 1);
+    arg[n] = '\0';
+    p += n * 2;
+    if (strlen(line) + n + 2 < sizeof line) {
+      strcat(line, " ");
+      strcat(line, arg);
+    }
+  }
+  /* Attributes (OS_Process 1, R4): bit 11, stopped for a debugger; bit 0
+   * with group 0, a group of its own, so Escape at the prompt is not its. */
+  memset(attr, 0, sizeof attr);
+  attr[0] = (1u << 11) | 1u;
+  {
+    _kernel_oserror *e = _swix(OS_Process, _INR(0, 4) | _OUTR(0, 1), 1L, line,
+                               2L /* background */, 0L, attr, &code, &id);
+    if (e != NULL || id == 0) {
+      char r[300];
+      /* GDB's "E.<text>": the reason, for the debugger to show. */
+      snprintf(r, sizeof r, "E.%s", e != NULL ? e->errmess : "the program did not start");
+      reply(s, r);
+      return;
+    }
+  }
+  if (!attach_to(s, (unsigned)id)) {
+    reply(s, "E02");
+    return;
+  }
+  s->extended_run = true;
+  s->starting = true;
+  s->running = true;
+  /* Its first event is at its first instruction (why 5). */
+  (void)server_poll(s, 1000);
+  if (s->running) {
+    s->running = false;
+    reply(s, "E03");
+  }
+}
+
+static void attach(server_t *s, unsigned task)
+{
+  if (!attach_to(s, task)) {
+    reply(s, "E01");
+    return;
+  }
+  s->extended_run = false;
+  s->starting = true;
+  s->running = true;
+  (void)_swix(OS_Debug, _INR(0, 2) | _IN(8), 15L, (long)task, 0L, (long)s->handle);
+  (void)server_poll(s, 500);
+  if (s->running) {
+    s->running = false;
+    reply(s, "E03");
+  }
+}
+
+/* Breakpoints back as they were, and the task let go. */
+static void let_go(server_t *s)
+{
+  for (unsigned i = 0; i < s->nbps; i++)
+    (void)write_task(s, s->bps[i].address, &s->bps[i].was, 4);
+  s->nbps = 0;
+  if (s->handle != 0)
+    (void)_swix(OS_Debug, _INR(0, 1) | _IN(8), 1L, 0L, (long)s->handle);
+  s->handle = 0;
+  s->task = 0;
+  s->running = false;
+}
+
+/* --- Carrying on ------------------------------------------------------- */
+
+/* Thread t carries on (or takes one instruction), stepping over a
+ * planted breakpoint or a watchpoint it is on first. */
+static void go(server_t *s, unsigned t, bool step, int sig)
+{
+  uint64_t     pc = pc_of(s, t);
+  server_bp_t *b = bp_at(s, pc);
+
+  s->watch_hit = 0;
+  s->running = true;
+  if (sig != 0)
+    s->signal_to_give = sig;
+  if (b != NULL || s->nwatch != 0) {
+    s->over.active = true;
+    s->over.thread = t;
+    s->over.bp = 0;
+    s->over.watch = s->nwatch != 0;
+    s->over.then_continue = !step;
+    s->over.report_watch = 0;
+    if (b != NULL) {
+      (void)write_task(s, pc, &b->was, 4);
+      s->over.bp = pc;
+    }
+    if (s->over.watch)
+      set_watches(s, t, false);
+    (void)resume(s, t, true, sig);
+    s->signal_to_give = 0;
+    return;
+  }
+  if (step) {
+    (void)resume(s, t, true, sig);
+    s->signal_to_give = 0;
+    return;
+  }
+  resume_all(s);
+}
+
+static void vcont(server_t *s, const char *p)
+{
+  /* vCont;s:<thread>, vCont;c, vCont;C<sig>:<thread>... the first action. */
+  char     a = p[1];
+  int      sig = 0;
+  unsigned t = s->thread;
+  const char *q = p + 2;
+  if (a == 'C' || a == 'S')
+    sig = (int)hex_number(&q);
+  if (*q == ':') {
+    q++;
+    t = (unsigned)hex_number(&q);
+    if (t == 0)
+      t = s->thread;
+  }
+  go(s, t, a == 's' || a == 'S', sig);
+}
+
+/* --- Packets ----------------------------------------------------------- */
+
+static void query(server_t *s, const char *p)
+{
+  char r[600];
+  if (strncmp(p, "qSupported", 10) == 0) {
+    reply(s, "PacketSize=1000;QStartNoAckMode+;vContSupported+;swbreak+;multiprocess-");
+  } else if (strcmp(p, "qAttached") == 0) {
+    reply(s, s->extended_run ? "0" : "1");
+  } else if (strcmp(p, "qC") == 0) {
+    snprintf(r, sizeof r, "QC%x", s->thread);
+    reply(s, r);
+  } else if (strcmp(p, "qfThreadInfo") == 0) {
+    unsigned t = 0;
+    char     name[24];
+    strcpy(r, "m");
+    while ((t = next_thread(s, t, NULL, name)) != 0 && strlen(r) < sizeof r - 12)
+      snprintf(r + strlen(r), sizeof r - strlen(r), "%s%x", r[1] ? "," : "", t);
+    reply(s, r[1] ? r : "l");
+  } else if (strcmp(p, "qsThreadInfo") == 0) {
+    reply(s, "l");
+  } else if (strncmp(p, "qThreadExtraInfo,", 17) == 0) {
+    const char *q = p + 17;
+    unsigned    want = (unsigned)hex_number(&q), t = 0;
+    char        name[24];
+    memset(name, 0, sizeof name);
+    while ((t = next_thread(s, t, NULL, name)) != 0 && t != want)
+      ;
+    if (t == 0)
+      name[0] = '\0';
+    hex_of(r, name, strlen(name));
+    reply(s, r);
+  } else
+    reply(s, "");
+}
+
+static void packet(server_t *s, char *p)
+{
+  char r[1100];
+  switch (p[0]) {
+  case '!':
+    reply(s, "OK");
+    return;
+  case '?':
+    if (s->handle == 0)
+      reply(s, "W00");
+    else
+      stop_reply(s);
+    return;
+  case 'q':
+    query(s, p);
+    return;
+  case 'Q':
+    if (strcmp(p, "QStartNoAckMode") == 0) {
+      reply(s, "OK");
+      s->noack = true;
+      return;
+    }
+    reply(s, "");
+    return;
+  case 'v':
+    if (strncmp(p, "vRun;", 5) == 0)
+      run(s, p + 5);
+    else if (strncmp(p, "vAttach;", 8) == 0) {
+      const char *q = p + 8;
+      attach(s, (unsigned)hex_number(&q));
+    } else if (strncmp(p, "vKill", 5) == 0) {
+      unsigned task = s->task;
+      let_go(s);
+      if (task != 0)
+        (void)_swix(OS_Process, _INR(0, 2), 3L, (long)task, 1L);
+      reply(s, "OK");
+    } else if (strcmp(p, "vCont?") == 0)
+      reply(s, "vCont;c;C;s;S");
+    else if (strncmp(p, "vCont;", 6) == 0)
+      vcont(s, p + 5);
+    else
+      reply(s, "");
+    return;
+  case 'H':
+    if (p[1] == 'g' || p[1] == 'c') {
+      const char *q = p + 2;
+      unsigned    t = q[0] == '-' ? 0 : (unsigned)hex_number(&q);
+      if (t != 0)
+        s->thread = t;
+    }
+    reply(s, "OK");
+    return;
+  case 'T': {
+    const char *q = p + 1;
+    unsigned    want = (unsigned)hex_number(&q), t = 0;
+    char        name[24];
+    while ((t = next_thread(s, t, NULL, name)) != 0 && t != want)
+      ;
+    reply(s, t != 0 ? "OK" : "E01");
+    return;
+  }
+  case 'g': {
+    uint8_t regs[REG_BLOCK], g[34 * 8];
+    memset(g, 0, sizeof g);
+    if (get_regs(s, s->thread, regs) != NULL) {
+      reply(s, "E01");
+      return;
+    }
+    memcpy(g, regs + REG_X0, 31 * 8);
+    memcpy(g + 31 * 8, regs + REG_SP, 8);
+    memcpy(g + 32 * 8, regs + REG_PC, 8);
+    memcpy(g + 33 * 8, regs + REG_PSTATE, 4);
+    hex_of(r, g, 33 * 8 + 4);
+    reply(s, r);
+    return;
+  }
+  case 'G': {
+    uint8_t regs[REG_BLOCK], g[33 * 8 + 4];
+    uint64_t pstate = 0;
+    memset(g, 0, sizeof g);
+    if (get_regs(s, s->thread, regs) != NULL) {
+      reply(s, "E01");
+      return;
+    }
+    (void)bytes_of(g, p + 1, sizeof g);
+    memcpy(regs + REG_X0, g, 31 * 8);
+    memcpy(regs + REG_SP, g + 31 * 8, 8);
+    memcpy(regs + REG_PC, g + 32 * 8, 8);
+    memcpy(&pstate, g + 33 * 8, 4);
+    memcpy(regs + REG_PSTATE, &pstate, 8);
+    reply(s, put_regs(s, s->thread, regs) == NULL ? "OK" : "E01");
+    return;
+  }
+  case 'm': {
+    const char *q = p + 1;
+    uint64_t    a = hex_number(&q), n;
+    uint8_t     b[512];
+    if (*q == ',')
+      q++;
+    n = hex_number(&q);
+    if (n > sizeof b)
+      n = sizeof b;
+    if (read_task(s, a, b, (unsigned)n) != NULL) {
+      reply(s, "E01");
+      return;
+    }
+    hide_bps(s, a, b, (unsigned)n);
+    hex_of(r, b, (size_t)n);
+    reply(s, r);
+    return;
+  }
+  case 'M': {
+    const char *q = p + 1;
+    uint64_t    a = hex_number(&q), n;
+    uint8_t     b[512];
+    if (*q == ',')
+      q++;
+    n = hex_number(&q);
+    if (*q == ':')
+      q++;
+    if (n > sizeof b)
+      n = sizeof b;
+    (void)bytes_of(b, q, (size_t)n);
+    reply(s, write_task(s, a, b, (unsigned)n) == NULL ? "OK" : "E01");
+    return;
+  }
+  case 'c':
+  case 's':
+    go(s, s->thread, p[0] == 's', 0);
+    return;
+  case 'C':
+  case 'S': {
+    const char *q = p + 1;
+    int         sig = (int)hex_number(&q);
+    go(s, s->thread, p[0] == 'S', sig);
+    return;
+  }
+  case 'Z':
+  case 'z': {
+    bool        set = p[0] == 'Z';
+    const char *q = p + 3;
+    unsigned    kind = (unsigned)(p[1] - '0');
+    uint64_t    a = hex_number(&q), len = 4;
+    if (*q == ',') {
+      q++;
+      len = hex_number(&q);
+    }
+    if (kind == 0 || kind == 1) {
+      server_bp_t *b = bp_at(s, a);
+      if (set) {
+        uint32_t was, brk = DEBUGGER_BRK;
+        if (b != NULL) {
+          reply(s, "OK");
+          return;
+        }
+        if (s->nbps == SERVER_BPS || (a & 3) != 0 || read_task(s, a, &was, 4) != NULL ||
+            write_task(s, a, &brk, 4) != NULL) {
+          reply(s, "E01");
+          return;
+        }
+        s->bps[s->nbps].address = a;
+        s->bps[s->nbps].was = was;
+        s->nbps++;
+      } else if (b != NULL) {
+        (void)write_task(s, a, &b->was, 4);
+        *b = s->bps[--s->nbps];
+      }
+      reply(s, "OK");
+      return;
+    }
+    if (kind >= 2 && kind <= 4) {
+      /* 2 write, 3 read, 4 either: OS_Debug 9's 1, 2, 3, on every
+       * thread (each has its own). */
+      unsigned what = kind == 2 ? 1u : kind == 3 ? 2u : 3u;
+      if (len != 1 && len != 2 && len != 4 && len != 8)
+        len = 8;
+      if (set) {
+        server_watch_t *w;
+        unsigned        t = 0, state;
+        char            name[24];
+        bool            any = false;
+        if (s->nwatch == SERVER_WATCHES) {
+          reply(s, "E01");
+          return;
+        }
+        w = &s->watch[s->nwatch];
+        w->address = a;
+        w->length = (unsigned)len;
+        w->what = what;
+        for (unsigned i = 0; i < SERVER_THREADS; i++)
+          w->point[i] = -1;
+        s->nwatch++;
+        /* Only this one is set below: the others are set already. */
+        while ((t = next_thread(s, t, &state, name)) != 0)
+          if (state == 2) {
+            long n = 0;
+            if (_swix(OS_Debug, _INR(0, 4) | _IN(8) | _OUT(0), 9L, (long)t, (long)what, (long)a,
+                      (long)len, (long)s->handle, &n) == NULL) {
+              w->point[t % SERVER_THREADS] = (int)n;
+              any = true;
+            }
+          }
+        if (!any) {
+          s->nwatch--;
+          reply(s, "E01");
+          return;
+        }
+        reply(s, "OK");
+        return;
+      }
+      for (unsigned i = 0; i < s->nwatch; i++)
+        if (s->watch[i].address == a) {
+          for (unsigned k = 0; k < SERVER_THREADS; k++)
+            if (s->watch[i].point[k] >= 0) {
+              unsigned t = 0, state;
+              char     name[24];
+              while ((t = next_thread(s, t, &state, name)) != 0)
+                if (t % SERVER_THREADS == k)
+                  (void)_swix(OS_Debug, _INR(0, 2) | _IN(8), 10L, (long)t,
+                              (long)s->watch[i].point[k], (long)s->handle);
+            }
+          s->watch[i] = s->watch[--s->nwatch];
+          break;
+        }
+      reply(s, "OK");
+      return;
+    }
+    reply(s, "");
+    return;
+  }
+  case 'D':
+    let_go(s);
+    s->finished = true;
+    reply(s, "OK");
+    return;
+  case 'k': {
+    unsigned task = s->task;
+    let_go(s);
+    s->finished = true;
+    if (task != 0)
+      (void)_swix(OS_Process, _INR(0, 2), 3L, (long)task, 1L);
+    return;                               /* 'k' has no reply */
+  }
+  default:
+    reply(s, "");
+    return;
+  }
+}
+
+void server_feed(server_t *s, const char *data, size_t n)
+{
+  for (size_t i = 0; i < n; i++) {
+    char c = data[i];
+    if (s->inlen == 0 && c == 0x03) {     /* Ctrl-C: pause */
+      if (s->running && s->task != 0) {
+        s->pause_asked = true;
+        (void)_swix(OS_Debug, _INR(0, 2) | _IN(8), 15L, (long)s->task, 0L, (long)s->handle);
+      }
+      continue;
+    }
+    if (s->inlen == 0 && c != '$')
+      continue;                           /* acknowledgements, noise */
+    if (s->inlen + 1 >= sizeof s->in) {
+      s->inlen = 0;
+      continue;
+    }
+    s->in[s->inlen++] = c;
+    /* $...#xx: a whole packet once its checksum is here. */
+    if (s->inlen >= 4 && s->in[s->inlen - 3] == '#') {
+      unsigned sum = 0, want;
+      size_t   body = s->inlen - 4;
+      for (size_t k = 1; k <= body; k++)
+        sum += (unsigned char)s->in[k];
+      want = (unsigned)((hexv(s->in[s->inlen - 2]) << 4) | hexv(s->in[s->inlen - 1]));
+      if ((sum & 0xFF) != want && !s->noack) {
+        out_bytes(s, "-", 1);
+        s->inlen = 0;
+        continue;
+      }
+      if (!s->noack)
+        out_bytes(s, "+", 1);
+      s->in[s->inlen - 3] = '\0';
+      {
+        char *copy = malloc(body + 1);
+        if (copy != NULL) {
+          memcpy(copy, s->in + 1, body + 1);
+          s->inlen = 0;
+          packet(s, copy);
+          free(copy);
+        } else
+          s->inlen = 0;
+      }
+    }
+  }
+}
+
+size_t server_take(server_t *s, char *to, size_t most)
+{
+  size_t n = s->outlen < most ? s->outlen : most;
+  memcpy(to, s->out, n);
+  memmove(s->out, s->out + n, s->outlen - n);
+  s->outlen -= n;
+  return n;
+}
+
+void server_init(server_t *s)
+{
+  memset(s, 0, sizeof *s);
+}
+
+void server_close(server_t *s)
+{
+  let_go(s);
+}

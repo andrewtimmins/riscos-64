@@ -227,6 +227,7 @@ void StatusChanged();                          /* the status bar's items are to 
 std::vector<std::string> RecentFolders();      /* the folders open lately, the latest first */
 }
 bool studio_build_running();                   /* a build (make, portcheck) is going now */
+bool studio_build_failed();                    /* the last build failed, or had errors */
 extern int32_t barIconHandle;
 extern int32_t infoWindow;                     /* the program information box */
 

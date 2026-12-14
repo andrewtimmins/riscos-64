@@ -460,9 +460,12 @@ std::string WhyFailed(unsigned errors) {
 	return "see the Build panel";
 }
 
+unsigned lastErrors = 0;                /* the last build's, for studio_build_failed */
+
 void BuildFinished(void *, unsigned errors, unsigned warnings) {
 	char text[200];
 	const bool failed = term_build_failed(build) || errors > 0;
+	lastErrors = errors;
 	const bool check = lastLabel == "Check 64-bit port";
 	if (check) {
 		const unsigned n = errors + warnings;
@@ -892,3 +895,4 @@ extern "C" term_manager_t *studio_term_manager(void) { return manager; }
 extern "C" term_build_t *studio_term_build(void) { return build; }
 
 bool studio_build_running() { return build != nullptr && term_build_running(build); }
+bool studio_build_failed() { return build != nullptr && (term_build_failed(build) || lastErrors > 0); }

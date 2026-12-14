@@ -47,6 +47,8 @@ namespace {
 constexpr int TOOL_H = toolbar::H, TAB_H = 56, STATUS_H = 44, FIND_H = 64, MINIMAP_W = 200, ROW_H = 44, GAP = 4, SIDE_EDGE = 2, SIDE_HEAD = 56, SIDE_INDENT = 28, STRIP_H = 44,
 	      PAL_ROWS = 12, PAL_W = 1040, INPUT_H = 48, PAL_EDGE = 2, SIDE_SCROLL = wimp::BAR_W;
 constexpr long LARGE_FILE = 4L << 20;
+constexpr int MARK_KINDS = STUDIO_MARK_CURRENT_LINE;
+bool (*marginClick)(const char *path, int line) = nullptr;     /* studio_margin_click */
 constexpr int MARK_BOOKMARK = 1, MARK_PART = 10, INDIC_FIND = 8, INDIC_PART = 9, INDIC_BRACKET = 10, BRACKET_COLOURS = 3;
 
 /* Places in the frame: OS units from its top left, y down. */
@@ -171,6 +173,7 @@ const toolbar::Button mainTools[] = {
 	{ "find", "find.open", "Find and replace", true },
 	{ "build", "build.build", "Build. Runs make in the folder; what goes wrong is listed in Problems", true },
 	{ "run", "build.run", "Run. Builds the program and runs it (make run)", false },
+	{ "debug", "debug.start", "Debug. Builds the program for debugging and starts it under the debugger, stopped at main (Ctrl-F5)", false },
 	{ "nexterr", "problem.next", "Next problem. Goes to the next error or warning of the build", false },
 	{ "sidebar", "view.sidebar", "Folder list. Shows or hides the list of the folder's files", true },
 	{ "terminal", "view.terminal", "Terminal. Shows or hides the panels under the editor", false },
@@ -369,6 +372,15 @@ void ApplyStyle(View &v, const Doc *doc, bool minimap) {
 		v.Send(SCI_MARKERSETFORE, static_cast<uptr_t>(MARK_PART + k), Bgr(theme.tok[markTok[k]].fg));
 		v.Send(SCI_MARKERSETBACK, static_cast<uptr_t>(MARK_PART + k), Bgr(theme.tok[markTok[k]].fg));
 	}
+	/* The debugger's: red, the breakpoint off only outlined, the arrow
+	 * amber and its line a pale amber (as !Debug's). */
+	v.Send(SCI_MARKERSETFORE, MARK_PART + STUDIO_MARK_BREAKPOINT - 1, Bgr(0xB02A22));
+	v.Send(SCI_MARKERSETBACK, MARK_PART + STUDIO_MARK_BREAKPOINT - 1, Bgr(0xD9342B));
+	v.Send(SCI_MARKERSETFORE, MARK_PART + STUDIO_MARK_BREAKPOINT_OFF - 1, Bgr(0xD9342B));
+	v.Send(SCI_MARKERSETBACK, MARK_PART + STUDIO_MARK_BREAKPOINT_OFF - 1, Bgr(theme.col[C_MARGIN]));
+	v.Send(SCI_MARKERSETFORE, MARK_PART + STUDIO_MARK_CURRENT - 1, Bgr(0xB07A00));
+	v.Send(SCI_MARKERSETBACK, MARK_PART + STUDIO_MARK_CURRENT - 1, Bgr(0xF2B01E));
+	v.Send(SCI_MARKERSETBACK, MARK_PART + STUDIO_MARK_CURRENT_LINE - 1, Bgr(0xFCEFCF));
 	v.Send(SCI_INDICSETSTYLE, INDIC_FIND, INDIC_BOX);
 	v.Send(SCI_INDICSETFORE, INDIC_FIND, Bgr(theme.col[C_ACCENT]));
 	v.Send(SCI_INDICSETSTYLE, INDIC_PART, INDIC_SQUIGGLE);
@@ -407,7 +419,7 @@ void SetupEditor(View &v, bool minimap) {
 		v.Send(SCI_SETHSCROLLBAR, 0);
 		v.Send(SCI_SETMODEVENTMASK, 0);
 		v.Send(SCI_MARKERDEFINE, MARK_BOOKMARK, SC_MARK_EMPTY);
-		for (int k = 0; k < 6; k++)
+		for (int k = 0; k < MARK_KINDS; k++)
 			v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(MARK_PART + k), SC_MARK_EMPTY);
 		for (int m = SC_MARKNUM_FOLDEREND; m <= SC_MARKNUM_FOLDEROPEN; m++)
 			v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(m), SC_MARK_EMPTY);
@@ -436,6 +448,12 @@ void SetupEditor(View &v, bool minimap) {
 	v.Send(SCI_MARKERDEFINE, MARK_BOOKMARK, SC_MARK_BOOKMARK);
 	for (int k = 0; k < 6; k++)
 		v.Send(SCI_MARKERDEFINE, static_cast<uptr_t>(MARK_PART + k), k < 3 ? SC_MARK_SHORTARROW : SC_MARK_FULLRECT);
+	/* The Debug panel's (parts.debug): a breakpoint is a red circle, the
+	 * line the program stopped at an arrow with the line tinted. */
+	v.Send(SCI_MARKERDEFINE, MARK_PART + STUDIO_MARK_BREAKPOINT - 1, SC_MARK_CIRCLE);
+	v.Send(SCI_MARKERDEFINE, MARK_PART + STUDIO_MARK_BREAKPOINT_OFF - 1, SC_MARK_CIRCLE);
+	v.Send(SCI_MARKERDEFINE, MARK_PART + STUDIO_MARK_CURRENT - 1, SC_MARK_SHORTARROW);
+	v.Send(SCI_MARKERDEFINE, MARK_PART + STUDIO_MARK_CURRENT_LINE - 1, SC_MARK_BACKGROUND);
 	v.Send(SCI_SETMODEVENTMASK, SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT);
 	v.Send(SCI_AUTOCSETMAXHEIGHT, 10);
 	v.Send(SCI_AUTOCSETSEPARATOR, '\n');
@@ -1712,12 +1730,12 @@ void ApplyMarks(Pane &p) {
 	if (p.doc == nullptr || p.doc->kind != nullptr || p.doc->path.empty())
 		return;
 	View &v = *p.view;
-	for (int k = 0; k < 6; k++)
+	for (int k = 0; k < MARK_KINDS; k++)
 		v.Send(SCI_MARKERDELETEALL, static_cast<uptr_t>(MARK_PART + k));
 	v.Send(SCI_SETINDICATORCURRENT, INDIC_PART);
 	v.Send(SCI_INDICATORCLEARRANGE, 0, v.Send(SCI_GETLENGTH));
 	for (const Mark &m : marks) {
-		if (strcasecmp(m.path.c_str(), p.doc->path.c_str()) != 0 || m.line < 1 || m.kind < 1 || m.kind > 6)
+		if (strcasecmp(m.path.c_str(), p.doc->path.c_str()) != 0 || m.line < 1 || m.kind < 1 || m.kind > MARK_KINDS)
 			continue;
 		const uptr_t line = static_cast<uptr_t>(m.line - 1);
 		v.Send(SCI_MARKERADD, line, MARK_PART + m.kind - 1);
@@ -2399,6 +2417,10 @@ void Notify(int index, const NotificationData &n) {
 	case SCN_MARGINCLICK:
 		if (n.margin == 1) {
 			const uptr_t line = static_cast<uptr_t>(p.view->Send(SCI_LINEFROMPOSITION, static_cast<uptr_t>(n.position)));
+			/* The Debug panel's breakpoint, if it takes the click. */
+			if (marginClick != nullptr && p.doc != nullptr && !p.doc->path.empty() &&
+			    marginClick(p.doc->path.c_str(), static_cast<int>(line) + 1))
+				break;
 			if (p.view->Send(SCI_MARKERGET, line) & (1 << MARK_BOOKMARK))
 				p.view->Send(SCI_MARKERDELETE, line, MARK_BOOKMARK);
 			else
@@ -4320,6 +4342,8 @@ void studio_status_item(const char *owner, const char *text, const char *command
 	statusItems.push_back({ owner, text, command != nullptr ? command : "" });
 	frame::StatusChanged();
 }
+
+void studio_margin_click(bool (*fn)(const char *path, int line)) { marginClick = fn; }
 
 void studio_mark(const char *owner, const char *path, int line, int kind, const char *text) {
 	marks.push_back({ owner, path, text != nullptr ? text : "", line, kind });

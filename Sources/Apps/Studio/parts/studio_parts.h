@@ -74,7 +74,15 @@ void studio_status_item(const char *owner, const char *text, const char *command
  * (throwback), changed lines (git).  owner names who set them, so that
  * each part clears its own. */
 enum { STUDIO_MARK_ERROR = 1, STUDIO_MARK_WARNING, STUDIO_MARK_INFO, STUDIO_MARK_ADDED,
-       STUDIO_MARK_CHANGED, STUDIO_MARK_REMOVED };
+       STUDIO_MARK_CHANGED, STUDIO_MARK_REMOVED,
+       /* the Debug panel's: a breakpoint (on, off), the line it stopped
+        * at (the arrow, and the line's background) */
+       STUDIO_MARK_BREAKPOINT, STUDIO_MARK_BREAKPOINT_OFF, STUDIO_MARK_CURRENT,
+       STUDIO_MARK_CURRENT_LINE };
+/* A click in the margin beside a line (from 1) of a file: fn returns true
+ * if it took it (the Debug panel sets a breakpoint); else it is a
+ * bookmark, as before.  NULL for none. */
+void studio_margin_click(bool (*fn)(const char *path, int line));
 void studio_mark(const char *owner, const char *path, int line, int kind, const char *text);
 void studio_marks_clear(const char *owner, const char *path);    /* path NULL: every file */
 
