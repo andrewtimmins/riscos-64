@@ -89,28 +89,26 @@ $(IMAGE): components
 
 # The card's !Boot and Apps: Common.mk's boot, the same as every board's.
 
-# The SD card (Tools.rk3399 mkcard): gmake card [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
-# Partition 2 is the same HardDisc as the Pi's: Tools/rk3399/card.list
-# includes Tools/card/common.list, staged by Tools.pi.mkimage --stage-only.
+# The SD card: gmake card [CARD_VERSION=<v>] [CARD_SIZE=<MiB>] [DEV=1] [RELEASE=1]
+# Tools.rk3399 mkvendor is the only Pinebook builder (CardImage 2.1, decision
+# 2): U-Boot, partition 1 FAT "PBPBOOT", partition 2 FAT "TRYBOOT" and the
+# ADFS G HardDisc, which is the same tree as the Pi's (Tools/rk3399/card.list
+# includes Tools/card/common.list) with the same owners (Tools/card/owners).
 # CARD_SIZE 7200 is an 8 GB card, the smallest supported (Andy, 09/12/2026).
 # The parts built outside the image (Tools.card.mkparts) come first; the
 # finished image is checked by Tools.cardcheck against the list, and a part
-# the ports' long build has not made is PENDING and fails the card unless
-# CARD_ALLOW_PENDING=1.
-CARD_VERSION ?= m3
+# the ports' long build has not made is PENDING and fails the card with
+# RELEASE=1.  DEV=1: Tools/card/dev laid over, "-dev-" in the name.
+CARD_VERSION ?= dev
 CARD_SIZE    ?= 7200
-CARD     := $(WORK)/RiscOS-64-pbp-$(CARD_VERSION)-$(shell date +%d%m%Y).img
+CARD     := $(WORK)/RiscOS-64-$(CARD_VERSION)-$(if $(DEV),dev-)pbp-$(shell date +%d%m%Y).img
 # The card's first partition's own files (Images.ReadMe "allboards").
 cardfiles: $(IMAGE) $(WORK)/boot.scr
 
-card: $(IMAGE) boot
+card: $(IMAGE) boot $(WORK)/boot.scr
 	bash $(TOOLS)/card/mkparts
-	python3 -I $(TOOLS)/pi/mkimage --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
-	  --stage-only $(WORK)/harddisc
-	python3 -I $(TOOLS)/rk3399/mkcard --image $(IMAGE) --script boot.cmd --txt riscos.txt \
-	  --uboot uboot --size $(CARD_SIZE) --harddisc '$(WORK)/harddisc/2' --out $(CARD)
-	python3 -I $(TOOLS)/cardcheck $(CARD) --list $(TOOLS)/rk3399/card.list --var work=Images/RK3399/work \
-	  || [ $$? = 2 -a -n "$(CARD_ALLOW_PENDING)" ]
+	python3 -I $(TOOLS)/rk3399/mkvendor --no-boot --size $(CARD_SIZE) --out $(CARD) \
+	  $(if $(DEV),--dev $(TOOLS)/card/dev) $(if $(RELEASE),--release)
 
 clean:
 	rm -rf $(WORK)

@@ -105,7 +105,7 @@ Two things find files and settings: the **desktop search panel**, reached from a
 ### The desktop search panel
 
 - **Open it** with Ctrl-Space, with the magnifier at the right of the icon bar, or with `*Search`. Ctrl-F11 also works, and the hot key can be changed.
-- **Results as you type**, grouped: a calculator answer first when the words are a sum or a conversion (`15% of 80`, `2^10`, `5 miles in km`, `70 kg`, with UK pints and gallons), then the top hit, **Applications** (the ROM's, `$.Apps`, Linux programs in `$.AppsUnix` and Windows programs in `$.AppsWin`), **Settings** (every Configure page, found by its name, its help and the words on it), **Recent files**, **Folders** and **Files**. Chips narrow it to Everything, Apps, Files or Settings.
+- **Results as you type**, grouped: a calculator answer first when the words are a sum or a conversion (`15% of 80`, `2^10`, `5 miles in km`, `70 kg`, with UK pints and gallons), then the top hit, **Applications** (the ROM's, `$.Apps`, Linux programs in `$.Apps.Linux` and Windows programs in `$.Apps.Windows`), **Settings** (every Configure page, found by its name, its help and the words on it), **Recent files**, **Folders** and **Files**. Chips narrow it to Everything, Apps, Files or Settings.
 - **Keyboard first.** Up and Down move through the rows, Tab jumps to the next group or takes the grey completion, Return opens (a Configure page opens on that page), Ctrl-Return shows the file in its folder, Escape closes. Rows can be dragged into a window like any Filer object.
 - **A details pane** shows a large icon or thumbnail, kind, size, where, and the modified and created dates.
 - **Beyond files:** Ctrl-. opens an emoji and symbol picker, and Super-V a clipboard history, which is **off until you turn it on** in Configure.
@@ -295,7 +295,7 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 - A relocatable module (`Sources/Linux/LinuxSubsystem`) that runs **Linux AArch64 binaries**. The kernel recognises a Linux program (the ELF's ABI tag) and routes its system calls to the module, which answers them with CLib's own POSIX translation: files, sockets, threads, signals and the terminal behave as they do for native programs.
 - **Static programs** run directly. **Dynamic glibc programs** run as native tasks on CLib's glibc-compatible loader, with Debian's libraries held in `!Unix` and `!UnixGUI`.
 - **Wayland and X.** Our own Wayland server is part of the desktop (`Sources/Desktop/WaylandServer`): xdg shell, decorations, popups as menus, subsurfaces, the clipboard, input and resizing. **Xwayland** runs X11 programs. GTK 3, Qt 6, SDL 2 and Electron-style programs work on top.
-- **A Unix tree.** `!Unix` is `/usr` for programs: coreutils, bash and dash, GCC, git, Python 3, Perl, Neovim and the rest of a developer's environment; `!UnixGUI` carries the GUI runtime. Each Linux GUI program lives in `$.AppsUnix` as an application you can double-click.
+- **A Unix tree.** `!Unix` is `/usr` for programs: coreutils, bash and dash, GCC, git, Python 3, Perl, Neovim and the rest of a developer's environment; `!UnixGUI` carries the GUI runtime. Each Linux GUI program lives in `$.Apps.Linux` as an application you can double-click.
 - **Programs in the tree's recipes** (`Sources/Ports`): AbiWord, Audacity, Claws Mail, Evince, Firefox, Foot, Geany, GIMP, Gnumeric, Inkscape, LibreOffice, Lite XL, Mousepad, mpv, Neovim, SuperTuxKart, Doom, Heretic and Hexen ports, and a WebKitGTK browser. Chromium, VS Code, VLC and KiCad have also been run on the Pinebook Pro in testing; their packaging is not yet in `main`.
 - **Apps follow your theme.** Light and dark themes, title-bar buttons and fonts carry through to GTK programs. A Wayland Configure page sets how Linux windows are framed.
 - **App Store.** `!AppStore` browses and installs packages from a signed repository (`.rpk` packages built by `Sources/Ports`), including Debian-derived applications, and Windows applications.
@@ -303,7 +303,7 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 
 ### Windows programs (Wine)
 
-- **WindowsSubsystem** (`Sources/Windows/WindowsSubsystem`) runs **Windows ARM64 programs** through Wine (Debian's, unchanged). Double-clicking an `.exe` or `.msi` starts it; installed programs appear as applications in `$.AppsWin`. A Wine Configure page sets the Windows version and per-program settings.
+- **WindowsSubsystem** (`Sources/Windows/WindowsSubsystem`) runs **Windows ARM64 programs** through Wine (Debian's, unchanged). Double-clicking an `.exe` or `.msi` starts it; installed programs appear as applications in `$.Apps.Windows`. A Wine Configure page sets the Windows version and per-program settings.
 - x86 and x86-64 Windows programs are refused by name for now; they need an x86 emulation layer, which is planned.
 
 ### Virtual machines (in preview)

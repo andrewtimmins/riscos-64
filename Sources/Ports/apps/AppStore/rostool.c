@@ -29,13 +29,19 @@
  *                           (CLib's filename_to_riscos, which follows /home
  *                           and the root's other links): for a * command
  *                           about something in a person's home
+ *   rostool posix <name>    a RISC OS name made whole (OS_FSControl 37, so
+ *                           "<Boot$Dir>.^.Apps.Linux" is the boot disc's) and
+ *                           written as POSIX names it (CLib's
+ *                           filename_to_posix): how the Python side finds
+ *                           $.Apps.Linux and $.Apps.Windows without a disc
+ *                           name of its own (CardImage 2.4)
  *   rostool cli <command>   the * command (OS_CLI), for *Filer_Boot and
  *                           *Unset; exit 1 and the error on stderr if it
  *                           fails
  *   rostool share <dir>     everything in <dir> (it too) given the group of
  *                           the directory it is in, and group write where
  *                           that directory has it: a shared application
- *                           made in $.AppsWin (group wheel, 0775) can be
+ *                           made in $.Apps.Windows (group wheel, 2775) can be
  *                           replaced and removed by any administrator
  *                           (Doc.Plans.WindowsSubsystem 8.4)
  *   rostool own <path> <uid> <gid> <octal mode>   chown and chmod one object
@@ -55,7 +61,8 @@
 #include "filetypes.h"
 #include "riscos.h"
 
-#define OS_CLI 0x05
+#define OS_CLI       0x05
+#define OS_FSControl 0x29
 
 static int types(const char *dir)
 {
@@ -158,6 +165,29 @@ static int cli(const char *command)
   return 0;
 }
 
+/* posix: the RISC OS name made whole, then as POSIX names it. */
+static int posix(const char *name)
+{
+  long r[10];
+  char whole[1024], out[1024];
+
+  riscos_clear_regs(r);
+  r[0] = 37;
+  r[1] = (long)name;
+  r[2] = (long)whole;
+  r[5] = (long)sizeof whole;
+  if (riscos_swi(OS_FSControl | RISCOS_X_BIT, r) & RISCOS_FLAG_V) {
+    fprintf(stderr, "rostool: %s: %s\n", name, (const char *)(r[0] + 4));
+    return 1;
+  }
+  if (filename_to_posix(whole, out, sizeof out) < 0) {
+    perror(whole);
+    return 1;
+  }
+  printf("%s\n", out);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 3 && strcmp(argv[1], "types") == 0)
@@ -180,6 +210,8 @@ int main(int argc, char **argv)
     printf("%s\n", name);
     return 0;
   }
+  if (argc == 3 && strcmp(argv[1], "posix") == 0)
+    return posix(argv[2]);
   if (argc == 3 && strcmp(argv[1], "share") == 0)
     return share(argv[2]);
   if (argc == 6 && strcmp(argv[1], "own") == 0) {
@@ -206,7 +238,7 @@ int main(int argc, char **argv)
     fclose(f);
     return 0;
   }
-  fprintf(stderr, "usage: rostool types <dir> | name <path> | cli <command> | share <dir>"
+  fprintf(stderr, "usage: rostool types <dir> | name <path> | posix <name> | cli <command> | share <dir>"
                   " | own <path> <uid> <gid> <mode> | stat <path> <file>\n");
   return 2;
 }

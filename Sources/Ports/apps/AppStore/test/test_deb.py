@@ -22,7 +22,7 @@ The packages are made here.  With a download dir holding Debian 13's
 galculator_2.1.4-2_arm64.deb, hello_2.10-5_arm64.deb and
 hello_2.10-5_amd64.deb (deb.debian.org's pool), those are read too, and,
 when the ports cache has Debian's index, galculator is made into an
-application from the file and installed into a scratch AppsUnix.  Nothing
+application from the file and installed into a scratch Apps.Linux.  Nothing
 from a package is run.
 """
 import io
@@ -292,10 +292,13 @@ class T(unittest.TestCase):
     # ---- appstore.py -------------------------------------------------------
 
     def worker(self, *args, admin=None):
-        """appstore.py in a scratch AppsUnix; admin True or False stands in
+        """appstore.py in a scratch Apps.Linux; admin True or False stands in
         for the account's groups (administrator())."""
         env = dict(os.environ, APPSTORE_DATA=self.p("data"), APPSTORE_APPS=self.p("apps"),
-                   APPSTORE_SHARED=self.p("shared"), MKDEBAPP_CACHE=CACHE)
+                   APPSTORE_SHARED=self.p("shared"), MKDEBAPP_CACHE=CACHE, HOME=self.p("home"),
+                   APPSTORE_CACHE=self.p("cache"))
+        env.pop("APPSTORE_USERDATA", None)
+        env.pop("APPSTORE_SCOPE", None)
         code = ("import sys; sys.path.insert(0, %r); sys.argv = ['appstore'] + %r; import appstore; "
                 "%sappstore.main()" % (STORE, list(args),
                                        "" if admin is None else "appstore.administrator = lambda: %r; " % admin))
@@ -307,9 +310,9 @@ class T(unittest.TestCase):
         (12/12/2026: a Pi 5 with the Pinebook's list claimed Chromium)."""
         os.makedirs(self.p("data"), exist_ok=True)
         os.makedirs(self.p("apps/!Here"), exist_ok=True)
-        db = {"apps": {"Here": {"package": "here", "version": "1", "dir": "/ADFS/HardDisc/AppsUnix/!Here"},
+        db = {"apps": {"Here": {"package": "here", "version": "1", "dir": "/ADFS/HardDisc/Apps/Linux/!Here"},
                        "Chromium": {"package": "chromium", "version": "130",
-                                    "dir": "/ADFS/HardDisc/AppsUnix/!Chromium"}},
+                                    "dir": "/ADFS/HardDisc/Apps/Linux/!Chromium"}},
               "libs": {}}
         json.dump(db, open(self.p("data/installed.json"), "w"))
         rc, out = self.worker("installed")
@@ -378,23 +381,39 @@ class T(unittest.TestCase):
         self.assertTrue(any(l.startswith("ADMIN\t") for l in lines))
         rc, out = self.worker("inspect", deb, admin=False)
         self.assertIn("ADMIN\tno", out.splitlines())
+        # For everyone: an administrator only (CardImage 2.6).
+        rc, out = self.worker("installdeb", deb, "--everyone", admin=False)
+        self.assertIn("ERROR installing for everyone needs an administrator", out)
+        # For oneself: no administrator, into the home, its record the person's.
         rc, out = self.worker("installdeb", deb, admin=False)
-        self.assertIn("ERROR installing into AppsUnix needs an administrator", out)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(os.path.isdir(self.p("home/Apps/Linux/!Galculator/bin")))
+        mine = json.load(open(self.p("home/.local/share/appstore/installed.json")))
+        self.assertIn("Galculator", mine["apps"])
+        self.assertFalse(os.path.exists(self.p("data/installed.json")) and
+                         "Galculator" in json.load(open(self.p("data/installed.json")))["apps"])
+        rc, out = self.worker("remove", "Galculator", admin=False)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(self.p("home/Apps/Linux/!Galculator")))
         os.makedirs(self.p("apps"))
-        rc, out = self.worker("installdeb", deb, admin=True)
+        rc, out = self.worker("installdeb", deb, "--everyone", admin=True)
         self.assertEqual(rc, 0, out)
         self.assertTrue(os.path.isdir(self.p("apps/!Galculator/bin")))
         db = json.load(open(self.p("data/installed.json")))
         self.assertEqual(db["apps"]["Galculator"]["source"], "file")
         self.assertTrue(os.path.exists(deb), "the person's file was deleted")
         inst = open(self.p("data/installed")).read().split("\n")[0].split("\t")
-        self.assertEqual(inst, ["Galculator", "galculator", "2.1.4-2", "file", "scientific calculator"])
+        self.assertEqual(inst, ["Galculator", "galculator", "2.1.4-2", "file", "scientific calculator",
+                                self.p("apps/!Galculator")])
         # Again: the same application, replaced.
-        rc, out = self.worker("installdeb", deb, admin=True)
+        rc, out = self.worker("installdeb", deb, "--everyone", admin=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(sorted(os.listdir(self.p("apps"))), ["!Galculator"])
         rc, out = self.worker("updates", admin=True)
         self.assertNotIn("UPDATE\tGalculator", out)
+        # Someone else may not remove what is everyone's.
+        rc, out = self.worker("remove", "Galculator", admin=False)
+        self.assertIn("only an administrator can remove it", out)
 
 
 if __name__ == "__main__":

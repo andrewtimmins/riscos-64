@@ -9,7 +9,7 @@ all: work/hello.exe work/winhello.exe work/wintone.exe
 
 # The host tests of the desktop side (Doc.Plans.WindowsSubsystem 8): file
 # types (WindowsSubsystem c.types), Wine's registry file and the frame list
-# (Configure c.winereg), shell links, icons to sprites, $.AppsWin from
+# (Configure c.winereg), shell links, icons to sprites, $.Apps.Windows from
 # shortcuts and !AppStore's Windows catalogue (test_win.py).  DL: a
 # directory holding the catalogue's downloads, for their checks too.
 WS  := ../../../../Windows/WindowsSubsystem

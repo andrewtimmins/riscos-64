@@ -979,7 +979,7 @@ bool SdkReady() {
 	const std::string candidates[4] = {studioDir + ".^.^.!SDKSetup.!Boot",
 	                                   studioDir + ".^.!SDKSetup.!Boot",
 	                                   settings.sdkDir + ".!SDKSetup.!Boot",
-	                                   "ADFS::HardDisc.$.Developer.!SDKSetup.!Boot"};
+	                                   "<Boot$Dir>.^.Developer.!SDKSetup.!Boot"};
 	for (const std::string &beside : candidates) {
 		int type = 0;
 		if (beside.compare(0, 1, ".") != 0 && FileInfo(beside, &type, nullptr, nullptr) && type == 1) {

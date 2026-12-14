@@ -135,12 +135,19 @@ $(WORK)/test-hal-%/kernel8.img: components
 	@$(ROMLINK) -b $(BASE) -o $@ $(HAL)/$(WORK)/test-$*/hal.elf@0 \
 	            $(KERNEL_ELF)@$(KOFFSET) -m $(MODULES) > /dev/null
 
-# A card image for testers, from Tools.pi.mkimage.list: work/RiscOS-64-
-# <version>-<date>.img and .img.xz (Doc.Testing.CardImage).
-# gmake image [CARD_VERSION=<v>] [CARD_SIZE=<MiB>]
+# The Pi image (CardImage 2.1): one card for the Pi 3B, 3B+ and Pi 5, from
+# Tools.pi.mkimage.list: work/RiscOS-64-<version>-pi-<DDMMYYYY>.img and
+# .img.xz (Doc.Testing.CardImage); Images.BCM2712's "gmake image" makes the
+# same, after its own kernel, which partition 1 carries beside this one's.
+# gmake image [CARD_VERSION=<v>] [CARD_SIZE=<MiB>] [DEV=1] [FAT=1] [RELEASE=1]
+# DEV=1: a development card (Tools/card/dev laid over; "-dev-" in its name).
+# FAT=1: a FAT32 HardDisc a PC can read (development only); the release
+# HardDisc is ADFS G (decision 1), which keeps owners and modes.
+# RELEASE=1: a pending part (the ports' build not run, the Pi 5's kernel not
+# built) fails the image (Tools.cardcheck --release).
 # CARD_SIZE 7200: laid out for an 8 GB card, the smallest supported (Andy,
 # 09/12/2026).  The card's parts built outside the image (the App Store,
-# !UnixGUI and AppsUnix, the SDK: Tools.card.mkparts) come first, and
+# !UnixGUI and Apps.Linux, the SDK: Tools.card.mkparts) come first, and
 # mkimage ends by running Tools.cardcheck on the finished image: a part the
 # ports' long build has not made is PENDING and fails the build unless
 # CARD_ALLOW_PENDING=1.
@@ -150,9 +157,12 @@ CARD_SIZE    ?= 7200
 # takes the firmware, config.txt and the image) (Images.ReadMe "allboards").
 cardfiles: $(IMAGE)
 
+CARD_NAME    := RiscOS-64-$(CARD_VERSION)-$(if $(DEV),dev-)pi-$(shell date +%d%m%Y).img
 image: all
 	bash ../../Tools/card/mkparts
-	python3 ../../Tools/pi/mkimage --version $(CARD_VERSION) --size $(CARD_SIZE)
+	python3 ../../Tools/pi/mkimage --version $(CARD_VERSION) --size $(CARD_SIZE) \
+	  $(if $(FAT),,--g) $(if $(DEV),--dev ../../Tools/card/dev) $(if $(RELEASE),--release) \
+	  --out $(WORK)/$(CARD_NAME)
 
 run: $(IMAGE)
 	$(QEMU) $(QEMUARGS) -kernel $(IMAGE) -serial mon:stdio

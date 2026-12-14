@@ -23,7 +23,10 @@
 
   appstore.py list               the catalogue (packages with a desktop entry)
   appstore.py refresh            fetch Debian's index again, then list
-  appstore.py install <package>  make the application into AppsUnix
+  appstore.py install <package>  make the application into the person's
+                                 own Apps.Linux ($HOME/Apps/Linux), or with
+                                 --everyone (an administrator) into
+                                 $.Apps.Linux for every account
   appstore.py remove <name>      delete it, and shared libraries no app needs
   appstore.py updates            which installed applications have updates
   appstore.py update <name>      install the new version over it
@@ -41,24 +44,42 @@ looked at first, and inspect prints
   NEED <tab> packages from Debian 13 <tab> bytes to download <tab> KB on the disc in all
   SCRIPTS <tab> its maintainer scripts (never run: debcore does not run them)
   INSTALLED <tab> name <tab> version   (installed already: Install replaces it)
-  ADMIN <tab> yes or no               (installing into AppsUnix needs an administrator)
+  ADMIN <tab> yes or no               (installing for everyone needs an administrator)
 
 or ERROR with the reason it cannot be installed (another architecture, not a
 Debian package, damaged, no desktop application in it).
 
 A package named "win:<id>" is a Windows program from wincatalogue
-(winstore.py; Doc.Plans.WindowsSubsystem 8.5): installed into AppsWin.
+(winstore.py; Doc.Plans.WindowsSubsystem 8.5): installed into Apps.Windows,
+the person's own or $.Apps.Windows as for a Linux one.
+
+Who installs where (CardImage 2.6, the same model as macOS's ~/Applications
+and Flatpak's --user): an install is the person's own by default, into
+$HOME/Apps/Linux or $HOME/Apps/Windows, with its libraries inside it and
+its record in their own database; no administrator is needed.  --everyone
+(APPSTORE_SCOPE=everyone) installs into $.Apps.Linux or $.Apps.Windows
+(root:wheel 2775) for every account, sharing libraries in !UnixGUI's lib,
+recorded in the system's database: only an administrator may.  remove and
+update find the application in the person's database first, then the
+system's.
 
 The packaging is debcore's, the same code the host tool mkdebapp runs (one
 code base: Doc.Plans.AppStore 3).  Where things are:
 
-  AppsUnix   APPSTORE_APPS (!AppStore sets it: <Boot$Dir>.^.AppsUnix)
+  Apps.Linux APPSTORE_APPS (!AppStore sets it: <Boot$Dir>.^.Apps.Linux);
+             the person's own $HOME/Apps/Linux
   shared     /opt/unixgui/lib/aarch64-linux-gnu: a Debian library more
-             than one application needs, once (the loader looks there,
-             CLib dynlink.c), counted in the database
-  database   /opt/unixgui/appstore/installed.json
-  cache      /opt/unixgui/appstore/cache (the index; packages while an
-             application is made, deleted after)
+             than one application installed for everyone needs, once (the
+             loader looks there, CLib dynlink.c), counted in the database
+  database   the system's: /var/lib/appstore/installed.json (APPSTORE_DATA;
+             !Boot.Choices.Unix.var.lib.appstore, root:wheel 2775); the
+             person's: $HOME/.local/share/appstore/installed.json
+             (APPSTORE_USERDATA).  Each with "installed", the same as plain
+             lines, which the window reads.  Never in !UnixGUI, which card
+             updates replace (it was /opt/unixgui/appstore until 13/12/2026;
+             a list left there is read as the system's until it is moved)
+  cache      $HOME/.cache/appstore (APPSTORE_CACHE): the index and the
+             catalogue; packages while an application is made, deleted after
 """
 import argparse
 import json
@@ -75,27 +96,53 @@ for d in (os.path.join(HERE, "debcore"), os.path.join(HERE, "..", "mkdebapp")):
         DEBCORE = d
         break
 
-DATA = os.environ.get("APPSTORE_DATA", "/opt/unixgui/appstore")
+HOME = os.environ.get("HOME", "")
+if HOME == "/":
+    HOME = ""
+DATA = os.environ.get("APPSTORE_DATA", "/var/lib/appstore")          # the system's
+LEGACY = "/opt/unixgui/appstore"                                     # before 13/12/2026
+USER_DATA = os.environ.get("APPSTORE_USERDATA") or \
+    (os.path.join(HOME, ".local", "share", "appstore") if HOME else DATA)
+CACHE = os.environ.get("APPSTORE_CACHE") or (os.path.join(HOME, ".cache", "appstore") if HOME else
+                                              os.path.join(DATA, "cache"))
+SCOPE = "everyone" if os.environ.get("APPSTORE_SCOPE") == "everyone" else "me"
+import appstore_paths  # noqa: E402
+
+
 def apps_dir():
-    """AppsUnix: APPSTORE_APPS, which !AppStore sets from the boot disc
-    (<Boot$Dir>.^.AppsUnix); else the first boot disc of these that has
-    one.  It was the Pinebook's ADFS::HardDisc alone, and a Pi, whose boot
-    disc is FatFS::HardDisc, installed nowhere (12/12/2026)."""
-    e = os.environ.get("APPSTORE_APPS")
-    if e:
-        return e
-    for d in ("/FatFS/HardDisc/AppsUnix", "/ADFS/HardDisc/AppsUnix", "/SDFS/HardDisc/AppsUnix"):
-        if os.path.isdir(d):
-            return d
-    return "/ADFS/HardDisc/AppsUnix"
+    """Apps.Linux: APPSTORE_APPS, which !AppStore sets from the boot disc
+    (<Boot$Dir>.^.Apps.Linux); else that name made whole by rostool.  It
+    was the Pinebook's ADFS::HardDisc alone, and a Pi, whose boot disc is
+    FatFS::HardDisc, installed nowhere (12/12/2026).  $.AppsUnix became
+    $.Apps.Linux, and no disc name is written here (CardImage 2.4,
+    13/12/2026)."""
+    return appstore_paths.boot_apps("Linux")
 
 
-APPS = apps_dir()
+SYS_APPS = apps_dir()
+USER_APPS = appstore_paths.user_apps("Linux")
 SHARED = os.environ.get("APPSTORE_SHARED", "/opt/unixgui/lib/aarch64-linux-gnu")
-DB = os.path.join(DATA, "installed.json")
-INSTALLED = os.path.join(DATA, "installed")
-CATALOGUE = os.path.join(DATA, "catalogue")
-os.environ.setdefault("MKDEBAPP_CACHE", os.path.join(DATA, "cache"))
+CATALOGUE = os.path.join(CACHE, "catalogue")
+os.environ.setdefault("MKDEBAPP_CACHE", CACHE)
+
+
+def scope_dirs(scope):
+    """(applications, database directory) for "everyone" or "me"."""
+    if scope == "everyone" or not USER_APPS:
+        return SYS_APPS, DATA
+    return USER_APPS, USER_DATA
+
+
+def set_scope(scope):
+    """APPS, DB and INSTALLED for the scope the command works in."""
+    global APPS, DB, INSTALLED, SCOPE
+    SCOPE = scope
+    APPS, d = scope_dirs(scope)
+    DB = os.path.join(d, "installed.json")
+    INSTALLED = os.path.join(d, "installed")
+
+
+set_scope(SCOPE)
 os.environ["MKDEBAPP_PROGRESS"] = "1"
 # No symbol check here: readelf over every file is slow on the machine, and
 # the stubs it would make need a compiler; the prebuilt ones are used.
@@ -121,41 +168,77 @@ def fail(msg):
     sys.exit(1)
 
 
-def load_db():
-    """The installed list, less any application whose directory is not
-    there: a list copied from another machine (a !UnixGUI copied whole) or
-    an application deleted by hand is not installed (12/12/2026: a Pi 5
-    with the Pinebook's list said Chromium was installed).  Written back
-    when it changed, so the window's plain list agrees."""
+def load_db(scope=None):
+    """The installed list (the scope's: the person's or the system's), less
+    any application whose directory is not there: a list copied from
+    another machine (a !UnixGUI copied whole) or an application deleted by
+    hand is not installed (12/12/2026: a Pi 5 with the Pinebook's list said
+    Chromium was installed).  Written back when it changed, so the window's
+    plain list agrees.  The system's list left in !UnixGUI by an AppStore
+    before 13/12/2026 is read while the new place has none."""
+    scope = scope or SCOPE
+    path = os.path.join(scope_dirs(scope)[1], "installed.json")
+    if scope == "everyone" and not os.path.exists(path) and os.path.exists(os.path.join(LEGACY, "installed.json")):
+        path = os.path.join(LEGACY, "installed.json")
     try:
-        with open(DB) as f:
+        with open(path) as f:
             db = json.load(f)
     except (OSError, ValueError):
         return {"apps": {}, "libs": {}}
     db.setdefault("apps", {})
     db.setdefault("libs", {})
-    gone = [k for k, v in db["apps"].items() if not app_present(k, v)]
+    gone = [k for k, v in db["apps"].items() if not app_present(k, v, scope)]
     if gone:
         for k in gone:
             del db["apps"][k]
         try:
-            save_db(db)
+            save_db(db, scope)
         except OSError:
             pass
     return db
 
 
-def app_present(name, entry):
-    """Is the application's directory there: AppsUnix.!name on this
-    machine, or where it was recorded?  (A Windows one is winstore's.)"""
+def find_installed(name):
+    """(scope, db) of the database that has the application: the person's
+    first, then the system's; (None, None) if neither."""
+    for scope in ("me", "everyone") if USER_APPS else ("everyone",):
+        db = load_db(scope)
+        if name in db["apps"]:
+            return scope, db
+    return None, None
+
+
+def app_present(name, entry, scope=None):
+    """Is the application's directory there: Apps.Linux.!name (the scope's)
+    on this machine, or where it was recorded?  (A Windows one is
+    winstore's.)"""
     if entry.get("package", "").startswith("win:"):
         return True
-    return os.path.isdir(os.path.join(APPS, "!" + name)) or \
+    return os.path.isdir(os.path.join(scope_dirs(scope or SCOPE)[0], "!" + name)) or \
         bool(entry.get("dir")) and os.path.isdir(entry["dir"])
 
 
-def save_db(db):
-    os.makedirs(DATA, exist_ok=True)
+def make_data_dir(d, scope):
+    """The database's directory.  The system's is made root:wheel 2775
+    (setgid, so whoever of the administrators writes it, the group stays
+    wheel and every administrator can write it); the person's is theirs."""
+    if os.path.isdir(d):
+        return
+    os.makedirs(d, exist_ok=True)
+    if scope == "everyone":
+        try:
+            os.chown(d, -1, 10)
+            os.chmod(d, 0o2775)
+        except OSError:
+            pass
+
+
+def save_db(db, scope=None):
+    scope = scope or SCOPE
+    data = scope_dirs(scope)[1]
+    make_data_dir(data, scope)
+    DB = os.path.join(data, "installed.json")
+    INSTALLED = os.path.join(data, "installed")
     with open(DB + ".new", "w") as f:
         json.dump(db, f, indent=1, sort_keys=True)
     os.replace(DB + ".new", DB)
@@ -163,11 +246,14 @@ def save_db(db):
     # worker: name <tab> package <tab> version <tab> "file" for one made from
     # a person's .deb (no update from Debian is offered for it) <tab> its
     # summary.
+    # A sixth field is where it is (the window opens it there and knows
+    # whose it is).
     with open(INSTALLED + ".new", "w") as f:
         for k, v in sorted(db["apps"].items()):
-            f.write("%s\t%s\t%s\t%s\t%s\n" % (k, v["package"], v["version"],
-                                              "file" if v.get("source") == "file" else "",
-                                              v.get("summary", "").replace("\t", " ")))
+            f.write("%s\t%s\t%s\t%s\t%s\t%s\n" % (k, v["package"], v["version"],
+                                                  "file" if v.get("source") == "file" else "",
+                                                  v.get("summary", "").replace("\t", " "),
+                                                  v.get("dir", "")))
     os.replace(INSTALLED + ".new", INSTALLED)
 
 
@@ -236,7 +322,7 @@ def write_catalogue(ar):
             f = line.rstrip("\n").split("\t")
             if len(f) >= 6:
                 shipped[(f[0], f[1])] = (f[3], f[5])
-    os.makedirs(DATA, exist_ok=True)
+    os.makedirs(CACHE, exist_ok=True)
     skip = ("-data", "-common", "-doc", "-dbg", "-dev")
     n = 0
     with open(CATALOGUE + ".new", "w", encoding="utf-8") as f:
@@ -266,8 +352,10 @@ def cmd_refresh():
 
 def cmd_list(refresh):
     ar = archive(refresh)
-    db, mk = load_db(), marks()
-    inst = {v["package"]: (k, v) for k, v in db["apps"].items()}
+    mk = marks()
+    inst = {}
+    for scope in ("everyone", "me") if USER_APPS else ("everyone",):
+        inst.update({v["package"]: (k, v) for k, v in load_db(scope)["apps"].items()})
     skip = ("-data", "-common", "-doc", "-dbg", "-dev")
     for n in ar.apps:
         f = ar.pk.get(n)
@@ -294,25 +382,28 @@ def cmd_list(refresh):
 
 
 def install_windows(package, replace=False):
-    """A Windows program from wincatalogue into AppsWin (winstore)."""
+    """A Windows program from wincatalogue into Apps.Windows (winstore)."""
     import winstore
     cat = winstore.catalogue()
     e = cat.get(package[4:])
     if e is None:
         fail("the AppStore's Windows catalogue has no %s" % package[4:])
+    check_scope()
     db = load_db()
     if e["name"] in db["apps"] and not replace:
         fail("%s is installed already, as !%s" % (package, e["name"]))
     out("PROGRESS installing %s %s" % (e["name"], e["version"]))
+    where = appstore_paths.user_apps("Windows") if SCOPE == "me" else None
     try:
-        rec = winstore.install(e, db, DATA)
+        os.makedirs(CACHE, exist_ok=True)
+        rec = winstore.install(e, db, CACHE, where)
     except (OSError, ValueError, RuntimeError) as ex:
         fail(str(ex))
     db = load_db()
     db["apps"][e["name"]] = rec
     save_db(db)
     out("INSTALLED", e["name"], package, e["version"])
-    out("DONE !%s installed in AppsWin" % e["name"])
+    out("DONE !%s installed in %s" % (e["name"], riscos(os.path.dirname(rec["dir"]))))
 
 
 def administrator():
@@ -322,6 +413,17 @@ def administrator():
         return os.getuid() == 0 or os.getgid() == 10 or 10 in os.getgroups()
     except (AttributeError, OSError):
         return True
+
+
+def check_scope():
+    """Installing for everyone needs an administrator; for oneself, a home."""
+    if SCOPE == "everyone" and not administrator():
+        fail("installing for everyone needs an administrator: install it for yourself, or ask one")
+    if SCOPE == "me" and not USER_APPS:
+        fail("there is no home to install into (HOME is not set): ask an administrator to install it "
+             "for everyone")
+    if not APPS:
+        fail("there is no boot disc's Apps.Linux to install into")
 
 
 def debfile_mod():
@@ -343,7 +445,7 @@ def read_deb(path):
         fail(why)
     if not info["desktop"]:
         fail("%s %s has no desktop application in it (no .desktop entry), so there is nothing to put in "
-             "AppsUnix. The AppStore installs desktop applications; command-line programs from Debian "
+             "Apps.Linux. The AppStore installs desktop applications; command-line programs from Debian "
              "packages are not installed this way yet." % (info["package"], info["version"]))
     return dbf, info
 
@@ -382,11 +484,10 @@ def cmd_inspect(path):
 
 def install_deb(path):
     """The application made from a person's .deb (Doc.Plans.DebFiles): the
-    same as a Debian 13 install (debcore.build, into AppsUnix, shared
+    same as a Debian 13 install (debcore.build, into Apps.Linux, shared
     libraries counted, the database), its dependencies from Debian 13; one
     already installed from either is replaced."""
-    if not administrator():
-        fail("installing into AppsUnix needs an administrator: ask one to install this package")
+    check_scope()
     dbf, info = read_deb(path)
     ar = archive()
     stop, skips = debcore.stops_and_skips(ar)
@@ -405,10 +506,11 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     ar = ar or archive()
     if package not in ar.pk:
         fail("Debian 13 has no package %s" % package)
+    check_scope()
     mk = marks()
     name = name or (mk.get(package, ("", "", ""))[1] or None)
     db = load_db()
-    # A name AppsUnix already has for an application the AppStore did not
+    # A name Apps.Linux already has for an application the AppStore did not
     # install (our own port, say) gets "D" for Debian's (InkscapeD), as the
     # sweep named them (debcore, avoid).
     avoid = {n[1:].lower() for n in os.listdir(APPS) if n.startswith("!") and n[1:] not in db["apps"]} \
@@ -418,8 +520,9 @@ def install(package, name=None, replace=False, deb=None, ar=None):
             fail("%s is installed already, as !%s" % (package, k))
         if v["package"] == package and replace and not name:
             name = k                    # the same application, made again
-    work = os.path.join(DATA, "work")
+    work = os.path.join(CACHE, "work")
     shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(APPS, exist_ok=True)
     stage = os.path.join(APPS, ".appstore-new")
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
@@ -444,19 +547,22 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     dest = os.path.join(APPS, "!" + name)
     if os.path.exists(dest):
         if replace or name in db["apps"]:
-            remove(name, quiet=True)
+            remove(name, quiet=True, scope=SCOPE)
             db = load_db()
         else:
             shutil.rmtree(stage, ignore_errors=True)
-            fail("AppsUnix already has a !%s that the AppStore did not install" % name)
-    out("STAGE Installing !%s into AppsUnix" % name)
+            fail("Apps.Linux already has a !%s that the AppStore did not install" % name)
+    out("STAGE Installing !%s into %s" % (name, "Apps.Linux" if SCOPE == "everyone" else "your Apps.Linux"))
     out("FILE " + riscos(dest))
     os.rename(info["dir"], dest)
     shutil.rmtree(stage, ignore_errors=True)
-    # Shared libraries: once, in !UnixGUI's lib, counted.
-    os.makedirs(SHARED, exist_ok=True)
+    # Shared libraries: once, in !UnixGUI's lib, counted, for an install for
+    # everyone.  One for a person alone keeps its libraries in its own lib:
+    # !UnixGUI is the administrators' (CardImage 2.6).
     shared = []
-    for so in info["shared"]:
+    if SCOPE == "everyone":
+        os.makedirs(SHARED, exist_ok=True)
+    for so in info["shared"] if SCOPE == "everyone" else []:
         src = os.path.join(dest, "lib", so)
         if not os.path.exists(src):
             continue
@@ -483,11 +589,18 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     out("DONE !%s installed in %s (%d shared libraries)" % (name, riscos(APPS), len(shared)))
 
 
-def remove(name, quiet=False):
-    db = load_db()
+def remove(name, quiet=False, scope=None):
     name = name.lstrip("!")
-    if name not in db["apps"]:
+    if scope:
+        db = load_db(scope)
+        db = db if name in db["apps"] else None
+    else:
+        scope, db = find_installed(name)
+    if db is None:
         fail("!%s was not installed by the AppStore" % name)
+    if scope == "everyone" and not administrator():
+        fail("!%s is installed for everyone: only an administrator can remove it" % name)
+    set_scope(scope)
     app = db["apps"][name]
     d = app.get("dir") or os.path.join(APPS, "!" + name)
     boot = os.path.join(d, "!Boot")
@@ -519,7 +632,9 @@ def remove(name, quiet=False):
 
 def updates():
     ar = archive(True)
-    db = load_db()
+    db = {"apps": {}}
+    for scope in ("everyone", "me") if USER_APPS else ("everyone",):
+        db["apps"].update(load_db(scope)["apps"])
     n = 0
     try:
         import winstore
@@ -546,7 +661,7 @@ def updates():
 
 def cancelled(signum, frame):
     """Cancel in the window (SIGTERM): what was half made is deleted."""
-    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(DATA, "work")):
+    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(CACHE, "work")):
         shutil.rmtree(d, ignore_errors=True)
     out("ERROR cancelled: nothing was installed")
     sys.exit(1)
@@ -560,7 +675,11 @@ def main():
                                         "inspect", "installdeb"])
     ap.add_argument("arg", nargs="?")
     ap.add_argument("--name")
+    ap.add_argument("--everyone", action="store_true",
+                    help="install for every account, into $.Apps.Linux (an administrator only)")
     a = ap.parse_args()
+    if a.everyone:
+        set_scope("everyone")
     os.makedirs(os.environ["MKDEBAPP_CACHE"], exist_ok=True)
     try:
         if a.command == "list":
@@ -578,17 +697,19 @@ def main():
         elif a.command == "updates":
             updates()
         elif a.command == "update":
-            db = load_db()
             n = (a.arg or "").lstrip("!")
-            if n not in db["apps"]:
+            scope, db = find_installed(n)
+            if db is None:
                 fail("!%s was not installed by the AppStore" % n)
+            set_scope(scope)
             if db["apps"][n].get("source") == "file":
                 fail("!%s was installed from a package file, not from Debian 13: install a newer file to "
                      "update it" % n)
             install(db["apps"][n]["package"], n, replace=True)
         elif a.command == "installed":
-            for k, v in sorted(load_db()["apps"].items()):
-                out("INSTALLED", k, v["package"], v["version"])
+            for scope in ("everyone", "me") if USER_APPS else ("everyone",):
+                for k, v in sorted(load_db(scope)["apps"].items()):
+                    out("INSTALLED", k, v["package"], v["version"], scope)
             out("DONE")
     except SystemExit:
         raise

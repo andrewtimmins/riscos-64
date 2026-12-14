@@ -21,9 +21,9 @@ There are five paths for a program you build or bring today:
 |------|--------------------|----------------|---------|----------------|
 | A. Native RISC OS | Your own C (or C++) | A static AArch64 ELF on CLib, using the SWIs and the Wimp | A native task | Anywhere, usually an application directory (`!App`) |
 | B. Native with POSIX | Your own C, or portable C code | The same static ELF, also using POSIX calls | A native task | Anywhere |
-| C. Ported Linux software | Upstream source | A package (`.rpk`) built by a recipe in `Sources/Ports`; desktop programs also wrapped as `$.AppsUnix.!App` | A native task (static or dynamic on CLib) | `!Boot.Resources.!Unix` (`/usr`), `$.AppsUnix` |
-| D. Unmodified Linux AArch64 binary | Debian 13 arm64 `.deb`, or any Linux AArch64 executable | Nothing: the binary is used as shipped | A native task on CLib's glibc front door (dynamic), or a LinuxSubsystem task (static) | `$.AppsUnix` (made by the AppStore or `mkdebapp`), or anywhere for a command |
-| E. ARM64 Windows program | A Windows ARM64 `.exe` or `.msi` | Nothing: the program is used as shipped | Wine (Debian's), itself a path D program | `$.AppsWin`, or anywhere (double-click) |
+| C. Ported Linux software | Upstream source | A package (`.rpk`) built by a recipe in `Sources/Ports`; desktop programs also wrapped as `$.Apps.Linux.!App` | A native task (static or dynamic on CLib) | `!Boot.Resources.!Unix` (`/usr`), `$.Apps.Linux` |
+| D. Unmodified Linux AArch64 binary | Debian 13 arm64 `.deb`, or any Linux AArch64 executable | Nothing: the binary is used as shipped | A native task on CLib's glibc front door (dynamic), or a LinuxSubsystem task (static) | `$.Apps.Linux` (made by the AppStore or `mkdebapp`), or anywhere for a command |
+| E. ARM64 Windows program | A Windows ARM64 `.exe` or `.msi` | Nothing: the program is used as shipped | Wine (Debian's), itself a path D program | `$.Apps.Windows`, or anywhere (double-click) |
 
 ```mermaid
 flowchart TD
@@ -98,7 +98,7 @@ package (`.rpk`) that `pkg` installs into the Unix tree
 Command-line programs then live in `!Boot.Resources.!Unix`, which POSIX
 programs see as `/usr`. Desktop programs (GTK 3, SDL, Qt through Debian)
 are also wrapped by `Sources/Ports/apps/mkappsunix` as
-`$.AppsUnix.!App` application directories that start through the shared
+`$.Apps.Linux.!App` application directories that start through the shared
 launcher in `!Boot.Resources.!UnixGUI`.
 
 - **Pros.** The program is ours: built against CLib, so it uses our
@@ -109,7 +109,7 @@ launcher in `!Boot.Resources.!UnixGUI`.
 - **Cons.** Someone has to write and maintain the recipe, and cross-
   building large software has traps (Chapter 4).
 - **What users see.** A command in `/usr/bin` (from a task window, the
-  `*` prompt or `/bin/sh`), or an application in `$.AppsUnix` with its
+  `*` prompt or `/bin/sh`), or an application in `$.Apps.Linux` with its
   own freedesktop icon made into sprites, opening Wayland windows on the
   desktop. GTK 3 programs draw in the RISC OS theme
   (`Sources/Ports/recipes/gtk3-theme-riscos`) and take the Wimp's frame
@@ -133,7 +133,7 @@ mechanisms, chosen by the kernel as it loads the program
   LinuxSubsystem module, whose helper answers every system call with
   CLib's own translation (`Sources/Linux/LinuxSubsystem/ReadMe`).
 
-Desktop applications are laid out as `$.AppsUnix.!App` by
+Desktop applications are laid out as `$.Apps.Linux.!App` by
 `Sources/Ports/apps/mkdebapp` on the host, or by `!AppStore` on the
 machine (same code, `debcore.py`), which fetches the `.deb` files from
 Debian, checks their signatures, and carries the libraries we do not
@@ -151,7 +151,7 @@ provide inside the application.
   ENOSYS). Some system calls are not answered yet (counted by
   `*LinuxStatus`).
 - **What users see.** The same as path C for desktop programs: an
-  application in `$.AppsUnix` with its own icon, Wayland windows,
+  application in `$.Apps.Linux` with its own icon, Wayland windows,
   GTK in our theme when it uses our GTK. A program that uses its own
   GTK or Qt keeps its own look; GTK 4 and libadwaita programs draw their
   own frame.
@@ -174,7 +174,7 @@ WaylandServer ([Chapter 6](06-WindowsSubsystem.md)).
   `Sources/Ports/apps/Win/mkwin`). Each person has their own Wine prefix,
   made at first run.
 - **What users see.** Double-clicking an `.exe` runs it; Start-menu
-  shortcuts a program's installer makes become `$.AppsWin.!App`
+  shortcuts a program's installer makes become `$.Apps.Windows.!App`
   applications automatically (`!Win.bin.winapps`). Wine programs draw
   their own frame (Wine's) unless the person lists them in the Configure
   Wine page's "Use the RISC OS window frame".
@@ -199,8 +199,8 @@ WaylandServer ([Chapter 6](06-WindowsSubsystem.md)).
 | `!Boot.Resources.!Unix` | The Unix tree: `/usr` (also `/lib`, `/bin`, `/sbin` through `UnixFS$`), installed by `pkg` | `Sources/SystemRes/DesktopBoot/Unix/App/!Boot,feb`; `Sources/Ports` |
 | `!Boot.Resources.!UnixGUI` | The shared GUI runtime: GTK 3 data, the RISC OS GTK theme, fonts, XKB, schemas, Xwayland, the launcher; `/opt/unixgui` | `Sources/Ports/apps/UnixGUI`, `mkappsunix` |
 | `!Boot.Resources.!Win` | Debian's Wine and its ARM64 PE DLLs; `/opt/win` | `Sources/Ports/apps/Win/mkwin` |
-| `$.AppsUnix.!App` | One desktop program, ported (C) or Debian's (D) | `mkappsunix`, `mkdebapp`, `!AppStore` |
-| `$.AppsWin.!App` | One Windows program | `mkwinapp`, `!Win.bin.winapps`, `!AppStore` |
+| `$.Apps.Linux.!App` | One desktop program, ported (C) or Debian's (D) | `mkappsunix`, `mkdebapp`, `!AppStore` |
+| `$.Apps.Windows.!App` | One Windows program | `mkwinapp`, `!Win.bin.winapps`, `!AppStore` |
 | `Choices:Unix` (`<Boot$ChoicesRW>.Unix`) | `/etc`, `/var`, `/root`, `/usr/local` | `!Unix.!Boot` |
 
 ### Window frames

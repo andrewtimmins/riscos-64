@@ -298,6 +298,9 @@ int main(void)
   riscos_is("/ADFS/HardDisc/AppsWin/!Run", "ADFS::HardDisc.$.AppsWin.!Run");
   riscos_is("/Resources/Apps/!Example", "Resources:$.Apps.!Example");
   riscos_is("/ADFS/HardDisc/No/Such", "ADFS::HardDisc.$.No.Such");
+  /* POSIX's ":" is RISC OS's "\xF7" (Kernel h.ospath, path_swap_char;
+   * CardImage decision 9): Perl's manual page App::Cpan.3. */
+  riscos_is("/ADFS/HardDisc/No/App::Cpan.3", "ADFS::HardDisc.$.No.App\xF7\xF7" "Cpan/3");
 
   /* filetype_set and filetype_read under /home, and in $.AppsWin. */
   CHECK(filetype_set("/home/andy/AppsWin/!Run", 0xFEB) == 0);

@@ -7,7 +7,7 @@ upstream release with the SDK. The machinery is `Sources/Ports`: one
 recipe per piece of software, a builder (`mkpkg`) that turns recipes into
 signed packages (`.rpk`), a repository builder (`mkrepo`), the package
 manager `pkg` that installs them into the Unix tree, and `mkappsunix`,
-which wraps desktop programs as RISC OS applications in `$.AppsUnix`.
+which wraps desktop programs as RISC OS applications in `$.Apps.Linux`.
 
 This chapter covers the recipe format, static and shared linking,
 packaging, two worked examples, and the integration points that make a
@@ -26,7 +26,7 @@ flowchart LR
     B --> P["work/pkgs/NAME-VER-REL.rpk (+ -dev, -doc)"]
     P -->|mkrepo| Repo["work/repo/edge/aarch64: Index, Index.sig, packages/"]
     Repo -->|"pkg install"| Unix["!Boot.Resources.!Unix (/usr)"]
-    P -->|mkappsunix| Apps["$.AppsUnix.!App + !Boot.Resources.!UnixGUI"]
+    P -->|mkappsunix| Apps["$.Apps.Linux.!App + !Boot.Resources.!UnixGUI"]
 ```
 
 ## Technical details
@@ -39,7 +39,7 @@ flowchart LR
 | `mkrepo [-w work] [--no-build] [--partial] [recipe...]` | Builds every recipe, makes and checks the signed repository, installs `@base` into an empty root and verifies it | `Sources/Ports/mkrepo` |
 | `gmake ports` | `mkrepo` for everything | `Sources/Ports/GNUmakefile` |
 | `pkg` | On the machine: `update`, `install <pkg|file|@group>`, `remove`, `upgrade`, `list`, `search`, `info`, `files`, `owner` for the packages of `!Unix` | `Sources/Ports/pkg/c/main` |
-| `mkappsunix [-p pkgs] out` | Makes `!UnixGUI` and the `$.AppsUnix` applications from packages | `Sources/Ports/apps/mkappsunix`, `mkappsunix-apps` |
+| `mkappsunix [-p pkgs] out` | Makes `!UnixGUI` and the `$.Apps.Linux` applications from packages | `Sources/Ports/apps/mkappsunix`, `mkappsunix-apps` |
 
 `pkg` is for `!Unix` only. RISC OS applications and Debian applications
 are not `pkg` packages: Debian applications go through `mkdebapp` and
@@ -203,7 +203,7 @@ Groups (`Sources/Ports/groups`): `base` (every machine's `!Unix`: the
 tools, CLib, `gcc`, `binutils`, `python3`, `perl`, `git`, and the core
 shared objects Linux programs need), `devel`, `gui`.
 
-### Packaging a desktop program: `$.AppsUnix` and `!UnixGUI`
+### Packaging a desktop program: `$.Apps.Linux` and `!UnixGUI`
 
 `mkappsunix` (`Sources/Ports/apps/mkappsunix`) makes:
 
@@ -212,7 +212,7 @@ shared objects Linux programs need), `devel`, `gui`.
   schemas, fontconfig's configuration, the icon themes, Xwayland, the GUI
   shared objects Debian programs need (`lib/`), and the launcher. Its
   `!Boot` sets `UnixFS$/opt/unixgui` (`Sources/Ports/apps/UnixGUI/!Boot,feb`).
-- `AppsUnix/!App` for each program: `!Run`, `!Boot`, `!Help`, sprites made
+- `Apps.Linux/!App` for each program: `!Run`, `!Boot`, `!Help`, sprites made
   from the package's own freedesktop (hicolor) icon by `png2sprite.py`,
   `bin/<program>`, its own `share/` and `etc/`, and an optional
   `Launch` file of quirks.
@@ -279,7 +279,7 @@ window configured as an ANSI terminal.
   (GtkBuilder's handlers; the GResource constructor);
 - stand-ins for `intltool` in `files/`, as the build machine has none.
 
-`mkappsunix` then makes `$.AppsUnix.!Mousepad`, whose `Launch` copies
+`mkappsunix` then makes `$.Apps.Linux.!Mousepad`, whose `Launch` copies
 GtkSourceView's commoner language files into RAM before the first start
 (`Sources/Ports/apps/Mousepad/Launch`). Its `!Help` notes that the window
 has the Wimp's own furniture: a plain GTK 3 window draws no shadow, so

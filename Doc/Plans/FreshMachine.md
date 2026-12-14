@@ -9,9 +9,9 @@ holds. Status: builders changed (see "What changed").
 
 | Builder | Makes | HardDisc contents |
 |---|---|---|
-| Tools/pi/mkimage + mkimage.list (gmake image, Images/BCM2837) | Pi card, FAT32 | work/disc/!Boot, Tools/pi/card Choices, Apps: SciCalc, Edit, Camera, Remote, Scan, Recorder; Licensing, Licences; Public, Scratch, AppsWin |
-| Images/RK3399 `gmake card` (Tools/rk3399/mkcard --harddisc work/disc) | Pinebook card | work/disc only: !Boot and Apps (Camera, Remote, Scan, Recorder). No Choices, SciCalc, Edit, Licences, Public, Scratch, AppsWin |
-| Tools/rk3399/mkvendor | Pinebook vendor card, ADFS G | the Pi list plus !UnixGUI, AppsUnix, !AppStore, but only from `--unix DIR` "laid out by mkappsunix or copied off a machine" |
+| Tools/pi/mkimage + mkimage.list (gmake image, Images/BCM2837) | Pi card, FAT32 | work/disc/!Boot, Tools/pi/card Choices, Apps: SciCalc, Edit, Camera, Remote, Scan, Recorder; Licensing, Licences; Public, Scratch, Apps.Windows |
+| Images/RK3399 `gmake card` (Tools/rk3399/mkcard --harddisc work/disc) | Pinebook card | work/disc only: !Boot and Apps (Camera, Remote, Scan, Recorder). No Choices, SciCalc, Edit, Licences, Public, Scratch, Apps.Windows |
+| Tools/rk3399/mkvendor | Pinebook vendor card, ADFS G | the Pi list plus !UnixGUI, Apps.Linux, !AppStore, but only from `--unix DIR` "laid out by mkappsunix or copied off a machine" |
 | Tools/qemu/rq build (t3bqemu) | QEMU disc | mkimage.list plus its own PreDesktop and Monitor |
 
 ## Inventory (top level and !Boot.Resources)
@@ -31,11 +31,10 @@ card from main; should it be there.
 | !Boot.RO800Hook.Apps.!SciCalc | Reference HardDisc4 (32-bit, for the translator) | yes | yes | yes |
 | !Boot.RO800Hook.Apps.!Edit, !Draw, !Paint, !Chars | Sources/Apps/Edit, Draw, Paint, Chars (native), via Tools/mkdiscapps | yes | yes | yes. The OS's own applications are in its hook, not $.Apps (Andy 10/12/2026); the older hooks' 32-bit copies are for the older OSes and are untouched; cardcheck fails a card with any of them in $.Apps |
 | Apps.Configure pages | ROM ResourceFS + Resources.Configure | ROM | ROM | nothing more |
-| !Boot.RO800Hook.Apps.!Camera, !Remote, !Scan, !Recorder | Tools/mkdiscapps | yes | yes | yes |
-| Apps (empty: the person's) | @dir | yes | yes | yes |
-| Apps.!AppStore (stays in $.Apps where Andy put it: it updates itself in place) | Sources/Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
-| AppsUnix | mkappsunix | NO | NO | yes, with !Mousepad and !Foot (decision below) |
-| AppsWin | @dir | yes | NO | yes (group wheel 0775 on ADFS G) |
+| Apps.!Camera, !Remote, !Scan, !Recorder | Tools/mkdiscapps | yes | yes | yes |
+| Apps.!AppStore | Sources/Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
+| Apps.Linux | mkappsunix | NO | NO | yes, with !Mousepad and !Foot (decision below) |
+| Apps.Windows | @dir | yes | NO | yes (group wheel 0775 on ADFS G) |
 | Public, Scratch | @dir | yes | NO | yes |
 | Home | made by Users for each account | - | - | not on the card |
 | Developer (the SDK itself: Apps.!Studio, Bin, Docs, Examples, Include, Lib, Tools, !SDKSetup; no SDK subfolder) | Tools/sdkdist mkdist board, via Tools/card/mkparts | NO | NO | yes (Andy 09/12: SDK on both cards, in $.Developer) |
@@ -53,7 +52,7 @@ Bin folders, DDE (commercial).
 
 ## Decisions
 
-* AppsUnix ships with !Mousepad and !Foot. Reason: the Linux GUI runtime is
+* Apps.Linux ships with !Mousepad and !Foot. Reason: the Linux GUI runtime is
   invisible with nothing to run on it, both are small, and everything else is
   an App Store install (VLC, Chromium, LibreOffice are user choices and
   hundreds of MB). An empty folder would tell a new person nothing.
@@ -77,7 +76,7 @@ Bin folders, DDE (commercial).
   (exit 1), PENDING (exit 2) and PERSONAL names. Both `gmake image` and
   `gmake card` (and mkvendor) run it; PENDING fails the build unless
   CARD_ALLOW_PENDING=1.
-* Tools/card/mkparts builds the App Store, !UnixGUI with AppsUnix, and the
+* Tools/card/mkparts builds the App Store, !UnixGUI with Apps.Linux, and the
   SDK from the tree into Tools/card/work and Tools/sdkdist/work.
 * The Makefiles use the ports' root (Sources/Ports/work/root) as !Unix (@base)
   when it exists.
@@ -93,7 +92,7 @@ tfresh kernel (with t3bqemu's speed-up); screenshots in Doc/Testing/FreshMachine
 | !Unix booted | UnixFS$ set (/usr, /etc, /var, /root, /lib, /bin, /home...); /etc, /var, root, local created from the template on first boot: no manual step |
 | Desktop (11) | Pinboard, HardDisc, Apps, Bin on the icon bar |
 | Configure pages (15) | all 35 pages of RO800Hook.Res.Configure started from the card (Accounts, Board, Firewall, Phone, Network...) |
-| $.AppsUnix | exists (empty until the ports build) |
+| $.Apps.Linux | exists (empty until the ports build) |
 | Unix shell | `Sh` runs under WimpTask (dash): output file written; no `ls`: @base not built |
 | App Store (14, 15) | opens, lists packages from its bundled catalogue, but its worker needs !Unix python3: "cannot run its worker (python3 ...)" until @base |
 | SDK | $.Developer holds the SDK; RiscOS64SDK$Dir = $.Developer set after boot by Tasks.SDKSetup (a few minutes into the desktop under QEMU's load) |
@@ -103,7 +102,7 @@ tfresh kernel (with t3bqemu's speed-up); screenshots in Doc/Testing/FreshMachine
 
 ## Open
 
-* The ports' long build (gmake ports) is not run: !UnixGUI, AppsUnix
+* The ports' long build (gmake ports) is not run: !UnixGUI, Apps.Linux
   (!Mousepad, !Foot), the full !Unix (@base) and the SDK's native
   gcc/binutils/make are PENDING on every card until it has.
 * The Bin (!Boot.Resources.!Bin) is branch tbinloc, not merged.

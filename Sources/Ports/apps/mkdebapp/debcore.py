@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """debcore: a Debian 13 (trixie) arm64 desktop package made into a RISC OS
-application for $.AppsUnix, its programs unchanged, run on CLib's glibc
+application for $.Apps.Linux, its programs unchanged, run on CLib's glibc
 front door and the shared objects in !Unix.lib and !UnixGUI.lib through
 !UnixGUI's launcher.  The one implementation of it: the host tool
 mkdebapp and the machine's !AppStore both call build() (Doc.Plans.AppStore

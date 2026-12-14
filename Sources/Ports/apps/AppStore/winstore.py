@@ -17,7 +17,7 @@ used by appstore.py for packages named "win:<id>".
 The catalogue is wincatalogue beside appstore.py (its header says the
 format).  Installing fetches the program from its maker's own address,
 checks its SHA-256 (nothing is installed on a mismatch), lays it out and
-makes $.AppsWin.!<Name> with !Win's winappcore (bin/winappcore.py, the
+makes $.Apps.Windows.!<Name> with !Win's winappcore (bin/winappcore.py, the
 code bin/winapps and mkwinapp use), so every Windows application is made
 the same way.  Its files carry ",xxx" names and are typed by rostool
 (tar and Python do not type them on the machine: WindowsSubsystem finding
@@ -36,7 +36,12 @@ import zipfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 WIN = os.environ.get("WIN_DIR", "/opt/win")
-APPSWIN = os.environ.get("APPSTORE_APPSWIN", "/ADFS/HardDisc/AppsWin")
+sys.path.insert(0, HERE)
+import appstore_paths  # noqa: E402
+
+# $.Apps.Windows beside Apps.Linux on the boot disc (CardImage 2.4): never a
+# disc name of its own, which failed on a FatFS card.
+APPSWIN = appstore_paths.boot_apps("Windows")
 FIELDS = ("id", "version", "category", "size", "summary", "download", "kind", "url", "sha256",
           "program", "name", "licence", "arguments", "homepage")
 
@@ -182,8 +187,13 @@ def lay_out(e, download, prog):
         os.rename(exe, exe + ",fd9")
 
 
-def install(e, db, data):
-    """$.AppsWin.!<name> for catalogue entry e; returns the database record."""
+def install(e, db, data, appswin=None):
+    """$.Apps.Windows.!<name> (or appswin.!<name>: the person's own
+    $HOME/Apps/Windows for an install for them alone, CardImage 2.6) for
+    catalogue entry e; returns the database record."""
+    APPSWIN = appswin or globals()["APPSWIN"]
+    if not APPSWIN:
+        raise RuntimeError("there is no boot disc's Apps.Windows to install into")
     wc = core()
     work = os.path.join(data, "winwork")
     shutil.rmtree(work, ignore_errors=True)
@@ -209,7 +219,7 @@ def install(e, db, data):
                 "Made": time.strftime("%d/%m/%Y %H:%M")}
         wc.make_app(stage, e["name"], image, info, "%s %s, from %s.  Licence: %s."
                     % (e["name"], e["version"], e["homepage"], e["licence"]))
-        # Typed, dated, given $.AppsWin's group and its sprites while still
+        # Typed, dated, given $.Apps.Windows's group and its sprites while still
         # under the hidden staging name, so the Filer never shows it untyped.
         type_tree(d)
         for root, dirs, _files in os.walk(d):
@@ -224,9 +234,9 @@ def install(e, db, data):
         if os.path.exists(dest):
             old = wc.read_winapp(dest)
             if old.get("Package") != "win:" + e["id"]:
-                raise RuntimeError("AppsWin already has a !%s that the AppStore did not install" % e["name"])
+                raise RuntimeError("Apps.Windows already has a !%s that the AppStore did not install" % e["name"])
             shutil.rmtree(dest)
-        emit("STAGE", "Installing !%s into AppsWin" % e["name"])
+        emit("STAGE", "Installing !%s into Apps.Windows" % e["name"])
         emit("FILE", riscos(dest))
         os.rename(d, dest)
         rostool("cli", "Filer_Boot " + riscos(dest))
