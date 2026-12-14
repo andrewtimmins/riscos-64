@@ -185,6 +185,22 @@ def summary_lines(results, pop, mode, stubs, ours, top=40):
     if mode == "current":
         st = [p for p, r in results.items() if r.get("stubbed")]
         L.append("- Packages that start only because libdebstubs stubs a name: %d" % len(st))
+    xonly = [p for p in ok if any(n.startswith(("X11-only", "X11 only", "Vulkan only")) for n in results[p]["notes"])]
+    L.append("- Of those with no static gap, %d need X11 or Vulkan alone (no Wayland or GL path), leaving %d (%s) "
+             "with no gap and a display path we have" % (len(xonly), len(ok) - len(xonly), pct(len(ok) - len(xonly), n)))
+    L.append("")
+    L.append("Grouped by fix (packages blocked at start / with the gap in all):")
+    L.append("")
+    grp = {}
+    for k, g, pk, stp, fix in rank(results, stubs, ours):
+        a = grp.setdefault(fix if "turn on" in fix or "carry" in fix else label(k, g) + ": " + fix, [set(), set(), []])
+        a[0] |= stp
+        a[1] |= pk
+        a[2].append(k[1])
+    for fix, (stp, pk, names) in sorted(grp.items(), key=lambda kv: (-len(kv[1][0]), -len(kv[1][1])))[:25]:
+        L.append("1. %s: %d at start, %d in all (%s). For example: %s" % (
+            fix, len(stp), len(pk), ", ".join(sorted(set(names))[:6]) + (" and %d more" % (len(set(names)) - 6) if len(set(names)) > 6 else ""),
+            ", ".join(sorted(stp or pk)[:5])))
     one = only_blocker(results)
     L.append("")
     L.append("Ranked by packages blocked at start (then by all packages with the gap); "
@@ -222,7 +238,7 @@ def main(args):
         for so, o in rt["objects"].items():
             if o["role"] == "compat" and "debstubs" in o["path"]:
                 stubs |= set(o["defs"])
-            elif o["role"] not in ("clib", "compat"):
+            elif o["role"] != "clib":
                 ours.add(so)
     pop = json.load(open(os.path.join(run, "popcon.json"))) if os.path.exists(os.path.join(run, "popcon.json")) else []
     os.makedirs(out, exist_ok=True)
