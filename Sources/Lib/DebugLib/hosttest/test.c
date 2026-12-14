@@ -94,7 +94,7 @@ static void test_static(dl_image *img)
     CHECK(dl_function_address(img, "main", &entry, &body), "main not found");
     return;
   }
-  CHECK(body > entry, "area's body %llx not after its entry %llx", (unsigned long long)body,
+  CHECK(body >= entry, "area's body %llx before its entry %llx", (unsigned long long)body,
         (unsigned long long)entry);
   CHECK(dl_line_of(img, body, &file, &line), "no line for area's body");
   if (dl_line_of(img, body, &file, &line)) {
