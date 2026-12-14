@@ -46,6 +46,7 @@ CFG      := ../../SystemRes/DesktopBoot/Configure
 LEXERS   := $(SCIDIR)/lexers
 SCILIBS  := $(LEXERS)/work/libriscoslexers.a $(SCIDIR)/work/libscintilla.a $(SCIDIR)/work/liblexilla.a
 TREE     := ../../..
+DEBUGLIB := ../../Lib/DebugLib
 PINC     := $(WORK)/pinc
 
 SOURCES  := $(wildcard src/*.cxx)
@@ -55,13 +56,13 @@ PARTC    := $(addprefix parts/term/c/,vt session problems throwback build riscos
 PARTH    := $(wildcard parts/*/h/*)
 OBJECTS  := $(patsubst %.cxx,$(OBJ)/%.o,$(SOURCES)) $(patsubst %,$(OBJ)/%.o,$(PARTC))
 
-INC      := -I$(SCI)/include -I$(SCI)/src -I$(LEX)/include -I$(SCIDIR)/riscos64 -I$(LEXERS) -Isrc -Iparts -I$(PINC)
+INC      := -I$(DEBUGLIB)/work/pinc -I$(SCI)/include -I$(SCI)/src -I$(LEX)/include -I$(SCIDIR)/riscos64 -I$(LEXERS) -Isrc -Iparts -I$(PINC)
 CXXFLAGS := $(SDK_FLAGS) -std=c++20 -O2 -g -MMD -MP -DNDEBUG -Wall -Wextra -Werror -Wno-unused-parameter
 
 THEMES   := $(wildcard Resources/Themes/*)
 FONTS    := $(wildcard Resources/Fonts/*)
 
-.PHONY: all scintilla hosttest clean
+.PHONY: all scintilla hosttest clean FORCE
 .SECONDARY:
 
 all: $(APP)/!RunImage,e1f $(APP)/Choices,e1f $(APP)/Templates,fec $(APP)/Tools,ff9 $(APP)/resources $(APP)/APIIndex,fff
@@ -78,7 +79,7 @@ $(PINC)/.done: $(PARTH)
 	@for h in $(PARTH); do ln -sf $(abspath .)/$$h $(PINC)/$$(basename $$h).h; done
 	@touch $@
 
-$(OBJ)/%.o: %.cxx $(SDK_LIBS) $(PINC)/.done
+$(OBJ)/%.o: %.cxx $(SDK_LIBS) $(PINC)/.done $(DEBUGLIB)/work/libdebug.a
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC) -c -o $@ $<
 
@@ -95,8 +96,13 @@ $(APP)/APIIndex,fff: $(TREE)/Tools/studio/mkapiindex $(SDK_LIBS) $(SWIFILES) $(L
 
 # Lexilla's catalogue names every lexer, so the archive's order does not
 # matter; the C++ runtime is the SDK's static one.
-$(WORK)/Studio.elf: $(OBJECTS) $(SCILIBS) $(SDK_LIBS)
-	$(CXX) $(SDK_LDFLAGS) -o $@ $(OBJECTS) $(SCILIBS)
+$(DEBUGLIB)/work/libdebug.a: FORCE
+	@$(MAKE) -s -C $(DEBUGLIB)
+
+FORCE:
+
+$(WORK)/Studio.elf: $(OBJECTS) $(SCILIBS) $(SDK_LIBS) $(DEBUGLIB)/work/libdebug.a
+	$(CXX) $(SDK_LDFLAGS) -o $@ $(OBJECTS) $(SCILIBS) $(DEBUGLIB)/work/libdebug.a
 
 $(APP)/!RunImage,e1f: $(WORK)/Studio.elf
 	@mkdir -p $(APP)

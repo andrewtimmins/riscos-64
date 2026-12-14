@@ -335,7 +335,10 @@ std::string BuildCommand(const Plan &p, const char *profile) {
 		return c;
 	}
 	if (p.buildKind == B_LONE)
-		return "cc -Wall -Wextra -Otime -o " + quoted(project::PosixName(p.loneOut)) + " " + quoted(project::PosixName(p.subject));
+		/* the Debug profile as the SDK's makefiles have it (SDKTools: -Og -g -DDEBUG) */
+		return std::string("cc -Wall -Wextra ") +
+		       (profile != nullptr && strcmp(profile, "debug") == 0 ? "-Og -g -DDEBUG" : "-Otime") + " -o " +
+		       quoted(project::PosixName(p.loneOut)) + " " + quoted(project::PosixName(p.subject));
 	return std::string();
 }
 
