@@ -1600,6 +1600,19 @@ def build(a):
         # namespaces), no GPU process, as !Chromium runs.
         L += ["  export QTWEBENGINE_DISABLE_SANDBOX=1",
               '  export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu --no-zygote"']
+        # Its helper program and data where the application carries them:
+        # Qt looks in /usr/lib/qt6/libexec and /usr/share/qt6, which are not
+        # mapped (Qt's directories go by environment variables), and ended
+        # with "could not find QtWebEngineProcess" (Falkon, 14/12/2026).
+        for q in ("qt6", "qt5"):
+            for lx in ("lib/usrlib-%s/libexec" % q, "lib/%s/libexec" % q, "libexec/%s" % q):
+                if os.path.exists(os.path.join(A, lx, "QtWebEngineProcess")):
+                    L.append("  export QTWEBENGINEPROCESS_PATH=$A/%s/QtWebEngineProcess" % lx)
+                    break
+            if os.path.isdir(os.path.join(A, "share", q, "resources")):
+                L.append("  export QTWEBENGINE_RESOURCES_PATH=$A/share/%s/resources" % q)
+            if os.path.isdir(os.path.join(A, "share", q, "translations", "qtwebengine_locales")):
+                L.append("  export QTWEBENGINE_LOCALES_PATH=$A/share/%s/translations/qtwebengine_locales" % q)
     if flags["gst"]:
         L += ["  export GST_PLUGIN_SYSTEM_PATH_1_0=$A/lib/gstreamer-1.0 GST_REGISTRY_1_0=$XDG_CACHE_HOME/gst-registry.bin",
               "  [ -x $A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner ] && export GST_PLUGIN_SCANNER_1_0=$A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"]
