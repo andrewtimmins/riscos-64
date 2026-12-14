@@ -27,8 +27,12 @@ OBJ     := $(WORK)/o
 APP     := $(WORK)/!VMs
 CFG     := ../../SystemRes/DesktopBoot/Configure
 TW      := ../../Desktop/TaskWindow
+# The Risc PC (h.rpc, h.rpcvm): its devices, and the Translator's interpreter built as its processor.
+TRANS   := ../../Programmer/Translator
+RPC_OBJ := $(OBJ)/rpc.o $(OBJ)/rpcmem.o $(OBJ)/iomd.o $(OBJ)/vidc20.o $(OBJ)/rpcps2.o $(OBJ)/rpcide.o $(OBJ)/rpcvm.o \
+           $(OBJ)/armsys.o
 VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o $(OBJ)/qcow2.o $(OBJ)/vgpu.o $(OBJ)/v9p.o $(OBJ)/vshare.o \
-           $(OBJ)/vdisc.o $(OBJ)/vmterm.o $(OBJ)/vt.o
+           $(OBJ)/vdisc.o $(OBJ)/vmterm.o $(OBJ)/vt.o $(RPC_OBJ)
 CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I$(WORK)/inc -I../../Lib/CLib/riscos64/h
 
 .PHONY: all clean headers
@@ -49,10 +53,15 @@ headers:
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 	@ln -sf $(abspath $(TW)/h/vt) $(WORK)/inc/vt.h
+	@ln -sf $(abspath $(TRANS)/h/arm) $(WORK)/inc/arm.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm h/rpc h/rpcvm $(TRANS)/h/arm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
-	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -DARM_SYSTEM -x c -c -o $@ $<
+
+$(OBJ)/armsys.o: $(TRANS)/c/arm $(TRANS)/h/arm $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -O2 -DARM_SYSTEM -x c -c -o $@ $<
 
 # TaskWindow's VT engine (xterm subset, 256 colours), for the console terminal (c.vmterm).
 $(OBJ)/vt.o: $(TW)/c/vt $(TW)/h/vt $(SDK_LIBS) | headers

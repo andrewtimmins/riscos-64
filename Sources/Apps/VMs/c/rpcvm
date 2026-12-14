@@ -1,0 +1,541 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* rpcvm.c: h.rpcvm, the Risc PC (h.rpc) as a machine of vmrun and !VMs.
+ *
+ * The definition (h.vmdef) gives the ROM (rom=, a file the user supplies: ROMs are not shipped),
+ * the RAM (memory=), VRAM (vram=, 0 to 2 MB), the processor (cpu=arm710 or sa110), the IDE disc
+ * (disc=, raw or qcow2) and the floppy (floppy=, an .adf).  The CMOS RAM is kept in the machine's
+ * folder as CMOS, saved when the guest changes it.
+ *
+ * One OS_Thread runs the machine (no malloc and no stdio there, osthread.h): it runs the machine
+ * 10 ms of its time at a go, sleeps when the machine is ahead of the host's clock, and moves the
+ * machine's clock on (rpc_skip) when it has fallen more than 200 ms behind, so that the guest's
+ * clock keeps time with the host's whatever the interpreter's speed.  Input from the window goes
+ * through a ring the thread drains between runs.  Sound goes to SoundStream, opened at the rate the
+ * guest's sound DMA runs at.  The picture is read from the caller's thread
+ * while the machine runs; a frame may tear, as a real one could. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "filenames.h"
+#include "kernel.h"
+#include "osthread.h"
+#include "rpc.h"
+#include "rpcvm.h"
+#include "vmint.h"
+
+#define OS_File  0x08
+#define OS_Clock 0x0F                       /* (OS_Clock is the kernel's monotonic and wall clocks) */
+
+#define SoundStream_Open  0x81EC0
+#define SoundStream_Close 0x81EC1
+#define SoundStream_Write 0x81EC2
+
+#define LOG_SIZE 16384u
+#define IN_SIZE  256u
+
+typedef struct {
+  uint32_t kind;                            /* 0 key, 1 mouse */
+  uint32_t code;
+  int32_t  dx, dy;
+  uint32_t buttons;
+} rpc_in_t;
+
+struct rpcvm {
+  vmdef_t      def;
+  rpc_t       *r;
+  uint8_t     *rom;
+  qdisk_t     *hd, *fd;
+  char         cmos_file[260];
+  vm_state_t   state;
+  char         why[160];
+  osthread_t   th;
+  bool         started;
+  volatile int stop, paused, ended;
+  uint64_t     started_ms;
+  osmutex_t    lock;
+  rpc_in_t     in[IN_SIZE];
+  unsigned     in_r, in_w;
+  long         sound;                     /* the SoundStream stream, 0 none */
+  unsigned     sound_rate;
+  bool         sound_failed;
+  char         log[LOG_SIZE];
+  uint64_t     log_w;
+  unsigned     serial;
+};
+
+/* ---- The machine's log, a ring as c.vmm's console is ---- */
+
+static void log_line(void *ctx, const char *line)
+{
+  rpcvm_t *m = ctx;
+
+  osmutex_lock(&m->lock);
+  for (const char *p = line; *p; p++)
+    m->log[m->log_w++ % LOG_SIZE] = *p;
+  m->log[m->log_w++ % LOG_SIZE] = '\r';
+  m->log[m->log_w++ % LOG_SIZE] = '\n';
+  osmutex_unlock(&m->lock);
+}
+
+/* ---- Sound: SoundStream (HWSupport.Sound.SoundStream SWIs), from the machine's thread ---- */
+
+static void sound(void *ctx, const void *data, uint32_t bytes, unsigned rate)
+{
+  rpcvm_t         *m = ctx;
+  _kernel_swi_regs in, o;
+
+  if (m->sound_failed)
+    return;
+  if (m->sound != 0 && m->sound_rate != rate) {
+    memset(&in, 0, sizeof in);
+    in.r[0] = m->sound;
+    in.r[1] = 1;
+    (void)_kernel_swi(SoundStream_Close, &in, &o);
+    m->sound = 0;
+  }
+  if (m->sound == 0) {
+    memset(&in, 0, sizeof in);
+    in.r[1] = (long)rate;
+    in.r[2] = (long)(uintptr_t)"Risc PC";
+    in.r[3] = 4096;
+    if (_kernel_swi(SoundStream_Open, &in, &o) != NULL) {
+      m->sound_failed = true;               /* no SoundStream: the machine runs silent */
+      return;
+    }
+    m->sound = o.r[0];
+    m->sound_rate = rate;
+  }
+  memset(&in, 0, sizeof in);
+  in.r[0] = m->sound;
+  in.r[1] = (long)(uintptr_t)data;
+  in.r[2] = (long)(bytes & ~3u);
+  in.r[3] = 2;                              /* already in SoundDMA's order; do not wait */
+  (void)_kernel_swi(SoundStream_Write, &in, &o);
+}
+
+/* ---- Time ---- */
+
+/* The host's monotonic time.  OS_Clock 0 (clock 1) read from the machine's OS_Thread gave nonsense
+ * on the Pi 5 (14/12/2026: a negative time, then nothing, so the machine never ran), so the
+ * thread paces itself by OS_ReadMonotonicTime's centiseconds, which is fine enough for 10 ms runs. */
+#define OS_ReadMonotonicTime 0x42
+
+static uint64_t now_ns(void)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  return _kernel_swi(OS_ReadMonotonicTime, &in, &o) == NULL ? (uint64_t)(uint32_t)o.r[0] * 10000000u : 0;
+}
+
+/* Seconds from 1970 in local time: OS_Clock 1 is UTC in ns, and the kernel's time zone
+ * (Territory's, OS_Clock 2 gives the offset in centiseconds when it has one). */
+static int64_t local_time(void *ctx)
+{
+  _kernel_swi_regs in, o;
+  int64_t          secs = 0, offset = 0;
+
+  (void)ctx;
+  memset(&in, 0, sizeof in);
+  in.r[0] = 1;
+  if (_kernel_swi(OS_Clock, &in, &o) == NULL)
+    secs = (int64_t)((uint64_t)o.r[0] / 1000000000u);
+  memset(&in, 0, sizeof in);
+  in.r[0] = 2;
+  if (_kernel_swi(OS_Clock, &in, &o) == NULL)
+    offset = (int64_t)o.r[0] / 100;
+  return secs + offset;
+}
+
+/* ---- Discs: qdisk_t (c.vdisc, c.qcow2) under rpc_disc_t ---- */
+
+static bool disc_read(void *ctx, uint64_t off, void *buf, size_t n)
+{
+  qdisk_t *d = ctx;
+  return d->read(d, off, buf, n) == 0;
+}
+
+static bool disc_write(void *ctx, uint64_t off, const void *buf, size_t n)
+{
+  qdisk_t *d = ctx;
+  return d->write(d, off, buf, n) == 0;
+}
+
+static void disc_of(rpc_disc_t *out, qdisk_t *d)
+{
+  memset(out, 0, sizeof *out);
+  if (d == NULL)
+    return;
+  out->ctx = d;
+  out->size = d->size;
+  out->read_only = d->readonly;
+  out->read = disc_read;
+  out->write = disc_write;
+}
+
+/* ---- Files (on the caller's thread; names are RISC OS's) ---- */
+
+static uint8_t *load_whole(const char *name, uint32_t *size)
+{
+  char     path[1024];
+  FILE    *f;
+  long     n;
+  uint8_t *p;
+
+  if (filename_to_posix(name, path, sizeof path) != 0 || (f = fopen(path, "rb")) == NULL)
+    return NULL;
+  fseek(f, 0, SEEK_END);
+  n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > (16l << 20) || (p = malloc((size_t)n)) == NULL || fread(p, 1, (size_t)n, f) != (size_t)n) {
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+  *size = (uint32_t)n;
+  return p;
+}
+
+/* The CMOS file saved by OS_File 10 (a SWI: the machine's thread may call it). */
+static void save_cmos(rpcvm_t *m)
+{
+  uint8_t          c[256];
+  _kernel_swi_regs in, o;
+
+  if (!rpc_cmos(m->r, c) || m->cmos_file[0] == 0)
+    return;
+  memset(&in, 0, sizeof in);
+  in.r[0] = 10;
+  in.r[1] = (long)(uintptr_t)m->cmos_file;
+  in.r[2] = 0xFFD;                          /* Data */
+  in.r[4] = (long)(uintptr_t)c;
+  in.r[5] = (long)(uintptr_t)(c + 256);
+  (void)_kernel_swi(OS_File, &in, &o);
+}
+
+/* ---- evdev to PS/2 set 2 (IBM PS/2 Technical Reference, keyboard scan codes) ---- */
+
+static const uint16_t set2[128] = {
+  0,      0x76, 0x16, 0x1E, 0x26, 0x25, 0x2E, 0x36, 0x3D, 0x3E, 0x46, 0x45, 0x4E, 0x55, 0x66, 0x0D,
+  0x15,   0x1D, 0x24, 0x2D, 0x2C, 0x35, 0x3C, 0x43, 0x44, 0x4D, 0x54, 0x5B, 0x5A, 0x14, 0x1C, 0x1B,
+  0x23,   0x2B, 0x34, 0x33, 0x3B, 0x42, 0x4B, 0x4C, 0x52, 0x0E, 0x12, 0x5D, 0x1A, 0x22, 0x21, 0x2A,
+  0x32,   0x31, 0x3A, 0x41, 0x49, 0x4A, 0x59, 0x7C, 0x11, 0x29, 0x58, 0x05, 0x06, 0x04, 0x0C, 0x03,
+  0x0B,   0x83, 0x0A, 0x01, 0x09, 0x77, 0x7E, 0x6C, 0x75, 0x7D, 0x7B, 0x6B, 0x73, 0x74, 0x79, 0x69,
+  0x72,   0x7A, 0x70, 0x71, 0,    0,    0x61, 0x78, 0x07, 0,    0,    0,    0,    0,    0,    0,
+  0xE05A, 0xE014, 0xE04A, 0xE07C, 0xE011, 0, 0xE06C, 0xE075, 0xE07D, 0xE06B, 0xE074, 0xE069, 0xE072, 0xE07A, 0xE070, 0xE071,
+  0,      0,    0,    0,    0,    0,    0,    0xE1, 0,    0,    0,    0,    0,    0xE01F, 0xE027, 0xE02F,
+};
+
+/* ---- The machine's thread ---- */
+
+static void drain_input(rpcvm_t *m)
+{
+  osmutex_lock(&m->lock);
+  while (m->in_r != m->in_w) {
+    rpc_in_t e = m->in[m->in_r++ % IN_SIZE];
+
+    if (e.kind == 0)
+      rpc_key(m->r, e.code & 0xFFFF, (e.code >> 16) != 0);
+    else
+      rpc_mouse(m->r, e.dx, e.dy, e.buttons);
+  }
+  osmutex_unlock(&m->lock);
+}
+
+static void sleep_ns(uint64_t ns)
+{
+  _kernel_swi_regs in, o;
+
+  memset(&in, 0, sizeof in);
+  in.r[0] = 3;
+  in.r[1] = 1;
+  in.r[3] = (long)ns;
+  (void)_kernel_swi(OS_Clock, &in, &o);
+}
+
+static void machine_thread(void *arg)
+{
+  rpcvm_t *m = arg;
+  uint64_t base = now_ns(), paused_at = 0, last_save = 0, last_note = 0;
+
+  rpc_logf(m->r, "the machine's thread starts (host clock %llu ns)", (unsigned long long)base);
+  while (!m->stop) {
+    uint64_t host, emu;
+
+    if (m->paused) {
+      if (paused_at == 0)
+        paused_at = now_ns();
+      sleep_ns(20000000u);
+      continue;
+    }
+    if (paused_at != 0) {                  /* the machine's clock did not run while paused */
+      base += now_ns() - paused_at;
+      paused_at = 0;
+    }
+    host = now_ns() - base;
+    emu = rpc_now(m->r);
+    if (emu > host + 2000000u) {
+      sleep_ns(emu - host > 10000000u ? 10000000u : emu - host);
+      continue;
+    }
+    if (host > emu + 200000000u)
+      rpc_skip(m->r, host - emu - 200000000u);
+    drain_input(m);
+    rpc_run(m->r, 10000000u);
+    m->serial++;
+    if (host - last_save > 1000000000u) {
+      last_save = host;
+      save_cmos(m);
+    }
+    if (host - last_note > 10000000000ull) {     /* every 10 s: how the machine keeps up */
+      last_note = host;
+      rpc_logf(m->r, "host %llu ms, machine %llu ms, %llu instructions", (unsigned long long)(host / 1000000u),
+               (unsigned long long)(rpc_now(m->r) / 1000000u), (unsigned long long)m->r->cpu.steps);
+    }
+  }
+  rpc_logf(m->r, "the machine's thread ends (stop %d)", m->stop);
+  save_cmos(m);
+  if (m->sound != 0) {
+    _kernel_swi_regs in, o;
+
+    memset(&in, 0, sizeof in);
+    in.r[0] = m->sound;
+    in.r[1] = 1;
+    (void)_kernel_swi(SoundStream_Close, &in, &o);
+    m->sound = 0;
+  }
+  m->ended = 1;
+}
+
+/* ---- The calls ---- */
+
+rpcvm_t *rpcvm_new(const vmdef_t *def)
+{
+  rpcvm_t *m = calloc(1, sizeof *m);
+
+  if (m == NULL)
+    return NULL;
+  m->def = *def;
+  m->state = VM_OFF;
+  return m;
+}
+
+void rpcvm_free(rpcvm_t *m)
+{
+  if (m == NULL)
+    return;
+  rpcvm_stop(m);
+  (void)rpcvm_state(m, NULL, 0);
+  if (m->hd != NULL)
+    m->hd->close(m->hd);
+  if (m->fd != NULL)
+    m->fd->close(m->fd);
+  rpc_free(m->r);
+  free(m->rom);
+  free(m);
+}
+
+const char *rpcvm_start(rpcvm_t *m)
+{
+  rpc_config_t    cfg;
+  uint32_t        rom_size = 0, n = 0;
+  uint8_t        *cmos;
+  const char     *why = NULL;
+  bool            ro;
+  osthread_attr_t a = OSTHREAD_ATTR_DEFAULT;
+
+  memset(&cfg, 0, sizeof cfg);
+  m->rom = load_whole(m->def.rom, &rom_size);
+  if (m->rom == NULL)
+    return "The ROM image could not be read: give the machine a Risc PC ROM (2 to 8 MB)";
+  if (rom_size < (2u << 20) || rom_size > (8u << 20) || (rom_size & 0xFFFFF) != 0)
+    return "The ROM image is not 2, 4, 6 or 8 MB long";
+  cfg.cpu = m->def.riscpc_cpu == 0 ? RPC_CPU_ARM710 : RPC_CPU_SA110;
+  cfg.rom = m->rom;
+  cfg.rom_size = rom_size;
+  cfg.ram_mb = m->def.memory_mb < 8 ? 8 : m->def.memory_mb > 256 ? 256 : m->def.memory_mb;
+  cfg.vram_mb = m->def.vram_mb > 2 ? 2 : m->def.vram_mb;
+  cfg.log = log_line;
+  cfg.log_ctx = m;
+  cfg.local_time = local_time;
+  cfg.sound = sound;
+  snprintf(m->cmos_file, sizeof m->cmos_file, "%s.CMOS", m->def.folder);
+  if ((cmos = load_whole(m->cmos_file, &n)) != NULL && n == 256)
+    memcpy(cfg.cmos, cmos, 256);
+  free(cmos);
+  if (m->def.disc[0] != 0) {
+    m->hd = vdisc_open(m->def.disc, true, &ro, &why);
+    if (m->hd == NULL)
+      return why != NULL ? why : "The hard disc image could not be opened";
+  }
+  if (m->def.disc2[0] != 0)
+    m->fd = vdisc_open(m->def.disc2, true, &ro, &why);
+  disc_of(&cfg.hd[0], m->hd);
+  disc_of(&cfg.fd[0], m->fd);
+  m->r = rpc_new(&cfg);
+  if (m->r == NULL)
+    return "There is not enough memory for the machine";
+  a.name = "RiscPC";
+  a.stack_size = 64 * 1024;
+  if (osthread_create(&m->th, &a, machine_thread, m) != NULL)
+    return "The machine's thread could not be started";
+  m->started = true;
+  m->started_ms = now_ms();
+  m->state = VM_RUNNING;
+  return NULL;
+}
+
+void rpcvm_stop(rpcvm_t *m)
+{
+  m->stop = 1;
+  m->paused = 0;
+}
+
+void rpcvm_pause(rpcvm_t *m, bool pause)
+{
+  if (m->state != VM_RUNNING && m->state != VM_PAUSED)
+    return;
+  m->paused = pause;
+  m->state = pause ? VM_PAUSED : VM_RUNNING;
+}
+
+vm_state_t rpcvm_state(rpcvm_t *m, char *why, size_t size)
+{
+  if (m->started && m->ended) {
+    (void)osthread_join(&m->th);
+    m->started = false;
+    m->state = VM_ENDED;
+  }
+  if (why != NULL && size != 0)
+    snprintf(why, size, "%s", m->why);
+  return m->state;
+}
+
+uint64_t rpcvm_uptime_ms(rpcvm_t *m)
+{
+  return m->state == VM_RUNNING || m->state == VM_PAUSED ? now_ms() - m->started_ms : 0;
+}
+
+size_t rpcvm_console_read(rpcvm_t *m, uint64_t *pos, char *out, size_t max)
+{
+  size_t n = 0;
+
+  osmutex_lock(&m->lock);
+  if (m->log_w - *pos > LOG_SIZE)
+    *pos = m->log_w - LOG_SIZE;
+  while (*pos < m->log_w && n < max)
+    out[n++] = m->log[(*pos)++ % LOG_SIZE];
+  osmutex_unlock(&m->lock);
+  return n;
+}
+
+bool rpcvm_display_info(rpcvm_t *m, unsigned *w, unsigned *h, unsigned *stride, unsigned *gen)
+{
+  if (m->r == NULL || !rpc_display_size(m->r, w, h, gen))
+    return false;
+  *stride = *w * 4;
+  return true;
+}
+
+bool rpcvm_display_rows(rpcvm_t *m, unsigned y0, unsigned n, uint8_t *dst)
+{
+  static uint8_t frame[1280 * 1024 * 4];
+  unsigned       w, h, gen;
+
+  if (m->r == NULL || !rpc_display_size(m->r, &w, &h, &gen) || w > 1280 || h > 1024 || y0 >= h)
+    return false;
+  if (y0 == 0 && !rpc_frame(m->r, frame, w * 4, w, h))     /* the whole frame, at the first rows asked */
+    return false;
+  if (y0 + n > h)
+    n = h - y0;
+  memcpy(dst, frame + (size_t)y0 * w * 4, (size_t)n * w * 4);
+  return true;
+}
+
+unsigned rpcvm_display_serial(rpcvm_t *m)
+{
+  return m->serial;
+}
+
+static void queue(rpcvm_t *m, rpc_in_t e)
+{
+  osmutex_lock(&m->lock);
+  if (m->in_w - m->in_r < IN_SIZE)
+    m->in[m->in_w++ % IN_SIZE] = e;
+  osmutex_unlock(&m->lock);
+}
+
+void rpcvm_key(rpcvm_t *m, unsigned evdev, bool down)
+{
+  rpc_in_t e = { 0, 0, 0, 0, 0 };
+
+  if (evdev >= 128 || set2[evdev] == 0 || m->state != VM_RUNNING)
+    return;
+  e.code = set2[evdev] | (down ? 1u << 16 : 0);
+  queue(m, e);
+}
+
+/* The window's movement (y down, as the host's pointer moves) to the quadrature mouse's (y up);
+ * buttons: bit 0 left, 1 right, 2 middle (h.vmm) to h.rpc's bit 0 left, 1 middle, 2 right. */
+void rpcvm_pointer(rpcvm_t *m, int dx, int dy, unsigned buttons)
+{
+  rpc_in_t e = { 1, 0, 0, 0, 0 };
+
+  if (m->state != VM_RUNNING)
+    return;
+  e.dx = dx;
+  e.dy = -dy;
+  e.buttons = (buttons & 1) | (buttons & 4 ? 2 : 0) | (buttons & 2 ? 4 : 0);
+  queue(m, e);
+}
+
+bool rpcvm_attach_floppy(rpcvm_t *m, const char *path, const char **why)
+{
+  (void)m;
+  (void)path;
+  *why = "A floppy is changed with the machine stopped (floppy= in its file)";
+  return false;
+}
+
+bool rpcvm_eject_floppy(rpcvm_t *m)
+{
+  (void)m;
+  return false;
+}
+
+void rpcvm_say(rpcvm_t *m, const char *text)
+{
+  char line[300];
+
+  snprintf(line, sizeof line, "[vmm] %s", text);
+  log_line(m, line);
+}
+
+void rpcvm_dump(rpcvm_t *m, char *out, size_t size)
+{
+  if (m->r == NULL) {
+    snprintf(out, size, "not started");
+    return;
+  }
+  snprintf(out, size, "pc &%08X cpsr &%08X steps %llu time %llu ms lines %u", m->r->cpu.pc, arm_sys_cpsr(&m->r->cpu),
+           (unsigned long long)m->r->cpu.steps, (unsigned long long)(rpc_now(m->r) / 1000000u), m->r->cpu.lines);
+}
