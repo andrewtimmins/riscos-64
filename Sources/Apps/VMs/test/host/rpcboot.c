@@ -2,7 +2,11 @@
  * PNG pictures.
  *
  *   rpcboot <rom> [-cpu arm710|sa110] [-ram MB] [-vram MB] [-secs N] [-every N] [-out DIR]
- *           [-hd image] [-cmos file] [-keys "text" at secs]... [-trace]
+ *           [-hd image] [-fd image] [-cmos file] [-keys "text" at secs]... [-script file]
+ *
+ * -script follows a file of commands, a line at a time, waiting for more as tail -f does (append
+ * lines to drive a machine by hand; the machine runs on while it waits): run SECS,
+ * type TEXT ('|' is Return, '~' F12, '`' Escape), shot FILE.PNG, quit.
  *
  * Runs the machine for N seconds of its own time, writing DIR/frame-<secs>.png every `every`
  * seconds and DIR/last.png at the end, with the log on stderr. */
@@ -156,7 +160,26 @@ static unsigned set2(char ch, bool *shift)
   case '$': *shift = true; return 0x25;
   case '!': *shift = true; return 0x16;
   case '"': *shift = true; return 0x1E;
+  case '~': return 0x07;                 /* F12: the desktop's command line */
+  case '`': return 0x76;                 /* Escape */
+  case '&': *shift = true; return 0x3D;
+  case '_': *shift = true; return 0x4E;
+  case '<': *shift = true; return 0x41;
+  case '>': *shift = true; return 0x49;
   default: return 0;
+  }
+}
+
+static void type_text(rpc_t *r, const char *text)
+{
+  for (const char *p = text; *p; p++) {
+    bool sh;
+    unsigned code = set2(*p == '|' ? '\n' : *p, &sh);
+    if (code == 0) continue;
+    if (sh) { rpc_key(r, 0x12, true); rpc_run(r, 20000000u); }
+    rpc_key(r, code, true); rpc_run(r, 30000000u);
+    rpc_key(r, code, false); rpc_run(r, 30000000u);
+    if (sh) { rpc_key(r, 0x12, false); rpc_run(r, 20000000u); }
   }
 }
 
@@ -165,10 +188,10 @@ int main(int argc, char **argv)
   rpc_config_t cfg;
   size_t       rom_n = 0;
   unsigned     secs = 20, every = 5;
-  const char  *out = ".", *keys[8] = { 0 };
-  double       keys_at[8];
+  const char  *out = ".", *keys[32] = { 0 };
+  double       keys_at[32];
   unsigned     nkeys = 0;
-  const char  *cmos_file = NULL;
+  const char  *cmos_file = NULL, *script = NULL;
   rpc_t       *r;
   char         path[512];
 
@@ -195,21 +218,23 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[i], "-every") && i + 1 < argc) every = (unsigned)atoi(argv[++i]);
     else if (!strcmp(argv[i], "-out") && i + 1 < argc) out = argv[++i];
     else if (!strcmp(argv[i], "-cmos") && i + 1 < argc) cmos_file = argv[++i];
-    else if (!strcmp(argv[i], "-keys") && i + 2 < argc && nkeys < 8) { keys[nkeys] = argv[++i]; keys_at[nkeys++] = atof(argv[++i]); }
-    else if (!strcmp(argv[i], "-hd") && i + 1 < argc) {
+    else if (!strcmp(argv[i], "-script") && i + 1 < argc) script = argv[++i];
+    else if (!strcmp(argv[i], "-keys") && i + 2 < argc && nkeys < 32) { keys[nkeys] = argv[++i]; keys_at[nkeys++] = atof(argv[++i]); }
+    else if ((!strcmp(argv[i], "-hd") || !strcmp(argv[i], "-fd")) && i + 1 < argc) {
+      rpc_disc_t *d = argv[i][1] == 'h' ? &cfg.hd[0] : &cfg.fd[0];
       FILE *f = fopen(argv[++i], "r+b");
       if (f == NULL) { fprintf(stderr, "rpcboot: cannot open %s\n", argv[i]); return 1; }
       fseek(f, 0, SEEK_END);
-      cfg.hd[0].size = (uint64_t)ftell(f);
-      cfg.hd[0].ctx = f;
-      cfg.hd[0].read = disc_read;
-      cfg.hd[0].write = disc_write;
+      d->size = (uint64_t)ftell(f);
+      d->ctx = f;
+      d->read = disc_read;
+      d->write = disc_write;
     }
   }
   if (cmos_file != NULL) {
     size_t n;
     uint8_t *c = load(cmos_file, &n);
-    if (c != NULL && n == 256) memcpy(cfg.cmos, c, 256);
+    if (c != NULL && n == 256) memcpy(cfg.cmos, c, 256);   /* else a new machine's, written at the end */
     free(c);
   }
   r = rpc_new(&cfg);
@@ -217,25 +242,51 @@ int main(int argc, char **argv)
     fprintf(stderr, "rpcboot: cannot make the machine\n");
     return 1;
   }
+  r->log_aborts = getenv("RPC_ABORTS") != NULL;
+  if (script != NULL) {                    /* commands, one a line: run SECS, type TEXT, shot FILE, quit */
+    FILE *f = fopen(script, "r");
+    char  line[600];
+
+    while (f != NULL) {
+      if (fgets(line, sizeof line, f) == NULL) {   /* followed as tail -f does: lines appended later */
+        clearerr(f);
+        rpc_run(r, 20000000u);                  /* the machine runs on meanwhile */
+        continue;
+      }
+      line[strcspn(line, "\n")] = 0;
+      if (!strncmp(line, "run ", 4))
+        for (double left = atof(line + 4); left > 0; left -= 0.1)
+          rpc_run(r, 100000000u);
+      else if (!strncmp(line, "type ", 5))
+        type_text(r, line + 5);
+      else if (!strncmp(line, "shot ", 5))
+        fprintf(stderr, "[rpcboot] %s\n", shot(r, line + 5) ? line + 5 : "(no display)");
+      else if (!strcmp(line, "quit"))
+        break;
+      fflush(stderr);
+    }
+    secs = 0;
+  }
   for (unsigned t = 0; t < secs * 10; t++) {
     rpc_run(r, 100000000u);
     for (unsigned k = 0; k < nkeys; k++)
       if (keys[k] != NULL && t / 10.0 >= keys_at[k]) {
-        for (const char *p = keys[k]; *p; p++) {
-          bool sh;
-          unsigned code = set2(*p == '|' ? '\n' : *p, &sh);
-          if (code == 0) continue;
-          if (sh) { rpc_key(r, 0x12, true); rpc_run(r, 20000000u); }
-          rpc_key(r, code, true); rpc_run(r, 30000000u);
-          rpc_key(r, code, false); rpc_run(r, 30000000u);
-          if (sh) { rpc_key(r, 0x12, false); rpc_run(r, 20000000u); }
-        }
+        type_text(r, keys[k]);
         keys[k] = NULL;
       }
     if (every && (t + 1) % (every * 10) == 0) {
       snprintf(path, sizeof path, "%s/frame-%03u.png", out, (t + 1) / 10);
       fprintf(stderr, "[rpcboot] %.1f s: pc &%08X mode %02X steps %llu %s\n", (t + 1) / 10.0, r->cpu.pc,
               arm_sys_cpsr(&r->cpu) & 0x1F, (unsigned long long)r->cpu.steps, shot(r, path) ? path : "(no display)");
+    }
+  }
+  if (cmos_file != NULL) {
+    uint8_t c[256];
+    FILE *f;
+    rpc_cmos(r, c);
+    if ((f = fopen(cmos_file, "wb")) != NULL) {
+      fwrite(c, 1, 256, f);
+      fclose(f);
     }
   }
   snprintf(path, sizeof path, "%s/last.png", out);
