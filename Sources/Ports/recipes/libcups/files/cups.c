@@ -1580,3 +1580,135 @@ E void *ppdFindAttr(void *ppd, const char *n, const char *s) { (void)ppd; (void)
 E void *pwgMediaForPWG(const char *n) { (void)n; return NULL; }
 E void *pwgMediaForPPD(const char *n) { (void)n; return NULL; }
 E void *pwgMediaForSize(int w, int l) { (void)w; (void)l; return NULL; }
+
+/* --- the rest of CUPS's HTTP and IPP connection calls (abicheck, 14/12/2026) --
+ * There is no CUPS server and the connection above is PrintSpool's, so a
+ * program that drives HTTP itself (htmldoc fetching a URL) is told the
+ * request failed, as CUPS tells it when the server cannot be reached:
+ * HTTP_STATUS_ERROR, HTTP_STATE_ERROR, IPP_STATE_ERROR (all -1), -1 from
+ * the reads and writes.  What needs no server is done: Base64, URI
+ * assembly, the host name, the language. */
+
+typedef struct cups_lang_s {
+  struct cups_lang_s *next;
+  int                 used;
+  int                 encoding;         /* cups_encoding_t: CUPS_UTF8 is 11 */
+  char                language[16];
+  void               *strings;
+} cups_lang_t;
+static cups_lang_t the_lang = { NULL, 1, 11, "en", NULL };
+
+E void *cupsArrayFirst(void *a) { (void)a; return NULL; }
+E cups_lang_t *cupsLangDefault(void) { return &the_lang; }
+E void cupsLangFree(cups_lang_t *l) { (void)l; }
+
+E void httpAddrFreeList(void *list) { (void)list; }
+E void *httpAddrGetList(const char *host, int family, const char *service)
+{
+  (void)host; (void)family; (void)service;
+  return NULL;
+}
+E int httpAddrLength(const void *addr) { (void)addr; return 0; }
+E int httpAddrPort(void *addr) { (void)addr; return -1; }
+E void *httpGetAddress(http_t *http) { (void)http; return NULL; }
+
+/* http_uri_status_t: OK 0, BAD_ARGUMENTS -7, OVERFLOW -8. */
+E int httpAssembleURIf(int encoding, char *uri, int urilen, const char *scheme, const char *username,
+                       const char *host, int port, const char *resourcef, ...)
+{
+  char res[1024];
+  va_list ap;
+  int n;
+  (void)encoding;
+  if (!uri || urilen < 1 || !scheme || !resourcef) {
+    if (uri && urilen > 0) *uri = 0;
+    return -7;
+  }
+  va_start(ap, resourcef);
+  n = vsnprintf(res, sizeof res, resourcef, ap);
+  va_end(ap);
+  if (n < 0 || n >= (int)sizeof res) { *uri = 0; return -8; }
+  if (host && port > 0)
+    n = snprintf(uri, urilen, "%s://%s%s%s:%d%s", scheme, username && *username ? username : "",
+                 username && *username ? "@" : "", host, port, res);
+  else if (host)
+    n = snprintf(uri, urilen, "%s://%s%s%s%s", scheme, username && *username ? username : "",
+                 username && *username ? "@" : "", host, res);
+  else
+    n = snprintf(uri, urilen, "%s:%s", scheme, res);
+  if (n < 0 || n >= urilen) { *uri = 0; return -8; }
+  return 0;
+}
+
+static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+E char *httpEncode64_2(char *out, int outlen, const char *in, int inlen)
+{
+  const unsigned char *s = (const unsigned char *)in;
+  int o = 0, i;
+  if (!out || outlen < 1) return NULL;
+  for (i = 0; s && i < inlen; i += 3) {
+    unsigned v = s[i] << 16 | (i + 1 < inlen ? s[i + 1] << 8 : 0) | (i + 2 < inlen ? s[i + 2] : 0);
+    char q[4] = { b64[v >> 18 & 63], b64[v >> 12 & 63],
+                  i + 1 < inlen ? b64[v >> 6 & 63] : '=', i + 2 < inlen ? b64[v & 63] : '=' };
+    if (o + 4 >= outlen) break;
+    memcpy(out + o, q, 4);
+    o += 4;
+  }
+  out[o] = 0;
+  return out;
+}
+
+E char *httpDecode64_2(char *out, int *outlen, const char *in)
+{
+  unsigned v = 0;
+  int bits = 0, o = 0;
+  if (!out || !outlen || *outlen < 1) return NULL;
+  for (; in && *in && *in != '='; in++) {
+    const char *p = strchr(b64, *in);
+    if (!p) continue;
+    v = v << 6 | (unsigned)(p - b64);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (o >= *outlen - 1) break;
+      out[o++] = (char)(v >> bits & 255);
+    }
+  }
+  out[o] = 0;
+  *outlen = o;
+  return out;
+}
+
+E char *httpGetHostname(http_t *http, char *s, int slen)
+{
+  (void)http;
+  if (!s || slen < 1) return NULL;
+  if (gethostname(s, slen) != 0) snprintf(s, slen, "localhost");
+  s[slen - 1] = 0;
+  return s;
+}
+
+E int httpCheck(http_t *http) { (void)http; return 0; }
+E void httpClearFields(http_t *http) { (void)http; }
+E int httpEncryption(http_t *http, int e) { (void)http; (void)e; return 0; }
+E char *httpGetAuthString(http_t *http) { (void)http; return NULL; }
+E const char *httpGetField(http_t *http, int field) { (void)http; (void)field; return ""; }
+E long long httpGetLength2(http_t *http) { (void)http; return 0; }
+E int httpGet(http_t *http, const char *uri) { (void)http; (void)uri; return -1; }
+E int httpPost(http_t *http, const char *uri) { (void)http; (void)uri; return -1; }
+E long httpRead2(http_t *http, char *buf, size_t len) { (void)http; (void)buf; (void)len; errno = EIO; return -1; }
+E long httpWrite2(http_t *http, const char *buf, size_t len) { (void)http; (void)buf; (void)len; errno = EIO; return -1; }
+E void httpSetCookie(http_t *http, const char *cookie) { (void)http; (void)cookie; }
+E void httpSetField(http_t *http, int field, const char *value) { (void)http; (void)field; (void)value; }
+E int httpUpdate(http_t *http) { (void)http; return -1; }
+
+E size_t ippLength(ipp_t *ipp) { (void)ipp; return 0; }
+E int ippRead(http_t *http, ipp_t *ipp) { (void)http; (void)ipp; return -1; }
+E int ippWrite(http_t *http, ipp_t *ipp) { (void)http; (void)ipp; return -1; }
+E int ippSetState(ipp_t *ipp, int state)
+{
+  if (!ipp) return 0;
+  ipp->state = state;
+  return 1;
+}
