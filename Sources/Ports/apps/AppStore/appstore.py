@@ -653,8 +653,16 @@ def remove(name, quiet=False, scope=None):
     rostool("cli", "Unset %s$Dir" % name)
     out("STAGE Removing !%s" % name)
     out("FILE " + riscos(d))
-    out("PROGRESS deleting !%s" % name)
-    shutil.rmtree(d, ignore_errors=True)
+    # Only what the AppStore made is deleted: a Debian application has its
+    # DebianPackages list.  An application in its place that has none (our
+    # own port, put there after: !AbiWord and !GIMP on the Pi 5 were
+    # deleted so, 14/12/2026) is left, and only the record goes.
+    if app.get("package", "").startswith("win:") or os.path.exists(os.path.join(d, "DebianPackages")) \
+            or not os.path.exists(d):
+        out("PROGRESS deleting !%s" % name)
+        shutil.rmtree(d, ignore_errors=True)
+    else:
+        out("PROGRESS !%s there now is not the AppStore's (no DebianPackages): kept, only its record removed" % name)
     for so in app.get("shared", []):
         users = [u for u in db["libs"].get(so, []) if u != name]
         if users:
