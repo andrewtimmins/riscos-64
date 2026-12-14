@@ -62,9 +62,10 @@ $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 &: mkapp $(TOOLS)
 	@mkdir -p $(APP)
 	@python3 mkapp $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 > /dev/null
 
-$(WORK)/resources: $(wildcard Resources/*)
-	@mkdir -p $(APP)
-	cp Resources/* $(APP)/
+$(WORK)/resources: $(wildcard Resources/*) $(wildcard Resources/Fonts/*)
+	@mkdir -p $(APP)/Fonts
+	cp Resources/!* Resources/Messages $(APP)/
+	cp Resources/Fonts/* $(APP)/Fonts/
 	@touch $@
 
 clean:

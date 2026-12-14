@@ -34,6 +34,7 @@
 
 #include "studio.h"
 #include "wimp.h"
+#include "mono.h"
 #include "buildplan.h"
 #include "project.h"
 #include "../parts/panel.h"
@@ -472,8 +473,16 @@ void Column(int ox, int oy, int x0, int x1, const char *title, const std::vector
 		}
 		wimp::Text(x, mid, wimp::Fit(r.name, std::max(60, nameW - (x - ox - x0))).c_str(), r.tag == -1 ? dim : fore,
 			   r.mark ? Rgb("sidebarselection", 0xD0E4FF) : back);
-		wimp::Text(ox + x0 + nameW, mid, wimp::Fit(r.value, std::max(60, x1 - x0 - nameW - 16)).c_str(), fore,
-			   r.mark ? Rgb("sidebarselection", 0xD0E4FF) : back);
+		/* values, addresses and places in the editor's fixed-width font */
+		{
+			const mono::Font &f = mono::Get();
+			const size_t room = static_cast<size_t>(std::max(4, (x1 - x0 - nameW - 16) / std::max(4, f.cellW)));
+			std::string v = r.value;
+			if (v.size() > room)
+				v = v.substr(0, room - 3) + "...";
+			mono::Paint(ox + x0 + nameW, mid - f.lineH / 2, v.c_str(), v.size(), fore,
+				    r.mark ? Rgb("sidebarselection", 0xD0E4FF) : back);
+		}
 		y -= ROW;
 	}
 }
