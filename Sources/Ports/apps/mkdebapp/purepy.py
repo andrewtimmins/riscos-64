@@ -69,6 +69,38 @@ def _open_tar(name, data):
     raise ValueError("unknown member " + name)
 
 
+# Links a filing system without them (FatFS) refused, kept to be made as
+# copies once what they point at has been unpacked (it may come from a later
+# package).  (dest, the link's text)
+_deferred = []
+
+
+def _copy_for_link(dest, linkname):
+    """Make dest a copy of what the link linkname (relative to dest's folder,
+    or absolute within the same root) points at; False if that is not there
+    yet."""
+    import shutil
+    src = os.path.normpath(os.path.join(os.path.dirname(dest), linkname))
+    if not os.path.exists(src):
+        return False
+    if os.path.isdir(src):
+        shutil.copytree(src, dest, symlinks=False, dirs_exist_ok=True)
+    else:
+        shutil.copy2(src, dest)
+    return True
+
+
+def _resolve_deferred():
+    left = []
+    for dest, link in _deferred:
+        try:
+            if not _copy_for_link(dest, link):
+                left.append((dest, link))
+        except OSError:
+            left.append((dest, link))
+    _deferred[:] = left
+
+
 def deb_extract(path, root, tell=None):
     """Unpack the package's data into root; its file names (as dpkg -c gives
     them, without "./"), links included."""
@@ -92,7 +124,16 @@ def deb_extract(path, root, tell=None):
                 if os.path.lexists(dest) and not os.path.isdir(dest):
                     os.remove(dest)
                 if m.issym():
-                    os.symlink(m.linkname, dest)
+                    try:
+                        os.symlink(m.linkname, dest)
+                    except OSError:
+                        # No links here (FatFS, 14/12/2026): a copy instead.
+                        if m.linkname.startswith("/"):
+                            link = os.path.relpath(os.path.join(root, m.linkname.lstrip("/")),
+                                                   os.path.dirname(dest))
+                        else:
+                            link = m.linkname
+                        _deferred.append((dest, link))
                 elif m.islnk():
                     src = os.path.join(root, m.linkname.lstrip("./"))
                     if os.path.exists(src):
@@ -111,6 +152,7 @@ def deb_extract(path, root, tell=None):
                         os.utime(dest, (m.mtime, m.mtime))
                     except OSError:
                         pass
+    _resolve_deferred()
     return names
 
 
