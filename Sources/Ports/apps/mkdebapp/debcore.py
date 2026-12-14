@@ -502,6 +502,55 @@ def resolve(root, p, depth=0):
     return p if os.path.exists(p) else None
 
 
+def run_caches(A):
+    """The application's own MIME and icon caches (tappspeed, 14/12/2026).
+
+    share/mime/packages (KDE programs carry kde6.xml) compiled to mime.cache,
+    as shared-mime-info's trigger does: without one Qt parses the XML at
+    every start, and GLib reads no types from it at all.  The per-type XML
+    files update-mime-database also writes (descriptions only) are not
+    carried: thousands of small files on the card.  share/icons/<theme>
+    given an index-only icon-theme.cache, as gtk-update-icon-cache's trigger
+    does: without one GTK looks in every directory hicolor's index names
+    (some 300) at every start.  update-mime-database and
+    gtk-update-icon-cache are the build machine's: their formats are the
+    same on every machine."""
+    mime = os.path.join(A, "share/mime")
+    if os.path.isdir(os.path.join(mime, "packages")):
+        umd = shutil.which("update-mime-database")
+        if umd is None:
+            die("update-mime-database is not here: share/mime/packages would go without its mime.cache")
+        r = subprocess.run([umd, mime], capture_output=True, text=True,
+                           env=dict(os.environ, PKGSYSTEM_ENABLE_FSYNC="0"))
+        if r.returncode or not os.path.exists(os.path.join(mime, "mime.cache")):
+            die("update-mime-database failed: " + r.stderr.strip()[:300])
+        for d in os.listdir(mime):
+            p = os.path.join(mime, d)
+            if d != "packages" and os.path.isdir(p):
+                shutil.rmtree(p)
+        note("MIME: mime.cache made from share/mime/packages")
+    icons = os.path.join(A, "share/icons")
+    if os.path.isdir(icons):
+        guic = shutil.which("gtk-update-icon-cache")
+        for t in sorted(os.listdir(icons)):
+            d = os.path.join(icons, t)
+            if not os.path.isdir(d):
+                continue
+            if guic is None:
+                die("gtk-update-icon-cache is not here: share/icons/%s would go without its cache" % t)
+            # hicolor's index.theme is !UnixGUI's, not here: GTK reads a cache
+            # in each data directory's copy of a theme without its index, once
+            # it has found the first of the index's directories there; until
+            # then it looks for each in turn.  hicolor's first is 16x16/actions.
+            if t == "hicolor":
+                os.makedirs(os.path.join(d, "16x16/actions"), exist_ok=True)
+            r = subprocess.run([guic, "--index-only", "--force", "--quiet", "--ignore-theme-index", d],
+                               capture_output=True, text=True)
+            if r.returncode:
+                die("gtk-update-icon-cache %s failed: %s" % (t, r.stderr.strip()[:300]))
+        note("icons: index-only caches made")
+
+
 def stage(root, src, dst):
     """Copy root/src to dst, links followed inside root."""
     r = resolve(root, src)
@@ -1250,7 +1299,13 @@ def build(a):
 
     emit("STAGE", "Making its settings, icon and files")
     # GSettings: the schemas of everything carried, compiled with GTK's.
-    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+    # With the enumerations they name (*.enums.xml: GNOME Web's), without
+    # which glib-compile-schemas leaves the schema out and says nothing
+    # unless --strict, and the program aborts at its first g_settings_new
+    # ("Settings schema 'org.gnome.Epiphany.state' is not installed", Pi 5,
+    # 14/12/2026).
+    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+        glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.enums.xml"))
     if schemas:
         sd = os.path.join(work, "schemas")
         shutil.rmtree(sd, ignore_errors=True)
@@ -1260,19 +1315,28 @@ def build(a):
             if n in ar.pk:
                 x = os.path.join(work, "x-" + n)
                 purepy.deb_extract(ar.deb(n), x)
-                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+                    glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.enums.xml"))
         for s in schemas:
             shutil.copy(s, sd)
         for s in glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.override")):
             shutil.copy(s, sd)
         os.makedirs(os.path.join(A, "share/glib-2.0/schemas"), exist_ok=True)
         gcs = os.environ.get("GLIB_COMPILE_SCHEMAS") or shutil.which("glib-compile-schemas") or "glib-compile-schemas"
-        r = subprocess.run([gcs, "--targetdir=" + os.path.join(A, "share/glib-2.0/schemas"), sd],
+        r = subprocess.run([gcs, "--strict", "--targetdir=" + os.path.join(A, "share/glib-2.0/schemas"), sd],
                            capture_output=True, text=True)
         if r.returncode:
-            note("glib-compile-schemas failed: " + r.stderr.strip()[:300])
+            # --strict, and an error: a schema left out is a program that
+            # aborts at its first g_settings_new, found only on the board.
+            die("glib-compile-schemas failed: " + r.stderr.strip()[:300])
         else:
             note("GSettings: %d schema files compiled (GTK's with them)" % len(schemas))
+
+    # The caches the toolkits would otherwise rebuild or do without at every
+    # start (tappspeed, 14/12/2026), made here as Debian's triggers would on
+    # install; each is only a hint, ignored by its reader once older than
+    # what it describes.
+    run_caches(A)
 
     sdk = os.environ.get("SDK") or next((d for d in (os.path.join(TREE, "Sources/Lib/CLib/work/sdk"),
                                                     "/projects/riscos-64/RiscOS-64/Sources/Lib/CLib/work/sdk")
