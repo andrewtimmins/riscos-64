@@ -23,6 +23,7 @@ undo, the creation time, file search (FileIndex) and the preview.
 | Space: preview | New | `Filer/c/keys`; `Sources/FileSys/FileIndex/c/preview` |
 | Created row in the info box (Modern) | New | `Filer/c/menu`, `fill_created` |
 | *Filer_Thumbnails | New | `Filer/c/thumbs`, `c/thumbnailer` |
+| *Filer_Folders: open folders in the same window | New | `Filer/c/dir` (`dir_navigate`), `c/clicks`, `c/keys`, `c/toolbar`; Configure's Filer page |
 | FileIndex module, *Find, *Search | New | `Sources/FileSys/FileIndex` |
 
 ## The Bin
@@ -259,6 +260,7 @@ passed on as in RISC OS 5.30.
 | *Filer_DClickHold | Unchanged | |
 | *Filer_Visibility | Adds `-ShowSystem` and `-HideSystem` (`Filer$ShowSystem`): whether `RemovedInUse` at a disc's root is listed; hidden by default | |
 | *Filer_Thumbnails | New | `*Filer_Thumbnails [-On\|-Off] [-Limit <MB>] [-Video\|-NoVideo]`: large-icon displays show pictures of images and videos (Filer$Thumbnails) |
+| *Filer_Folders | New | `*Filer_Folders [-NewWindow\|-SameWindow]`: whether a double-clicked folder opens a window of its own (the default) or is shown in the same window, with Parent, Backspace, Alt+Up, Alt+Left and Alt+Right (Filer$SameWindow; Doc.Plans.FilerToolbar 10) |
 | *Find | New | `*Find [-names] [-max <n>] <words>`: search the index from the command line |
 | *FileIndex | New | describe the index and the Indexer's state |
 | *FileIndexRebuild | New | ask the Indexer to read everything again |

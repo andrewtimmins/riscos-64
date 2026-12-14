@@ -678,3 +678,35 @@ host test is `gmake proptest`).  From vfscore and the drivers:
 - ADFS G, RAMFS: exact, independent of Locked.
 - ArchiveFS, ISO, ResourceFS and read-only mounts: everything shaded.  Network clients: the
   server's say (note shown).
+
+## 10. Open folders in the same window, and the slim bar (tfilersame, 14/12/2026)
+
+Andy's request: a Configure option "Open folders in the same window", so the Filer can work as
+Windows', macOS's and Linux's file managers do, with RISC OS's way kept as the default.
+
+- **The setting.** `Filer$SameWindow` (0 or unset: a window for each folder; 1: the same
+  window), set by `*Filer_Folders -NewWindow|-SameWindow` (no switch: says which), which the
+  Filer page of Configure writes to `Choices:Boot.PreDesk.FilesSetup` beside `*Filer_Toolbar`
+  and runs on Set.  The tick is in Windows > Dragging and clicking.  The task reads the variable
+  each time it is asked, so a change takes effect at once; `*Filer_Folders` pokes the task
+  (POLL_WORD_FOLDERS_CHANGED) and Configure's Set sends Message_FilerOpenDir -1 as before, and
+  either way every toolbar shows or hides Parent at once.
+- **Off (the default).** As 5.30: a folder opens a window of its own.  The toolbar has no Parent
+  button (Andy: "why would it be"): the bar starts at New folder.  Backspace and the menu's Open
+  parent open the parent's window, as 5.30.
+- **On.** A Select double click on a folder (or an image), or Return with one folder selected,
+  shows that folder in the same window: its title, contents and path bar change, it is scrolled
+  to the top, the selection goes, the size, view and sort stay (per window).  A window already
+  showing that folder elsewhere is left alone (no jump between windows), so two windows may show
+  one folder.  Parent (the toolbar's up arrow), Backspace, Alt+Up and the menu's Open parent go
+  to the parent in the same window; Adjust on Parent opens the parent's own window.  Alt+Left and
+  Alt+Right go back and forward through the last eight folders the window has shown.  The ways
+  to a window of its own stay: Shift double click (fronted where it is if open), Adjust double
+  click (which no longer closes the window it came from), and File > Open in new window, which
+  is on the menu only with this setting and one folder selected.  Filer_OpenDir from programs and
+  the icon bar open or front a window of their own, as before.
+- **Slim bar.** Andy found the 50 pixel bar "a bit overpowering": it is now 36 pixels (72 OS
+  units at eig 1), with 28 pixel buttons round 20 pixel pictures (Bin.mktoolbar draws them on
+  the same 24 grid and reduces them), 4 pixels above and below.  In Modern the bar has no border
+  of its own (WF2_NOBORDER), only a hairline under it, so the title bar and the bar read as one
+  sheet; Classic keeps its bevelled buttons.
