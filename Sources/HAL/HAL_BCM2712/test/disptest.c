@@ -795,7 +795,32 @@ static void test_sequences(bool c0)
   CHECK(disp_set_framestore(h, &io, 0x51000000ull, 2560, 640, 480, 32), "640x480 centred");
   lp = peek(chreg(0, DISP_CH_LPTRS));
   EQ(list_at(lp + 1), (120u << 16) | 320u);
-  CHECK(!disp_set_framestore(h, &io, 0x51000000ull, 7680, 1920, 1080, 32), "larger refused");
+  /* Larger: a fractional desktop scale's framestore, scaled down by the
+   * HVS to the mode, its shape kept (Doc.Plans.SVGTheme 2.2): 1920 by
+   * 1080 on 1280 by 720 fills it; POS0 at 0,0, POS1 the shown size, POS2
+   * the source's; no planes over it meanwhile. */
+  CHECK(h->kernel != 0, "head 0 has the PPF kernel");
+  CHECK(disp_set_framestore(h, &io, 0x51000000ull, 7680, 1920, 1080, 32), "1080 on 720: %s",
+        h->why);
+  CHECK(h->desk_scaled && h->desk_w == 1280u && h->desk_h == 720u, "scaled to fill");
+  lp = peek(chreg(0, DISP_CH_LPTRS));
+  CHECK((list_at(lp) & (1u << 15)) == 0, "not UNITY");
+  EQ(list_at(lp + 1), 0u);
+  EQ(list_at(lp + 3), 719u << 16 | 1279u);
+  EQ(list_at(lp + 4), 1079u << 16 | 1919u);
+  {
+    disp_plane_t one = { .addr = 0x52000000ull, .pitch = 256, .width = 64, .height = 64,
+                         .format = DISP_FMT_RGBA8888 };
+    uint32_t     g = 0;
+
+    CHECK(!disp_planes_set(h, &io, &one, 1, 0, &g), "no planes over a scaled desktop");
+  }
+  CHECK(!disp_set_framestore(h, &io, 0x51000000ull, 10400, 2600, 1440, 32), "over twice refused");
+  CHECK(!disp_set_framestore(h, &io, 0x51000000ull, 16400, 4100, 1440, 32), "over 4096 refused");
+  CHECK(disp_set_framestore(h, &io, 0x51000000ull, 2560, 640, 480, 32), "back to unscaled");
+  CHECK(!h->desk_scaled, "unscaled again");
+  lp = peek(chreg(0, DISP_CH_LPTRS));
+  EQ(list_at(lp + 1), (120u << 16) | 320u);
 
   /* A mode set that fails (the frames stop at 1280x720): 1080p comes
    * back from 720p... first go to 1080p ours, then fail a 720p. */
