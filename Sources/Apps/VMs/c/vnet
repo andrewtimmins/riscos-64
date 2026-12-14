@@ -17,15 +17,27 @@
 /* vnet.c: the guest's network, NAT as a user-mode stack (Doc.Plans.Hypervisor 10 "Networking"):
  * the guest is 10.0.2.15 behind the gateway 10.0.2.2, with a DNS server at 10.0.2.3 that forwards
  * to the host's.  What it does: ARP, a DHCP server, ICMP echo to the gateway, UDP (DNS and the
- * rest) through one host socket for each flow, and TCP, the guest's connections made by the host
- * and relayed (one segment in flight each way, which is slow and simple).  No bridging, no IPv6,
- * no port forwards yet.  Runs on the network thread and on the vCPU thread that sends; the
- * machine's lock covers it; SWIs and sockets only, no malloc after vnet_init. */
+ * rest) through one host socket for each flow (replies too big for one frame are sent as IP
+ * fragments), and TCP, the guest's connections made by the host and relayed.
+ *
+ * TCP (14/12/2026, tvmfix): each connection has a send buffer (what the host socket gave and the
+ * guest has not acknowledged) and a receive buffer (what the guest sent and the host socket has
+ * not taken yet).  Up to the guest's window is in flight; a lost segment is sent again on a
+ * timeout or three duplicate acknowledgements (go back N: the guest is on the same machine); the
+ * SYN-ACK and FIN are sent again like data.  Segments for a connection we do not have are
+ * answered with RST, so the guest never waits on one.  Frames the guest has no receive buffer
+ * for wait in a backlog that goes when it gives more (vnet_rx_ready), and TCP sends nothing new
+ * while the backlog is not empty.  The network thread sleeps in poll() on every socket it is
+ * waiting for and on a wake-up socket the vCPU threads poke when an acknowledgement makes room.
+ *
+ * No bridging, no IPv6, no port forwards yet.  Runs on the network thread and on the vCPU thread
+ * that sends; the machine's lock covers it; SWIs and sockets only, no malloc after vnet_init. */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,15 +48,21 @@
 
 #include "vmint.h"
 
-#define GW_IP   0x0A000202u
-#define DNS_IP  0x0A000203u
+#define GW_IP    0x0A000202u
+#define DNS_IP   0x0A000203u
 #define GUEST_IP 0x0A00020Fu
-#define MASK    0xFFFFFF00u
+#define MASK     0xFFFFFF00u
 static const uint8_t gw_mac[6] = { 0x52, 0x55, 0x0A, 0x00, 0x02, 0x02 };
 
-#define NUDP 16
-#define NTCP 16
-#define MSS  1400
+#define NUDP     64
+#define NTCP     32
+#define MSS      1460                       /* what an Ethernet frame of 1514 bytes carries */
+#define SBUF     (64 * 1024)                /* host to guest, unacknowledged: one full window */
+#define RBUF     (32 * 1024)                /* guest to host, not yet taken by the host socket */
+#define RTO_MIN  200                        /* ms: the guest is on this machine */
+#define RTO_MAX  3000
+#define BACKLOG  96                         /* frames waiting for the guest's receive buffers */
+#define FRAME    1514
 
 typedef struct {
   bool     used;
@@ -54,19 +72,31 @@ typedef struct {
   uint64_t last;
 } udp_t;
 
-enum { T_FREE, T_CONNECTING, T_ESTAB, T_FIN_SENT, T_CLOSING };
+enum { T_FREE, T_CONNECTING, T_SYNACK, T_ESTAB };
 
 typedef struct {
   int      state, fd;
   uint16_t gport, dport;
   uint32_t dip;
-  uint32_t snd_nxt, snd_una;        /* ours to the guest */
+  uint32_t iss;                     /* our initial sequence number */
+  uint32_t snd_una, snd_nxt;        /* ours to the guest: snd_una is sbuf's first byte */
+  uint32_t snd_wnd;                 /* the guest's window (it never scales it: we offer no scaling) */
+  unsigned mss;                     /* the guest's maximum segment, from its SYN */
   uint32_t rcv_nxt;                 /* the guest's next */
-  uint8_t  pending[MSS];
-  unsigned pending_len;
-  uint64_t sent_at;
-  bool     host_eof, fin_sent, guest_fin;
-  uint64_t last;
+  uint8_t *sbuf;                    /* SBUF bytes, a ring from sb_head */
+  unsigned sb_head, sb_len;
+  uint8_t *rbuf;                    /* RBUF bytes, a ring from rb_head */
+  unsigned rb_head, rb_len;
+  unsigned dupacks;
+  uint32_t last_ack;
+  uint64_t sent_at;                 /* when the oldest unacknowledged segment went (0: nothing out) */
+  unsigned rto;
+  bool     host_eof;                /* the host socket has given all it will */
+  bool     fin_sent;                /* our FIN is in the sequence (at snd_una + sb_len) */
+  bool     guest_fin;               /* the guest's FIN has come: shut the host socket's writing side once rbuf is empty */
+  bool     host_shut;
+  bool     fin_acked;               /* the guest has acknowledged our FIN */
+  uint64_t last;                    /* the last segment either way */
 } tcp_t;
 
 typedef struct {
@@ -74,10 +104,20 @@ typedef struct {
   tcp_t    tcp[NTCP];
   uint32_t dns;
   uint8_t  guest_mac[6];
-  uint8_t  buf[2048];
+  uint16_t ip_id;
+  int      wake_fd;                 /* a UDP socket on 127.0.0.1 the vCPU threads send a byte to */
+  struct sockaddr_in wake_addr;
+  bool     wake_pending;
+  uint8_t  buf[65536];              /* a UDP reply from the host */
+  uint8_t  seg[FRAME];              /* a TCP segment being made */
+  unsigned bl_r, bl_w;              /* the backlog: frames the guest had no buffer for */
+  uint16_t bl_len[BACKLOG];
+  uint8_t  bl[BACKLOG][FRAME];
+  uint8_t  mem[NTCP][SBUF + RBUF];
+  uint64_t n_drop, n_rexmit, n_rst;
 } net_t;
 
-/* A few lines about what the network does, into the console (a ring the first 60 are kept of). */
+/* A few lines about what the network does, into the console (the first 60). */
 static unsigned dbg_count;
 
 #define NOTE(v, ...) do { if (dbg_count < 60) { dbg_count++; vm_note((v), __VA_ARGS__); } } while (0)
@@ -103,12 +143,36 @@ static uint16_t sum_fold(uint32_t s)
   return (uint16_t)~s;
 }
 
+static void tcp_free(tcp_t *t)
+{
+  uint8_t *s = t->sbuf, *r = t->rbuf;
+
+  if (t->fd >= 0)
+    close(t->fd);
+  memset(t, 0, sizeof *t);
+  t->fd = -1;
+  t->sbuf = s;
+  t->rbuf = r;
+}
+
 void vnet_init(vm_t *v)
 {
-  net_t *n = calloc(1, sizeof *n);
+  net_t *n = v->net != NULL ? v->net : calloc(1, sizeof(net_t));
   FILE  *f = fopen("/etc/resolv.conf", "r");
   char   line[120];
 
+  if (n == NULL) {
+    vm_note(v, "[net] no memory for the network: the guest has none");
+    return;
+  }
+  memset(n, 0, offsetof(net_t, mem));
+  for (int i = 0; i < NTCP; i++) {
+    n->tcp[i].fd = -1;
+    n->tcp[i].sbuf = n->mem[i];
+    n->tcp[i].rbuf = n->mem[i] + SBUF;
+  }
+  for (int i = 0; i < NUDP; i++)
+    n->udp[i].fd = -1;
   n->dns = 0x01010101u;                                  /* 1.1.1.1 unless the host says */
   vm_note(v, "[net] NAT: guest 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3");
   if (f != NULL) {
@@ -123,15 +187,70 @@ void vnet_init(vm_t *v)
       }
     fclose(f);
   }
+  /* the wake-up socket */
+  n->wake_fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (n->wake_fd >= 0) {
+    socklen_t l = sizeof n->wake_addr;
+
+    memset(&n->wake_addr, 0, sizeof n->wake_addr);
+    n->wake_addr.sin_family = AF_INET;
+    n->wake_addr.sin_addr.s_addr = htonl(0x7F000001u);
+    if (bind(n->wake_fd, (struct sockaddr *)&n->wake_addr, sizeof n->wake_addr) != 0 ||
+        getsockname(n->wake_fd, (struct sockaddr *)&n->wake_addr, &l) != 0) {
+      close(n->wake_fd);
+      n->wake_fd = -1;
+    } else {
+      (void)fcntl(n->wake_fd, F_SETFL, O_NONBLOCK);
+    }
+  }
   v->net = n;
   vm_note(v, "[net] DNS goes to %u.%u.%u.%u", (n->dns >> 24) & 255, (n->dns >> 16) & 255, (n->dns >> 8) & 255, n->dns & 255);
 }
 
+/* Every socket closed (the machine has ended; lock not needed: no thread is left). */
+void vnet_close(vm_t *v)
+{
+  net_t *n = v->net;
+
+  if (n == NULL)
+    return;
+  for (int i = 0; i < NUDP; i++)
+    if (n->udp[i].used)
+      close(n->udp[i].fd);
+  for (int i = 0; i < NTCP; i++)
+    if (n->tcp[i].state != T_FREE)
+      tcp_free(&n->tcp[i]);
+  if (n->wake_fd >= 0)
+    close(n->wake_fd);
+  memset(n->udp, 0, sizeof n->udp);
+  n->wake_fd = -1;
+}
+
+static void wake(net_t *n)
+{
+  if (n->wake_fd >= 0 && !n->wake_pending) {
+    n->wake_pending = true;
+    (void)sendto(n->wake_fd, "", 1, 0, (struct sockaddr *)&n->wake_addr, sizeof n->wake_addr);
+  }
+}
+
 /* --- frames to the guest -------------------------------------------------------------------- */
+
+static bool backlog_flush(vm_t *v, net_t *n)
+{
+  while (n->bl_r != n->bl_w) {
+    unsigned i = n->bl_r % BACKLOG;
+
+    if (!vdev_net_rx(v, n->bl[i], n->bl_len[i]))
+      return false;
+    n->bl_r++;
+  }
+  return true;
+}
 
 static void eth_send(vm_t *v, net_t *n, uint16_t type, const uint8_t *payload, size_t len)
 {
-  uint8_t f[1600];
+  uint8_t f[FRAME];
 
   if (len + 14 > sizeof f)
     return;
@@ -139,34 +258,57 @@ static void eth_send(vm_t *v, net_t *n, uint16_t type, const uint8_t *payload, s
   memcpy(f + 6, gw_mac, 6);
   put16(f + 12, type);
   memcpy(f + 14, payload, len);
-  vdev_net_rx(v, f, len + 14);
+  if (n->bl_r == n->bl_w && vdev_net_rx(v, f, len + 14))
+    return;
+  if (n->bl_w - n->bl_r >= BACKLOG) {
+    n->n_drop++;
+    return;
+  }
+  memcpy(n->bl[n->bl_w % BACKLOG], f, len + 14);
+  n->bl_len[n->bl_w % BACKLOG] = (uint16_t)(len + 14);
+  n->bl_w++;
 }
 
+/* An IP datagram to the guest; one too big for a frame goes as fragments. */
 static void ip_send(vm_t *v, net_t *n, uint32_t src, uint32_t dst, uint8_t proto, const uint8_t *payload, size_t len)
 {
-  uint8_t p[1600];
+  uint8_t  p[FRAME - 14];
+  uint16_t id = n->ip_id++;
+  size_t   off = 0;
 
-  if (len + 20 > sizeof p)
+  if (len > 65535 - 20)
     return;
-  memset(p, 0, 20);
-  p[0] = 0x45;
-  put16(p + 2, (uint16_t)(len + 20));
-  p[8] = 64;
-  p[9] = proto;
-  put32(p + 12, src);
-  put32(p + 16, dst);
-  put16(p + 10, sum_fold(sum_add(0, p, 20)));
-  memcpy(p + 20, payload, len);
-  eth_send(v, n, 0x0800, p, len + 20);
+  do {
+    size_t m = len - off;
+    bool   more = false;
+
+    if (m > sizeof p - 20) {
+      m = (sizeof p - 20) & ~(size_t)7;
+      more = true;
+    }
+    memset(p, 0, 20);
+    p[0] = 0x45;
+    put16(p + 2, (uint16_t)(m + 20));
+    put16(p + 4, id);
+    put16(p + 6, (uint16_t)((more ? 0x2000 : 0) | (off >> 3)));
+    p[8] = 64;
+    p[9] = proto;
+    put32(p + 12, src);
+    put32(p + 16, dst);
+    put16(p + 10, sum_fold(sum_add(0, p, 20)));
+    memcpy(p + 20, payload + off, m);
+    eth_send(v, n, 0x0800, p, m + 20);
+    off += m;
+  } while (off < len);
 }
 
 static void udp_send(vm_t *v, net_t *n, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, const uint8_t *data, size_t len)
 {
-  uint8_t  u[1600];
+  static uint8_t u[65536];                               /* lock held: one user */
   uint32_t s = 0;
   uint8_t  ph[12];
 
-  if (len + 8 > sizeof u)
+  if (len + 8 > 65535 - 20)
     return;
   put16(u, sport);
   put16(u + 2, dport);
@@ -183,32 +325,108 @@ static void udp_send(vm_t *v, net_t *n, uint32_t src, uint16_t sport, uint32_t d
   ip_send(v, n, src, dst, 17, u, len + 8);
 }
 
-static void tcp_seg(vm_t *v, net_t *n, tcp_t *t, uint8_t flags, const uint8_t *data, size_t len, uint32_t seq)
+/* A TCP segment to the guest: flags, sequence number, data (and, on a SYN-ACK, the MSS option). */
+static void tcp_seg(vm_t *v, net_t *n, tcp_t *t, uint8_t flags, uint32_t seq, const uint8_t *data, size_t len)
 {
-  uint8_t  s[1600];
+  uint8_t *s = n->seg;
   uint8_t  ph[12];
   uint32_t sum;
+  unsigned hl = (flags & 2) != 0 ? 24 : 20;
+  unsigned wnd = RBUF - t->rb_len;
 
-  if (len + 20 > sizeof s)
+  if (hl + len > sizeof n->seg - 34)
     return;
   put16(s, t->dport);
   put16(s + 2, t->gport);
   put32(s + 4, seq);
-  put32(s + 8, t->rcv_nxt);
-  s[12] = 0x50;
+  put32(s + 8, (flags & 0x10) != 0 ? t->rcv_nxt : 0);
+  s[12] = (uint8_t)(hl / 4 << 4);
   s[13] = flags;
-  put16(s + 14, 8192);
+  put16(s + 14, (uint16_t)(wnd > 65535 ? 65535 : wnd));
   put16(s + 16, 0);
   put16(s + 18, 0);
-  memcpy(s + 20, data, len);
+  if (hl == 24) {
+    s[20] = 2;
+    s[21] = 4;
+    put16(s + 22, MSS);
+  }
+  if (len != 0)
+    memcpy(s + hl, data, len);
   put32(ph, t->dip);
   put32(ph + 4, GUEST_IP);
   ph[8] = 0;
   ph[9] = 6;
-  put16(ph + 10, (uint16_t)(len + 20));
-  sum = sum_add(sum_add(0, ph, 12), s, len + 20);
+  put16(ph + 10, (uint16_t)(len + hl));
+  sum = sum_add(sum_add(0, ph, 12), s, len + hl);
   put16(s + 16, sum_fold(sum));
-  ip_send(v, n, t->dip, GUEST_IP, 6, s, len + 20);
+  ip_send(v, n, t->dip, GUEST_IP, 6, s, len + hl);
+}
+
+/* An RST for a segment we have no connection for (RFC 793's reset generation). */
+static void tcp_reset(vm_t *v, net_t *n, uint32_t dip, uint16_t dport, uint16_t gport, uint8_t flags, uint32_t seq, uint32_t ack, size_t dlen)
+{
+  tcp_t t;
+
+  memset(&t, 0, sizeof t);
+  t.dip = dip;
+  t.dport = dport;
+  t.gport = gport;
+  t.rb_len = RBUF;                                       /* window 0 */
+  n->n_rst++;
+  if ((flags & 0x10) != 0) {
+    tcp_seg(v, n, &t, 0x04, ack, NULL, 0);
+  } else {
+    t.rcv_nxt = seq + (uint32_t)dlen + ((flags & 3) != 0 ? 1u : 0u);
+    tcp_seg(v, n, &t, 0x14, 0, NULL, 0);
+  }
+}
+
+/* Send what the guest's window allows from snd_nxt: data from sbuf, then our FIN. */
+static void tcp_push(vm_t *v, net_t *n, tcp_t *t)
+{
+  uint64_t now = now_ms();
+
+  if (t->state != T_ESTAB)
+    return;
+  for (;;) {
+    uint32_t off = t->snd_nxt - t->snd_una;               /* into sbuf; sb_len + 1 once the FIN has gone */
+    uint32_t inflight = off;
+    unsigned m;
+    uint8_t  data[MSS];
+
+    if (n->bl_r != n->bl_w)
+      return;                                             /* the guest has no buffers: wait for more */
+    if (off < t->sb_len) {
+      m = t->sb_len - off;
+      if (m > t->mss)
+        m = t->mss;
+      if (inflight + m > t->snd_wnd) {
+        if (inflight != 0 || t->snd_wnd == 0)
+          break;                                          /* the window is full (or shut: the timer probes) */
+        m = t->snd_wnd;
+      }
+      for (unsigned k = 0; k < m; k++)
+        data[k] = t->sbuf[(t->sb_head + off + k) % SBUF];
+      tcp_seg(v, n, t, (uint8_t)(0x10 | (off + m == t->sb_len ? 0x08 : 0)), t->snd_nxt, data, m);
+      t->snd_nxt += m;
+      if (t->sent_at == 0)
+        t->sent_at = now;
+      continue;
+    }
+    if (t->host_eof && off == t->sb_len && !t->fin_sent) {
+      tcp_seg(v, n, t, 0x11, t->snd_nxt, NULL, 0);        /* FIN|ACK */
+      t->snd_nxt++;
+      t->fin_sent = true;
+      if (t->sent_at == 0)
+        t->sent_at = now;
+    } else if (t->host_eof && off == t->sb_len && t->fin_sent && !t->fin_acked) {
+      tcp_seg(v, n, t, 0x11, t->snd_nxt, NULL, 0);        /* the FIN again, after going back */
+      t->snd_nxt++;
+      if (t->sent_at == 0)
+        t->sent_at = now;
+    }
+    break;
+  }
 }
 
 /* --- DHCP ------------------------------------------------------------------------------------ */
@@ -244,6 +462,7 @@ static void dhcp(vm_t *v, net_t *n, const uint8_t *m, size_t len)
   r[at++] = 1;  r[at++] = 4; put32(r + at, MASK); at += 4;
   r[at++] = 3;  r[at++] = 4; put32(r + at, GW_IP); at += 4;
   r[at++] = 6;  r[at++] = 4; put32(r + at, DNS_IP); at += 4;
+  r[at++] = 26; r[at++] = 2; put16(r + at, 1500); at += 2;          /* interface MTU */
   r[at++] = 255;
   memcpy(n->guest_mac, m + 28, 6);
   udp_send(v, n, GW_IP, 67, 0xFFFFFFFFu, 68, r, at);
@@ -267,28 +486,36 @@ static void udp_out(vm_t *v, net_t *n, const uint8_t *ip, const uint8_t *u, size
   }
   if (dst == DNS_IP)
     real = n->dns;
+  else if (dst == GW_IP)
+    real = 0x7F000001u;
   for (int i = 0; i < NUDP; i++)
     if (n->udp[i].used && n->udp[i].gport == sport && n->udp[i].dip == dst && n->udp[i].dport == dport)
       e = &n->udp[i];
-  if (e == NULL)
-    for (int i = 0; i < NUDP; i++)
+  if (e == NULL) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int pick = -1;
+
+    if (fd < 0) {
+      NOTE(v, "[net] udp socket failed: errno %d", errno);
+      return;
+    }
+    for (int i = 0; i < NUDP; i++)                         /* a free entry, else the one idle longest */
       if (!n->udp[i].used) {
-        e = &n->udp[i];
-        e->fd = socket(AF_INET, SOCK_DGRAM, 0);
-        if (e->fd < 0) {
-          NOTE(v, "[net] udp socket failed: errno %d", errno);
-          e = NULL;
-          break;
-        }
-        (void)fcntl(e->fd, F_SETFL, O_NONBLOCK);
-        e->used = true;
-        e->gport = sport;
-        e->dport = dport;
-        e->dip = dst;
+        pick = i;
         break;
+      } else if (pick < 0 || n->udp[i].last < n->udp[pick].last) {
+        pick = i;
       }
-  if (e == NULL)
-    return;
+    e = &n->udp[pick];
+    if (e->used)
+      close(e->fd);
+    (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+    e->fd = fd;
+    e->used = true;
+    e->gport = sport;
+    e->dport = dport;
+    e->dip = dst;
+  }
   e->last = now_ms();
   memset(&a, 0, sizeof a);
   a.sin_family = AF_INET;
@@ -297,19 +524,92 @@ static void udp_out(vm_t *v, net_t *n, const uint8_t *ip, const uint8_t *u, size
   {
     ssize_t r = sendto(e->fd, u + 8, ulen - 8, 0, (struct sockaddr *)&a, sizeof a);
 
-    NOTE(v, "[net] udp %u.%u.%u.%u:%u sent %d bytes (errno %d)", (real >> 24) & 255, (real >> 16) & 255, (real >> 8) & 255,
-         real & 255, dport, (int)r, r < 0 ? errno : 0);
+    if (r < 0)
+      NOTE(v, "[net] udp %u.%u.%u.%u:%u not sent (errno %d)", (real >> 24) & 255, (real >> 16) & 255, (real >> 8) & 255,
+           real & 255, dport, errno);
   }
+  wake(n);
 }
 
 /* --- TCP -------------------------------------------------------------------------------------- */
 
-static void tcp_close(tcp_t *t)
+static tcp_t *tcp_slot(vm_t *v, net_t *n)
 {
-  if (t->fd >= 0)
-    close(t->fd);
-  memset(t, 0, sizeof *t);
-  t->fd = -1;
+  tcp_t   *pick = NULL;
+  uint64_t now = now_ms();
+
+  for (int i = 0; i < NTCP; i++)
+    if (n->tcp[i].state == T_FREE)
+      return &n->tcp[i];
+  /* full: the connection idle longest, if it has been idle a minute */
+  for (int i = 0; i < NTCP; i++)
+    if (pick == NULL || n->tcp[i].last < pick->last)
+      pick = &n->tcp[i];
+  if (pick == NULL || now - pick->last < 60000)
+    return NULL;
+  tcp_seg(v, n, pick, 0x14, pick->snd_nxt, NULL, 0);
+  tcp_free(pick);
+  return pick;
+}
+
+static void tcp_syn(vm_t *v, net_t *n, const uint8_t *s, unsigned hl, uint32_t dst, uint16_t sport, uint16_t dport)
+{
+  struct sockaddr_in a;
+  tcp_t *t = tcp_slot(v, n);
+  int    fd;
+
+  if (t == NULL) {
+    NOTE(v, "[net] tcp: every connection in use, SYN refused");
+    tcp_reset(v, n, dst, dport, sport, s[13], be32(s + 4), 0, 0);
+    return;
+  }
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    NOTE(v, "[net] tcp socket failed: errno %d", errno);
+    tcp_reset(v, n, dst, dport, sport, s[13], be32(s + 4), 0, 0);
+    return;
+  }
+  (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+  t->fd = fd;
+  t->gport = sport;
+  t->dport = dport;
+  t->dip = dst;
+  t->rcv_nxt = be32(s + 4) + 1;
+  t->iss = 0x1000u + (uint32_t)now_ms() * 64u;
+  t->snd_una = t->snd_nxt = t->iss;
+  t->snd_wnd = be16(s + 14);
+  t->mss = 536;
+  t->rto = RTO_MIN;
+  for (unsigned i = 20; i + 1 < hl;) {                    /* the guest's MSS option */
+    if (s[i] == 0)
+      break;
+    if (s[i] == 1) {
+      i++;
+      continue;
+    }
+    if (s[i] == 2 && s[i + 1] == 4 && i + 4 <= hl)
+      t->mss = be16(s + i + 2);
+    if (s[i + 1] < 2)
+      break;
+    i += s[i + 1];
+  }
+  if (t->mss > MSS)
+    t->mss = MSS;
+  if (t->mss < 64)
+    t->mss = 536;
+  t->state = T_CONNECTING;
+  t->last = now_ms();
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_port = htons(dport);
+  a.sin_addr.s_addr = htonl(dst == GW_IP ? 0x7F000001u : dst);
+  NOTE(v, "[net] tcp connect %u.%u.%u.%u:%u", (dst >> 24) & 255, (dst >> 16) & 255, (dst >> 8) & 255, dst & 255, dport);
+  if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0 && errno != EINPROGRESS) {
+    tcp_seg(v, n, t, 0x14, 0, NULL, 0);                   /* RST|ACK */
+    tcp_free(t);
+    return;
+  }
+  wake(n);
 }
 
 static void tcp_in(vm_t *v, net_t *n, const uint8_t *ip, const uint8_t *s, size_t slen)
@@ -321,6 +621,7 @@ static void tcp_in(vm_t *v, net_t *n, const uint8_t *ip, const uint8_t *s, size_
   uint8_t  flags;
   size_t   dlen;
   tcp_t   *t = NULL;
+  bool     need_ack = false;
 
   if (slen < 20)
     return;
@@ -328,85 +629,104 @@ static void tcp_in(vm_t *v, net_t *n, const uint8_t *ip, const uint8_t *s, size_
   flags = s[13];
   seq = be32(s + 4);
   ack = be32(s + 8);
-  if (hl > slen)
+  if (hl < 20 || hl > slen)
     return;
   dlen = slen - hl;
   for (int i = 0; i < NTCP; i++)
     if (n->tcp[i].state != T_FREE && n->tcp[i].gport == sport && n->tcp[i].dport == dport && n->tcp[i].dip == dst)
       t = &n->tcp[i];
   if (t == NULL) {
-    struct sockaddr_in a;
-
-    if ((flags & 2) == 0)
+    if ((flags & 4) != 0)
       return;
-    for (int i = 0; i < NTCP; i++)
-      if (n->tcp[i].state == T_FREE) {
-        t = &n->tcp[i];
-        break;
-      }
-    if (t == NULL)
-      return;
-    memset(t, 0, sizeof *t);
-    t->fd = socket(AF_INET, SOCK_STREAM, 0);
-    NOTE(v, "[net] tcp SYN to %u.%u.%u.%u:%u, socket %d", (dst >> 24) & 255, (dst >> 16) & 255, (dst >> 8) & 255, dst & 255,
-         dport, t->fd);
-    if (t->fd < 0) {
-      t->state = T_FREE;
-      return;
-    }
-    (void)fcntl(t->fd, F_SETFL, O_NONBLOCK);
-    t->gport = sport;
-    t->dport = dport;
-    t->dip = dst;
-    t->rcv_nxt = seq + 1;
-    t->snd_nxt = 0x1000u + (uint32_t)now_ms();
-    t->snd_una = t->snd_nxt;
-    t->state = T_CONNECTING;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_port = htons(dport);
-    a.sin_addr.s_addr = htonl(dst == GW_IP ? 0x7F000001u : dst);
-    if (connect(t->fd, (struct sockaddr *)&a, sizeof a) < 0 && errno != EINPROGRESS) {
-      tcp_seg(v, n, t, 0x14, NULL, 0, 0);                  /* RST|ACK */
-      tcp_close(t);
-    }
-    t->last = now_ms();
+    if ((flags & 0x12) == 0x02)
+      tcp_syn(v, n, s, hl, dst, sport, dport);
+    else
+      tcp_reset(v, n, dst, dport, sport, flags, seq, ack, dlen);
     return;
   }
   t->last = now_ms();
   if (flags & 4) {
-    tcp_close(t);
+    tcp_free(t);
+    return;
+  }
+  if (flags & 2) {
+    /* a SYN again: our SYN-ACK was lost (or this is a new connection on the same ports) */
+    if (t->state == T_CONNECTING)
+      return;                                             /* answered when the host's connect ends */
+    if (seq + 1 == t->rcv_nxt && t->state == T_SYNACK) {
+      tcp_seg(v, n, t, 0x12, t->iss, NULL, 0);
+      return;
+    }
+    if (seq + 1 != t->rcv_nxt) {                          /* a new connection: the old one is over */
+      tcp_seg(v, n, t, 0x14, t->snd_nxt, NULL, 0);
+      tcp_free(t);
+      tcp_syn(v, n, s, hl, dst, sport, dport);
+    }
     return;
   }
   if (t->state == T_CONNECTING)
-    return;                                                 /* the SYN will be answered when connected */
-  if ((flags & 16) != 0) {
-    if ((int32_t)(ack - t->snd_una) > 0 && (int32_t)(ack - t->snd_nxt) <= 0) {
-      t->snd_una = ack;
-      if (t->snd_una == t->snd_nxt)
-        t->pending_len = 0;
+    return;
+  if ((flags & 0x10) != 0) {
+    uint32_t top = t->snd_una + t->sb_len + (t->fin_sent ? 1u : 0u);
+
+    if (t->state == T_SYNACK) {
+      if (ack != t->iss + 1)
+        return;
+      t->state = T_ESTAB;
+      t->snd_una = t->snd_nxt = t->iss + 1;
+      t->sent_at = 0;
+      t->rto = RTO_MIN;
     }
+    if ((int32_t)(ack - t->snd_una) > 0 && (int32_t)(ack - top) <= 0) {
+      uint32_t done = ack - t->snd_una;
+
+      if (t->fin_sent && ack == top)
+        t->fin_acked = true;
+
+      if (done > t->sb_len)
+        done = t->sb_len;                                 /* the rest is our FIN */
+      t->sb_head = (t->sb_head + done) % SBUF;
+      t->sb_len -= done;
+      t->snd_una = ack;
+      if ((int32_t)(t->snd_nxt - ack) < 0)
+        t->snd_nxt = ack;
+      t->dupacks = 0;
+      t->rto = RTO_MIN;
+      t->sent_at = t->snd_nxt != t->snd_una ? now_ms() : 0;
+      wake(n);                                            /* room in sbuf: read the host again */
+    } else if (ack == t->snd_una && dlen == 0 && t->snd_nxt != t->snd_una && be16(s + 14) == t->snd_wnd) {
+      if (++t->dupacks == 3) {
+        t->snd_nxt = t->snd_una;                          /* fast retransmit: go back */
+        t->dupacks = 0;
+        n->n_rexmit++;
+      }
+    }
+    t->snd_wnd = be16(s + 14);
   }
   if (dlen > 0) {
     if (seq == t->rcv_nxt) {
-      ssize_t w = send(t->fd, s + hl, dlen, 0);
+      size_t take = dlen;
 
-      if (w > 0) {
-        t->rcv_nxt += (uint32_t)w;
-        tcp_seg(v, n, t, 0x10, NULL, 0, t->snd_nxt);
-      }
-    } else {
-      tcp_seg(v, n, t, 0x10, NULL, 0, t->snd_nxt);          /* out of order: say what we want */
+      if (take > RBUF - t->rb_len)
+        take = RBUF - t->rb_len;
+      for (size_t k = 0; k < take; k++)
+        t->rbuf[(t->rb_head + t->rb_len + k) % RBUF] = s[hl + k];
+      t->rb_len += (unsigned)take;
+      t->rcv_nxt += (uint32_t)take;
+      if (take != 0)
+        wake(n);
     }
+    need_ack = true;                                      /* in order or not: say what we want */
   }
-  if ((flags & 1) != 0 && seq + (uint32_t)dlen == t->rcv_nxt) {
+  if ((flags & 1) != 0 && !t->guest_fin && seq + (uint32_t)dlen == t->rcv_nxt) {
     t->rcv_nxt++;
     t->guest_fin = true;
-    shutdown(t->fd, SHUT_WR);
-    tcp_seg(v, n, t, 0x10, NULL, 0, t->snd_nxt);
+    need_ack = true;
+    wake(n);
   }
-  if (t->fin_sent && t->guest_fin && t->snd_una == t->snd_nxt)
-    tcp_close(t);
+  tcp_push(v, n, t);
+  if (need_ack)
+    tcp_seg(v, n, t, 0x10, t->snd_nxt, NULL, 0);
 }
 
 /* --- from the guest -------------------------------------------------------------------------------- */
@@ -445,6 +765,8 @@ void vnet_tx(vm_t *v, const uint8_t *f, size_t len)
   total = be16(ip + 2);
   if (total + 14 > len || ihl < 20 || ihl > total)
     return;
+  if ((be16(ip + 6) & 0x3FFF) != 0)
+    return;                                                /* a fragment: the guest's MTU is ours, so none come */
   switch (ip[9]) {
   case 17:
     udp_out(v, n, ip, ip + ihl, total - ihl);
@@ -471,87 +793,168 @@ void vnet_tx(vm_t *v, const uint8_t *f, size_t len)
   }
 }
 
+/* The guest has given receive buffers (it notified the receive queue): the backlog goes, then
+ * whatever TCP was holding back.  Lock held. */
+void vnet_rx_ready(vm_t *v)
+{
+  net_t *n = v->net;
+
+  if (n == NULL || n->bl_r == n->bl_w)
+    return;
+  if (!backlog_flush(v, n))
+    return;
+  for (int i = 0; i < NTCP; i++)
+    if (n->tcp[i].state == T_ESTAB)
+      tcp_push(v, n, &n->tcp[i]);
+}
+
 /* --- the host's side --------------------------------------------------------------------------------- */
+
+static void tcp_service(vm_t *v, net_t *n, tcp_t *t, uint64_t now)
+{
+  if (t->state == T_CONNECTING) {
+    struct pollfd p = { t->fd, POLLOUT, 0 };
+
+    if (poll(&p, 1, 0) > 0) {
+      int err = 0;
+      socklen_t l = sizeof err;
+
+      getsockopt(t->fd, SOL_SOCKET, SO_ERROR, &err, &l);
+      if (err != 0 || (p.revents & (POLLERR | POLLHUP)) != 0) {
+        tcp_seg(v, n, t, 0x14, 0, NULL, 0);
+        tcp_free(t);
+        return;
+      }
+      t->state = T_SYNACK;
+      tcp_seg(v, n, t, 0x12, t->iss, NULL, 0);            /* SYN|ACK */
+      t->sent_at = now;
+    } else if (now - t->last > 30000) {
+      tcp_seg(v, n, t, 0x14, 0, NULL, 0);
+      tcp_free(t);
+    }
+    return;
+  }
+  if (t->state == T_SYNACK) {
+    if (t->sent_at != 0 && now - t->sent_at >= t->rto) {
+      tcp_seg(v, n, t, 0x12, t->iss, NULL, 0);
+      t->sent_at = now;
+      t->rto = t->rto * 2 > RTO_MAX ? RTO_MAX : t->rto * 2;
+      n->n_rexmit++;
+    }
+    if (now - t->last > 60000) {
+      tcp_seg(v, n, t, 0x14, t->iss + 1, NULL, 0);
+      tcp_free(t);
+    }
+    return;
+  }
+  /* the guest's data to the host */
+  while (t->rb_len != 0) {
+    unsigned m = t->rb_len;
+    ssize_t  w;
+    bool     opened = t->rb_len == RBUF;
+
+    if (m > RBUF - t->rb_head)
+      m = RBUF - t->rb_head;
+    w = send(t->fd, t->rbuf + t->rb_head, m, 0);
+    if (w <= 0) {
+      if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        tcp_seg(v, n, t, 0x14, t->snd_nxt, NULL, 0);
+        tcp_free(t);
+        return;
+      }
+      break;
+    }
+    t->rb_head = (t->rb_head + (unsigned)w) % RBUF;
+    t->rb_len -= (unsigned)w;
+    if (opened || t->rb_len == 0)
+      tcp_seg(v, n, t, 0x10, t->snd_nxt, NULL, 0);        /* a window update */
+  }
+  if (t->guest_fin && t->rb_len == 0 && !t->host_shut) {
+    shutdown(t->fd, SHUT_WR);
+    t->host_shut = true;
+  }
+  /* the host's data to the guest */
+  while (!t->host_eof && t->sb_len < SBUF) {
+    unsigned at = (t->sb_head + t->sb_len) % SBUF;
+    unsigned room = SBUF - t->sb_len;
+    ssize_t  r;
+
+    if (room > SBUF - at)
+      room = SBUF - at;
+    r = recv(t->fd, t->sbuf + at, room, 0);
+    if (r > 0) {
+      t->sb_len += (unsigned)r;
+      t->last = now;
+    } else if (r == 0) {
+      t->host_eof = true;
+    } else {
+      if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        tcp_seg(v, n, t, 0x14, t->snd_nxt, NULL, 0);
+        tcp_free(t);
+        return;
+      }
+      break;
+    }
+  }
+  /* a timeout: go back to the oldest unacknowledged byte (or probe a shut window) */
+  if (t->sent_at != 0 && now - t->sent_at >= t->rto) {
+    t->snd_nxt = t->snd_una;
+    t->sent_at = 0;
+    t->rto = t->rto * 2 > RTO_MAX ? RTO_MAX : t->rto * 2;
+    n->n_rexmit++;
+    if (t->snd_wnd == 0 && t->sb_len != 0) {               /* the guest's window is shut: one byte to ask */
+      uint8_t b = t->sbuf[t->sb_head];
+
+      tcp_seg(v, n, t, 0x10, t->snd_una, &b, 1);
+      t->snd_nxt = t->snd_una + 1;
+      t->sent_at = now;
+    }
+  } else if (t->sent_at == 0 && t->snd_wnd == 0 && t->sb_len != 0 && t->snd_nxt == t->snd_una) {
+    t->sent_at = now;                                     /* start the probe timer */
+  }
+  tcp_push(v, n, t);
+  if (t->fin_acked && t->guest_fin && t->rb_len == 0 && t->host_shut) {
+    tcp_free(t);                                          /* both FINs sent and acknowledged */
+    return;
+  }
+  /* idle: half-closed for two minutes, or nothing either way for two hours */
+  if ((t->fin_sent || t->guest_fin) && now - t->last > 120000) {
+    tcp_seg(v, n, t, 0x14, t->snd_nxt, NULL, 0);
+    tcp_free(t);
+  } else if (now - t->last > 7200000) {
+    tcp_seg(v, n, t, 0x14, t->snd_nxt, NULL, 0);
+    tcp_free(t);
+  }
+}
 
 static void service(vm_t *v, net_t *n)
 {
   uint64_t now = now_ms();
 
+  if (n->wake_fd >= 0) {
+    char b[16];
+
+    while (recv(n->wake_fd, b, sizeof b, 0) > 0)
+      ;
+    n->wake_pending = false;
+  }
+  (void)backlog_flush(v, n);
   for (int i = 0; i < NUDP; i++) {
-    udp_t *e = &n->udp[i];
+    udp_t  *e = &n->udp[i];
     ssize_t r;
 
     if (!e->used)
       continue;
-    while ((r = recv(e->fd, n->buf, 1500, 0)) > 0) {
-      NOTE(v, "[net] udp reply %d bytes for port %u", (int)r, e->gport);
+    while ((r = recv(e->fd, n->buf, sizeof n->buf, 0)) > 0)
       udp_send(v, n, e->dip, e->dport, GUEST_IP, e->gport, n->buf, (size_t)r);
-    }
-    if (now - e->last > 60000) {
+    if (now - e->last > (e->dport == 53 ? 15000u : 120000u)) {
       close(e->fd);
       e->used = false;
     }
   }
-  for (int i = 0; i < NTCP; i++) {
-    tcp_t *t = &n->tcp[i];
-
-    if (t->state == T_FREE)
-      continue;
-    if (t->state == T_CONNECTING) {
-      struct pollfd p = { t->fd, POLLOUT, 0 };
-
-      if (poll(&p, 1, 0) > 0) {
-        int err = 0;
-        socklen_t l = sizeof err;
-
-        getsockopt(t->fd, SOL_SOCKET, SO_ERROR, &err, &l);
-        if (err != 0 || (p.revents & (POLLERR | POLLHUP)) != 0) {
-          tcp_seg(v, n, t, 0x14, NULL, 0, 0);
-          tcp_close(t);
-          continue;
-        }
-        tcp_seg(v, n, t, 0x12, NULL, 0, t->snd_nxt);       /* SYN|ACK */
-        t->snd_nxt++;
-        t->snd_una = t->snd_nxt;
-        t->state = T_ESTAB;
-      } else if (now - t->last > 30000) {
-        tcp_close(t);
-      }
-      continue;
-    }
-    /* unacknowledged data: send it again after a while */
-    if (t->pending_len != 0 && t->snd_una != t->snd_nxt) {
-      if (now - t->sent_at > 300) {
-        tcp_seg(v, n, t, 0x18, t->pending, t->pending_len, t->snd_una);
-        t->sent_at = now;
-      }
-      continue;
-    }
-    if (t->pending_len != 0 && t->snd_una == t->snd_nxt)
-      t->pending_len = 0;
-    if (!t->host_eof) {
-      ssize_t r = recv(t->fd, t->pending, MSS, 0);
-
-      if (r > 0) {
-        t->pending_len = (unsigned)r;
-        tcp_seg(v, n, t, 0x18, t->pending, (size_t)r, t->snd_nxt);
-        t->snd_nxt += (uint32_t)r;
-        t->sent_at = now;
-      } else if (r == 0) {
-        t->host_eof = true;
-      }
-    }
-    if (t->host_eof && !t->fin_sent) {
-      tcp_seg(v, n, t, 0x11, NULL, 0, t->snd_nxt);
-      t->snd_nxt++;
-      t->fin_sent = true;
-      t->sent_at = now;
-    }
-    if (t->fin_sent && t->guest_fin && t->snd_una == t->snd_nxt)
-      tcp_close(t);
-    else if (t->fin_sent && now - t->sent_at > 5000)
-      tcp_close(t);
-  }
+  for (int i = 0; i < NTCP; i++)
+    if (n->tcp[i].state != T_FREE)
+      tcp_service(v, n, &n->tcp[i], now);
 }
 
 void vnet_thread(void *arg)
@@ -559,30 +962,81 @@ void vnet_thread(void *arg)
   vm_t *v = arg;
   net_t *n = v->net;
 
+  if (n == NULL)
+    return;
   while (!v->ended && !v->stop_req) {
-    struct pollfd p[NUDP + NTCP];
+    struct pollfd p[1 + NUDP + NTCP];
     int           np = 0;
+    int           wait = 500;
+    uint64_t      now;
 
     osmutex_lock(&v->lock);
+    now = now_ms();
+    if (n->wake_fd >= 0) {
+      p[np].fd = n->wake_fd;
+      p[np].events = POLLIN;
+      np++;
+    } else {
+      wait = 10;
+    }
     for (int i = 0; i < NUDP; i++)
       if (n->udp[i].used) {
         p[np].fd = n->udp[i].fd;
         p[np].events = POLLIN;
         np++;
       }
-    for (int i = 0; i < NTCP; i++)
-      if (n->tcp[i].state == T_ESTAB && !n->tcp[i].host_eof && n->tcp[i].pending_len == 0) {
-        p[np].fd = n->tcp[i].fd;
-        p[np].events = POLLIN;
+    for (int i = 0; i < NTCP; i++) {
+      tcp_t *t = &n->tcp[i];
+      short  ev = 0;
+
+      if (t->state == T_FREE)
+        continue;
+      if (t->state == T_CONNECTING)
+        ev = POLLOUT;
+      else if (t->state == T_ESTAB) {
+        if (!t->host_eof && t->sb_len < SBUF)
+          ev |= POLLIN;
+        if (t->rb_len != 0)
+          ev |= POLLOUT;
+      }
+      if (ev != 0) {
+        p[np].fd = t->fd;
+        p[np].events = ev;
         np++;
       }
+      if (t->sent_at != 0) {                              /* a retransmission timer */
+        int64_t left = (int64_t)(t->sent_at + t->rto) - (int64_t)now;
+
+        if (left < wait)
+          wait = left < 1 ? 1 : (int)left;
+      }
+      if (t->state == T_CONNECTING && wait > 50)
+        wait = 50;
+    }
+    if (n->bl_r != n->bl_w && wait > 10)
+      wait = 10;                                          /* the guest may give buffers without a notify reaching us */
     osmutex_unlock(&v->lock);
-    if (np > 0)
-      (void)poll(p, (nfds_t)np, 20);
-    else
-      vm_sleep_ms(20);
+    (void)poll(p, (nfds_t)np, wait);
     osmutex_lock(&v->lock);
     service(v, n);
     osmutex_unlock(&v->lock);
   }
+}
+
+/* Figures for vm_dump: frames dropped, segments sent again, resets sent. */
+void vnet_stats(vm_t *v, char *buf, size_t size)
+{
+  net_t *n = v->net;
+  int    tcp = 0, udp = 0;
+
+  if (n == NULL) {
+    snprintf(buf, size, "no network");
+    return;
+  }
+  for (int i = 0; i < NTCP; i++)
+    tcp += n->tcp[i].state != T_FREE;
+  for (int i = 0; i < NUDP; i++)
+    udp += n->udp[i].used;
+  snprintf(buf, size, "net tcp %d udp %d backlog %u dropped %llu resent %llu resets %llu", tcp, udp, n->bl_w - n->bl_r,
+           (unsigned long long)n->n_drop, (unsigned long long)n->n_rexmit, (unsigned long long)n->n_rst);
 }
