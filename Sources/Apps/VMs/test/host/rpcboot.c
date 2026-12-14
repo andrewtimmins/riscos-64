@@ -16,7 +16,35 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <time.h>
+
 #include "rpc.h"
+
+/* -realtime: run the machine as c.rpcvm's thread does, against the host's clock. */
+static uint64_t host_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void realtime_run(rpc_t *r, uint64_t secs)
+{
+  uint64_t base = host_ns(), stop = base + secs * 1000000000ull;
+
+  while (host_ns() < stop) {
+    uint64_t host = host_ns() - base, emu = rpc_now(r);
+
+    if (emu > host + 2000000u) {
+      struct timespec ts = { 0, (long)(emu - host > 10000000u ? 10000000u : emu - host) };
+      nanosleep(&ts, NULL);
+      continue;
+    }
+    if (host > emu + 200000000u)
+      rpc_skip(r, host - emu - 200000000u);
+    rpc_run(r, 10000000u);
+  }
+}
 
 static void say(void *ctx, const char *line)
 {
@@ -170,6 +198,63 @@ static unsigned set2(char ch, bool *shift)
   }
 }
 
+/* RPC_WATCH=addr,addr,...: the registers each time the CPU reaches one (the first 20 times). */
+static uint32_t watch_pc[16];
+static unsigned watch_n, watch_hits;
+static int watch_reg = -1;
+static uint32_t watch_last, watch_last_pc;
+static void watch_trace(arm_cpu_t *c)
+{
+  if (getenv("RPC_WATCHZERO") != NULL) {
+    static unsigned n;
+    static uint32_t prev[8];
+    static unsigned at;
+    static uint32_t target = 0, last = 0xFFFFFFFF;
+    if (getenv("RPC_WATCHPREV") != NULL && target == 0)
+      target = (uint32_t)strtoul(getenv("RPC_WATCHPREV"), NULL, 16);
+    /* a jump (not the next word) to the target */
+    if (c->pc == target && last + 4 != c->pc && n++ < 6) {
+      fprintf(stderr, "[watch0] reached 0; before:");
+      for (unsigned k = 0; k < 8; k++)
+        fprintf(stderr, " %08X", prev[(at + k) & 7]);
+      fprintf(stderr, " cpsr %08X\n", arm_sys_cpsr(c));
+    }
+    if (c->pc != last + 4) prev[at++ & 7] = last;
+    last = c->pc;
+  }
+  if (getenv("RPC_WATCHDROP") != NULL) {    /* from the ROM's high addresses down into page zero */
+    static uint32_t lastpc;
+    static unsigned n;
+    if (lastpc >= 0x03000000u && lastpc < 0x04000000u && c->pc < 0x03000000u && n++ < 10)
+      fprintf(stderr, "[drop] %08X -> %08X cpsr %08X r14 %08X\n", lastpc, c->pc, arm_sys_cpsr(c), c->r[14]);
+    lastpc = c->pc;
+  }
+  if (getenv("RPC_WATCH26") != NULL) {
+    static int last = -1;
+    static unsigned n;
+    if ((int)c->r26 != last && n++ < 30)
+      fprintf(stderr, "[watch26] r26 %d at pc %08X cpsr %08X (after %08X)\n", c->r26, c->pc, arm_sys_cpsr(c), watch_last_pc);
+    last = c->r26;
+    watch_last_pc = c->pc;
+  }
+  if (watch_reg >= 0) {
+    if (c->r[watch_reg] != watch_last && watch_hits < 200) {
+      watch_hits++;
+      fprintf(stderr, "[watchreg] r%d %08X -> %08X after pc %08X\n", watch_reg, watch_last, c->r[watch_reg], watch_last_pc);
+      watch_last = c->r[watch_reg];
+    }
+    watch_last_pc = c->pc;
+  }
+  for (unsigned k = 0; k < watch_n; k++)
+    if (c->pc == watch_pc[k] && watch_hits < 20) {
+      watch_hits++;
+      fprintf(stderr, "[watch] pc %08X:", c->pc);
+      for (unsigned j = 0; j < 15; j++)
+        fprintf(stderr, " r%u=%X", j, c->r[j]);
+      fprintf(stderr, " cpsr=%08X\n", arm_sys_cpsr(c));
+    }
+}
+
 static void type_text(rpc_t *r, const char *text)
 {
   for (const char *p = text; *p; p++) {
@@ -243,6 +328,24 @@ int main(int argc, char **argv)
     return 1;
   }
   r->log_aborts = getenv("RPC_ABORTS") != NULL;
+  r->trace_dev = getenv("RPC_DEVLOG") != NULL;
+  if (getenv("RPC_IOLOG") != NULL) {             /* RPC_IOLOG=count,seconds */
+    r->io_log = (unsigned)atoi(getenv("RPC_IOLOG"));
+    r->io_log_after = strchr(getenv("RPC_IOLOG"), ',') ? (uint64_t)atoi(strchr(getenv("RPC_IOLOG"), ',') + 1) * 1000000000ull : 0;
+  }
+  if (getenv("RPC_WATCH26") != NULL || getenv("RPC_WATCHZERO") != NULL || getenv("RPC_WATCHDROP") != NULL)
+    r->cpu.trace = watch_trace;
+  if (getenv("RPC_WATCHREG") != NULL) {
+    watch_reg = atoi(getenv("RPC_WATCHREG"));
+    r->cpu.trace = watch_trace;
+  }
+  if (getenv("RPC_WATCH") != NULL) {
+    for (char *p = getenv("RPC_WATCH"); *p && watch_n < 16; ) {
+      watch_pc[watch_n++] = (uint32_t)strtoul(p, &p, 16);
+      if (*p == ',') p++;
+    }
+    r->cpu.trace = watch_trace;
+  }
   if (script != NULL) {                    /* commands, one a line: run SECS, type TEXT, shot FILE, quit */
     FILE *f = fopen(script, "r");
     char  line[600];
@@ -257,6 +360,8 @@ int main(int argc, char **argv)
       if (!strncmp(line, "run ", 4))
         for (double left = atof(line + 4); left > 0; left -= 0.1)
           rpc_run(r, 100000000u);
+      else if (!strncmp(line, "realtime ", 9))
+        realtime_run(r, (uint64_t)atoi(line + 9));
       else if (!strncmp(line, "type ", 5))
         type_text(r, line + 5);
       else if (!strncmp(line, "shot ", 5))
@@ -289,6 +394,10 @@ int main(int argc, char **argv)
       fclose(f);
     }
   }
+  fprintf(stderr, "[rpcboot] regs:");
+  for (unsigned k = 0; k < 15; k++)
+    fprintf(stderr, " r%u=%08X", k, r->cpu.r[k]);
+  fprintf(stderr, " cpsr=%08X\n", arm_sys_cpsr(&r->cpu));
   snprintf(path, sizeof path, "%s/last.png", out);
   fprintf(stderr, "[rpcboot] end: pc &%08X %s\n", r->cpu.pc, shot(r, path) ? path : "(no display)");
   return 0;
