@@ -185,9 +185,14 @@ def summary_lines(results, pop, mode, stubs, ours, top=40):
     if mode == "current":
         st = [p for p, r in results.items() if r.get("stubbed")]
         L.append("- Packages that start only because libdebstubs stubs a name: %d" % len(st))
-    xonly = [p for p in ok if any(n.startswith(("X11-only", "X11 only", "Vulkan only")) for n in results[p]["notes"])]
-    L.append("- Of those with no static gap, %d need X11 or Vulkan alone (no Wayland or GL path), leaving %d (%s) "
-             "with no gap and a display path we have" % (len(xonly), len(ok) - len(xonly), pct(len(ok) - len(xonly), n)))
+    # X11 programs have a path: Xwayland, rootless, in !UnixGUI since
+    # 27/11/2026 (Doc.Plans.Wayland 16); GLX through libglxegl.so.  Only a
+    # program with Vulkan and no GL or EGL at all has none.
+    x11 = [p for p in ok if any(n.startswith(("X11 toolkit", "X11 program")) for n in results[p]["notes"])]
+    vk = [p for p in ok if any(n.startswith("Vulkan only") for n in results[p]["notes"])]
+    L.append("- Of those with no static gap, %d are X11 programs, which run through our Xwayland (rootless, "
+             "!UnixGUI.xwayland), and %d use Vulkan with no GL or EGL; with a display path we have: %d (%s)"
+             % (len(x11), len(vk), len(ok) - len(vk), pct(len(ok) - len(vk), n)))
     L.append("")
     L.append("Grouped by fix (packages blocked at start / with the gap in all):")
     L.append("")

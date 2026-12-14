@@ -620,11 +620,11 @@ class Checker:
         qt = [v for v in tk_w if v.startswith("Qt")]
         notes = []
         if tk_x and not tk_w:
-            notes.append("X11-only toolkit: " + ", ".join(tk_x))
+            notes.append("X11 toolkit, through Xwayland: " + ", ".join(tk_x))
         elif tk_x:
-            notes.append("also loads X11-only libraries: " + ", ".join(tk_x))
+            notes.append("also loads X11 libraries, through Xwayland: " + ", ".join(tk_x))
         elif x11 and not tk_w:
-            notes.append("X11 only (no Wayland-capable toolkit)")
+            notes.append("X11 program, no Wayland toolkit: through Xwayland")
         if vulkan_only:
             notes.append("Vulkan only (no GL/EGL)")
         if qt:
