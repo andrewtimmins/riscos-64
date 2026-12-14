@@ -404,7 +404,11 @@ static void plan_example(void)
                     "Set Inet$wl0$IPAddr 192.168.1.62\nSet Inet$wl0$IPMask 255.255.255.0\n") != NULL);
   CHECK(strstr(out, "If Boot$OSVersion >= 800 Then Set Inet$wl0$Gateway 192.168.1.1\n") != NULL);
   CHECK(strstr(out, "If Boot$OSVersion >= 800 Then Set Inet$wl0$Resolvers 192.168.1.1\n") != NULL);
-  CHECK(strstr(out, "If Boot$OSVersion >= 800 Then IfConfig -e wl0 metric 50\n") != NULL);
+  CHECK(strstr(out, "If Boot$OSVersion >= 800 Then X IfConfig wl0 metric 50\n") != NULL);
+  /* A driver or an interface missing on this board does not end the boot
+   * (14/12/2026): X before the RMLoad and the metric. */
+  CHECK(strstr(out, "RMEnsure WiFi ") != NULL && strstr(out, " X RMLoad System:Modules.Network.") != NULL);
+  CHECK(strstr(out, "IfConfig -e wl0 metric") == NULL);
   CHECK(strstr(out, "|\nSet Inet$Resolvers 1.1.1.1 9.9.9.9\nSet Alias$InetLoadResolver") != NULL);
   CHECK(strstr(out, "If Boot$OSVersion >= 800 Then Set Inet$ResolversFixed yes\nSet Inet$EtherDevice") != NULL);
   CHECK(strstr(out, "If Boot$OSVersion >= 800 Then Set InetDBase$Path Choices:Internet.,<Inet$Path>files.\n") != NULL);
@@ -427,6 +431,7 @@ static void plan_example(void)
     CHECK(r.nifs == 2 && r.nother == 0 && rw != NULL);
     if (rw != NULL) {
       CHECK(rw->priority == 1 && !rw->dhcp);
+      SAME(rw->module, "WiFi");
       SAME(rw->gateway, "192.168.1.1");
       SAME(rw->servers, "192.168.1.1");
     }
