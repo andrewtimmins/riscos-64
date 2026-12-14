@@ -138,3 +138,12 @@ $(WORK)/vmrun,e1f: $(WORK)/vmrun
 
 clean:
 	rm -rf work
+
+# The Risc PC job on the board without the desktop (test/board/rpcgettest.c): gmake test-board.
+.PHONY: test-board
+test-board: $(WORK)/rpcgettest,e1f
+$(WORK)/rpcgettest,e1f: test/board/rpcgettest.c $(OBJ)/rpcget.o $(OBJ)/rpcdisc.o $(OBJ)/adfsimg.o $(OBJ)/vmzip.o \
+                        $(OBJ)/vmget.o $(OBJ)/vmcat.o $(VMM_OBJ) $(SDK_LIBS) $(ZLIB) | headers
+	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -DARM_SYSTEM -o $(WORK)/rpcgettest $< $(OBJ)/rpcget.o $(OBJ)/rpcdisc.o \
+	  $(OBJ)/adfsimg.o $(OBJ)/vmzip.o $(OBJ)/vmget.o $(OBJ)/vmcat.o $(VMM_OBJ) $(ZLIB)
+	$(CROSS)strip -o $@ $(WORK)/rpcgettest
