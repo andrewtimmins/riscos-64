@@ -1,7 +1,7 @@
 /* mkhd.c: host test of c.adfsimg, c.vmzip and c.rpcdisc: a Risc PC hard disc made from archives as the New VM
  * wizard makes it, to boot with rpcboot -hd and to read back with Tools.adfs.
  *
- *   mkhd <image> <MB> <name> <zip>[:<strip>[:<into>]]...
+ *   mkhd [-old] <image> <MB> <name> <zip>[:<strip>[:<into>]]...     (-old: format F, for RISC OS 3.5 to 3.7)
  *
  * e.g. mkhd hd.img 1024 HardDisc4 HardDisc4.5.30.zip:HardDisc4 PlingSystem.zip:!System:!Boot/Resources/!System
  * (the image is made sparse, as the wizard's qcow2 disc is). */
@@ -32,6 +32,12 @@ int main(int argc, char *argv[])
   uint64_t      bytes;
   rpcdisc_t    *d;
   int           n = 0, r, steps = 0;
+  bool          old = argc > 1 && strcmp(argv[1], "-old") == 0;
+
+  if (old) {
+    argv++;
+    argc--;
+  }
 
   if (argc < 5 || argc > 8) {
     fprintf(stderr, "mkhd <image> <MB> <name> <zip>[:<strip>[:<into>]]...\n");
@@ -73,7 +79,7 @@ int main(int argc, char *argv[])
     perror(argv[1]);
     return 1;
   }
-  d = rpcdisc_new(bytes, argv[3], fwrite_at, out, src, n, &why);
+  d = rpcdisc_new(bytes, argv[3], old, fwrite_at, out, src, n, &why);
   if (d == NULL) {
     fprintf(stderr, "mkhd: %s\n", why);
     return 1;
