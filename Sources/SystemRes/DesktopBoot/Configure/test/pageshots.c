@@ -22,6 +22,7 @@
  * found, the lists' rows, and each page's plain C (the job rules, the
  * firewall's rules and commands, the boot files). */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #include "sndpage.h"
 #include "prntpage.h"
 #include "qpage.h"
+#include "secpage.h"
 
 static FILE *out;
 static ui_item_t items[512];
@@ -1934,8 +1936,73 @@ static void raid(void)
   }
 }
 
+/* --- Security (c.seclayout; Kernel h.security) ---------------------------------- */
+
+static void sc_toolbar_v(const void *m) { sc_toolbar(m); }
+static int  sc_layout_v(const void *m) { return sc_layout(m); }
+static int  sc_dialogue_v(const void *m) { return sc_dialogue(m); }
+
+static void security(void)
+{
+  static sc_model_t m;
+  const char       *why;
+  char              text[2048], key[66];
+  uint8_t           k[32];
+
+  load_messages("SecSetup");
+  memset(&m, 0, sizeof m);
+  m.admin = m.available = m.rd_loaded = m.key_set = true;
+  /* A Pi as shipped: every protection on, signing off; one old program. */
+  sc_from_word(0x3Fu, &m.now);
+  CHECK(sc_word(&m.now) == 0x3Fu && m.now.signing == SC_SIGN_OFF && m.now.on[SC_MODGUARD]);
+  CHECK(sc_add(&m.now, "ADFS::HardDisc4.$.Apps.!OldDraw", &why));
+  CHECK(!sc_add(&m.now, "adfs::harddisc4.$.apps.!olddraw", &why) && strcmp(why, "Already") == 0);
+  CHECK(!sc_add(&m.now, "!OldDraw", &why) && strcmp(why, "BadName") == 0);
+  m.page = m.now;
+  CHECK(sc_same(&m.now, &m.page));
+  shot("security-protections", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  CHECK(showed("Programs cannot run their own code privileged") && showed("Protections"));
+  m.page.on[SC_SAFEBOOT] = false;
+  CHECK(!sc_same(&m.now, &m.page) && sc_word(&m.page) == 0x37u);
+  shot("security-protections-changed", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  CHECK(showed("Changes are used when you click Set."));
+  m.page = m.now;
+  m.section = SC_SEC_EXCEPT;
+  CHECK(sc_add(&m.page, "SCSIFS::Stick.$.!Sunburst", &why));
+  shot("security-exceptions", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  CHECK(showed("!OldDraw") && showed("ADFS::HardDisc4.$.Apps") && showed("!Sunburst"));
+  sc_boot(&m.page, text, sizeof text);
+  CHECK(strstr(text, "X SecException Clear\nX SecException Add ADFS::HardDisc4.$.Apps.!OldDraw\n"
+                                         "X SecException Add SCSIFS::Stick.$.!Sunburst\n") != NULL);
+  sc_remove(&m.page, 0);
+  CHECK(m.page.n == 1 && strcmp(m.page.except[0], "SCSIFS::Stick.$.!Sunburst") == 0);
+  m.page = m.now;
+  m.section = SC_SEC_MODULES;
+  m.page.signing = SC_SIGN_LOG;
+  CHECK(sc_word(&m.page) == 0x13Fu);
+  shot("security-modules", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  m.page = m.now;
+  m.section = SC_SEC_REMOTE;
+  shot("security-remote", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  CHECK(showed("A key is set") && showed("New key"));
+  m.admin = false;
+  m.section = SC_SEC_PROTECT;
+  shot("security-notadmin", SC_WIDTH, sc_toolbar_v, sc_layout_v, &m);
+  CHECK(showed("Only an administrator can change the protections."));
+  m.admin = true;
+  m.editing = true;
+  shot("security-add", SC_DWIDTH, NULL, sc_dialogue_v, &m);
+  for (int i = 0; i < 32; i++)
+    k[i] = (uint8_t)(i * 17);
+  sc_key_text(k, key);
+  CHECK(strlen(key) == 65 && strncmp(key, "00112233", 8) == 0 && key[64] == '\n');
+  sc_from_list("ADFS::4.$.!A\0ADFS::4.$.!B\0", &m.page);
+  CHECK(m.page.n == 2 && strcmp(m.page.except[1], "ADFS::4.$.!B") == 0);
+}
+
 int main(void)
 {
+  security();
   raid();
   theme();
   sound();
