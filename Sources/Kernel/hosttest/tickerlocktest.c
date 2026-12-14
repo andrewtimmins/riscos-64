@@ -169,6 +169,33 @@ int main(void)
   check(!keeps_order(&legacy), "a routine under the RISC OS lock taking a module's lock breaks it");
   check(deadlocks(&legacy, &wimp, 0, 0, -1, -1), "and the model finds the hang");
 
+  /* The Wimp's own mode change (14/12/2026, QEMU stress): Wimp_SetMode
+   * holds the Wimp's lock, the change issues Service_ModeChange, which
+   * takes the RISC OS lock, and desktop_mode_changed composited there,
+   * letting the Wimp's lock go for the blits and taking it again under
+   * the RISC OS lock.  Now the composite is made after the service call
+   * has returned. */
+  {
+    script_t old_way = { { 0 }, 0 }, new_way = { { 0 }, 0 };
+
+    add(&old_way, MOD);                   /* Wimp_SetMode */
+    add(&old_way, RISC);                  /* Service_ModeChange */
+    add(&old_way, -MOD);                  /* composite_pass: the blits */
+    add(&old_way, MOD);                   /* and the lock again */
+    add(&old_way, -RISC);
+    add(&old_way, -MOD);
+    add(&new_way, MOD);
+    add(&new_way, RISC);
+    add(&new_way, -RISC);                 /* the service call returns */
+    add(&new_way, -MOD);                  /* int_setmode's composite: the blits */
+    add(&new_way, MOD);
+    add(&new_way, -MOD);
+    check(!keeps_order(&old_way), "compositing inside Service_ModeChange breaks the order");
+    check(deadlocks(&old_way, &wimp, 0, 0, -1, -1), "and the model finds the 1653 s stall");
+    check(keeps_order(&new_way), "compositing after the service call keeps it");
+    check(!deadlocks(&new_way, &wimp, 0, 0, -1, -1), "and no interleaving stops");
+  }
+
   if (failures != 0)
     return 1;
   printf("tickerlocktest: the ticker's locks and their order against a module's lock: all passed\n");
