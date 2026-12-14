@@ -18,7 +18,8 @@ answer = os.environ.get('ANSWER', '')
 def call(conn, sender, path, iface, method, params, inv):
     parent, title, opts = params.unpack()
     name = opts.get('current_name', '')
-    log.write('%s title=%s current_name=%s\n' % (method, title, name))
+    cur = bytes(opts.get('current_file', b'')).rstrip(b'\0').decode()
+    log.write('%s title=%s current_name=%s current_file=%s\n' % (method, title, name, cur))
     token = opts.get('handle_token', 't')
     req = '/org/freedesktop/portal/desktop/request/%s/%s' % (
         sender[1:].replace('.', '_'), token)

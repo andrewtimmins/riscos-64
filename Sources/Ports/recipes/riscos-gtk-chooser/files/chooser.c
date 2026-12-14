@@ -35,10 +35,31 @@
  * installed) as far as get_files: GTK 3's ABI is frozen. */
 typedef struct {
   GTypeInterface base_iface;
-  gpointer       set_current_folder, get_current_folder, set_current_name, get_current_name,
-                 select_file, unselect_file, select_all, unselect_all;
+  gpointer       set_current_folder, get_current_folder, set_current_name, get_current_name;
+  gboolean     (*select_file)(GtkFileChooser *, GFile *, GError **);
+  gpointer       unselect_file, select_all;
+  void         (*unselect_all)(GtkFileChooser *);
   GSList      *(*get_files)(GtkFileChooser *);
 } chooser_iface_t;
+
+static gboolean (*orig_select_file)(GtkFileChooser *, GFile *, GError **);
+static void     (*orig_unselect_all)(GtkFileChooser *);
+static GQuark     file_quark;
+
+/* gtk_file_chooser_set_file (a document saved again) is unselect_all and
+ * select_file; the dialog shows the name only once its folder is read,
+ * so the file is noted here for the portal's current_file. */
+static gboolean chooser_select_file(GtkFileChooser *fc, GFile *file, GError **error)
+{
+  g_object_set_qdata_full(G_OBJECT(fc), file_quark, g_object_ref(file), g_object_unref);
+  return orig_select_file(fc, file, error);
+}
+
+static void chooser_unselect_all(GtkFileChooser *fc)
+{
+  g_object_set_qdata(G_OBJECT(fc), file_quark, NULL);
+  orig_unselect_all(fc);
+}
 
 static void (*orig_show)(GtkWidget *);
 static GSList *(*orig_get_files)(GtkFileChooser *);
@@ -137,9 +158,12 @@ static void chooser_show(GtkWidget *w)
     g_object_unref(folder);
   }
   if (action == GTK_FILE_CHOOSER_ACTION_SAVE) {
-    char *name = gtk_file_chooser_get_current_name(fc);
+    GFile *file = g_object_get_qdata(G_OBJECT(w), file_quark);
+    char  *name = gtk_file_chooser_get_current_name(fc);
 
-    if (name != NULL && name[0] != 0)
+    if (file != NULL)
+      (void)gtk_file_chooser_set_file(GTK_FILE_CHOOSER(native), file, NULL);
+    else if (name != NULL && name[0] != 0)
       gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(native), name);
     g_free(name);
   }
@@ -175,4 +199,9 @@ G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv)
   wc->show = chooser_show;
   orig_get_files = iface->get_files;
   iface->get_files = chooser_get_files;
+  file_quark = g_quark_from_static_string("riscos-chooser-file");
+  orig_select_file = iface->select_file;
+  iface->select_file = chooser_select_file;
+  orig_unselect_all = iface->unselect_all;
+  iface->unselect_all = chooser_unselect_all;
 }

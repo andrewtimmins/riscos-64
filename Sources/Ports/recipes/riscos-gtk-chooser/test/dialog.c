@@ -6,7 +6,8 @@
 
 int main(int argc, char **argv)
 {
-  int save = argc > 1 && strcmp(argv[1], "save") == 0;
+  int resave = argc > 1 && strcmp(argv[1], "resave") == 0;
+  int save = resave || (argc > 1 && strcmp(argv[1], "save") == 0);
   GtkWidget *d;
   int r;
   char *f;
@@ -16,7 +17,12 @@ int main(int argc, char **argv)
                                   save ? GTK_FILE_CHOOSER_ACTION_SAVE : GTK_FILE_CHOOSER_ACTION_OPEN,
                                   "_Cancel", GTK_RESPONSE_CANCEL,
                                   save ? "_Save" : "_Open", GTK_RESPONSE_ACCEPT, NULL);
-  if (save)
+  if (resave) {
+    GFile *old = g_file_new_for_path("/tmp/old.txt");
+
+    gtk_file_chooser_set_file(GTK_FILE_CHOOSER(d), old, NULL);
+    g_object_unref(old);
+  } else if (save)
     gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d), "Untitled.txt");
   r = gtk_dialog_run(GTK_DIALOG(d));
   f = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(d));

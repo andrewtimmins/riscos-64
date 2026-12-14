@@ -22,5 +22,6 @@ check() { # name expected-output-pattern expected-log-pattern mode answer
 }
 check save-ok 'response=-3 file=/tmp/a b.txt mapped=0' '^SaveFile title=Save Document current_name=Untitled.txt' save '/tmp/a b.txt'
 check open-ok 'response=-3 file=/tmp/x.txt mapped=0' '^OpenFile title=Open Document' open /tmp/x.txt
+check resave 'response=-3 file=/tmp/new.txt mapped=0' '^SaveFile title=Save Document current_name= current_file=/tmp/old.txt' resave /tmp/new.txt
 check save-cancel 'response=-6 file=\(none\) mapped=0' '^SaveFile' save ''
 exit $fail
