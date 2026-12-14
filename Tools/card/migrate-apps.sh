@@ -161,18 +161,10 @@ for pair in AppsUnix:Linux AppsWin:Windows; do
     say "KEEP $old: it still holds $left (see CLASH above), so it stays a folder"
     continue
   fi
-  say "LINK $old to Apps/$new (a symbolic link on ADFS G; a folder with a ReadMe on FatFS)"
+  say "REMOVE $old (its applications are in Apps/$new now)"
   [ "$MODE" = apply ] || continue
   rm -f "$src/ReadMe" "$src/ReadMe,fff"
-  if rmdir "$src" && ln -s "Apps/$new" "$src" 2>/dev/null; then
-    say "LINKED $old"
-  else
-    mkdir -p "$src"
-    printf '%s\n' "$old has moved: its applications are in \$.Apps.$new now." \
-      "This folder is kept for one release, so that anything that still looks" \
-      "here finds this note; the next release deletes it." > "$src/ReadMe,fff"
-    say "README $old (this filing system has no links)"
-  fi
+  rmdir "$src" && say "REMOVED $old"
 done
 say "END $moved moved, $problems problems"
 [ "$problems" -eq 0 ]

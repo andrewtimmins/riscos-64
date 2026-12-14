@@ -273,7 +273,7 @@ From RISC OS Open's HardDisc4 5.30, already recorded in components as Apache-2.0
 | Apps.Diversions | Blocks, Flasher, Hopper, Madness, MemNow, Meteors, MineHunt, Patience, Puzzle |
 | Apps.Utilities | ChangeFSI, ShowScrap, SparkFS (the read-only free one), Patch |
 | Apps.Printing | FontPrint, PrintEdit, Printers |
-| Apps (HardDisc4's own) | Maestro, CloseUp, Omni |
+| Apps (HardDisc4's own) | Maestro, CloseUp (Omni dropped 14/12: our file sharing replaces it) |
 
 Documents.Music and Documents.UserGuide go into $.Documents. All of this is about 8 MB.
 
