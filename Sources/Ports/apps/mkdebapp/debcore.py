@@ -552,6 +552,23 @@ def entry_score(package, entry, keys):
 X11_GTK3 = ("libgtk-3.so.0", "libgdk-3.so.0", "libcairo.so.2")
 
 
+def forces_env(paths, var, value):
+    """forces_gdk_x11's test for any variable: the first of paths holding
+    var and value as whole strings, or None."""
+    def has(data, word):
+        return (b"\0" + word.encode() + b"\0") in data or \
+               (b"\0\0\0\0" + word.encode("utf-32-le") + b"\0\0\0\0") in data
+    for q in paths:
+        try:
+            with open(q, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if data[:4] == b"\x7fELF" and has(data, var) and has(data, value):
+            return os.path.basename(q)
+    return None
+
+
 def forces_gdk_x11(paths):
     """Whether one of a program's own files sets GDK's backend to X itself:
     it holds the two strings "GDK_BACKEND" and "x11", each whole, as C or
@@ -1162,6 +1179,33 @@ def build(a):
                     continue
                 stage(root, p, os.path.join(A, "lib", so))
                 kept.append(so)
+    # A library a carried one needs that Debian keeps in a private directory
+    # of the multiarch lib, found there through its RUNPATH: libproxy.so.1
+    # (0.5) needs libpxbackend-1.0.so from /usr/lib/aarch64-linux-gnu/libproxy,
+    # a directory LIB_DROP leaves out (it held 0.4's plug-ins).  Without it
+    # every program that loads libproxy ended at once (Falkon on the Pi 5,
+    # 14/12/2026: exit 127).  Carried in lib by its soname, where the
+    # application's LD_LIBRARY_PATH (and !UnixGUI's shared lib) finds it.
+    subs = {}
+    for f in glob.glob(os.path.join(root, MULTI, "*", "*.so*")):
+        if not os.path.isdir(f):
+            r = resolve(root, f)
+            i = elf_info(r) if r else None
+            if i and i[0]:
+                subs.setdefault(i[0], f)
+    # From the libraries carried and the programs in bin (Inkscape's
+    # libinkscape_base.so, in /usr/lib/aarch64-linux-gnu/inkscape, found by
+    # bin/inkscape's RUNPATH: "Error loading shared library", 14/12/2026).
+    todo = [os.path.join(A, "lib", so) for so in kept] + \
+        [os.path.join(A, "bin", f) for f in os.listdir(os.path.join(A, "bin"))]
+    while todo:
+        i = elf_info(todo.pop())
+        for so in i[1] if i else []:
+            if so in subs and so not in provided and not os.path.exists(os.path.join(A, "lib", so)):
+                stage(root, subs[so], os.path.join(A, "lib", so))
+                kept.append(so)
+                todo.append(os.path.join(A, "lib", so))
+                note("%s: from %s, which its RUNPATH names" % (so, os.path.dirname(os.path.relpath(subs[so], root))))
     for so, pkg, f in borrowed:
         shutil.copy(f, os.path.join(A, "lib", so))
         kept.append(so)
@@ -1250,7 +1294,13 @@ def build(a):
 
     emit("STAGE", "Making its settings, icon and files")
     # GSettings: the schemas of everything carried, compiled with GTK's.
-    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+    # With the enumerations they name (*.enums.xml: GNOME Web's), without
+    # which glib-compile-schemas leaves the schema out and says nothing
+    # unless --strict, and the program aborts at its first g_settings_new
+    # ("Settings schema 'org.gnome.Epiphany.state' is not installed", Pi 5,
+    # 14/12/2026).
+    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+        glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.enums.xml"))
     if schemas:
         sd = os.path.join(work, "schemas")
         shutil.rmtree(sd, ignore_errors=True)
@@ -1260,7 +1310,8 @@ def build(a):
             if n in ar.pk:
                 x = os.path.join(work, "x-" + n)
                 purepy.deb_extract(ar.deb(n), x)
-                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+                    glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.enums.xml"))
         for s in schemas:
             shutil.copy(s, sd)
         for s in glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.override")):
@@ -1394,8 +1445,28 @@ def build(a):
         "electron": any(os.path.basename(p) in ("chrome-sandbox", "libffmpeg.so") for p in app_files) or
                     a.package.startswith("chromium"),
     }
+    # The program's own NEEDED decides between Qt 5 and Qt 6 when the
+    # closure carries both: Krita (Qt 5) was given Qt 6's plug-in paths and
+    # found no platform plug-in it could load (Pi 5, 14/12/2026).
+    prog_needed = set((elf_info(real) or (None, []))[1]) if head[:4] == b"\x7fELF" else set()
+    if flags["qt5"] and flags["qt6"]:
+        if "libQt5Core.so.5" in prog_needed and "libQt6Core.so.6" not in prog_needed:
+            flags["qt6"] = False
+        elif "libQt6Core.so.6" in prog_needed and "libQt5Core.so.5" not in prog_needed:
+            flags["qt5"] = False
     x11_only = flags["x11"] and not flags["wayland"] and not (flags["gtk3"] or flags["gtk4"] or flags["qt5"] or
                                                                flags["qt6"] or flags["sdl"])
+    # GTK 2 has no Wayland backend: a GTK 2 program is an X program whatever
+    # else its closure carries (mtpaint: "cannot open display", 14/12/2026).
+    own_elves = sorted(p for p in app_elves if os.path.basename(p) in {os.path.basename(f) for n in own for f in files[n]})
+    if any("libgtk-x11-2.0.so.0" in ((elf_info(p) or (None, []))[1]) for p in own_elves):
+        x11_only = True
+        note("GTK 2: X only, on the WaylandServer's Xwayland (X11=yes)")
+    # A Qt program that sets QT_QPA_PLATFORM=xcb itself (Krita) draws on X.
+    qt_xcb = (flags["qt5"] or flags["qt6"]) and forces_env(own_elves, "QT_QPA_PLATFORM", "xcb")
+    if qt_xcb:
+        x11_only = True
+        note("%s sets QT_QPA_PLATFORM=xcb itself: X, on the WaylandServer's Xwayland (X11=yes)" % qt_xcb)
     if x11_only:
         note("X11 only: the program draws through Xlib, on the WaylandServer's Xwayland (X11=yes)")
     # GTK 3 on X: a program whose own code sets GDK_BACKEND=x11 (KiCad), or
@@ -1409,10 +1480,16 @@ def build(a):
         note("%s names GDK_BACKEND and x11, but quirks/%s/no-x11 says it is Chromium's (Ozone on Wayland): no lib/x11" % (forced, a.package))
         forced = None
     gtk_x11 = bool(forced) or os.path.exists(os.path.join(HERE, "quirks", a.package, "x11"))
-    if gtk_x11:
+    # An X program that draws with cairo (GTK 2's, i3, gbsplay) needs
+    # cairo's Xlib and XCB surfaces, which ours (Wayland and images only)
+    # has not: Debian's cairo in lib/x11 too, as for GTK 3 on X (abicheck,
+    # cairo_xlib_surface_create 190 applications, 14/12/2026).
+    x11_seed = list(X11_GTK3) if gtk_x11 else \
+        ["libcairo.so.2"] if x11_only and "libcairo.so.2" in needed else []
+    if x11_seed:
         X = os.path.join(A, "lib", "x11")
         os.makedirs(X, exist_ok=True)
-        todo, seen, xlibs = list(X11_GTK3), set(), {}
+        todo, seen, xlibs = list(x11_seed), set(), {}
         while todo:
             so = todo.pop(0)
             if so in seen:
@@ -1420,7 +1497,7 @@ def build(a):
             seen.add(so)
             pkg = next((n for n in sorted(ar.sonames.get(so, ())) if n in ar.pk), None)
             if not pkg:
-                note("MISSING soname %s (GTK 3 on X needs it; no Debian package has it)" % so)
+                note("MISSING soname %s (lib/x11 needs it; no Debian package has it)" % so)
                 continue
             x = os.path.join(work, "x11-" + pkg)
             if not os.path.isdir(x):
@@ -1434,7 +1511,7 @@ def build(a):
             xlibs[so] = os.path.join(X, so)
             if pkg not in order:
                 order.append(pkg)
-                why[pkg] = "GTK 3 on X (lib/x11)"
+                why[pkg] = "X (lib/x11)"
                 files.setdefault(pkg, [])
                 cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
                 if os.path.exists(cp):
@@ -1452,9 +1529,9 @@ def build(a):
             shutil.copy(os.path.join(prebuilt, "libepoxyglx.so"), eg)
         else:
             note("MISSING libepoxyglx.so (no compiler and no prebuilt one): Debian's GDK will not load")
-        note("GTK 3 on X (%s): lib/x11 has Debian's %s" % (
-            "%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package,
-            " ".join(sorted(xlibs))))
+        note("%s: lib/x11 has Debian's %s" % (
+            "GTK 3 on X (%s)" % ("%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package)
+            if gtk_x11 else "cairo on X", " ".join(sorted(xlibs))))
         # What those ask for that nothing gives is stubbed with the rest.
         # What they define is not taken out of the stubs: without X the
         # application's own libraries still import it.  With X the launcher
@@ -1577,6 +1654,19 @@ def build(a):
         # namespaces), no GPU process, as !Chromium runs.
         L += ["  export QTWEBENGINE_DISABLE_SANDBOX=1",
               '  export QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu --no-zygote"']
+        # Its helper program and data where the application carries them:
+        # Qt looks in /usr/lib/qt6/libexec and /usr/share/qt6, which are not
+        # mapped (Qt's directories go by environment variables), and ended
+        # with "could not find QtWebEngineProcess" (Falkon, 14/12/2026).
+        for q in ("qt6", "qt5"):
+            for lx in ("lib/usrlib-%s/libexec" % q, "lib/%s/libexec" % q, "libexec/%s" % q):
+                if os.path.exists(os.path.join(A, lx, "QtWebEngineProcess")):
+                    L.append("  export QTWEBENGINEPROCESS_PATH=$A/%s/QtWebEngineProcess" % lx)
+                    break
+            if os.path.isdir(os.path.join(A, "share", q, "resources")):
+                L.append("  export QTWEBENGINE_RESOURCES_PATH=$A/share/%s/resources" % q)
+            if os.path.isdir(os.path.join(A, "share", q, "translations", "qtwebengine_locales")):
+                L.append("  export QTWEBENGINE_LOCALES_PATH=$A/share/%s/translations/qtwebengine_locales" % q)
     if flags["gst"]:
         L += ["  export GST_PLUGIN_SYSTEM_PATH_1_0=$A/lib/gstreamer-1.0 GST_REGISTRY_1_0=$XDG_CACHE_HOME/gst-registry.bin",
               "  [ -x $A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner ] && export GST_PLUGIN_SCANNER_1_0=$A/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"]

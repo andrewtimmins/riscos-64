@@ -20,6 +20,7 @@
 #                names ending ",xxx")
 #   cpustest     riscos64/syscalls/src/internal/pthread_cpus.h
 #   obstacktest  riscos64/syscalls/ldso/riscos64/glibc_obstack.c
+#   argptest     riscos64/syscalls/ldso/riscos64/glibc_argp.c (against the host glibc)
 #   ftstest      riscos64/syscalls/ldso/riscos64/glibc_fts.c
 #   enttest      riscos64/syscalls/ldso/riscos64/glibc_ent.c (against the host glibc)
 #   regextest    riscos64/syscalls/ldso/riscos64/glibc_regex.c (against the host glibc)
@@ -32,7 +33,7 @@ CC     ?= cc
 CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Iinc
 
 .PHONY: all clean
-GLIBC_TESTS := obstacktest ftstest enttest regextest resolvtest sweeptest
+GLIBC_TESTS := obstacktest argptest ftstest enttest regextest resolvtest sweeptest
 LDSO := ../../riscos64/syscalls/ldso/riscos64
 
 all: work/getenvtest work/namestest work/cpustest work/idnatest $(GLIBC_TESTS:%=work/%)
@@ -62,6 +63,7 @@ work/cpustest: cpustest.c ../../riscos64/syscalls/src/internal/pthread_cpus.h
 
 work/obstacktest: obstacktest.c $(LDSO)/glibc_obstack.c
 work/ftstest: ftstest.c $(LDSO)/glibc_fts.c
+work/argptest: argptest.c $(LDSO)/glibc_argp.c
 work/enttest: enttest.c $(LDSO)/glibc_ent.c
 work/regextest: regextest.c $(LDSO)/glibc_regex.c
 work/resolvtest: resolvtest.c $(LDSO)/glibc_resolv.c inc/src/network/lookup.h
