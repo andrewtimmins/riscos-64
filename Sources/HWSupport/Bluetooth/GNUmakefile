@@ -31,7 +31,7 @@ KERNELLIB     := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap lat
+SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap
 OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
 
