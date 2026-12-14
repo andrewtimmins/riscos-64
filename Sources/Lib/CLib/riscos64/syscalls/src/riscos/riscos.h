@@ -128,6 +128,13 @@ hidden void __riscos_sem_undo_all(void);
  * for and of theirs (OS_Process 5's R5): times, getrusage. */
 hidden long __riscos_children_cpu_ns(void);
 
+/* sys_system.c: uname answers as Linux (sysname "Linux", release
+ * "6.6.0-riscos64") when __riscos_linux_uname is set, by the loader in
+ * glibc mode; __riscos_uname_linux always does (linuxcode.c). */
+struct utsname;
+extern hidden int __riscos_linux_uname;
+hidden long __riscos_uname_linux(struct utsname *u);
+
 hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_dir(long n, long a, long b, long c, long d, long e, long f);
 hidden long __riscos_sys_memory(long n, long a, long b, long c, long d, long e, long f);

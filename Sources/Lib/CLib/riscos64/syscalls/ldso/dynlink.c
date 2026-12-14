@@ -157,6 +157,8 @@ static char *env_path, *sys_path;
 /* RiscOS-64: glibc mode (above).  __libc_stack_end is the front door's
  * (ldso/riscos64/glibc_misc.c). */
 static int glibc_mode;
+/* RiscOS-64: src/riscos/sys_system.c; set in glibc mode. */
+extern hidden int __riscos_linux_uname;
 
 /* RiscOS-64: LD_DEBUG=statistics, as glibc's ld.so names it: the loader
  * prints on standard error, once the program's libraries are relocated
@@ -2444,6 +2446,9 @@ void __dls3(size_t *sp, size_t *auxv)
 		}
 	}
 	if (glibc_mode) __default_stacksize = 8 << 20;
+	/* RiscOS-64: and uname says Linux, as glibc's programs expect
+	 * (src/riscos/sys_system.c, tchrome 14/12/2026). */
+	if (glibc_mode) __riscos_linux_uname = 1;
 
 	if (app.tls.size) {
 		libc.tls_head = tls_tail = &app.tls;

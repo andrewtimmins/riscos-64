@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/utsname.h>
 #include "syscall.h"
 #include "riscos.h"
 
@@ -142,6 +143,9 @@ hidden void __riscos_linux_syscall(uint64_t *b)
 		r = __riscos_syscall(n, a, c1, c2, c3, 0, 0);
 		break;
 	}
+	case SYS_uname:                             /* as the helper's (sys_system.c) */
+		r = __riscos_uname_linux((struct utsname *)a);
+		break;
 #ifdef SYS_io_uring_setup
 	/* io_uring: not here, so its users take their epoll path. */
 	case SYS_io_uring_setup: case SYS_io_uring_enter: case SYS_io_uring_register:

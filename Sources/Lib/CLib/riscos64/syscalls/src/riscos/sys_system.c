@@ -43,6 +43,24 @@ static long random_bytes(void *buffer, size_t length)
 	return n;
 }
 
+/* uname as a Linux program sees it: what LinuxSubsystem's helper gives a
+ * static Linux program (Linux.LinuxSubsystem helper c.helper, uname_call;
+ * Doc.PRM 6 05-LinuxSubsystem), for a program in the loader's glibc mode
+ * (a Debian program, through ld-linux-aarch64.so.1: ldso/dynlink.c sets
+ * __riscos_linux_uname) and for a system call from Linux code in a
+ * native task (linuxcode.c).  Such programs read the release as a Linux
+ * version: Chromium 156 sscanfs it with "%d.%d" and CHECKs for two
+ * numbers (its MREMAP_DONTUNMAP test, needing 5.13), so "RISC OS 8.00"
+ * killed every child it started (tchrome, 14/12/2026).  Our own programs
+ * keep "RISC OS". */
+hidden int __riscos_linux_uname;
+
+static void copy(char *to, const char *from, size_t size)
+{
+	strncpy(to, from, size - 1);
+	to[size - 1] = 0;
+}
+
 static long name(struct utsname *u)
 {
 	long r[10];
@@ -58,6 +76,18 @@ static long name(struct utsname *u)
 	rom_string(0, u->release, sizeof u->release);
 	rom_string(2, u->version, sizeof u->version);
 	strcpy(u->machine, "aarch64");
+	return 0;
+}
+
+hidden long __riscos_uname_linux(struct utsname *u)
+{
+	long e = name(u);
+
+	if (e < 0) return e;
+	copy(u->sysname, "Linux", sizeof u->sysname);
+	copy(u->release, "6.6.0-riscos64", sizeof u->release);
+	copy(u->version, "#1 SMP RISC OS 8.00 LinuxSubsystem", sizeof u->version);
+	if (u->domainname[0] == 0) copy(u->domainname, "(none)", sizeof u->domainname);
 	return 0;
 }
 
@@ -286,6 +316,7 @@ hidden long __riscos_sys_system(long n, long a, long b, long c, long d, long e, 
 	case SYS_sysinfo:
 		return system_info((struct sysinfo *)a);
 	case SYS_uname:
+		if (__riscos_linux_uname) return __riscos_uname_linux((struct utsname *)a);
 		return name((struct utsname *)a);
 	case SYS_getuid: return one_id(0);
 	case SYS_geteuid: return one_id(1);
