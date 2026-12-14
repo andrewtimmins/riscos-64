@@ -66,7 +66,7 @@ static void add(script_t *s, int step)
 static script_t timer_script(bool smp_safe)
 {
   script_t s = { { 0 }, 0 };
-  unsigned held = ticker_holds(smp_safe, false);
+  unsigned held = ticker_holds(smp_safe);
 
   if (held & TICKER_LOCK_RISCOS)
     add(&s, RISC);
@@ -148,16 +148,8 @@ int main(void)
   script_t smp = timer_script(true), legacy = timer_script(false), wimp = wimp_script();
 
   /* The rule itself. */
-  check(ticker_holds(true, false) == 0, "an SMP-safe module's routine holds nothing");
-  check(ticker_holds(false, false) == TICKER_LOCK_RISCOS, "a legacy module's holds the RISC OS lock");
-  check(ticker_holds(true, true) == TICKER_LOCK_RISCOS,
-        "a display module's holds the RISC OS lock, SMP-safe or not");
-  check(ticker_display_module("VDU") && ticker_display_module("BCMVideo") &&
-        ticker_display_module("Hourglass") && ticker_display_module("HDMI1Display"),
-        "the display's modules are named");
-  check(!ticker_display_module("VDUX") && !ticker_display_module("VD") &&
-        !ticker_display_module("CPUPerf") && !ticker_display_module(0),
-        "and nothing else is");
+  check(ticker_holds(true) == 0, "an SMP-safe module's routine holds nothing");
+  check(ticker_holds(false) == TICKER_LOCK_RISCOS, "a legacy module's holds the RISC OS lock");
   check(ticker_lock_order_ok(0, TICKER_LOCK_MODULE), "a module's lock with nothing held");
   check(ticker_lock_order_ok(TICKER_LOCK_MODULE, TICKER_LOCK_RISCOS),
         "the RISC OS lock under a module's (a service call under the Wimp's lock)");
@@ -202,19 +194,6 @@ int main(void)
     check(deadlocks(&old_way, &wimp, 0, 0, -1, -1), "and the model finds the 1653 s stall");
     check(keeps_order(&new_way), "compositing after the service call keeps it");
     check(!deadlocks(&new_way, &wimp, 0, 0, -1, -1), "and no interleaving stops");
-  }
-
-  /* A display module's routine holds the RISC OS lock and only tries
-   * its module's lock (the VDU's vdu_trylock), never waiting for it: so
-   * it is modelled as taking no module lock, and no interleaving with
-   * the Wimp stops. */
-  {
-    script_t display = { { 0 }, 0 };
-
-    add(&display, RISC);
-    add(&display, -RISC);
-    check(keeps_order(&display), "a display ticker that only tries its module's lock keeps it");
-    check(!deadlocks(&display, &wimp, 0, 0, -1, -1), "and beside the Wimp nothing stops");
   }
 
   if (failures != 0)
