@@ -241,8 +241,9 @@ static void test_types(void)
         "Btrfs: Linux filesystem");
   check(parttype_for("UFS", 0, &t) && t->mbr == 0xA5u && parttype_gpt_first(t->gpt) == 0x516E7CB6u,
         "UFS: MBR &A5, GPT FreeBSD UFS 516E7CB6-6ECF-11D6-8FF8-00022D09712B");
-  check(parttype_for("ADFS", 0, &t) && t->mbr == 0xDAu && !t->has_gpt,
-        "ADFS G: MBR &DA, and no GPT type made up");
+  check(parttype_for("ADFS", 0, &t) && t->mbr == 0xDAu && t->has_gpt &&
+          parttype_gpt_first(t->gpt) == 0x2A9E86E3u,
+        "ADFS G: MBR &DA, GPT RiscOS-64's 2A9E86E3-ED42-49B5-864A-19D23FD87C8A");
   check(!parttype_for("RAM", 0, &t) && t == NULL, "a filing system with no table type: none");
   check(parttype_matches("FatFS", 0, 0x06, NULL), "FAT16's &06 is left as FAT's");
   check(!parttype_matches("FatFS", 1, 0x0C, NULL), "exFAT on &0C is not exFAT's");
