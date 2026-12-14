@@ -363,6 +363,30 @@ static void test_edid_parse(void)
   EQ(max, 0);
 }
 
+/* The preferred mode's size from block 0's first detailed timing, and
+ * which timed modes may then be set (a desktop scale's larger or slower
+ * made-up timings never; tdrag2, 14/12/2026). */
+static void test_preferred(void)
+{
+  uint8_t  e[128] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+  uint32_t w, h;
+
+  CHECK(!disp_edid_preferred(e, 128, &w, &h), "no detailed timing");
+  /* 1920x1080 at 148.5 MHz: clock 14850 (&3A02), H active &780, V &438. */
+  e[54] = 0x02; e[55] = 0x3A; e[56] = 0x80; e[58] = 0x70; e[59] = 0x38; e[61] = 0x40;
+  CHECK(disp_edid_preferred(e, 128, &w, &h), "a detailed timing");
+  EQ(w, 1920u); EQ(h, 1080u);
+  CHECK(!disp_edid_preferred(e, 64, &w, &h), "too short");
+  CHECK(disp_timed_mode_allowed(1920, 1080, 6000, 1920, 1080), "the preferred mode");
+  CHECK(disp_timed_mode_allowed(1280, 720, 6000, 1920, 1080), "smaller at 60 Hz");
+  CHECK(!disp_timed_mode_allowed(3072, 1728, 2625, 1920, 1080), "125%% made-up mode");
+  CHECK(!disp_timed_mode_allowed(2560, 1440, 3635, 1920, 1080), "150%% made-up mode");
+  CHECK(!disp_timed_mode_allowed(2560, 1440, 6000, 1920, 1080), "larger at 60 Hz");
+  CHECK(!disp_timed_mode_allowed(1280, 720, 3000, 1920, 1080), "smaller and slow");
+  CHECK(disp_timed_mode_allowed(3840, 2160, 3000, 3840, 2160), "a 4K TV's own 30 Hz");
+  CHECK(disp_timed_mode_allowed(3072, 1728, 2625, 0, 0), "nothing known: as before");
+}
+
 /* --- the register model ----------------------------------------------------------- */
 
 #define REGS 8192u
@@ -952,6 +976,7 @@ int main(void)
   test_colour();
   test_planes();
   test_scaled();
+  test_preferred();
   test_edid_parse();
   test_capture_walk();
   test_sequences(false);
