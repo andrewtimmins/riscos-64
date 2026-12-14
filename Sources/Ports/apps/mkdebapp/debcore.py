@@ -952,13 +952,17 @@ def build(a):
             for so in i[1]:
                 needed.setdefault(so, set()).add(os.path.relpath(p, root))
     # Qt draws on Wayland only through its Wayland platform plug-in, which
-    # nothing depends on: added.
-    qtw = [w for so, w in (("libQt5Core.so.5", "qtwayland5"), ("libQt6Core.so.6", "qt6-wayland"))
+    # nothing depends on: added.  So is its xdgdesktopportal platform
+    # theme: Qt's file dialogs as the desktop's Save and Open boxes, where
+    # !UnixGUI's launcher finds the WaylandServer's portal (tappmenu).
+    qtw = [w for so, w in (("libQt5Core.so.5", "qtwayland5"), ("libQt6Core.so.6", "qt6-wayland"),
+                           ("libQt5Core.so.5", "qt5-xdgdesktopportal-platformtheme"),
+                           ("libQt6Core.so.6", "qt6-xdgdesktopportal-platformtheme"))
            if so in needed and w not in order and w in ar.pk]
     if qtw:
         o2, w2 = closure(ar, qtw, stop | set(order), skips)
         for n in o2:
-            why[n] = "Qt's Wayland plug-in"
+            why[n] = "Qt's Wayland or portal plug-in"
         order += o2
         unpack(o2)
         for p in all_elves():
