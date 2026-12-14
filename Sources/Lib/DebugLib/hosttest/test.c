@@ -51,6 +51,8 @@ static int failures, checks;
   } while (0)
 
 static const char *source;
+static const char *remote_at;           /* test remote: host:port of a *GDBServer */
+static const char *remote_program;      /* and the program's name there */
 static bool        optimised;                /* not -O0: things are folded and moved */
 
 /* The line holding "MARK <name>" in the program's source. */
@@ -141,6 +143,32 @@ static dl_session *start(dl_image *img, const char *image, const char *arg, int 
 #ifdef DL_HOST
   char         p[16];
 
+  if (remote_at != NULL) {
+    char host[128];
+    char *colon;
+    snprintf(host, sizeof host, "%s", remote_at);
+    colon = strrchr(host, ':');
+    if (colon == NULL) {
+      printf("FAIL: %s is not host:port\n", remote_at);
+      exit(1);
+    }
+    *colon = '\0';
+    if (!dl_transport_tcp(host, atoi(colon + 1), &t, err, sizeof err)) {
+      printf("FAIL: %s\n", err);
+      exit(1);
+    }
+    (void)image;
+    (void)port;
+    s = dl_session_new(img, &t);
+    if (getenv("DL_LOG") != NULL)
+      dl_session_log(s, log_line, NULL);
+    dl_session_set_program(s, remote_program);
+    if (!dl_session_run(s, arg, err, sizeof err)) {
+      printf("FAIL: run: %s\n", err);
+      exit(1);
+    }
+    return s;
+  }
   snprintf(p, sizeof p, "%d", port);
   qemu = fork();
   if (qemu == 0) {
@@ -180,7 +208,7 @@ static void stop(dl_session *s)
   dl_session_kill(s);
   dl_session_free(s);
 #ifdef DL_HOST
-  {
+  if (remote_at == NULL) {
     int status;
     kill(qemu, SIGKILL);
     waitpid(qemu, &status, 0);
@@ -348,7 +376,7 @@ static void test_live(dl_image *img, const char *image)
   dl_break_remove(s, id);
 
   /* To the end. */
-  CHECK(dl_session_continue(s) && dl_session_wait(s, 10000), "continue to the end");
+  CHECK(dl_session_continue(s) && dl_session_wait(s, 60000), "continue to the end");
   CHECK(dl_session_state(s) == DL_STATE_EXITED, "not ended: %s", dl_session_status(s));
   /* total was 228 (100 + 120 + 5 + ...), 1228 after the change. */
   printf("  %s\n", dl_session_status(s));
@@ -395,10 +423,27 @@ int main(int argc, char **argv)
   char      err[256];
 
   if (argc < 4) {
-    fprintf(stderr, "test static|live <image> <prog.c> [-O0]\n");
+    fprintf(stderr, "test static|live <image> <prog.c> [-O0]\n"
+                    "test remote <image> <prog.c> <host:port> <its name there> [-O0]\n");
     return 2;
   }
   source = argv[3];
+  if (strcmp(argv[1], "remote") == 0) {
+    if (argc < 6) {
+      fprintf(stderr, "test remote <image> <prog.c> <host:port> <its name there> [-O0]\n");
+      return 2;
+    }
+    static char *shifted[6];
+    remote_at = argv[4];
+    remote_program = argv[5];
+    shifted[0] = argv[0];
+    shifted[1] = (char *)"live";
+    shifted[2] = argv[2];
+    shifted[3] = argv[3];
+    shifted[4] = argc > 6 ? argv[6] : NULL;
+    argc = argc > 6 ? 5 : 4;
+    argv = shifted;
+  }
   /* An image built at -O0: its name says so, or the fourth argument does. */
   optimised = strstr(argv[2], "-O0") == NULL && !(argc > 4 && strcmp(argv[4], "-O0") == 0);
   img = dl_image_open(argv[2], err, sizeof err);
