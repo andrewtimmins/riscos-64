@@ -46,6 +46,20 @@ FIELDS = ("id", "version", "category", "size", "summary", "download", "kind", "u
           "program", "name", "licence", "arguments", "homepage")
 
 
+
+def stage_dir(apps):
+    """Where an application is made before it is renamed into place: the
+    AppStore's own data folder when that is on the same disc as apps (so
+    the final rename is one step and nothing half-made shows among the
+    person's applications), else apps' own hidden .appstore-new."""
+    try:
+        data = os.environ.get("APPSTORE_DATA", "")
+        if data and os.path.isdir(data) and os.stat(data).st_dev == os.stat(apps).st_dev:
+            return os.path.join(data, "stage")
+    except OSError:
+        pass
+    return os.path.join(apps, ".appstore-new")
+
 def catalogue(path=None):
     """{id: entry} from wincatalogue; an entry is a dict of FIELDS."""
     out = {}
@@ -199,7 +213,7 @@ def install(e, db, data, appswin=None):
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(work)
     os.makedirs(APPSWIN, exist_ok=True)
-    stage = os.path.join(APPSWIN, ".appstore-new")
+    stage = stage_dir(APPSWIN)
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage)
     try:

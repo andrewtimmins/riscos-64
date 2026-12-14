@@ -109,6 +109,20 @@ SCOPE = "everyone" if os.environ.get("APPSTORE_SCOPE") == "everyone" else "me"
 import appstore_paths  # noqa: E402
 
 
+
+def stage_dir(apps):
+    """Where an application is made before it is renamed into place: the
+    AppStore's own data folder when that is on the same disc as apps (so
+    the final rename is one step and nothing half-made shows among the
+    person's applications), else apps' own hidden .appstore-new."""
+    try:
+        data = os.environ.get("APPSTORE_DATA", "")
+        if data and os.path.isdir(data) and os.stat(data).st_dev == os.stat(apps).st_dev:
+            return os.path.join(data, "stage")
+    except OSError:
+        pass
+    return os.path.join(apps, ".appstore-new")
+
 def apps_dir():
     """Apps.Linux: APPSTORE_APPS, which !AppStore sets from the boot disc
     (<Boot$Dir>.^.Apps.Linux); else that name made whole by rostool.  It
@@ -523,7 +537,7 @@ def install(package, name=None, replace=False, deb=None, ar=None):
     work = os.path.join(CACHE, "work")
     shutil.rmtree(work, ignore_errors=True)
     os.makedirs(APPS, exist_ok=True)
-    stage = os.path.join(APPS, ".appstore-new")
+    stage = stage_dir(APPS)
     shutil.rmtree(stage, ignore_errors=True)
     os.makedirs(stage, exist_ok=True)
     a = argparse.Namespace(package=package, name=name, out=stage, entry=None, with_=[], without=[], ours=[],
@@ -661,7 +675,7 @@ def updates():
 
 def cancelled(signum, frame):
     """Cancel in the window (SIGTERM): what was half made is deleted."""
-    for d in (os.path.join(APPS, ".appstore-new"), os.path.join(CACHE, "work")):
+    for d in (stage_dir(APPS), os.path.join(CACHE, "work")):
         shutil.rmtree(d, ignore_errors=True)
     out("ERROR cancelled: nothing was installed")
     sys.exit(1)
