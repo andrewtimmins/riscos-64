@@ -25,6 +25,8 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -344,6 +346,19 @@ static void system_calls(void)
 	CHECK(syscall(SYS_set_robust_list, &head, 23) == -1 && errno == EINVAL);
 	CHECK(syscall(SYS_get_robust_list, 0, &got, &len) == 0 && len == 24);
 	printf("capget, personality, sethostname, membarrier, get_robust_list\n");
+	/* Probing by asking with every flag bit (Chromium's mojo, memfd and
+	 * eventfd): Linux refuses unknown bits with EINVAL (tchrome). */
+	CHECK(syscall(SYS_eventfd2, 0, ~0) == -1 && errno == EINVAL);
+	CHECK(syscall(SYS_memfd_create, "", ~0) == -1 && errno == EINVAL);
+	{
+		int fd = syscall(SYS_eventfd2, 0, EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE);
+		CHECK(fd >= 0 && close(fd) == 0);
+	}
+	{
+		struct utsname u;
+		CHECK(uname(&u) == 0 && strcmp(u.sysname, "RISC OS") == 0);   /* ours, not glibc mode */
+	}
+	printf("eventfd2 and memfd_create refuse unknown flags; uname is ours\n");
 }
 
 static void timers_and_signals(void)

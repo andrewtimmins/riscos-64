@@ -898,6 +898,12 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		if ((err = call(OS_Path, r)) < 0) return err;
 		return r[0];
 	case SYS_eventfd2:
+		/* Linux takes EFD_SEMAPHORE, EFD_CLOEXEC and EFD_NONBLOCK only,
+		 * and refuses any other bit with EINVAL: programs probe for
+		 * eventfd by asking with every bit set (Chromium's mojo
+		 * EventFDNotifier::KernelSupported PCHECKs for EINVAL, ENOSYS
+		 * or EPERM, so one accepted killed it: tchrome, 14/12/2026). */
+		if (b & ~(long)(1 | O_CLOEXEC | O_NONBLOCK)) return -EINVAL;
 		if ((err = descriptor(D_EVENTCREATE, a, b, 0, &made)) < 0) return err;
 		return made;
 	case SYS_inotify_init1:
