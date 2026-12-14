@@ -1273,7 +1273,13 @@ def build(a):
 
     emit("STAGE", "Making its settings, icon and files")
     # GSettings: the schemas of everything carried, compiled with GTK's.
-    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+    # With the enumerations they name (*.enums.xml: GNOME Web's), without
+    # which glib-compile-schemas leaves the schema out and says nothing
+    # unless --strict, and the program aborts at its first g_settings_new
+    # ("Settings schema 'org.gnome.Epiphany.state' is not installed", Pi 5,
+    # 14/12/2026).
+    schemas = glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+        glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.enums.xml"))
     if schemas:
         sd = os.path.join(work, "schemas")
         shutil.rmtree(sd, ignore_errors=True)
@@ -1283,7 +1289,8 @@ def build(a):
             if n in ar.pk:
                 x = os.path.join(work, "x-" + n)
                 purepy.deb_extract(ar.deb(n), x)
-                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml"))
+                schemas += glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.gschema.xml")) + \
+                    glob.glob(os.path.join(x, "usr/share/glib-2.0/schemas/*.enums.xml"))
         for s in schemas:
             shutil.copy(s, sd)
         for s in glob.glob(os.path.join(root, "usr/share/glib-2.0/schemas/*.override")):
