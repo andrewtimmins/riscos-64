@@ -1480,10 +1480,16 @@ def build(a):
         note("%s names GDK_BACKEND and x11, but quirks/%s/no-x11 says it is Chromium's (Ozone on Wayland): no lib/x11" % (forced, a.package))
         forced = None
     gtk_x11 = bool(forced) or os.path.exists(os.path.join(HERE, "quirks", a.package, "x11"))
-    if gtk_x11:
+    # An X program that draws with cairo (GTK 2's, i3, gbsplay) needs
+    # cairo's Xlib and XCB surfaces, which ours (Wayland and images only)
+    # has not: Debian's cairo in lib/x11 too, as for GTK 3 on X (abicheck,
+    # cairo_xlib_surface_create 190 applications, 14/12/2026).
+    x11_seed = list(X11_GTK3) if gtk_x11 else \
+        ["libcairo.so.2"] if x11_only and "libcairo.so.2" in needed else []
+    if x11_seed:
         X = os.path.join(A, "lib", "x11")
         os.makedirs(X, exist_ok=True)
-        todo, seen, xlibs = list(X11_GTK3), set(), {}
+        todo, seen, xlibs = list(x11_seed), set(), {}
         while todo:
             so = todo.pop(0)
             if so in seen:
@@ -1491,7 +1497,7 @@ def build(a):
             seen.add(so)
             pkg = next((n for n in sorted(ar.sonames.get(so, ())) if n in ar.pk), None)
             if not pkg:
-                note("MISSING soname %s (GTK 3 on X needs it; no Debian package has it)" % so)
+                note("MISSING soname %s (lib/x11 needs it; no Debian package has it)" % so)
                 continue
             x = os.path.join(work, "x11-" + pkg)
             if not os.path.isdir(x):
@@ -1505,7 +1511,7 @@ def build(a):
             xlibs[so] = os.path.join(X, so)
             if pkg not in order:
                 order.append(pkg)
-                why[pkg] = "GTK 3 on X (lib/x11)"
+                why[pkg] = "X (lib/x11)"
                 files.setdefault(pkg, [])
                 cp = os.path.join(x, "usr/share/doc", pkg, "copyright")
                 if os.path.exists(cp):
@@ -1523,9 +1529,9 @@ def build(a):
             shutil.copy(os.path.join(prebuilt, "libepoxyglx.so"), eg)
         else:
             note("MISSING libepoxyglx.so (no compiler and no prebuilt one): Debian's GDK will not load")
-        note("GTK 3 on X (%s): lib/x11 has Debian's %s" % (
-            "%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package,
-            " ".join(sorted(xlibs))))
+        note("%s: lib/x11 has Debian's %s" % (
+            "GTK 3 on X (%s)" % ("%s sets GDK_BACKEND=x11 itself" % forced if forced else "quirks/%s/x11" % a.package)
+            if gtk_x11 else "cairo on X", " ".join(sorted(xlibs))))
         # What those ask for that nothing gives is stubbed with the rest.
         # What they define is not taken out of the stubs: without X the
         # application's own libraries still import it.  With X the launcher
