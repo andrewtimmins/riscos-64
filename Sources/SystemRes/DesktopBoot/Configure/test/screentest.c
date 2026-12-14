@@ -44,17 +44,17 @@ int main(void)
    * 60 Hz: the file must hold the WimpMode line, not be empty. */
   n = screen_monitor_text(out, sizeof out, NULL, 1920, 1080, 5, 60);
   CHECK(n > 0);
-  SAME(out, "WimpMode X1920 Y1080 C16M F60\n");
+  SAME(out, "X WimpMode X1920 Y1080 C16M F60\n");
   n = screen_monitor_text(out, sizeof out, "", 1920, 1080, 5, 0);
-  SAME(out, "WimpMode X1920 Y1080 C16M\n");
+  SAME(out, "X WimpMode X1920 Y1080 C16M\n");
   /* Rate unknown (-1, a mode number's): no F. */
   screen_monitor_text(out, sizeof out, NULL, 640, 480, 3, 0xFFFFFFFFu);
-  SAME(out, "WimpMode X640 Y480 C256\n");
+  SAME(out, "X WimpMode X640 Y480 C256\n");
   /* A monitor file: set_monitor_choices' two lines. */
   screen_monitor_text(out, sizeof out, "BootResources:Configure.Monitors.Acorn.AKF60", 1280,
                       1024, 4, 75);
   SAME(out, "LoadModeFile BootResources:Configure.Monitors.Acorn.AKF60\n"
-            "WimpMode X1280 Y1024 C64K F75\n");
+            "X WimpMode X1280 Y1024 C64K F75\n");
   /* A mode not known: nothing to write (CantSaveMode), never an empty file. */
   CHECK(screen_monitor_text(out, sizeof out, NULL, 0, 1080, 5, 60) == 0 && out[0] == 0);
   CHECK(screen_monitor_text(out, sizeof out, NULL, 1920, 0, 5, 60) == 0);
@@ -69,6 +69,11 @@ int main(void)
   CHECK(screen_parse_wimpmode("WimpMode X1024 Y768 C32K", &x, &y, &l2, &rate) && l2 == 4);
   CHECK(screen_parse_wimpmode("WimpMode X1024 Y768 G16", &x, &y, &l2, &rate) && l2 == 2);
   CHECK(!screen_parse_wimpmode("WimpMode 28\n", &x, &y, &l2, &rate));
+  /* As it is written now: X, so that a mode the boot cannot give does not
+   * end the boot sequence (14/12/2026). */
+  CHECK(screen_parse_wimpmode("X WimpMode X3072 Y1728 C16M EX0 EY0\n", &x, &y, &l2, &rate));
+  CHECK(x == 3072 && y == 1728 && l2 == 5 && rate == 0);
+  CHECK(!screen_parse_wimpmode("X LoadModeFile X\n", &x, &y, &l2, &rate));
   CHECK(!screen_parse_wimpmode("| WimpMode best from monitor\n", &x, &y, &l2, &rate));
   CHECK(!screen_parse_wimpmode("LoadModeFile X\n", &x, &y, &l2, &rate));
   CHECK(!screen_parse_wimpmode("WimpMode X1920 Y1080 C17\n", &x, &y, &l2, &rate));
@@ -84,13 +89,13 @@ int main(void)
 
     /* 100%, not Auto: the same text as before, so Classic's file is unchanged. */
     screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 100, false);
-    SAME(out, "WimpMode X1920 Y1080 C16M F60\n");
+    SAME(out, "X WimpMode X1920 Y1080 C16M F60\n");
     screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 200, false);
-    SAME(out, "Set Desktop$Scale 200\nWimpMode X1920 Y1080 C16M F60 EX0 EY0\n");
+    SAME(out, "Set Desktop$Scale 200\nX WimpMode X1920 Y1080 C16M F60 EX0 EY0\n");
     screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 150, true);
-    SAME(out, "Set Desktop$Scale Auto 150\nWimpMode X2560 Y1440 C16M EX0 EY0\n");
+    SAME(out, "Set Desktop$Scale Auto 150\nX WimpMode X2560 Y1440 C16M EX0 EY0\n");
     screen_monitor_text_scaled(out, sizeof out, NULL, 1920, 1080, 5, 60, 100, true);
-    SAME(out, "Set Desktop$Scale Auto 100\nWimpMode X1920 Y1080 C16M F60\n");
+    SAME(out, "Set Desktop$Scale Auto 100\nX WimpMode X1920 Y1080 C16M F60\n");
     CHECK(screen_monitor_text_scaled(out, 30, NULL, 1920, 1080, 5, 60, 200, false) == 0);
     CHECK(screen_parse_wimpmode("WimpMode X2560 Y1440 C16M EX0 EY0\n", &x, &y, &l2, &rate));
     CHECK(x == 2560 && y == 1440 && l2 == 5 && rate == 0);
