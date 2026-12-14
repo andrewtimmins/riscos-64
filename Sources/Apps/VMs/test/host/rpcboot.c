@@ -46,6 +46,33 @@ static void realtime_run(rpc_t *r, uint64_t secs)
   }
 }
 
+/* -wav FILE: the machine's sound, as raw 16-bit stereo with a WAV header written at the end. */
+static FILE    *wav;
+static uint32_t wav_bytes, wav_rate;
+static void sound_out(void *ctx, const void *data, uint32_t bytes, unsigned rate)
+{
+  (void)ctx;
+  if (wav == NULL)
+    return;
+  fwrite(data, 1, bytes, wav);
+  wav_bytes += bytes;
+  wav_rate = rate;
+}
+
+static void wav_close(void)
+{
+  uint8_t h[44];
+  uint32_t v[11] = { 0x46464952u, 36 + wav_bytes, 0x45564157u, 0x20746D66u, 16, 0x00020001u, wav_rate,
+                     wav_rate * 4, 0x00100004u, 0x61746164u, wav_bytes };
+  if (wav == NULL)
+    return;
+  memcpy(h, v, 44);
+  fseek(wav, 0, SEEK_SET);
+  fwrite(h, 1, 44, wav);
+  fclose(wav);
+  fprintf(stderr, "[rpcboot] sound: %u bytes at %u Hz\n", wav_bytes, wav_rate);
+}
+
 static void say(void *ctx, const char *line)
 {
   (void)ctx;
@@ -304,6 +331,11 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[i], "-out") && i + 1 < argc) out = argv[++i];
     else if (!strcmp(argv[i], "-cmos") && i + 1 < argc) cmos_file = argv[++i];
     else if (!strcmp(argv[i], "-script") && i + 1 < argc) script = argv[++i];
+    else if (!strcmp(argv[i], "-wav") && i + 1 < argc) {
+      wav = fopen(argv[++i], "wb");
+      if (wav != NULL) fseek(wav, 44, SEEK_SET);
+      cfg.sound = sound_out;
+    }
     else if (!strcmp(argv[i], "-keys") && i + 2 < argc && nkeys < 32) { keys[nkeys] = argv[++i]; keys_at[nkeys++] = atof(argv[++i]); }
     else if ((!strcmp(argv[i], "-hd") || !strcmp(argv[i], "-fd")) && i + 1 < argc) {
       rpc_disc_t *d = argv[i][1] == 'h' ? &cfg.hd[0] : &cfg.fd[0];
@@ -394,6 +426,7 @@ int main(int argc, char **argv)
       fclose(f);
     }
   }
+  wav_close();
   fprintf(stderr, "[rpcboot] regs:");
   for (unsigned k = 0; k < 15; k++)
     fprintf(stderr, " r%u=%08X", k, r->cpu.r[k]);
