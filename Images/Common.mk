@@ -245,7 +245,7 @@ boot: components
 	@# passwd, su and sudo, over the Users SWIs (Doc.Plans.Users2, 3.5;
 	@# Doc.Plans.RunAs), keyring and locate, in !Unix's bin.
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/bin'
-	@cp $(S)/Programmer/Users/$(WORK)/bin/passwd,e1f $(S)/Programmer/Users/$(WORK)/bin/su,e1f \
+	@cp --remove-destination $(S)/Programmer/Users/$(WORK)/bin/passwd,e1f $(S)/Programmer/Users/$(WORK)/bin/su,e1f \
 	    $(S)/Programmer/Users/$(WORK)/bin/sudo,e1f $(S)/Programmer/Keyring/$(WORK)/bin/keyring,e1f \
 	    $(S)/FileSys/FileIndex/$(WORK)/locate,e1f '$(WORK)/disc/!Boot/Resources/!Unix/bin/'
 	@# The tree's own applications in $.Apps: !Camera, !Remote, !Scan
@@ -256,6 +256,6 @@ boot: components
 	@# has no links; Doc.Plans.UnixEnv 1.3).  Our own programs are static.
 	@$(MAKE) -s -C $(S)/Lib/CLib sdk
 	@mkdir -p '$(WORK)/disc/!Boot/Resources/!Unix/lib'
-	$(if $(UNIXROOT),,@cp $(S)/Lib/CLib/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd')
-	$(if $(UNIXROOT),,@cp $(S)/Lib/CLib/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd')
+	$(if $(UNIXROOT),,@cp --remove-destination $(S)/Lib/CLib/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/ld-musl-aarch64.so.1,ffd')
+	$(if $(UNIXROOT),,@cp --remove-destination $(S)/Lib/CLib/$(WORK)/sdk/riscos64/lib/libc.so '$(WORK)/disc/!Boot/Resources/!Unix/lib/libc.so,ffd')
 	@python3 -I $(ROOT)/Tools/parity --root $(ROOT) --board $(BOARD) --allow-pending
