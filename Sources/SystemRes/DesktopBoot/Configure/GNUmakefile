@@ -236,6 +236,11 @@ $(WORK)/inc/bootcopy.h: h/bootcopy
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+# The install itself (c.installer, 14/12/2026).
+$(WORK)/inc/installer.h: h/installer
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 # Its boot arguments file (c.bootargs), and OS_BootOrder's records
 # (KernelLib h.bootorder, Doc.Interface.BootDevices 3).
 $(WORK)/inc/bootargs.h: h/bootargs
@@ -328,7 +333,7 @@ $(WORK)/inc/scanout.h: ../../../Lib/KernelLib/h/scanout
 $(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(WORK)/inc/discenc.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
-             $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
+             $(WORK)/inc/installer.h $(WORK)/inc/parttypes.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
              $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
              $(WORK)/inc/scanout.h $(UI_HEADERS) $(SDK_LIBS)
@@ -429,7 +434,7 @@ $(eval $(call page,MemSetup,memsetup,MemSetup))
 # And the keyboard and touchpad firmware (c.kbfiles, tested here by
 # test.kbtest; c.kbfetch, HTTPS through AcornSSL) on KBFlash's SWIs, the
 # module carried in !BoardSetup and loaded when wanted.
-EXTRA_BoardSetup := $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
+EXTRA_BoardSetup := $(OBJ)/installer.o $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 $(KBFLASH)/$(WORK)/KBFlash: FORCE
