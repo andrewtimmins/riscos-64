@@ -1,0 +1,245 @@
+/* rpcboot.c: host test of the Risc PC machine (h.rpc): boot a ROM headless and write the screen as
+ * PNG pictures.
+ *
+ *   rpcboot <rom> [-cpu arm710|sa110] [-ram MB] [-vram MB] [-secs N] [-every N] [-out DIR]
+ *           [-hd image] [-cmos file] [-keys "text" at secs]... [-trace]
+ *
+ * Runs the machine for N seconds of its own time, writing DIR/frame-<secs>.png every `every`
+ * seconds and DIR/last.png at the end, with the log on stderr. */
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rpc.h"
+
+static void say(void *ctx, const char *line)
+{
+  (void)ctx;
+  fprintf(stderr, "[rpc] %s\n", line);
+}
+
+/* ---- PNG, stored (uncompressed deflate) ---- */
+static uint32_t crc_table[256];
+static uint32_t crc(uint32_t c, const uint8_t *p, size_t n)
+{
+  if (crc_table[1] == 0)
+    for (uint32_t k = 0; k < 256; k++) {
+      uint32_t v = k;
+      for (int j = 0; j < 8; j++)
+        v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+      crc_table[k] = v;
+    }
+  c = ~c;
+  while (n--)
+    c = crc_table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+  return ~c;
+}
+static void be32(uint8_t *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
+static void chunk(FILE *f, const char *type, const uint8_t *d, uint32_t n)
+{
+  uint8_t h[8];
+  be32(h, n);
+  memcpy(h + 4, type, 4);
+  fwrite(h, 1, 8, f);
+  fwrite(d, 1, n, f);
+  uint32_t c = crc(crc(0, (const uint8_t *)type, 4), d, n);
+  be32(h, c);
+  fwrite(h, 1, 4, f);
+}
+static bool write_png(const char *path, const uint8_t *bgrx, unsigned w, unsigned h, unsigned stride)
+{
+  FILE   *f = fopen(path, "wb");
+  size_t  raw_n = (size_t)h * (1 + 3 * w), z_n = 2 + raw_n + 5 * (raw_n / 65535 + 1) + 4, zi = 0;
+  uint8_t *raw = malloc(raw_n), *z = malloc(z_n), ihdr[13];
+  uint32_t a = 1, b = 0;
+
+  if (f == NULL || raw == NULL || z == NULL)
+    return false;
+  for (unsigned y = 0; y < h; y++) {
+    uint8_t *o = raw + (size_t)y * (1 + 3 * w);
+    *o++ = 0;
+    for (unsigned x = 0; x < w; x++) {
+      const uint8_t *p = bgrx + (size_t)y * stride + 4 * x;
+      *o++ = p[2]; *o++ = p[1]; *o++ = p[0];
+    }
+  }
+  z[zi++] = 0x78; z[zi++] = 0x01;
+  for (size_t at = 0; at < raw_n || raw_n == 0;) {
+    size_t n = raw_n - at > 65535 ? 65535 : raw_n - at;
+    z[zi++] = at + n >= raw_n ? 1 : 0;
+    z[zi++] = n & 0xFF; z[zi++] = n >> 8; z[zi++] = ~n & 0xFF; z[zi++] = (~n >> 8) & 0xFF;
+    memcpy(z + zi, raw + at, n);
+    zi += n;
+    at += n;
+    if (raw_n == 0) break;
+  }
+  for (size_t k = 0; k < raw_n; k++) { a = (a + raw[k]) % 65521; b = (b + a) % 65521; }
+  be32(z + zi, b << 16 | a);
+  zi += 4;
+  fwrite("\x89PNG\r\n\x1a\n", 1, 8, f);
+  be32(ihdr, w); be32(ihdr + 4, h);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = ihdr[11] = ihdr[12] = 0;
+  chunk(f, "IHDR", ihdr, 13);
+  chunk(f, "IDAT", z, (uint32_t)zi);
+  chunk(f, "IEND", NULL, 0);
+  fclose(f);
+  free(raw);
+  free(z);
+  return true;
+}
+
+static uint8_t *load(const char *path, size_t *n)
+{
+  FILE    *f = fopen(path, "rb");
+  uint8_t *p;
+
+  if (f == NULL)
+    return NULL;
+  fseek(f, 0, SEEK_END);
+  *n = (size_t)ftell(f);
+  fseek(f, 0, SEEK_SET);
+  p = malloc(*n ? *n : 1);
+  if (p != NULL && fread(p, 1, *n, f) != *n) {
+    free(p);
+    p = NULL;
+  }
+  fclose(f);
+  return p;
+}
+
+static bool disc_read(void *ctx, uint64_t off, void *buf, size_t n)
+{
+  return fseek(ctx, (long)off, SEEK_SET) == 0 && fread(buf, 1, n, ctx) == n;
+}
+static bool disc_write(void *ctx, uint64_t off, const void *buf, size_t n)
+{
+  return fseek(ctx, (long)off, SEEK_SET) == 0 && fwrite(buf, 1, n, ctx) == n;
+}
+
+static bool shot(rpc_t *r, const char *path)
+{
+  static uint8_t buf[2048 * 2048 * 4];
+  unsigned w, h, gen;
+
+  if (!rpc_display_size(r, &w, &h, &gen) || !rpc_frame(r, buf, 2048 * 4, 2048, 2048)) {
+    fprintf(stderr, "[rpcboot] no display: VIDCR &%X control &%X H %X-%X V %X-%X\n", r->iomd.reg[0x1E0 / 4],
+            r->vidc.control, r->vidc.reg[8][3], r->vidc.reg[8][4], r->vidc.reg[9][3], r->vidc.reg[9][4]);
+    return false;
+  }
+  if (w > 2048) w = 2048;
+  if (h > 2048) h = 2048;
+  return write_png(path, buf, w, h, 2048 * 4);
+}
+
+/* Set 2 codes for typing text (letters, digits, space, return, '*', '.'). */
+static unsigned set2(char ch, bool *shift)
+{
+  static const char *letters = "abcdefghijklmnopqrstuvwxyz";
+  static const uint8_t lc[26] = { 0x1C, 0x32, 0x21, 0x23, 0x24, 0x2B, 0x34, 0x33, 0x43, 0x3B, 0x42, 0x4B, 0x3A,
+                                  0x31, 0x44, 0x4D, 0x15, 0x2D, 0x1B, 0x2C, 0x3C, 0x2A, 0x1D, 0x22, 0x35, 0x1A };
+  static const uint8_t dc[10] = { 0x45, 0x16, 0x1E, 0x26, 0x25, 0x2E, 0x36, 0x3D, 0x3E, 0x46 };
+  const char *p;
+
+  *shift = false;
+  if (ch >= 'A' && ch <= 'Z') { *shift = true; ch = (char)(ch - 'A' + 'a'); }
+  if ((p = strchr(letters, ch)) != NULL && ch) return lc[p - letters];
+  if (ch >= '0' && ch <= '9') return dc[ch - '0'];
+  switch (ch) {
+  case ' ': return 0x29;
+  case '\n': return 0x5A;
+  case '.': return 0x49;
+  case '*': *shift = true; return 0x3E;
+  case '-': return 0x4E;
+  case ':': *shift = true; return 0x4C;
+  case '$': *shift = true; return 0x25;
+  case '!': *shift = true; return 0x16;
+  case '"': *shift = true; return 0x1E;
+  default: return 0;
+  }
+}
+
+int main(int argc, char **argv)
+{
+  rpc_config_t cfg;
+  size_t       rom_n = 0;
+  unsigned     secs = 20, every = 5;
+  const char  *out = ".", *keys[8] = { 0 };
+  double       keys_at[8];
+  unsigned     nkeys = 0;
+  const char  *cmos_file = NULL;
+  rpc_t       *r;
+  char         path[512];
+
+  if (argc < 2) {
+    fprintf(stderr, "rpcboot <rom> [-cpu arm710|sa110] [-ram MB] [-vram MB] [-secs N] [-every N] [-out DIR] [-hd img] [-cmos f] [-keys text secs]\n");
+    return 1;
+  }
+  memset(&cfg, 0, sizeof cfg);
+  cfg.cpu = RPC_CPU_SA110;
+  cfg.ram_mb = 64;
+  cfg.vram_mb = 2;
+  cfg.log = say;
+  cfg.rom = load(argv[1], &rom_n);
+  cfg.rom_size = (uint32_t)rom_n;
+  if (cfg.rom == NULL) {
+    fprintf(stderr, "rpcboot: cannot read %s\n", argv[1]);
+    return 1;
+  }
+  for (int i = 2; i < argc; i++) {
+    if (!strcmp(argv[i], "-cpu") && i + 1 < argc) cfg.cpu = !strcmp(argv[++i], "arm710") ? RPC_CPU_ARM710 : RPC_CPU_SA110;
+    else if (!strcmp(argv[i], "-ram") && i + 1 < argc) cfg.ram_mb = (unsigned)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "-vram") && i + 1 < argc) cfg.vram_mb = (unsigned)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "-secs") && i + 1 < argc) secs = (unsigned)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "-every") && i + 1 < argc) every = (unsigned)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "-out") && i + 1 < argc) out = argv[++i];
+    else if (!strcmp(argv[i], "-cmos") && i + 1 < argc) cmos_file = argv[++i];
+    else if (!strcmp(argv[i], "-keys") && i + 2 < argc && nkeys < 8) { keys[nkeys] = argv[++i]; keys_at[nkeys++] = atof(argv[++i]); }
+    else if (!strcmp(argv[i], "-hd") && i + 1 < argc) {
+      FILE *f = fopen(argv[++i], "r+b");
+      if (f == NULL) { fprintf(stderr, "rpcboot: cannot open %s\n", argv[i]); return 1; }
+      fseek(f, 0, SEEK_END);
+      cfg.hd[0].size = (uint64_t)ftell(f);
+      cfg.hd[0].ctx = f;
+      cfg.hd[0].read = disc_read;
+      cfg.hd[0].write = disc_write;
+    }
+  }
+  if (cmos_file != NULL) {
+    size_t n;
+    uint8_t *c = load(cmos_file, &n);
+    if (c != NULL && n == 256) memcpy(cfg.cmos, c, 256);
+    free(c);
+  }
+  r = rpc_new(&cfg);
+  if (r == NULL) {
+    fprintf(stderr, "rpcboot: cannot make the machine\n");
+    return 1;
+  }
+  for (unsigned t = 0; t < secs * 10; t++) {
+    rpc_run(r, 100000000u);
+    for (unsigned k = 0; k < nkeys; k++)
+      if (keys[k] != NULL && t / 10.0 >= keys_at[k]) {
+        for (const char *p = keys[k]; *p; p++) {
+          bool sh;
+          unsigned code = set2(*p == '|' ? '\n' : *p, &sh);
+          if (code == 0) continue;
+          if (sh) { rpc_key(r, 0x12, true); rpc_run(r, 20000000u); }
+          rpc_key(r, code, true); rpc_run(r, 30000000u);
+          rpc_key(r, code, false); rpc_run(r, 30000000u);
+          if (sh) { rpc_key(r, 0x12, false); rpc_run(r, 20000000u); }
+        }
+        keys[k] = NULL;
+      }
+    if (every && (t + 1) % (every * 10) == 0) {
+      snprintf(path, sizeof path, "%s/frame-%03u.png", out, (t + 1) / 10);
+      fprintf(stderr, "[rpcboot] %.1f s: pc &%08X mode %02X steps %llu %s\n", (t + 1) / 10.0, r->cpu.pc,
+              arm_sys_cpsr(&r->cpu) & 0x1F, (unsigned long long)r->cpu.steps, shot(r, path) ? path : "(no display)");
+    }
+  }
+  snprintf(path, sizeof path, "%s/last.png", out);
+  fprintf(stderr, "[rpcboot] end: pc &%08X %s\n", r->cpu.pc, shot(r, path) ? path : "(no display)");
+  return 0;
+}
+

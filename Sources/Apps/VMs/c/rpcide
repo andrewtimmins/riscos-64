@@ -1,0 +1,731 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* rpcide.c: the Risc PC's 82C711 / SMC 37C665 combination chip, and the IIC bus (h.rpc).
+ *
+ * The chip's ISA ports p are at &03010000 + p * 4 (HAL.HAL_IOMD hdr.IOMD C710Phys; s.ATA gives
+ * the IDE command block at + &7C0, port &1F0, and the control block at + &FD0).  Its
+ * configuration (s.Boot Config710): &55 twice to &3F0 enters it, then an index to &3F0 and data
+ * to &3F1, &AA leaves; index &0D reads the device ID, &65 for the 37C665.
+ *
+ *   IDE, ports &1F0 to &1F7 and &3F6: an ATA disc (ATA/ATAPI-4, NCITS 317) in PIO, CHS or LBA:
+ *       IDENTIFY DEVICE, READ and WRITE SECTORS, READ and WRITE MULTIPLE, SET MULTIPLE MODE,
+ *       INITIALIZE DEVICE PARAMETERS (the CHS translation ADFS asks for), SET FEATURES,
+ *       RECALIBRATE, SEEK, READ VERIFY and the power commands.  Its interrupt is IOMD's IRQ B
+ *       bit 1, cleared by reading the status register.
+ *   Floppy, ports &3F0 to &3F5 and &3F7: an 82077-compatible controller's command and result
+ *       phases (Intel 82077AA data sheet), IRQ B bit 4; the drives are empty (floppy comes last).
+ *   Serial, &3F8 to &3FF: a 16550 that sends nowhere (its bytes go to the log); parallel &278.
+ *
+ * The IIC bus is IOMD IOCControl's bits 0 (SDA) and 1 (SCL), driven open drain by the CPU
+ * (HAL.HAL_IOMD s.IIC).  On it is the PCF8583 clock and 256 bytes of RAM at address &A0
+ * (Philips PCF8583 data sheet): a write sets the address pointer with its first byte and
+ * writes the rest there, counting up; a read reads from the pointer.  Bytes 1 to 6 are the
+ * time in BCD (hundredths, seconds, minutes, hours, year and date, weekday and month), here
+ * read from the host's clock. */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <time.h>
+
+#include "rpc.h"
+
+#define ST_ERR  0x01u
+#define ST_DRQ  0x08u
+#define ST_DSC  0x10u
+#define ST_DRDY 0x40u
+#define ST_BSY  0x80u
+
+/* ---- IDE ---------------------------------------------------------------------------------- */
+
+static rpc_disc_t *drive(rpc_t *r)
+{
+  rpc_disc_t *d = &r->cfg.hd[(r->ide.select >> 4) & 1];
+  return d->size != 0 ? d : NULL;
+}
+
+static void ide_irq(rpc_t *r, bool on)
+{
+  r->ide.irq = on;
+  iomd_irqb(r, 0x02, on && !(r->ide.devctl & 2));
+}
+
+/* The default geometry: 16 heads, 63 sectors a track. */
+static unsigned dev_heads[2] = { 16, 16 }, dev_spt[2] = { 63, 63 };
+
+static uint32_t ide_sectors(const rpc_disc_t *d)
+{
+  uint64_t n = d->size / 512;
+  return n > 0x0FFFFFFFu ? 0x0FFFFFFFu : (uint32_t)n;
+}
+
+static uint32_t ide_lba(rpc_t *r)
+{
+  rpc_ide_t *e = &r->ide;
+  unsigned   u = (e->select >> 4) & 1;
+
+  if (e->select & 0x40)
+    return (uint32_t)(e->select & 15) << 24 | (uint32_t)e->hcyl << 16 | (uint32_t)e->lcyl << 8 | e->sect;
+  return (((uint32_t)e->hcyl << 8 | e->lcyl) * dev_heads[u] + (e->select & 15)) * dev_spt[u] +
+         (e->sect != 0 ? e->sect - 1u : 0);
+}
+
+/* The address registers left at the last sector done (as ATA says, on completion or error). */
+static void ide_set_lba(rpc_t *r, uint32_t lba)
+{
+  rpc_ide_t *e = &r->ide;
+  unsigned   u = (e->select >> 4) & 1;
+
+  if (e->select & 0x40) {
+    e->sect = (uint8_t)lba;
+    e->lcyl = (uint8_t)(lba >> 8);
+    e->hcyl = (uint8_t)(lba >> 16);
+    e->select = (uint8_t)((e->select & 0xF0) | ((lba >> 24) & 15));
+  } else {
+    uint32_t cyl = lba / (dev_heads[u] * dev_spt[u]), rest = lba % (dev_heads[u] * dev_spt[u]);
+    e->sect = (uint8_t)(rest % dev_spt[u] + 1);
+    e->select = (uint8_t)((e->select & 0xF0) | (rest / dev_spt[u]));
+    e->lcyl = (uint8_t)cyl;
+    e->hcyl = (uint8_t)(cyl >> 8);
+  }
+}
+
+static void ide_abort(rpc_t *r)
+{
+  r->ide.error = 0x04;
+  r->ide.status = ST_DRDY | ST_DSC | ST_ERR;
+  ide_irq(r, true);
+}
+
+static void put_string(uint16_t *w, const char *s, unsigned words)
+{
+  for (unsigned k = 0; k < words; k++) {
+    char a = *s ? *s++ : ' ', b = *s ? *s++ : ' ';
+    w[k] = (uint16_t)((uint8_t)a << 8 | (uint8_t)b);
+  }
+}
+
+static void identify(rpc_t *r, rpc_disc_t *d)
+{
+  uint16_t *w = r->ide.buf;
+  unsigned  u = (r->ide.select >> 4) & 1;
+  uint32_t  n = ide_sectors(d), cyls = n / (16 * 63);
+
+  memset(w, 0, 512);
+  if (cyls > 16383)
+    cyls = 16383;
+  w[0] = 0x0040;
+  w[1] = (uint16_t)cyls;
+  w[3] = 16;
+  w[6] = 63;
+  put_string(w + 10, "RISCOS64VM0001", 10);
+  put_string(w + 23, "1.0", 4);
+  put_string(w + 27, "RiscOS-64 Risc PC disc", 20);
+  w[47] = 0x8010;                           /* READ/WRITE MULTIPLE up to 16 sectors */
+  w[49] = 0x0200;                           /* LBA */
+  w[51] = 0x0200;                           /* PIO mode 2 timing */
+  w[53] = 0x0001;
+  w[54] = (uint16_t)(n / (dev_heads[u] * dev_spt[u]) > 65535 ? 65535 : n / (dev_heads[u] * dev_spt[u]));
+  w[55] = (uint16_t)dev_heads[u];
+  w[56] = (uint16_t)dev_spt[u];
+  w[57] = (uint16_t)(n & 0xFFFF);
+  w[58] = (uint16_t)(n >> 16);
+  w[59] = r->ide.mult ? (uint16_t)(0x100 | r->ide.mult) : 0;
+  w[60] = (uint16_t)(n & 0xFFFF);
+  w[61] = (uint16_t)(n >> 16);
+  w[80] = 0x001E;                           /* ATA-1 to ATA-4 */
+  r->ide.pos = 0;
+  r->ide.len = 256;
+  r->ide.remaining = 0;
+  r->ide.writing = false;
+  r->ide.status = ST_DRDY | ST_DSC | ST_DRQ;
+  ide_irq(r, true);
+}
+
+/* The next block of a read: up to per sectors into the buffer. */
+static void read_block(rpc_t *r, unsigned per)
+{
+  rpc_ide_t  *e = &r->ide;
+  rpc_disc_t *d = drive(r);
+  unsigned    n = e->remaining < per ? e->remaining : per;
+
+  if (d == NULL || (uint64_t)(e->lba_next + n) * 512 > d->size ||
+      !d->read(d->ctx, (uint64_t)e->lba_next * 512, e->buf, n * 512u)) {
+    e->error = 0x10;                        /* ID not found */
+    e->status = ST_DRDY | ST_DSC | ST_ERR;
+    ide_irq(r, true);
+    return;
+  }
+  e->lba_next += n;
+  e->remaining -= n;
+  e->pos = 0;
+  e->len = n * 256;
+  e->status = ST_DRDY | ST_DSC | ST_DRQ;
+  ide_irq(r, true);
+}
+
+static void write_block_done(rpc_t *r)
+{
+  rpc_ide_t  *e = &r->ide;
+  rpc_disc_t *d = drive(r);
+  unsigned    n = e->len / 256;
+
+  if (d == NULL || d->read_only || !d->write(d->ctx, (uint64_t)e->lba_next * 512, e->buf, n * 512u)) {
+    e->error = 0x10;
+    e->status = ST_DRDY | ST_DSC | ST_ERR;
+    ide_irq(r, true);
+    return;
+  }
+  e->lba_next += n;
+  e->remaining -= n;
+  ide_set_lba(r, e->lba_next - 1);
+  if (e->remaining == 0) {
+    e->status = ST_DRDY | ST_DSC;
+    ide_irq(r, true);
+    return;
+  }
+  e->pos = 0;
+  n = e->remaining < (e->command == 0xC5 ? e->mult : 1u) ? e->remaining : (e->command == 0xC5 ? e->mult : 1u);
+  e->len = n * 256;
+  e->status = ST_DRDY | ST_DSC | ST_DRQ;
+  ide_irq(r, true);
+}
+
+static void ide_command(rpc_t *r, uint8_t cmd)
+{
+  rpc_ide_t  *e = &r->ide;
+  rpc_disc_t *d = drive(r);
+  unsigned    u = (e->select >> 4) & 1;
+
+  e->command = cmd;
+  e->error = 0;
+  if (d == NULL) {
+    e->status = 0;                          /* nothing there */
+    return;
+  }
+  switch (cmd) {
+  case 0xEC:                                /* IDENTIFY DEVICE */
+    identify(r, d);
+    return;
+  case 0x20: case 0x21: case 0xC4:          /* READ SECTORS, READ MULTIPLE */
+    if (cmd == 0xC4 && e->mult == 0) {
+      ide_abort(r);
+      return;
+    }
+    e->lba_next = ide_lba(r);
+    e->remaining = e->nsect ? e->nsect : 256;
+    e->writing = false;
+    read_block(r, cmd == 0xC4 ? e->mult : 1);
+    if (e->status & ST_DRQ)
+      ide_set_lba(r, e->lba_next - 1);
+    return;
+  case 0x30: case 0x31: case 0xC5:          /* WRITE SECTORS, WRITE MULTIPLE */
+    if (cmd == 0xC5 && e->mult == 0) {
+      ide_abort(r);
+      return;
+    }
+    e->lba_next = ide_lba(r);
+    e->remaining = e->nsect ? e->nsect : 256;
+    e->writing = true;
+    e->pos = 0;
+    e->len = (cmd == 0xC5 ? (e->remaining < e->mult ? e->remaining : e->mult) : 1u) * 256;
+    e->status = ST_DRDY | ST_DSC | ST_DRQ;  /* no interrupt for the first block */
+    return;
+  case 0xC6:                                /* SET MULTIPLE MODE */
+    if (e->nsect > 16 || (e->nsect & (e->nsect - 1)) != 0) {
+      ide_abort(r);
+      return;
+    }
+    e->mult = e->nsect;
+    break;
+  case 0x91:                                /* INITIALIZE DEVICE PARAMETERS */
+    dev_spt[u] = e->nsect ? e->nsect : 63;
+    dev_heads[u] = (e->select & 15) + 1u;
+    break;
+  case 0x40: case 0x41:                     /* READ VERIFY */
+    ide_set_lba(r, ide_lba(r) + (e->nsect ? e->nsect : 256) - 1);
+    break;
+  case 0xEF: case 0xE0: case 0xE1: case 0xE2: case 0xE3: case 0xE5: case 0xE6:
+  case 0xE7: case 0x70:
+    if (cmd == 0xE5)
+      e->nsect = 0xFF;                      /* active */
+    break;
+  default:
+    if ((cmd & 0xF0) == 0x10)               /* RECALIBRATE */
+      break;
+    ide_abort(r);
+    return;
+  }
+  e->status = ST_DRDY | ST_DSC;
+  ide_irq(r, true);
+}
+
+static void ide_reset(rpc_t *r)
+{
+  rpc_ide_t *e = &r->ide;
+
+  e->error = 1;
+  e->nsect = e->sect = 1;
+  e->lcyl = e->hcyl = 0;
+  e->select = 0xA0;
+  e->status = ST_DRDY | ST_DSC;
+  e->len = e->pos = 0;
+  ide_irq(r, false);
+}
+
+static uint32_t ide_read(rpc_t *r, unsigned port, unsigned size)
+{
+  rpc_ide_t *e = &r->ide;
+
+  if (port != 0x1F0 && port != 0x3F6 && drive(r) == NULL && ((e->select >> 4) & 1))
+    return 0;
+  switch (port) {
+  case 0x1F0: {
+    uint32_t v;
+
+    if (!(e->status & ST_DRQ) || e->writing || e->pos >= e->len)
+      return 0xFFFF;
+    v = e->buf[e->pos++];
+    if (size == 4 && e->pos < e->len)        /* a word: two halfwords in a 32-bit cycle */
+      v |= (uint32_t)e->buf[e->pos++] << 16;
+    if (e->pos >= e->len) {
+      if (e->command == 0xEC || e->remaining == 0)
+        e->status = ST_DRDY | ST_DSC;
+      else {
+        read_block(r, e->command == 0xC4 ? e->mult : 1);
+        if (e->status & ST_DRQ)
+          ide_set_lba(r, e->lba_next - 1);
+      }
+    }
+    return v;
+  }
+  case 0x1F1: return e->error;
+  case 0x1F2: return e->nsect;
+  case 0x1F3: return e->sect;
+  case 0x1F4: return e->lcyl;
+  case 0x1F5: return e->hcyl;
+  case 0x1F6: return e->select;
+  case 0x1F7:
+    ide_irq(r, false);
+    return drive(r) != NULL ? e->status : 0;
+  default:                                   /* &3F6: alternate status */
+    return drive(r) != NULL ? e->status : 0;
+  }
+}
+
+static void ide_write(rpc_t *r, unsigned port, uint32_t v, unsigned size)
+{
+  rpc_ide_t *e = &r->ide;
+
+  switch (port) {
+  case 0x1F0:
+    if (!(e->status & ST_DRQ) || !e->writing || e->pos >= e->len)
+      return;
+    e->buf[e->pos++] = (uint16_t)v;
+    if (size == 4 && e->pos < e->len)
+      e->buf[e->pos++] = (uint16_t)(v >> 16);
+    if (e->pos >= e->len)
+      write_block_done(r);
+    return;
+  case 0x1F1: e->feature = (uint8_t)v; return;
+  case 0x1F2: e->nsect = (uint8_t)v; return;
+  case 0x1F3: e->sect = (uint8_t)v; return;
+  case 0x1F4: e->lcyl = (uint8_t)v; return;
+  case 0x1F5: e->hcyl = (uint8_t)v; return;
+  case 0x1F6: e->select = (uint8_t)(v | 0xA0); return;
+  case 0x1F7: ide_irq(r, false); ide_command(r, (uint8_t)v); return;
+  default:                                   /* &3F6: device control */
+    if ((v & 4) && !(e->devctl & 4))
+      ide_reset(r);
+    e->devctl = (uint8_t)v;
+    ide_irq(r, e->irq);
+    return;
+  }
+}
+
+/* ---- Floppy ------------------------------------------------------------------------------- */
+
+static void fdc_irq(rpc_t *r, bool on)
+{
+  r->fdc.irq = on;
+  iomd_irqb(r, 0x10, on);
+}
+
+static void fdc_result(rpc_t *r, const uint8_t *res, unsigned n, bool irq)
+{
+  rpc_fdc_t *f = &r->fdc;
+
+  memcpy(f->res, res, n);
+  f->nres = n;
+  f->pos = 0;
+  f->msr = n ? 0xD0 : 0x80;                  /* RQM, DIO, busy while results remain */
+  if (irq)
+    fdc_irq(r, true);
+}
+
+/* Parameter bytes each command takes after its first (82077AA table 6). */
+static unsigned fdc_params(uint8_t c)
+{
+  switch (c & 0x1F) {
+  case 0x03: return 2;                       /* specify */
+  case 0x04: return 1;                       /* sense drive status */
+  case 0x07: return 1;                       /* recalibrate */
+  case 0x08: return 0;                       /* sense interrupt status */
+  case 0x0F: return 2;                       /* seek */
+  case 0x0A: return 1;                       /* read ID */
+  case 0x10: return 0;                       /* version */
+  case 0x12: return 1;                       /* perpendicular mode */
+  case 0x13: return 3;                       /* configure */
+  case 0x14: return 0;                       /* lock */
+  case 0x0E: return 0;                       /* dump registers */
+  case 0x0D: return 5;                       /* format track */
+  case 0x05: case 0x06: case 0x09: case 0x0C: case 0x11: case 0x19: case 0x1D: case 0x16:
+    return 8;                                /* the data transfers */
+  default:   return 0;
+  }
+}
+
+static void fdc_execute(rpc_t *r)
+{
+  rpc_fdc_t *f = &r->fdc;
+  uint8_t    c = f->cmd[0], res[10];
+  unsigned   d = f->cmd[1] & 3;
+
+  switch (c & 0x1F) {
+  case 0x03:
+    fdc_result(r, res, 0, false);
+    return;
+  case 0x04:
+    res[0] = (uint8_t)(0x20 | (f->track[d & 1] == 0 ? 0x10 : 0) | d);
+    fdc_result(r, res, 1, false);
+    return;
+  case 0x07:
+    f->track[d & 1] = 0;
+    f->st0 = (uint8_t)(0x20 | d);
+    f->intpend = true;
+    fdc_result(r, res, 0, true);
+    return;
+  case 0x0F:
+    f->track[d & 1] = f->cmd[2];
+    f->st0 = (uint8_t)(0x20 | d);
+    f->intpend = true;
+    fdc_result(r, res, 0, true);
+    return;
+  case 0x08:
+    fdc_irq(r, false);
+    if (!f->intpend) {
+      res[0] = 0x80;
+      fdc_result(r, res, 1, false);
+      return;
+    }
+    f->intpend = false;
+    res[0] = f->st0;
+    res[1] = f->track[f->st0 & 1];
+    fdc_result(r, res, 2, false);
+    return;
+  case 0x10:
+    res[0] = 0x90;
+    fdc_result(r, res, 1, false);
+    return;
+  case 0x12: case 0x13:
+    fdc_result(r, res, 0, false);
+    return;
+  case 0x14:
+    res[0] = (uint8_t)((c & 0x80) >> 3);
+    fdc_result(r, res, 1, false);
+    return;
+  case 0x0E:
+    memset(res, 0, 10);
+    res[0] = f->track[0];
+    res[1] = f->track[1];
+    fdc_result(r, res, 10, false);
+    return;
+  default:                                   /* data transfers, read ID, format: no disc */
+    res[0] = (uint8_t)(0x40 | 0x08 | d);     /* abnormal termination, not ready */
+    res[1] = 0x01;                           /* missing address mark */
+    res[2] = 0;
+    res[3] = f->cmd[2];
+    res[4] = f->cmd[3];
+    res[5] = f->cmd[4];
+    res[6] = f->cmd[5];
+    fdc_result(r, res, 7, true);
+    return;
+  }
+}
+
+static uint32_t fdc_read(rpc_t *r, unsigned port)
+{
+  rpc_fdc_t *f = &r->fdc;
+
+  switch (port) {
+  case 0x3F2: return f->dor;
+  case 0x3F4: return f->msr;
+  case 0x3F5:
+    if (f->pos < f->nres) {
+      uint8_t b = f->res[f->pos++];
+      if (f->pos >= f->nres) {
+        f->msr = 0x80;
+        f->nres = 0;
+      }
+      return b;
+    }
+    return 0xFF;
+  case 0x3F7: return 0x80;                   /* disc changed: no disc */
+  default:    return 0xFF;
+  }
+}
+
+static void fdc_write(rpc_t *r, unsigned port, uint32_t v)
+{
+  rpc_fdc_t *f = &r->fdc;
+
+  switch (port) {
+  case 0x3F2:
+    if (!(v & 4) || !(f->dor & 4)) {         /* reset, and its end */
+      if (v & 4) {
+        f->st0 = 0xC0;
+        f->intpend = true;
+        fdc_irq(r, true);
+      }
+      f->msr = 0x80;
+      f->ncmd = f->nres = 0;
+    }
+    f->dor = (uint8_t)v;
+    return;
+  case 0x3F5:
+    if (f->ncmd == 0) {
+      f->cmd[0] = (uint8_t)v;
+      f->want = fdc_params((uint8_t)v);
+      f->ncmd = 1;
+      f->msr = 0x90;
+    } else if (f->ncmd < sizeof f->cmd)
+      f->cmd[f->ncmd++] = (uint8_t)v;
+    if (f->ncmd > f->want) {
+      f->ncmd = 0;
+      fdc_execute(r);
+    }
+    return;
+  default:
+    return;
+  }
+}
+
+/* ---- The chip ----------------------------------------------------------------------------- */
+
+void combo_reset(rpc_t *r)
+{
+  memset(&r->fdc, 0, sizeof r->fdc);
+  r->fdc.msr = 0x80;
+  memset(&r->ide, 0, sizeof r->ide);
+  ide_reset(r);
+}
+
+uint32_t combo_read(rpc_t *r, unsigned port, unsigned size)
+{
+  rpc_fdc_t *f = &r->fdc;
+
+  if (f->cfg_mode == 2 && (port == 0x3F0 || port == 0x3F1)) {
+    if (port == 0x3F0)
+      return f->cfg_index;
+    switch (f->cfg_index) {
+    case 0x0D: return 0x65;                  /* 37C665 */
+    case 0x0E: return 0x02;
+    default:   return f->cfg[f->cfg_index & 15];
+    }
+  }
+  if ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)
+    return ide_read(r, port, size);
+  if (port >= 0x3F0 && port <= 0x3F7)
+    return fdc_read(r, port);
+  if (port >= 0x3F8 && port <= 0x3FF) {
+    switch (port - 0x3F8) {
+    case 5:  return 0x60;                    /* transmitter empty */
+    default: return 0;
+    }
+  }
+  if (port == 0x279)
+    return 0xDF;                             /* the printer port: not busy, nothing fitted */
+  return 0xFF;
+}
+
+void combo_write(rpc_t *r, unsigned port, uint32_t v, unsigned size)
+{
+  rpc_fdc_t *f = &r->fdc;
+
+  if (port == 0x3F0) {                       /* configuration entry and exit, then index */
+    if (f->cfg_mode < 2 && (v & 0xFF) == 0x55) {
+      if (++f->cfg_mode == 2)
+        return;
+      return;
+    }
+    if (f->cfg_mode == 2) {
+      if ((v & 0xFF) == 0xAA)
+        f->cfg_mode = 0;
+      else
+        f->cfg_index = (uint8_t)v;
+      return;
+    }
+    f->cfg_mode = 0;
+  }
+  if (port == 0x3F1 && f->cfg_mode == 2) {
+    f->cfg[f->cfg_index & 15] = (uint8_t)v;
+    return;
+  }
+  if ((port >= 0x1F0 && port <= 0x1F7) || port == 0x3F6)
+    ide_write(r, port, v, size);
+  else if (port >= 0x3F0 && port <= 0x3F7)
+    fdc_write(r, port, v);
+  else if (port == 0x3F8) {
+    static char line[120];
+    static unsigned n;
+    char c = (char)v;
+    if (c == '\n' || n + 1 >= sizeof line) {
+      line[n] = 0;
+      rpc_logf(r, "serial: %s", line);
+      n = 0;
+    } else if (c != '\r')
+      line[n++] = c;
+  }
+}
+
+/* ---- IIC and the PCF8583 ------------------------------------------------------------------ */
+
+static uint8_t bcd(int v)
+{
+  return (uint8_t)((v / 10) << 4 | (v % 10));
+}
+
+static uint8_t clock_byte(rpc_t *r, uint8_t at)
+{
+  time_t     t = time(NULL);
+  struct tm *tm = localtime(&t);
+
+  if (tm == NULL || at < 1 || at > 6)
+    return r->iic.ram[at];
+  switch (at) {
+  case 1:  return 0;
+  case 2:  return bcd(tm->tm_sec);
+  case 3:  return bcd(tm->tm_min);
+  case 4:  return bcd(tm->tm_hour);
+  case 5:  return (uint8_t)((tm->tm_year & 3) << 6 | bcd(tm->tm_mday));
+  default: return (uint8_t)(tm->tm_wday << 5 | bcd(tm->tm_mon + 1));
+  }
+}
+
+enum { IIC_IDLE, IIC_RX, IIC_RX_ACK, IIC_TX, IIC_TX_ACK };
+
+static void received(rpc_t *r, uint8_t b)
+{
+  rpc_iic_t *c = &r->iic;
+
+  if (!c->addressed) {
+    if ((b & 0xFE) == 0xA0) {
+      c->addressed = true;
+      c->reading = b & 1;
+      c->ptr_set = false;
+      c->slave_sda = false;                  /* acknowledge */
+    } else {
+      c->slave_sda = true;                   /* not ours */
+      c->state = IIC_IDLE;
+      return;
+    }
+  } else if (!c->ptr_set) {
+    c->ptr = b;
+    c->ptr_set = true;
+    c->slave_sda = false;
+  } else {
+    if (c->ptr >= 0x10 || c->ptr == 0)
+      c->dirty = c->dirty || c->ram[c->ptr] != b;
+    c->ram[c->ptr++] = b;
+    c->slave_sda = false;
+  }
+  c->state = IIC_RX_ACK;
+}
+
+void iic_lines(rpc_t *r, bool sda, bool scl)
+{
+  rpc_iic_t *c = &r->iic;
+  bool       old_sda = c->sda && c->slave_sda, old_scl = c->scl;
+
+  c->sda = sda;
+  c->scl = scl;
+  sda = sda && c->slave_sda;
+  if (old_scl && scl && old_sda && !sda) {   /* START */
+    c->state = IIC_RX;
+    c->bit = 0;
+    c->byte = 0;
+    c->addressed = false;
+    c->slave_sda = true;
+    return;
+  }
+  if (old_scl && scl && !old_sda && sda) {   /* STOP */
+    c->state = IIC_IDLE;
+    c->slave_sda = true;
+    return;
+  }
+  if (!old_scl && scl) {                     /* rising edge: data is sampled */
+    if (c->state == IIC_RX) {
+      c->byte = (uint8_t)(c->byte << 1 | (c->sda ? 1 : 0));
+      c->bit++;
+    } else if (c->state == IIC_TX_ACK && c->sda)
+      c->state = IIC_IDLE;                   /* not acknowledged: the read is over */
+    return;
+  }
+  if (old_scl && !scl) {                     /* falling edge: data changes */
+    switch (c->state) {
+    case IIC_RX:
+      if (c->bit == 8)
+        received(r, c->byte);
+      break;
+    case IIC_RX_ACK:
+      if (c->reading) {
+        c->byte = clock_byte(r, c->ptr++);
+        c->bit = 0;
+        c->state = IIC_TX;
+        c->slave_sda = (c->byte & 0x80) != 0;
+      } else {
+        c->state = IIC_RX;
+        c->bit = 0;
+        c->byte = 0;
+        c->slave_sda = true;
+      }
+      break;
+    case IIC_TX:
+      if (++c->bit < 8)
+        c->slave_sda = ((c->byte << c->bit) & 0x80) != 0;
+      else {
+        c->slave_sda = true;
+        c->state = IIC_TX_ACK;
+      }
+      break;
+    case IIC_TX_ACK:
+      c->byte = clock_byte(r, c->ptr++);
+      c->bit = 0;
+      c->state = IIC_TX;
+      c->slave_sda = (c->byte & 0x80) != 0;
+      break;
+    default:
+      c->slave_sda = true;
+      break;
+    }
+  }
+}
+
+bool iic_sda(rpc_t *r)
+{
+  return r->iic.sda && r->iic.slave_sda;
+}
