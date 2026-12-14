@@ -1,0 +1,1664 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* session.c: a program being debugged, through GDB's remote serial
+ * protocol (the GDB manual, appendix E: "$packet#sum", acknowledgements,
+ * run-length encoding, stop replies).  The target is whatever speaks it:
+ * the Debugger module (a SWI on this machine, TCP from another), or QEMU's
+ * stub in the host tests.
+ *
+ * Source-level stepping is done here, from single instructions and
+ * temporary breakpoints, as a state machine driven by dl_session_poll, so
+ * that a front end's Wimp_Poll is never held up by a long step. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "dlpriv.h"
+
+#define BREAKPOINTS 128
+#define PLACED      1024
+#define THREADS     64
+#define CACHE_LINES 64
+#define LINE_BYTES  256
+#define STEP_LIMIT  200000
+
+/* The SWIs an event breakpoint watches for (Doc.Interface.ABI: the
+ * number in X10, the X bit taken off). */
+#define SWI_WIMP_POLL     0x400C7u
+#define SWI_WIMP_POLLIDLE 0x400E1u
+
+enum {
+  MOVE_NONE,
+  MOVE_CONTINUE,
+  MOVE_STEP_IN,
+  MOVE_STEP_OVER,
+  MOVE_STEP_OUT,
+  MOVE_INSTRUCTION,
+  MOVE_RUN_TO,
+  MOVE_EVENT_RETURN     /* after Wimp_Poll, looking at the reason */
+};
+
+typedef struct {
+  uint64_t address;
+  unsigned users;       /* user breakpoints there */
+  bool     temp;        /* the stepper's */
+  bool     in;          /* in the target */
+} placed_t;
+
+typedef struct {
+  uint64_t tag;         /* address / LINE_BYTES + 1, 0 empty */
+  uint8_t  data[LINE_BYTES];
+  bool     ok;
+} cache_line_t;
+
+struct dl_session {
+  dl_image    *img;
+  dl_transport t;
+  bool         noack, extended;
+  unsigned     packet_size;
+  int          state, stop;
+  char         status[256];
+  unsigned     task;
+  int          exit_code, signal;
+  uint64_t     watch_address;
+  /* the stopped thread, and the others */
+  unsigned     thread, threads[THREADS], nthreads;
+  char         names[THREADS][32];
+  bool         have_regs;
+  dl_regs      regs;
+  char        *g_raw;   /* the last 'g' reply, to patch for 'G' */
+  /* breakpoints */
+  dl_breakpoint bps[BREAKPOINTS];
+  unsigned     nbps;
+  int          next_id;
+  placed_t     placed[PLACED];
+  unsigned     nplaced;
+  int          watch_slot;
+  /* moving */
+  int          move;
+  unsigned     steps;
+  uint64_t     start_pc, start_cfa, fn_lo, fn_hi, return_to, return_sp;
+  const char  *start_file;
+  unsigned     start_line;
+  bool         stepping_out_of_call;
+  uint32_t     event_reason;
+  bool         pause_asked, first_stop;
+  /* input */
+  char        *in;
+  size_t       inlen, insize;
+  char        *reply;
+  /* memory read while stopped */
+  cache_line_t cache[CACHE_LINES];
+  /* what the program wrote */
+  char         out[8192];
+  size_t       outlen;
+  void       (*log)(void *, const char *);
+  void        *logctx;
+};
+
+static void say(dl_session *s, const char *what, const char *text)
+{
+  if (s->log != NULL) {
+    char line[300];
+    snprintf(line, sizeof line, "%s %.280s", what, text);
+    s->log(s->logctx, line);
+  }
+}
+
+void dl_session_log(dl_session *s, void (*fn)(void *, const char *), void *ctx)
+{
+  s->log = fn;
+  s->logctx = ctx;
+}
+
+/* --- Packets ----------------------------------------------------------- */
+
+static const char hexd[] = "0123456789abcdef";
+
+static int hexv(int c)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static bool fill(dl_session *s, int timeout_ms)
+{
+  int n;
+  if (s->insize - s->inlen < 4096) {
+    size_t size = s->insize ? s->insize * 2 : 16384;
+    char  *b = realloc(s->in, size);
+    if (b == NULL)
+      return false;
+    s->in = b;
+    s->insize = size;
+  }
+  n = s->t.read(s->t.ctx, s->in + s->inlen, s->insize - s->inlen - 1, timeout_ms);
+  if (n < 0) {
+    s->state = DL_STATE_GONE;
+    snprintf(s->status, sizeof s->status, "The connection to the target has gone");
+    return false;
+  }
+  s->inlen += (size_t)n;
+  return n > 0;
+}
+
+static void drop_in(dl_session *s, size_t n)
+{
+  memmove(s->in, s->in + n, s->inlen - n);
+  s->inlen -= n;
+}
+
+static void send_raw(dl_session *s, const char *data, size_t n)
+{
+  if (s->t.write(s->t.ctx, data, n) < 0) {
+    s->state = DL_STATE_GONE;
+    snprintf(s->status, sizeof s->status, "The connection to the target has gone");
+  }
+}
+
+/* A whole packet from what has come, decoded, into s->reply: true if one
+ * was there.  Acknowledged unless in no-ack mode. */
+static bool take_packet(dl_session *s)
+{
+  size_t start, hash;
+  for (start = 0; start < s->inlen && s->in[start] != '$'; start++)
+    ;
+  if (start == s->inlen) {
+    s->inlen = 0;                         /* acks and noise */
+    return false;
+  }
+  for (hash = start + 1; hash < s->inlen && s->in[hash] != '#'; hash++)
+    ;
+  if (hash + 2 >= s->inlen) {
+    drop_in(s, start);
+    return false;
+  }
+  {
+    size_t n = 0, cap = (hash - start) * 4 + 64;
+    char  *r;
+    free(s->reply);
+    r = s->reply = malloc(cap > 65536 ? cap : 65536);
+    if (r == NULL)
+      return false;
+    for (size_t i = start + 1; i < hash; i++) {
+      char c = s->in[i];
+      if (c == '}' && i + 1 < hash) {
+        r[n++] = (char)(s->in[++i] ^ 0x20);
+      } else if (c == '*' && n > 0 && i + 1 < hash) {
+        int repeat = (unsigned char)s->in[++i] - 29;
+        while (repeat-- > 0 && n + 1 < cap)
+          r[n] = r[n - 1], n++;
+      } else
+        r[n++] = c;
+      if (n + 1 >= cap)
+        break;
+    }
+    r[n] = '\0';
+  }
+  drop_in(s, hash + 3);
+  if (!s->noack)
+    send_raw(s, "+", 1);
+  say(s, "<-", s->reply);
+  return true;
+}
+
+static bool get_packet(dl_session *s, int timeout_ms)
+{
+  int waited = 0;
+  for (;;) {
+    if (take_packet(s))
+      return true;
+    if (s->state == DL_STATE_GONE)
+      return false;
+    if (!fill(s, timeout_ms > 50 ? 50 : timeout_ms)) {
+      if (s->state == DL_STATE_GONE)
+        return false;
+      waited += 50;
+      if (waited >= timeout_ms)
+        return false;
+    }
+  }
+}
+
+static void put_packet(dl_session *s, const char *text)
+{
+  size_t   n = strlen(text);
+  char    *b = malloc(n + 5);
+  unsigned sum = 0;
+  if (b == NULL)
+    return;
+  b[0] = '$';
+  memcpy(b + 1, text, n);
+  for (size_t i = 0; i < n; i++)
+    sum += (unsigned char)text[i];
+  b[n + 1] = '#';
+  b[n + 2] = hexd[(sum >> 4) & 0xF];
+  b[n + 3] = hexd[sum & 0xF];
+  say(s, "->", text);
+  for (int tries = 0; tries < 3; tries++) {
+    send_raw(s, b, n + 4);
+    if (s->noack || s->state == DL_STATE_GONE)
+      break;
+    /* The acknowledgement: '+' (or '-' to send again). */
+    {
+      int waited = 0;
+      bool acked = false, again = false;
+      while (waited < 3000 && !acked && !again) {
+        for (size_t i = 0; i < s->inlen; i++)
+          if (s->in[i] == '+' || s->in[i] == '-') {
+            again = s->in[i] == '-';
+            acked = !again;
+            drop_in(s, i + 1);
+            break;
+          } else if (s->in[i] == '$')
+            break;
+        if (acked || again)
+          break;
+        if (!fill(s, 50))
+          waited += 50;
+        if (s->state == DL_STATE_GONE)
+          break;
+      }
+      if (!again)
+        break;
+    }
+  }
+  free(b);
+}
+
+/* A request and its reply (not a stop reply's wait). */
+static const char *request(dl_session *s, const char *text)
+{
+  put_packet(s, text);
+  for (;;) {
+    if (!get_packet(s, 5000))
+      return NULL;
+    /* Text the program wrote may come first. */
+    if (s->reply[0] == 'O' && s->reply[1] != 'K') {
+      const char *p = s->reply + 1;
+      while (hexv(p[0]) >= 0 && hexv(p[1]) >= 0 && s->outlen + 1 < sizeof s->out) {
+        s->out[s->outlen++] = (char)(hexv(p[0]) * 16 + hexv(p[1]));
+        p += 2;
+      }
+      continue;
+    }
+    return s->reply;
+  }
+}
+
+static void hex_of(char *to, const void *from, size_t n)
+{
+  const uint8_t *b = from;
+  for (size_t i = 0; i < n; i++) {
+    *to++ = hexd[b[i] >> 4];
+    *to++ = hexd[b[i] & 0xF];
+  }
+  *to = '\0';
+}
+
+static size_t bytes_of(void *to, const char *from, size_t most)
+{
+  uint8_t *b = to;
+  size_t   n = 0;
+  while (n < most && hexv(from[0]) >= 0 && hexv(from[1]) >= 0) {
+    b[n++] = (uint8_t)(hexv(from[0]) * 16 + hexv(from[1]));
+    from += 2;
+  }
+  return n;
+}
+
+static uint64_t hex_number(const char **p)
+{
+  uint64_t v = 0;
+  int      d;
+  while ((d = hexv(**p)) >= 0) {
+    v = v * 16 + (unsigned)d;
+    (*p)++;
+  }
+  return v;
+}
+
+/* --- Memory and registers ---------------------------------------------- */
+
+static void forget(dl_session *s)
+{
+  for (unsigned i = 0; i < CACHE_LINES; i++)
+    s->cache[i].tag = 0;
+  s->have_regs = false;
+}
+
+static int target_read(dl_session *s, uint64_t address, void *to, size_t n)
+{
+  char cmd[64];
+  const char *r;
+  snprintf(cmd, sizeof cmd, "m%llx,%zx", (unsigned long long)address, n);
+  if ((r = request(s, cmd)) == NULL || r[0] == 'E' || strlen(r) < n * 2)
+    return -1;
+  return bytes_of(to, r, n) == n ? 0 : -1;
+}
+
+int dl_session_read(dl_session *s, uint64_t address, void *to, size_t n)
+{
+  uint8_t *b = to;
+  if (s->state != DL_STATE_STOPPED)
+    return -1;
+  while (n > 0) {
+    uint64_t      line = address / LINE_BYTES;
+    cache_line_t *c = &s->cache[line % CACHE_LINES];
+    size_t        off = (size_t)(address % LINE_BYTES), k = LINE_BYTES - off;
+    if (k > n)
+      k = n;
+    if (c->tag != line + 1) {
+      c->tag = line + 1;
+      c->ok = target_read(s, line * LINE_BYTES, c->data, LINE_BYTES) == 0;
+      if (!c->ok) {
+        /* At the edge of what is mapped: just what was asked. */
+        c->tag = 0;
+        return target_read(s, address, b, n);
+      }
+    }
+    memcpy(b, c->data + off, k);
+    b += k;
+    address += k;
+    n -= k;
+  }
+  return 0;
+}
+
+int dl_session_write(dl_session *s, uint64_t address, const void *from, size_t n)
+{
+  char *cmd = malloc(n * 2 + 64);
+  const char *r;
+  int  ok;
+  if (cmd == NULL || s->state != DL_STATE_STOPPED) {
+    free(cmd);
+    return -1;
+  }
+  snprintf(cmd, 64, "M%llx,%zx:", (unsigned long long)address, n);
+  hex_of(cmd + strlen(cmd), from, n);
+  r = request(s, cmd);
+  ok = r != NULL && strcmp(r, "OK") == 0 ? 0 : -1;
+  free(cmd);
+  forget(s);
+  return ok;
+}
+
+static bool select_thread(dl_session *s, unsigned thread)
+{
+  char        cmd[32];
+  const char *r;
+  if (thread == 0)
+    return true;
+  snprintf(cmd, sizeof cmd, "Hg%x", thread);
+  r = request(s, cmd);
+  return r != NULL && strcmp(r, "OK") == 0;
+}
+
+static bool load_registers(dl_session *s)
+{
+  const char *r;
+  uint8_t     raw[33 * 8 + 4];
+  if (s->have_regs)
+    return true;
+  if (s->state != DL_STATE_STOPPED)
+    return false;
+  if ((r = request(s, "g")) == NULL || r[0] == 'E' || strlen(r) < sizeof raw * 2)
+    return false;
+  free(s->g_raw);
+  s->g_raw = strdup(r);
+  bytes_of(raw, r, sizeof raw);
+  memset(&s->regs, 0, sizeof s->regs);
+  memcpy(s->regs.x, raw, 31 * 8);
+  memcpy(&s->regs.sp, raw + 31 * 8, 8);
+  memcpy(&s->regs.pc, raw + 32 * 8, 8);
+  {
+    uint32_t cpsr;
+    memcpy(&cpsr, raw + 33 * 8, 4);
+    s->regs.pstate = cpsr;
+  }
+  s->regs.valid = DL_REG_ALL;
+  s->have_regs = true;
+  return true;
+}
+
+bool dl_session_registers(dl_session *s, dl_regs *regs)
+{
+  if (!load_registers(s))
+    return false;
+  *regs = s->regs;
+  return true;
+}
+
+bool dl_session_set_register(dl_session *s, int reg, uint64_t value)
+{
+  size_t      at;
+  char        h[17];
+  char       *cmd;
+  const char *r;
+  bool        ok;
+  if (!load_registers(s) || s->g_raw == NULL || reg < 0 || reg > 32)
+    return false;
+  at = (size_t)reg * 16;
+  if (strlen(s->g_raw) < at + 16)
+    return false;
+  hex_of(h, &value, 8);
+  memcpy(s->g_raw + at, h, 16);
+  cmd = malloc(strlen(s->g_raw) + 2);
+  if (cmd == NULL)
+    return false;
+  cmd[0] = 'G';
+  strcpy(cmd + 1, s->g_raw);
+  r = request(s, cmd);
+  ok = r != NULL && strcmp(r, "OK") == 0;
+  free(cmd);
+  s->have_regs = false;
+  return ok;
+}
+
+/* --- Breakpoints in the target ----------------------------------------- */
+
+static placed_t *placed_at(dl_session *s, uint64_t address)
+{
+  for (unsigned i = 0; i < s->nplaced; i++)
+    if (s->placed[i].address == address)
+      return &s->placed[i];
+  return NULL;
+}
+
+static bool z_packet(dl_session *s, bool set, unsigned kind, uint64_t address, unsigned len)
+{
+  char        cmd[64];
+  const char *r;
+  snprintf(cmd, sizeof cmd, "%c%u,%llx,%x", set ? 'Z' : 'z', kind, (unsigned long long)address,
+           len);
+  r = request(s, cmd);
+  return r != NULL && strcmp(r, "OK") == 0;
+}
+
+static bool place(dl_session *s, uint64_t address, bool temp)
+{
+  placed_t *p = placed_at(s, address);
+  if (p == NULL) {
+    if (s->nplaced == PLACED)
+      return false;
+    p = &s->placed[s->nplaced++];
+    memset(p, 0, sizeof *p);
+    p->address = address;
+  }
+  if (temp)
+    p->temp = true;
+  else
+    p->users++;
+  if (!p->in && (s->state == DL_STATE_STOPPED))
+    p->in = z_packet(s, true, 0, address, 4);
+  return true;
+}
+
+static void unplace(dl_session *s, uint64_t address, bool temp)
+{
+  placed_t *p = placed_at(s, address);
+  if (p == NULL)
+    return;
+  if (temp)
+    p->temp = false;
+  else if (p->users > 0)
+    p->users--;
+  if (p->users == 0 && !p->temp) {
+    if (p->in && s->state == DL_STATE_STOPPED)
+      (void)z_packet(s, false, 0, address, 4);
+    *p = s->placed[--s->nplaced];
+  }
+}
+
+static void unplace_temps(dl_session *s)
+{
+  for (unsigned i = s->nplaced; i-- > 0;)
+    if (s->placed[i].temp)
+      unplace(s, s->placed[i].address, true);
+}
+
+/* Everything placed but not yet in (set before the program started). */
+static void place_pending(dl_session *s)
+{
+  for (unsigned i = 0; i < s->nplaced; i++)
+    if (!s->placed[i].in)
+      s->placed[i].in = z_packet(s, true, 0, s->placed[i].address, 4);
+  for (unsigned i = 0; i < s->nbps; i++) {
+    dl_breakpoint *b = &s->bps[i];
+    if (b->kind >= DL_BP_WATCH_WRITE && b->enabled && !b->placed)
+      b->placed = z_packet(s, true, b->kind == DL_BP_WATCH_WRITE ? 2
+                                      : b->kind == DL_BP_WATCH_READ ? 3 : 4,
+                           b->address, (unsigned)b->number);
+  }
+}
+
+/* --- Sessions ---------------------------------------------------------- */
+
+dl_session *dl_session_new(dl_image *img, const dl_transport *t)
+{
+  dl_session *s = calloc(1, sizeof *s);
+  if (s == NULL)
+    return NULL;
+  s->img = img;
+  s->t = *t;
+  s->next_id = 1;
+  s->packet_size = 2048;
+  s->state = DL_STATE_IDLE;
+  snprintf(s->status, sizeof s->status, "Not started");
+  return s;
+}
+
+void dl_session_free(dl_session *s)
+{
+  if (s == NULL)
+    return;
+  if (s->t.close != NULL)
+    s->t.close(s->t.ctx);
+  free(s->in);
+  free(s->reply);
+  free(s->g_raw);
+  free(s);
+}
+
+dl_image *dl_session_image(dl_session *s)
+{
+  return s->img;
+}
+
+int dl_session_state(dl_session *s)
+{
+  return s->state;
+}
+
+int dl_session_stop_reason(dl_session *s)
+{
+  return s->stop;
+}
+
+const char *dl_session_status(dl_session *s)
+{
+  return s->status;
+}
+
+unsigned dl_session_task(dl_session *s)
+{
+  return s->task;
+}
+
+int dl_session_exit_code(dl_session *s)
+{
+  return s->exit_code;
+}
+
+size_t dl_session_output(dl_session *s, char *to, size_t most)
+{
+  size_t n = s->outlen < most ? s->outlen : most;
+  memcpy(to, s->out, n);
+  memmove(s->out, s->out + n, s->outlen - n);
+  s->outlen -= n;
+  return n;
+}
+
+static void handshake(dl_session *s)
+{
+  const char *r = request(s, "qSupported:swbreak+;hwbreak+;vContSupported+");
+  if (r != NULL) {
+    const char *p = strstr(r, "PacketSize=");
+    if (p != NULL) {
+      p += 11;
+      s->packet_size = (unsigned)hex_number(&p);
+    }
+    if (strstr(r, "QStartNoAckMode+") != NULL) {
+      const char *a = request(s, "QStartNoAckMode");
+      if (a != NULL && strcmp(a, "OK") == 0)
+        s->noack = true;
+    }
+  }
+  r = request(s, "!");
+  s->extended = r != NULL && strcmp(r, "OK") == 0;
+}
+
+static void read_threads(dl_session *s)
+{
+  const char *r = request(s, "qfThreadInfo");
+  s->nthreads = 0;
+  while (r != NULL && r[0] == 'm') {
+    const char *p = r + 1;
+    for (;;) {
+      uint64_t id;
+      if (*p == 'p') {                    /* multiprocess: p<pid>.<tid> */
+        p++;
+        (void)hex_number(&p);
+        if (*p == '.')
+          p++;
+      }
+      id = hex_number(&p);
+      if (s->nthreads < THREADS) {
+        s->threads[s->nthreads] = (unsigned)id;
+        s->names[s->nthreads][0] = '\0';
+        s->nthreads++;
+      }
+      if (*p != ',')
+        break;
+      p++;
+    }
+    r = request(s, "qsThreadInfo");
+  }
+  for (unsigned i = 0; i < s->nthreads; i++) {
+    char cmd[48];
+    snprintf(cmd, sizeof cmd, "qThreadExtraInfo,%x", s->threads[i]);
+    r = request(s, cmd);
+    if (r != NULL && r[0] != 'E' && r[0] != '\0') {
+      size_t n = bytes_of(s->names[i], r, sizeof s->names[i] - 1);
+      s->names[i][n] = '\0';
+    }
+  }
+  if (s->nthreads == 0) {
+    s->threads[0] = s->thread;
+    s->nthreads = 1;
+  }
+}
+
+static void describe_stop(dl_session *s);
+static void stopped(dl_session *s, const char *reply);
+static void handle_stop(dl_session *s);
+
+/* A stop reply, or an end: true if it was one. */
+static bool stop_reply(dl_session *s, const char *r)
+{
+  if (r[0] == 'W' || r[0] == 'X') {
+    const char *p = r + 1;
+    s->exit_code = (int)hex_number(&p);
+    s->state = DL_STATE_EXITED;
+    s->stop = DL_STOP_NONE;
+    if (r[0] == 'W')
+      snprintf(s->status, sizeof s->status, "The program has ended, with return code %d",
+               s->exit_code);
+    else
+      snprintf(s->status, sizeof s->status, "The program was ended by signal %d", s->exit_code);
+    s->move = MOVE_NONE;
+    return true;
+  }
+  if (r[0] == 'S' || r[0] == 'T') {
+    stopped(s, r);
+    return true;
+  }
+  return false;
+}
+
+static bool start_common(dl_session *s, const char *r, char *err, size_t errlen)
+{
+  if (r == NULL) {
+    snprintf(err, errlen, "The target did not answer");
+    return false;
+  }
+  if (r[0] == 'E') {
+    snprintf(err, errlen, "The target could not start it (%s)", r);
+    return false;
+  }
+  s->first_stop = true;
+  if (!stop_reply(s, r)) {
+    snprintf(err, errlen, "The target said %s", r);
+    return false;
+  }
+  if (s->state == DL_STATE_STOPPED)
+    handle_stop(s);
+  return true;
+}
+
+bool dl_session_run(dl_session *s, const char *args, char *err, size_t errlen)
+{
+  const char *r;
+  handshake(s);
+  if (s->state == DL_STATE_GONE) {
+    snprintf(err, errlen, "%s", s->status);
+    return false;
+  }
+  if (s->extended) {
+    size_t n = strlen(s->img->path), m = args != NULL ? strlen(args) : 0;
+    char  *cmd = malloc(16 + n * 2 + m * 2);
+    if (cmd == NULL)
+      return false;
+    strcpy(cmd, "vRun;");
+    hex_of(cmd + strlen(cmd), s->img->path, n);
+    if (m != 0) {
+      strcat(cmd, ";");
+      hex_of(cmd + strlen(cmd), args, m);
+    }
+    r = request(s, cmd);
+    free(cmd);
+    if (r != NULL && r[0] == '\0')
+      r = request(s, "?");                /* vRun not known: it has the program */
+  } else
+    r = request(s, "?");                  /* a stub that already has it (QEMU) */
+  return start_common(s, r, err, errlen);
+}
+
+bool dl_session_attach(dl_session *s, unsigned task, char *err, size_t errlen)
+{
+  char cmd[32];
+  handshake(s);
+  snprintf(cmd, sizeof cmd, "vAttach;%x", task);
+  s->task = task;
+  return start_common(s, request(s, cmd), err, errlen);
+}
+
+void dl_session_detach(dl_session *s)
+{
+  if (s->state == DL_STATE_STOPPED) {
+    for (unsigned i = 0; i < s->nplaced; i++)
+      if (s->placed[i].in)
+        (void)z_packet(s, false, 0, s->placed[i].address, 4);
+    (void)request(s, "D");
+  }
+  s->state = DL_STATE_EXITED;
+  snprintf(s->status, sizeof s->status, "Detached: the program carries on by itself");
+}
+
+void dl_session_kill(dl_session *s)
+{
+  if (s->state == DL_STATE_STOPPED || s->state == DL_STATE_RUNNING) {
+    put_packet(s, s->extended ? "vKill;0" : "k");
+    (void)get_packet(s, 1000);
+  }
+  s->state = DL_STATE_EXITED;
+  snprintf(s->status, sizeof s->status, "The program was stopped");
+}
+
+/* --- Stopping ---------------------------------------------------------- */
+
+static unsigned uid_of(const char *p)
+{
+  if (*p == 'p') {
+    p++;
+    (void)hex_number(&p);
+    if (*p == '.')
+      p++;
+  }
+  return (unsigned)hex_number(&p);
+}
+
+static void stopped(dl_session *s, const char *r)
+{
+  const char *p = r + 1;
+  s->signal = (int)((hexv(p[0]) << 4) | hexv(p[1]));
+  s->watch_address = 0;
+  s->state = DL_STATE_STOPPED;
+  forget(s);
+  if (r[0] == 'T') {
+    p = r + 3;
+    while (*p != '\0') {
+      const char *colon = strchr(p, ':'), *semi;
+      if (colon == NULL)
+        break;
+      semi = strchr(colon, ';');
+      if (strncmp(p, "thread", 6) == 0 && colon == p + 6)
+        s->thread = uid_of(colon + 1);
+      else if ((strncmp(p, "watch", 5) == 0 && colon == p + 5) ||
+               (strncmp(p, "rwatch", 6) == 0 && colon == p + 6) ||
+               (strncmp(p, "awatch", 6) == 0 && colon == p + 6)) {
+        const char *q = colon + 1;
+        s->watch_address = hex_number(&q);
+        if (s->watch_address == 0)
+          s->watch_address = 1;
+      }
+      if (semi == NULL)
+        break;
+      p = semi + 1;
+    }
+  }
+  if (s->thread != 0)
+    (void)select_thread(s, s->thread);
+}
+
+/* The stepper's next move after a stop: true if it is still moving. */
+static bool step_on(dl_session *s);
+
+static void finish_stop(dl_session *s)
+{
+  unplace_temps(s);
+  s->move = MOVE_NONE;
+  read_threads(s);
+  describe_stop(s);
+}
+
+static uint64_t cfa_now(dl_session *s);
+
+static int read_cb(void *ctx, uint64_t a, void *to, size_t n)
+{
+  return dl_session_read(ctx, a, to, n);
+}
+
+static int write_cb(void *ctx, uint64_t a, const void *from, size_t n)
+{
+  return dl_session_write(ctx, a, from, n);
+}
+
+static int write_reg_cb(void *ctx, int reg, uint64_t value)
+{
+  return dl_session_set_register(ctx, reg, value) ? 0 : -1;
+}
+
+static uint64_t cfa_now(dl_session *s)
+{
+  dl_frame f[2];
+  int      n;
+  if (!load_registers(s))
+    return 0;
+  n = dl_unwind(s->img, &s->regs, read_cb, s, f, 2);
+  return n > 0 ? f[0].cfa : s->regs.sp;
+}
+
+/* Whether a user breakpoint of a kind is at address. */
+static dl_breakpoint *user_bp_at(dl_session *s, uint64_t address)
+{
+  for (unsigned i = 0; i < s->nbps; i++) {
+    dl_breakpoint *b = &s->bps[i];
+    if (!b->enabled || b->kind >= DL_BP_WATCH_WRITE)
+      continue;
+    if (b->kind == DL_BP_SWI || b->kind == DL_BP_EVENT) {
+      uint32_t op;
+      if (dl_session_read(s, address, &op, 4) == 0 && (op & 0xFFE0001Fu) == 0xD4000001u)
+        return b;
+      continue;
+    }
+    if (b->address == address)
+      return b;
+    if (b->kind == DL_BP_FUNCTION) {
+      uint64_t addrs[16];
+      size_t   n = dl_function_addresses(s->img, b->where, addrs, 16);
+      for (size_t k = 0; k < n; k++)
+        if (addrs[k] == address)
+          return b;
+    }
+    if (b->kind == DL_BP_LINE) {
+      uint64_t addrs[16];
+      unsigned found;
+      size_t   n = dl_line_addresses(s->img, b->where, b->line, addrs, 16, &found);
+      for (size_t k = 0; k < n; k++)
+        if (addrs[k] == address)
+          return b;
+    }
+  }
+  return NULL;
+}
+
+/* A SWI breakpoint stopped: whether it is the SWI wanted. */
+static uint32_t swi_number(dl_session *s)
+{
+  return (uint32_t)(s->regs.x[10] & ~0x20000ull);
+}
+
+/* Watches the target cannot set (QEMU's user-mode stub): looked at
+ * after each instruction. */
+static bool soft_watching(dl_session *s)
+{
+  for (unsigned i = 0; i < s->nbps; i++)
+    if (s->bps[i].soft && s->bps[i].enabled)
+      return true;
+  return false;
+}
+
+static dl_breakpoint *soft_changed(dl_session *s)
+{
+  for (unsigned i = 0; i < s->nbps; i++) {
+    dl_breakpoint *b = &s->bps[i];
+    uint8_t        now[8];
+    if (!b->soft || !b->enabled || b->kind == DL_BP_WATCH_READ)
+      continue;
+    if (dl_session_read(s, b->address, now, (size_t)b->number) == 0 &&
+        memcmp(now, b->was, (size_t)b->number) != 0) {
+      memcpy(b->was, now, (size_t)b->number);
+      return b;
+    }
+  }
+  return NULL;
+}
+
+static bool go(dl_session *s, bool step)
+{
+  if (!step && soft_watching(s) && s->move != MOVE_STEP_OUT)
+    step = true;                          /* one at a time, to watch */
+  char cmd[32];
+  if (s->state != DL_STATE_STOPPED)
+    return false;
+  place_pending(s);
+  forget(s);
+  if (step)
+    snprintf(cmd, sizeof cmd, "vCont;s:%x", s->thread ? s->thread : 1u);
+  else
+    snprintf(cmd, sizeof cmd, "vCont;c");
+  if (s->stop == DL_STOP_FAULT || s->stop == DL_STOP_SIGNAL) {
+    /* Its fault (or signal) goes to it as it carries on: it may handle it. */
+    snprintf(cmd, sizeof cmd, "%c%02x", step ? 'S' : 'C', s->signal);
+  }
+  put_packet(s, cmd);
+  s->state = DL_STATE_RUNNING;
+  s->stop = DL_STOP_NONE;
+  snprintf(s->status, sizeof s->status, "Running");
+  return true;
+}
+
+static bool begin(dl_session *s, int move)
+{
+  if (s->state != DL_STATE_STOPPED || !load_registers(s))
+    return false;
+  s->move = move;
+  s->steps = 0;
+  s->stepping_out_of_call = false;
+  s->start_pc = s->regs.pc;
+  s->start_cfa = cfa_now(s);
+  s->start_file = NULL;
+  s->start_line = 0;
+  (void)dl_line_of(s->img, s->regs.pc, &s->start_file, &s->start_line);
+  s->fn_lo = s->fn_hi = 0;
+  (void)dl_function_of(s->img, s->regs.pc, &s->fn_lo, &s->fn_hi);
+  return true;
+}
+
+bool dl_session_continue(dl_session *s)
+{
+  if (!begin(s, MOVE_CONTINUE))
+    return false;
+  return go(s, false);
+}
+
+bool dl_session_step_instruction(dl_session *s)
+{
+  if (!begin(s, MOVE_INSTRUCTION))
+    return false;
+  return go(s, true);
+}
+
+bool dl_session_step_in(dl_session *s)
+{
+  if (!begin(s, MOVE_STEP_IN))
+    return false;
+  if (s->start_file == NULL)
+    s->move = MOVE_INSTRUCTION;           /* no source here: one instruction */
+  return go(s, true);
+}
+
+/* Over a call: a breakpoint where it returns to. */
+static bool is_call(uint32_t op)
+{
+  return (op & 0xFC000000u) == 0x94000000u ||          /* BL */
+         (op & 0xFFFFFC1Fu) == 0xD63F0000u;            /* BLR */
+}
+
+bool dl_session_step_over(dl_session *s)
+{
+  if (!begin(s, MOVE_STEP_OVER))
+    return false;
+  if (s->start_file == NULL)
+    s->move = MOVE_INSTRUCTION;
+  /* Starting on a call: over it at once. */
+  {
+    uint32_t op;
+    if (dl_session_read(s, s->regs.pc, &op, 4) == 0 && is_call(op)) {
+      s->return_to = s->regs.pc + 4;
+      s->return_sp = s->regs.sp;
+      s->stepping_out_of_call = true;
+      place(s, s->return_to, true);
+      return go(s, false);
+    }
+  }
+  return go(s, true);
+}
+
+bool dl_session_step_out(dl_session *s)
+{
+  dl_frame f[2];
+  int      n;
+  if (!begin(s, MOVE_STEP_OUT))
+    return false;
+  n = dl_unwind(s->img, &s->regs, read_cb, s, f, 2);
+  if (n < 2 || f[1].pc == 0)
+    return false;
+  s->return_to = f[1].pc;
+  s->return_sp = f[0].cfa;
+  place(s, s->return_to, true);
+  return go(s, false);
+}
+
+bool dl_session_run_to(dl_session *s, const char *file, unsigned line)
+{
+  uint64_t addrs[16];
+  unsigned found;
+  size_t   n = dl_line_addresses(s->img, file, line, addrs, 16, &found);
+  if (n == 0 || !begin(s, MOVE_RUN_TO))
+    return false;
+  for (size_t i = 0; i < n; i++)
+    place(s, addrs[i], true);
+  return go(s, false);
+}
+
+bool dl_session_pause(dl_session *s)
+{
+  if (s->state != DL_STATE_RUNNING)
+    return false;
+  s->pause_asked = true;
+  s->move = MOVE_NONE;
+  send_raw(s, "\003", 1);
+  return true;
+}
+
+/* At the start of a line other than the one stepped from. */
+static bool new_line(dl_session *s)
+{
+  const char *file = NULL;
+  unsigned    line = 0;
+  uint64_t    addrs[8];
+  unsigned    found;
+  size_t      n;
+  if (!dl_line_of(s->img, s->regs.pc, &file, &line))
+    return false;
+  if (file == s->start_file && line == s->start_line && s->regs.sp >= s->start_cfa - 0x100000 &&
+      cfa_now(s) == s->start_cfa)
+    return false;
+  /* At the first instruction of one of its places, not in the middle. */
+  n = dl_line_addresses(s->img, file, line, addrs, 8, &found);
+  if (found != line)
+    return false;
+  for (size_t i = 0; i < n; i++)
+    if (addrs[i] == s->regs.pc)
+      return true;
+  /* Returned into the middle of a line: a line all the same, once back
+   * in a frame that is not the one stepped from (GDB's "step" does so). */
+  return cfa_now(s) > s->start_cfa;
+}
+
+static bool step_on(dl_session *s)
+{
+  uint64_t pc;
+  if (!load_registers(s))
+    return false;
+  pc = s->regs.pc;
+  if (++s->steps > STEP_LIMIT) {
+    snprintf(s->status, sizeof s->status, "Stepped %u instructions without reaching a new line",
+             STEP_LIMIT);
+    return false;
+  }
+  switch (s->move) {
+  case MOVE_STEP_OUT:
+    /* At the return address, and out of the frame (not a recursion). */
+    if (pc == s->return_to && s->regs.sp >= s->return_sp)
+      return false;
+    return go(s, false);
+  case MOVE_RUN_TO:
+    return false;
+  case MOVE_EVENT_RETURN:
+    return false;
+  case MOVE_STEP_IN:
+  case MOVE_STEP_OVER: {
+    uint32_t op = 0;
+    if (s->stepping_out_of_call) {
+      if (pc != s->return_to || s->regs.sp < s->return_sp)
+        return go(s, false);              /* a recursion's: carry on */
+      unplace(s, s->return_to, true);
+      s->stepping_out_of_call = false;
+    } else if (s->move == MOVE_STEP_IN) {
+      /* Into a function with no lines (the C library): straight out again. */
+      const char *f;
+      unsigned    l;
+      if (!dl_line_of(s->img, pc, &f, &l) && (pc < s->fn_lo || pc >= s->fn_hi)) {
+        s->return_to = s->regs.x[30];
+        s->return_sp = s->regs.sp;
+        s->stepping_out_of_call = true;
+        place(s, s->return_to, true);
+        return go(s, false);
+      }
+    }
+    if (new_line(s))
+      return false;
+    /* Off the end of the function it was in, into code with no lines. */
+    if (dl_session_read(s, pc, &op, 4) == 0 && s->move == MOVE_STEP_OVER && is_call(op)) {
+      s->return_to = pc + 4;
+      s->return_sp = s->regs.sp;
+      s->stepping_out_of_call = true;
+      place(s, s->return_to, true);
+      /* Step the call itself, then run to its return. */
+      return go(s, false);
+    }
+    return go(s, true);
+  }
+  default:
+    return false;
+  }
+}
+
+static void describe_stop(dl_session *s)
+{
+  const char *file = NULL, *fn = NULL;
+  unsigned    line = 0;
+  char        where[200] = "";
+  uint64_t    off = 0;
+
+  (void)load_registers(s);
+  fn = dl_function_of(s->img, s->regs.pc, NULL, NULL);
+  if (dl_line_of(s->img, s->regs.pc, &file, &line)) {
+    const char *leaf = strrchr(file, '/');
+    snprintf(where, sizeof where, "%s, %s line %u", fn != NULL ? fn : "?",
+             leaf != NULL ? leaf + 1 : file, line);
+  } else if ((fn = dl_symbol_of(s->img, s->regs.pc, &off)) != NULL)
+    snprintf(where, sizeof where, "%s+0x%llX (no source)", fn, (unsigned long long)off);
+  else
+    snprintf(where, sizeof where, "0x%llX (no source)", (unsigned long long)s->regs.pc);
+  switch (s->stop) {
+  case DL_STOP_ENTRY:
+    snprintf(s->status, sizeof s->status, "Stopped at the program's start: %s", where);
+    break;
+  case DL_STOP_BREAKPOINT: {
+    dl_breakpoint *b = user_bp_at(s, s->regs.pc);
+    snprintf(s->status, sizeof s->status, "Stopped at breakpoint %d in %s", b ? b->id : 0, where);
+    break;
+  }
+  case DL_STOP_WATCHPOINT:
+    snprintf(s->status, sizeof s->status, "Watchpoint: 0x%llX changed, in %s",
+             (unsigned long long)s->watch_address, where);
+    break;
+  case DL_STOP_FAULT:
+    snprintf(s->status, sizeof s->status,
+             "The program stopped with a fault (signal %d) in %s: it can be looked at; "
+             "Continue gives it the fault",
+             s->signal, where);
+    break;
+  case DL_STOP_PAUSED:
+    snprintf(s->status, sizeof s->status, "Paused in %s", where);
+    break;
+  case DL_STOP_SIGNAL:
+    snprintf(s->status, sizeof s->status, "Stopped by signal %d in %s", s->signal, where);
+    break;
+  default:
+    snprintf(s->status, sizeof s->status, "Stopped in %s", where);
+    break;
+  }
+}
+
+/* A stop has come in while moving: decide what it is, and whether to
+ * go on. */
+static void handle_stop(dl_session *s)
+{
+  dl_breakpoint *b;
+  int            move = s->move;
+
+  if (!load_registers(s)) {
+    s->stop = DL_STOP_SIGNAL;
+    finish_stop(s);
+    return;
+  }
+  if (s->first_stop) {
+    s->first_stop = false;
+    s->stop = DL_STOP_ENTRY;
+    place_pending(s);
+    finish_stop(s);
+    return;
+  }
+  if (s->pause_asked) {
+    s->pause_asked = false;
+    s->stop = DL_STOP_PAUSED;
+    finish_stop(s);
+    return;
+  }
+  if (s->signal != 5 && s->signal != 0) {
+    s->stop = s->signal == 2 ? DL_STOP_PAUSED
+              : (s->signal == 11 || s->signal == 7 || s->signal == 4 || s->signal == 8)
+                  ? DL_STOP_FAULT
+                  : DL_STOP_SIGNAL;
+    finish_stop(s);
+    return;
+  }
+  if (soft_watching(s) && s->watch_address == 0) {
+    dl_breakpoint *w = soft_changed(s);
+    if (w != NULL) {
+      w->hits++;
+      s->watch_address = w->address;
+      s->stop = DL_STOP_WATCHPOINT;
+      finish_stop(s);
+      return;
+    }
+  }
+  if (s->watch_address != 0) {
+    for (unsigned i = 0; i < s->nbps; i++)
+      if (s->bps[i].kind >= DL_BP_WATCH_WRITE && s->bps[i].enabled)
+        s->bps[i].hits++;
+    s->stop = DL_STOP_WATCHPOINT;
+    finish_stop(s);
+    return;
+  }
+  /* A user breakpoint here ends any move, unless it is a SWI or event
+   * one whose condition is not met. */
+  b = user_bp_at(s, s->regs.pc);
+  if (b != NULL && move != MOVE_INSTRUCTION && !(move == MOVE_STEP_OUT && s->regs.pc == s->return_to)) {
+    if (b->kind == DL_BP_SWI && swi_number(s) != (uint32_t)b->number)
+      b = NULL;
+    else if (b->kind == DL_BP_EVENT) {
+      uint32_t n = swi_number(s);
+      if (n == SWI_WIMP_POLL || n == SWI_WIMP_POLLIDLE) {
+        /* Wimp_Poll is about to be called: look at what it gives. */
+        s->move = MOVE_EVENT_RETURN;
+        s->event_reason = (uint32_t)b->number;
+        s->return_to = s->regs.pc + 4;
+        place(s, s->return_to, true);
+        (void)go(s, false);
+        return;
+      }
+      b = NULL;
+    }
+    if (b != NULL) {
+      b->hits++;
+      s->stop = DL_STOP_BREAKPOINT;
+      finish_stop(s);
+      return;
+    }
+    if (move == MOVE_CONTINUE) {
+      (void)go(s, false);                 /* not this SWI: on */
+      return;
+    }
+  }
+  if (move == MOVE_EVENT_RETURN && s->regs.pc == s->return_to) {
+    unplace(s, s->return_to, true);
+    if ((uint32_t)s->regs.x[0] == s->event_reason) {
+      for (unsigned i = 0; i < s->nbps; i++)
+        if (s->bps[i].kind == DL_BP_EVENT && s->bps[i].number == s->event_reason)
+          s->bps[i].hits++;
+      s->stop = DL_STOP_BREAKPOINT;
+      finish_stop(s);
+      snprintf(s->status + strlen(s->status), sizeof s->status - strlen(s->status),
+               " (Wimp_Poll gave event %u)", s->event_reason);
+      return;
+    }
+    s->move = MOVE_CONTINUE;
+    (void)go(s, false);
+    return;
+  }
+  if (move == MOVE_CONTINUE && soft_watching(s) && ++s->steps < 50000000u) {
+    (void)go(s, true);                    /* the next instruction, watching */
+    return;
+  }
+  if (move == MOVE_CONTINUE) {
+    s->stop = DL_STOP_SIGNAL;             /* a BRK of its own */
+    finish_stop(s);
+    return;
+  }
+  if (move == MOVE_INSTRUCTION || move == MOVE_RUN_TO) {
+    s->stop = move == MOVE_RUN_TO ? DL_STOP_BREAKPOINT : DL_STOP_STEP;
+    if (move == MOVE_RUN_TO)
+      s->stop = DL_STOP_STEP;
+    finish_stop(s);
+    return;
+  }
+  if (step_on(s))
+    return;                               /* still moving */
+  if (s->state == DL_STATE_STOPPED) {
+    s->stop = DL_STOP_STEP;
+    finish_stop(s);
+  }
+}
+
+bool dl_session_poll(dl_session *s, int timeout_ms)
+{
+  int before = s->state;
+  if (s->state != DL_STATE_RUNNING)
+    return false;
+  if (!get_packet(s, timeout_ms))
+    return s->state != before;
+  if (s->reply[0] == 'O' && s->reply[1] != 'K') {
+    const char *p = s->reply + 1;
+    while (hexv(p[0]) >= 0 && hexv(p[1]) >= 0 && s->outlen + 1 < sizeof s->out) {
+      s->out[s->outlen++] = (char)(hexv(p[0]) * 16 + hexv(p[1]));
+      p += 2;
+    }
+    return false;
+  }
+  if (!stop_reply(s, s->reply))
+    return false;
+  if (s->state == DL_STATE_STOPPED)
+    handle_stop(s);
+  return s->state != DL_STATE_RUNNING;
+}
+
+bool dl_session_wait(dl_session *s, int timeout_ms)
+{
+  int waited = 0;
+  while (s->state == DL_STATE_RUNNING && waited < timeout_ms) {
+    if (dl_session_poll(s, 100))
+      return true;
+    waited += 100;
+  }
+  return s->state != DL_STATE_RUNNING;
+}
+
+/* --- Breakpoints ------------------------------------------------------- */
+
+static dl_breakpoint *new_bp(dl_session *s, dl_bp_kind kind, char *err, size_t errlen)
+{
+  dl_breakpoint *b;
+  if (s->nbps == BREAKPOINTS) {
+    snprintf(err, errlen, "There are %d breakpoints already", BREAKPOINTS);
+    return NULL;
+  }
+  b = &s->bps[s->nbps++];
+  memset(b, 0, sizeof *b);
+  b->id = s->next_id++;
+  b->kind = kind;
+  b->enabled = true;
+  return b;
+}
+
+static void place_bp(dl_session *s, dl_breakpoint *b, bool on)
+{
+  if (b->kind == DL_BP_LINE) {
+    uint64_t addrs[16];
+    unsigned found;
+    size_t   n = dl_line_addresses(s->img, b->where, b->line, addrs, 16, &found);
+    for (size_t i = 0; i < n; i++)
+      on ? (void)place(s, addrs[i], false) : unplace(s, addrs[i], false);
+  } else if (b->kind == DL_BP_FUNCTION) {
+    uint64_t addrs[16];
+    size_t   n = dl_function_addresses(s->img, b->where, addrs, 16);
+    for (size_t i = 0; i < n; i++)
+      on ? (void)place(s, addrs[i], false) : unplace(s, addrs[i], false);
+  } else if (b->kind == DL_BP_ADDRESS) {
+    on ? (void)place(s, b->address, false) : unplace(s, b->address, false);
+  } else if (b->kind == DL_BP_SWI || b->kind == DL_BP_EVENT) {
+    /* Every SVC in the program's code. */
+    const dl_section *t = &s->img->text;
+    for (uint64_t off = 0; off + 4 <= t->size; off += 4) {
+      uint32_t op;
+      memcpy(&op, t->data + off, 4);
+      if ((op & 0xFFE0001Fu) == 0xD4000001u)
+        on ? (void)place(s, t->addr + off, false) : unplace(s, t->addr + off, false);
+    }
+  } else {
+    if (on && !b->placed && s->state == DL_STATE_STOPPED)
+      b->placed = z_packet(s, true, b->kind == DL_BP_WATCH_WRITE ? 2
+                                    : b->kind == DL_BP_WATCH_READ ? 3 : 4,
+                           b->address, (unsigned)b->number);
+    else if (!on && b->soft)
+      b->placed = false;
+    else if (on && b->soft)
+      b->placed = true;
+    else if (!on && b->placed) {
+      (void)z_packet(s, false, b->kind == DL_BP_WATCH_WRITE ? 2
+                               : b->kind == DL_BP_WATCH_READ ? 3 : 4,
+                     b->address, (unsigned)b->number);
+      b->placed = false;
+    }
+  }
+}
+
+int dl_break_line(dl_session *s, const char *file, unsigned line, char *err, size_t errlen)
+{
+  uint64_t       addrs[16];
+  unsigned       found = 0;
+  size_t         n = dl_line_addresses(s->img, file, line, addrs, 16, &found);
+  dl_breakpoint *b;
+  if (n == 0) {
+    snprintf(err, errlen, "There is no code at or after line %u of %s", line, file);
+    return -1;
+  }
+  for (unsigned i = 0; i < s->nbps; i++)
+    if (s->bps[i].kind == DL_BP_LINE && s->bps[i].line == found &&
+        strcmp(s->bps[i].where, file) == 0)
+      return s->bps[i].id;
+  if ((b = new_bp(s, DL_BP_LINE, err, errlen)) == NULL)
+    return -1;
+  dl_strlcpy(b->where, file, sizeof b->where);
+  b->line = found;
+  b->address = addrs[0];
+  place_bp(s, b, true);
+  return b->id;
+}
+
+int dl_break_function(dl_session *s, const char *name, char *err, size_t errlen)
+{
+  uint64_t       addrs[16];
+  size_t         n = dl_function_addresses(s->img, name, addrs, 16);
+  dl_breakpoint *b;
+  if (n == 0) {
+    snprintf(err, errlen, "There is no function %s", name);
+    return -1;
+  }
+  if ((b = new_bp(s, DL_BP_FUNCTION, err, errlen)) == NULL)
+    return -1;
+  dl_strlcpy(b->where, name, sizeof b->where);
+  b->address = addrs[0];
+  {
+    const char *f;
+    unsigned    l;
+    if (dl_line_of(s->img, addrs[0], &f, &l))
+      b->line = l;
+  }
+  place_bp(s, b, true);
+  return b->id;
+}
+
+int dl_break_address(dl_session *s, uint64_t address, char *err, size_t errlen)
+{
+  dl_breakpoint *b = new_bp(s, DL_BP_ADDRESS, err, errlen);
+  if (b == NULL)
+    return -1;
+  snprintf(b->where, sizeof b->where, "0x%llX", (unsigned long long)address);
+  b->address = address;
+  place_bp(s, b, true);
+  return b->id;
+}
+
+int dl_break_swi(dl_session *s, uint32_t swi, char *err, size_t errlen)
+{
+  dl_breakpoint *b = new_bp(s, DL_BP_SWI, err, errlen);
+  if (b == NULL)
+    return -1;
+  snprintf(b->where, sizeof b->where, "SWI &%X", swi);
+  b->number = swi & ~0x20000u;
+  place_bp(s, b, true);
+  return b->id;
+}
+
+int dl_break_event(dl_session *s, uint32_t reason, char *err, size_t errlen)
+{
+  dl_breakpoint *b = new_bp(s, DL_BP_EVENT, err, errlen);
+  if (b == NULL)
+    return -1;
+  snprintf(b->where, sizeof b->where, "Wimp event %u", reason);
+  b->number = reason;
+  place_bp(s, b, true);
+  return b->id;
+}
+
+int dl_watch(dl_session *s, const char *expr, dl_bp_kind kind, char *err, size_t errlen)
+{
+  dl_scope       sc;
+  dl_value       v;
+  uint64_t       size;
+  dl_breakpoint *b;
+  if (!dl_session_scope(s, 0, &sc)) {
+    snprintf(err, errlen, "The program must be stopped to set a watchpoint");
+    return -1;
+  }
+  if (!dl_evaluate(&sc, expr, &v)) {
+    snprintf(err, errlen, "%s", v.text);
+    return -1;
+  }
+  if (v.kind != DL_VAL_MEMORY) {
+    snprintf(err, errlen, "%s is not in memory: it cannot be watched", expr);
+    return -1;
+  }
+  size = dl_type_size(s->img, v.type);
+  if (size != 1 && size != 2 && size != 4 && size != 8)
+    size = 8;
+  if ((b = new_bp(s, kind, err, errlen)) == NULL)
+    return -1;
+  dl_strlcpy(b->where, expr, sizeof b->where);
+  b->address = v.address;
+  b->number = size;
+  place_bp(s, b, true);
+  if (!b->placed) {
+    /* By stepping instead: slow, but it stops where it changes. */
+    b->soft = true;
+    b->placed = true;
+    if (dl_session_read(s, b->address, b->was, (size_t)size) != 0) {
+      s->nbps--;
+      snprintf(err, errlen, "%s cannot be read", expr);
+      return -1;
+    }
+  }
+  return b->id;
+}
+
+static dl_breakpoint *bp_by_id(dl_session *s, int id, unsigned *index)
+{
+  for (unsigned i = 0; i < s->nbps; i++)
+    if (s->bps[i].id == id) {
+      if (index != NULL)
+        *index = i;
+      return &s->bps[i];
+    }
+  return NULL;
+}
+
+bool dl_break_remove(dl_session *s, int id)
+{
+  unsigned       i;
+  dl_breakpoint *b = bp_by_id(s, id, &i);
+  if (b == NULL)
+    return false;
+  if (b->enabled)
+    place_bp(s, b, false);
+  memmove(&s->bps[i], &s->bps[i + 1], (s->nbps - i - 1) * sizeof *b);
+  s->nbps--;
+  return true;
+}
+
+bool dl_break_enable(dl_session *s, int id, bool on)
+{
+  dl_breakpoint *b = bp_by_id(s, id, NULL);
+  if (b == NULL)
+    return false;
+  if (b->enabled != on) {
+    b->enabled = on;
+    place_bp(s, b, on);
+  }
+  return true;
+}
+
+unsigned dl_break_count(dl_session *s)
+{
+  return s->nbps;
+}
+
+const dl_breakpoint *dl_break_get(dl_session *s, unsigned n)
+{
+  return n < s->nbps ? &s->bps[n] : NULL;
+}
+
+int dl_break_at_line(dl_session *s, const char *file, unsigned line)
+{
+  for (unsigned i = 0; i < s->nbps; i++) {
+    const dl_breakpoint *b = &s->bps[i];
+    if (b->kind == DL_BP_LINE && b->line == line) {
+      size_t lw = strlen(b->where), lf = strlen(file);
+      if (strcmp(b->where, file) == 0 ||
+          (lw > lf && strcmp(b->where + lw - lf, file) == 0) ||
+          (lf > lw && strcmp(file + lf - lw, b->where) == 0))
+        return b->id;
+    }
+  }
+  return -1;
+}
+
+/* --- Threads ----------------------------------------------------------- */
+
+unsigned dl_thread_count(dl_session *s)
+{
+  return s->nthreads;
+}
+
+unsigned dl_thread_id(dl_session *s, unsigned n)
+{
+  return n < s->nthreads ? s->threads[n] : 0;
+}
+
+const char *dl_thread_name(dl_session *s, unsigned n)
+{
+  return n < s->nthreads ? s->names[n] : "";
+}
+
+bool dl_thread_select(dl_session *s, unsigned id)
+{
+  if (s->state != DL_STATE_STOPPED || !select_thread(s, id))
+    return false;
+  s->thread = id;
+  forget(s);
+  return true;
+}
+
+unsigned dl_thread_current(dl_session *s)
+{
+  return s->thread;
+}
+
+/* --- Frames ------------------------------------------------------------ */
+
+int dl_session_stack(dl_session *s, dl_frame *frames, int most)
+{
+  if (!load_registers(s))
+    return 0;
+  return dl_unwind(s->img, &s->regs, read_cb, s, frames, most);
+}
+
+bool dl_session_scope(dl_session *s, int frame, dl_scope *out)
+{
+  dl_frame f[64];
+  int      n;
+  if (frame < 0 || frame >= 64)
+    return false;
+  n = dl_session_stack(s, f, frame + 2);
+  if (frame >= n)
+    return false;
+  memset(out, 0, sizeof *out);
+  out->img = s->img;
+  out->frame = f[frame];
+  /* Above the first frame the PC is a return address: the variables
+   * are those of the call before it. */
+  if (frame > 0)
+    out->frame.pc = f[frame].pc - 1;
+  out->read = read_cb;
+  out->write = write_cb;
+  out->ctx = s;
+  out->write_reg = frame == 0 ? write_reg_cb : NULL;
+  return true;
+}
+
+bool dl_session_where(dl_session *s, int frame, const char **file, unsigned *line)
+{
+  dl_frame f[64];
+  int      n;
+  if (frame < 0 || frame >= 64)
+    return false;
+  n = dl_session_stack(s, f, frame + 1);
+  if (frame >= n)
+    return false;
+  return dl_line_of(s->img, frame > 0 ? f[frame].pc - 1 : f[frame].pc, file, line);
+}
