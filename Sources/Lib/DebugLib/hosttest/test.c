@@ -26,12 +26,14 @@
  *                                  crash looked at post-mortem
  */
 
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef DL_HOST
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include "debuglib.h"
 
@@ -54,7 +56,7 @@ static bool        optimised;                /* not -O0: things are folded and m
 /* The line holding "MARK <name>" in the program's source. */
 static unsigned mark(const char *name)
 {
-  FILE    *f = fopen(source, "r");
+  FILE    *f = dl_fopen(source);
   char     line[512], want[80];
   unsigned n = 0;
   snprintf(want, sizeof want, "MARK %s", name);
@@ -119,7 +121,9 @@ static void test_static(dl_image *img)
 
 /* --- Live -------------------------------------------------------------- */
 
+#ifdef DL_HOST
 static pid_t qemu;
+#endif
 
 static void log_line(void *ctx, const char *line)
 {
@@ -127,11 +131,14 @@ static void log_line(void *ctx, const char *line)
   printf("    %s\n", line);
 }
 
+/* On this computer, QEMU's user-mode stub runs the image; on RISC OS
+ * (dltest, built by gmake dltest), the Debugger module starts it. */
 static dl_session *start(dl_image *img, const char *image, const char *arg, int port)
 {
   dl_transport t;
   char         err[200];
   dl_session  *s;
+#ifdef DL_HOST
   char         p[16];
 
   snprintf(p, sizeof p, "%d", port);
@@ -149,10 +156,19 @@ static dl_session *start(dl_image *img, const char *image, const char *arg, int 
       exit(1);
     }
   }
+  arg = NULL;                             /* QEMU has it already */
+#else
+  (void)image;
+  (void)port;
+  if (!dl_transport_local(&t, err, sizeof err)) {
+    printf("FAIL: %s\n", err);
+    exit(1);
+  }
+#endif
   s = dl_session_new(img, &t);
   if (getenv("DL_LOG") != NULL)
     dl_session_log(s, log_line, NULL);
-  if (!dl_session_run(s, NULL, err, sizeof err)) {
+  if (!dl_session_run(s, arg, err, sizeof err)) {
     printf("FAIL: run: %s\n", err);
     exit(1);
   }
@@ -161,11 +177,15 @@ static dl_session *start(dl_image *img, const char *image, const char *arg, int 
 
 static void stop(dl_session *s)
 {
-  int status;
   dl_session_kill(s);
   dl_session_free(s);
-  kill(qemu, SIGKILL);
-  waitpid(qemu, &status, 0);
+#ifdef DL_HOST
+  {
+    int status;
+    kill(qemu, SIGKILL);
+    waitpid(qemu, &status, 0);
+  }
+#endif
 }
 
 static bool where_is(dl_session *s, unsigned want)
@@ -375,11 +395,12 @@ int main(int argc, char **argv)
   char      err[256];
 
   if (argc < 4) {
-    fprintf(stderr, "test static|live <image> <prog.c>\n");
+    fprintf(stderr, "test static|live <image> <prog.c> [-O0]\n");
     return 2;
   }
   source = argv[3];
-  optimised = strstr(argv[2], "-O0") == NULL;
+  /* An image built at -O0: its name says so, or the fourth argument does. */
+  optimised = strstr(argv[2], "-O0") == NULL && !(argc > 4 && strcmp(argv[4], "-O0") == 0);
   img = dl_image_open(argv[2], err, sizeof err);
   if (img == NULL) {
     printf("FAIL: %s\n", err);

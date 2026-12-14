@@ -35,7 +35,7 @@ PINC    := $(WORK)/pinc
 CFLAGS  := $(SDK_CFLAGS) -I$(PINC) -Wno-shadow -Wno-format-truncation
 HFLAGS  := -DDL_HOST -std=c11 -O1 -g -D_GNU_SOURCE -Wall -Wextra -Werror -Wno-format-truncation -I$(PINC) -fsanitize=address,undefined
 
-.PHONY: all hosttest clean
+.PHONY: all hosttest dltest clean
 
 all: $(WORK)/libdebug.a $(WORK)/inc/debuglib.h
 
@@ -81,6 +81,15 @@ hosttest: $(WORK)/host/test $(PROGS)
 	  for p in $(WORK)/host/prog-riscos-O0 $(WORK)/host/prog-riscos-Og; do \
 	    $(WORK)/host/test static $$p hosttest/prog.c; done; \
 	else echo "(the SDK is not built: the RISC OS images are not tested)"; fi
+
+# The same tests on RISC OS, through the Debugger module (its SWIs):
+# work/dltest and work/prog (prog.c at -O0), to put on a machine and run
+# as "dltest live prog prog/c".
+dltest: $(WORK)/dltest $(WORK)/prog
+$(WORK)/dltest: hosttest/test.c $(WORK)/libdebug.a
+	$(CC) $(CFLAGS) -o $@ $< $(WORK)/libdebug.a
+$(WORK)/prog: hosttest/prog.c $(SDK_LIBS)
+	$(CC) $(SDK_FLAGS) -g -O0 -o $@ $<
 
 clean:
 	rm -rf $(WORK)
