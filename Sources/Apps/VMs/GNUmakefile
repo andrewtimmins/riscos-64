@@ -36,13 +36,20 @@ VMM_OBJ := $(OBJ)/vmm.o $(OBJ)/vdev.o $(OBJ)/vnet.o $(OBJ)/vmdef.o $(OBJ)/qcow2.
 CFLAGS_VMS := -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-function -I$(WORK)/inc -I../../Lib/CLib/riscos64/h
 
 .PHONY: all clean headers
+.DEFAULT_GOAL := all
+
+# zlib (CLib's port, static) for the Risc PC's downloads, which are zip archives (c.vmzip).
+ZLIB := $(SDK_DIR)/riscos64/lib/libz.a
+$(ZLIB): | $(SDK_LIBS)
+	$(MAKE) -s -C ../../Lib/zlib install
 .SECONDARY:
 
 # The RiscOS-64 guest (Guests.RiscOS64, below).
 VIRT_IMAGE := ../../../Images/Virt/work/Image
 GUEST_RO   := $(if $(wildcard $(VIRT_IMAGE)),$(APP)/Guests/RiscOS64)
 
-APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
+APP_OBJS := $(OBJ)/vms.o $(OBJ)/vmlayout.o $(OBJ)/vmkeys.o $(OBJ)/vmcat.o $(OBJ)/vmget.o $(OBJ)/rpcget.o \
+            $(OBJ)/rpcdisc.o $(OBJ)/adfsimg.o $(OBJ)/vmzip.o $(OBJ)/plugin.o $(OBJ)/uikit.o $(OBJ)/uipage.o $(VMM_OBJ)
 UI_HDRS  := $(WORK)/inc/plugin.h $(WORK)/inc/uipage.h $(WORK)/inc/vmpage.h $(WORK)/inc/vmkeys.h
 
 all: $(WORK)/vmrun,e1f $(APP)/!RunImage,e1f $(APP)/vmrun,e1f $(APP)/Templates,fec $(APP)/Messages,fff \
@@ -55,7 +62,8 @@ headers:
 	@ln -sf $(abspath $(TW)/h/vt) $(WORK)/inc/vt.h
 	@ln -sf $(abspath $(TRANS)/h/arm) $(WORK)/inc/arm.h
 
-$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm h/rpc h/rpcvm $(TRANS)/h/arm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
+$(OBJ)/%.o: c/% h/vmm h/vmint h/vmdef h/vmpage h/vmkeys h/vmcat h/vmget h/qcow2 h/vgpu h/v9p h/vmterm h/rpc h/rpcvm \
+            h/adfsimg h/vmzip h/rpcdisc h/rpcget $(ZLIB) $(TRANS)/h/arm $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) $(CFLAGS_VMS) -DARM_SYSTEM -x c -c -o $@ $<
 
@@ -79,8 +87,8 @@ $(OBJ)/uipage.o: $(CFG)/c/uipage $(CFG)/h/uipage $(CFG)/h/plugin $(SDK_LIBS) | h
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
-$(WORK)/VMs.elf: $(APP_OBJS) $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
+$(WORK)/VMs.elf: $(APP_OBJS) $(SDK_LIBS) $(ZLIB)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS) $(ZLIB)
 
 $(APP)/!RunImage,e1f: $(WORK)/VMs.elf
 	@mkdir -p $(APP)
