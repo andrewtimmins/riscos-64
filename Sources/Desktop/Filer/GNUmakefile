@@ -83,7 +83,12 @@ $(OBJ)/sdkinc/fsextend.h: $(KERNELLIB)/h/fsextend
 $(OBJ)/sdkinc/fsbadge.h: $(KERNELLIB)/h/fsbadge
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
-SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h $(OBJ)/sdkinc/fsbadge.h
+# And the toolbar's look (h.filerbar), which !Network's window shares.
+$(OBJ)/sdkinc/filerbar.h: $(KERNELLIB)/h/filerbar
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h $(OBJ)/sdkinc/fsbadge.h \
+          $(OBJ)/sdkinc/filerbar.h
 
 $(OBJ)/sdk/fsx.o: $(KERNELLIB)/c/fsx $(SDKINC) $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk

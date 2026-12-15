@@ -714,3 +714,34 @@ Windows', macOS's and Linux's file managers do, with RISC OS's way kept as the d
   the same 24 grid and reduces them), 4 pixels above and below.  In Modern the bar has no border
   of its own (WF2_NOBORDER), only a hairline under it, so the title bar and the bar read as one
   sheet; Classic keeps its bevelled buttons.
+
+## 11. The network filer's toolbar (tnetfiler, 15/12/2026)
+
+Andy (15/12/2026): "can we do the same with the network filer as we have with the filer itself
+- toolbar".  !Network's window (Desktop.Network c.network) has the Filer's toolbar and path bar.
+
+- **One look, one place.** The bar's measurements, its window block, each icon's flags, the
+  button layout (with one button held to the right-hand end), the nesting flags and the hit
+  tests are KernelLib's `h.filerbar`, plain C with no calls into the OS (as h.drives and
+  h.fsbadge).  The Filer's c.toolbar is made from it, and so is !Network's bar, so the two cannot
+  drift.  Measured on the Pi 5 in Modern: every glyph, the path text and the hairline at the
+  same offsets from the window's corner in both (within the one pixel of the window's edge).
+- **Its buttons**, each also on the menu: Connect to server | View, Sort by (dropdowns of Large/Small/Full info and
+  Name/Server/Protocol, under the button as the Filer's) | Refresh (every machine asked again)
+  | Info (the share's window, as Info >) and Dismount at the right-hand end where the Filer has
+  Delete.  New pictures `connect`, `refresh` and `eject` in Bin.mktoolbar's three sets.  No Up
+  (Andy, 15/12/2026: "it doesnt do anything"): the list has no parent, so the row is the Filer's
+  with Up hidden, as a Filer window at a root has it; measured on the Pi 5, the same 6 pixel
+  margin, 30 pixel step in a group and 8 more between groups as the Filer's.
+- **The path bar**: "Network", then what the filter shows ("Network > mounted"), the title's
+  words; "Network" clears the filter.
+- **Settings**: the Filer's own, `Filer$Toolbar` and `Filer$PathBar` (Configure's Filer page),
+  read for a new window and followed when they change; Display > Toolbar and Path bar per
+  window, not remembered, as the Filer's.
+- **Fixed on the way**, in both: the bar's extent is set before it is opened (a window made
+  wider at once kept its bar the old width), and the Wimp now draws a sprite icon whose fill was
+  taken away whole (c.iconstate), so the Modern hover wash no longer stays on every button the
+  pointer has crossed (it did in the Filer too).  c.plugin: `plugin_menu_place` (a menu under a
+  button), `plugin_keep_ground` (!Network's list keeps a Filer window's white in Modern, not the
+  page grey) and a toolbar pane is no longer given the caret (the Wimp then opened it un-nested
+  at the size it was made).
