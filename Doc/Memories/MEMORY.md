@@ -2,7 +2,7 @@
 - [Library layering](library-layering.md) — 27/09/2026: one CLib (RISC OS interface part uses no standard C, checked; standard C on it); Lib/AArch64 = kernel/HAL machine layer; one concern per file
 - [Boot shows everything](boot-shows-everything.md) — every boot step logged over serial, nothing started or skipped silently
 - [Run every test after shared changes](run-every-test-after-shared-changes.md) — clean-rebuild and run all suites after touching Tools/mk, linker scripts or libraries
-- Older RiscOS-64 memories (FileCore decisions, verify against original source, OS-BUILD rules) live in ~/.claude/projects/-Users-Andy-Projects-riscos-64-RiscOS-64/memory/
+- Older RiscOS-64 memories (FileCore decisions, verify against original source, OS-BUILD rules) are not in this tree
 - [HAL and kernel are ours](hal-and-kernel-are-ours.md) — HAL interface and kernel internals need not follow 32-bit RISC OS; compatibility is at SWIs/modules
 - [Storage: Linux-style VFS](storage-linux-style-vfs.md) — kernel has only the VFS core (OS_VFS); FileSwitch module via file vectors; drivers are modules; no FileCore
 - [Drivers are SMP-safe modules](drivers-are-smp-safe-modules.md) — 27/09/2026: format/block drivers, FileSwitch and RAMFS are SMP-safe modules, never kernel

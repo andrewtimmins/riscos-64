@@ -1091,7 +1091,7 @@ Kept by other modules (per session unless said):
 
 ### 14.6  Board test plan for phase 1 (not run: boards in use)
 
-On each board in turn (Pi 3B+ 192.168.0.76, then the Pinebook Pro),
+On each board in turn (Pi 3B+ 172.16.10.76, then the Pinebook Pro),
 under /projects/riscos-64/boardlock.sh, TryBoot only (agent rules 09/12):
 the coordinator merges tfus1 into the combined kernel, or an agent
 TryBoots tfus1's own image with the board's current Loader. Nothing is
@@ -1225,7 +1225,7 @@ Open issues for phase 3 and later:
 - Users still starts the Desktop in session 1 only (SESSION_CONSOLE);
   sessions 2 and up have no Filer, Pinboard or task manager until phase
   3 (Users_SwitchSession) and 4 (desktop programs per session).
-- Pinebook Pro (192.168.0.141), TryBoot of tfus1's RK3399 Image
+- Pinebook Pro (172.16.10.141), TryBoot of tfus1's RK3399 Image
   (ADFS::HardDisc.$.Scratch.krel_fus2), never installed, 10/12 17:12-17:49
   under boardlock: the desktop came up in login session 1 (16 tasks,
   *WimpSession), the Filer, Configure, a Linux app (galculator), Classic
@@ -1523,8 +1523,8 @@ Open after phase 4:
 ### 14.10  Phase 6 as built: the switching UX (11/12/2026, tfus1)
 
 QEMU only (instance 50, kernels kernel8-p6c to p6e.img in qemu-tfus1);
-no board. Test accounts on the QEMU card: user (Andy Timmins,
-administrator, logs in by itself), sam (Sam Taylor), jo (Jo Reed).
+no board. Test accounts on the QEMU card: an administrator who logs
+in by itself, sam (Sam Taylor) and jo (Jo Reed).
 Screenshots are in Backups/fus-phase6, each "-qemu.png" beside the mock-up
 of the same name. Pixel sizes compare directly: QEMU's 1024x768 and the
 mock-ups' 1920x1080 are both 2 OS units a pixel.

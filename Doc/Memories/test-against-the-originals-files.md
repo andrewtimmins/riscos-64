@@ -40,7 +40,7 @@ with each other. `Images/BCM2837/test/checkcard` already says this about
 discs; it applies to every format we claim to read.
 
 **How to apply:** when implementing a RISC OS format, find a real file in
-`/Users/Andy/Projects/riscos-64/RiscOS` and load that. There are 157
+the 32-bit RISC OS source tree (`RiscOS`, beside this one) and load that. There are 157
 `Templates,fec` files there. And when Andy says "port", port the original's
 behaviour, not its appearance. See [[check-the-screen-not-the-code]] and
 [[port-the-mechanism-not-the-name]].

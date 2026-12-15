@@ -7,7 +7,7 @@
 Sources read:
 - the main-line merge tree `/projects/riscos-64/RiscOS-64-tmerge` at 1f4f8ef33 (Tools/pi/mkimage and mkimage.list, Tools/pi5/mkcard and card, Tools/rk3399/mkcard, mkvendor and card.list, Tools/card/common.list, mkparts and cardupdate, Tools/cardcheck, Tools/parity, Images/Common.mk, Images/Parity.exceptions, the three boards' GNUmakefiles, Tools/mkdiscapps, Ports/apps/mkappsunix, the AppStore, Tools/sdkdist, Tools/licence/components, Licensing, Doc/Plans/FreshMachine.md and Users2);
 - the staged discs `Images/BCM2837/work/disc`, `Images/RK3399/work/disc` and `Images/RK3399/work/harddisc/2`;
-- the two live boards, read-only over rd (Cat, Count, Free): the Pi 5 at 192.168.0.223 and the Pinebook Pro at 192.168.0.82. No Pi 3 was online.
+- the two live boards, read-only over rd (Cat, Count, Free): the Pi 5 at 172.16.10.223 and the Pinebook Pro at 172.16.10.82. No Pi 3 was online.
 
 Andy's rulings received during the audit are built in as design, not asked again:
 - one apps folder;
@@ -93,7 +93,7 @@ The Pinebook's staged `harddisc/2` (12:08) shows this: 327 MB, of which Develope
 
 The Pi 3 and Pinebook `work/disc` trees are identical apart from `rmensure`, which is board-specific by design. Parity holds there.
 
-### 1.3 The live Pi 5 card (192.168.0.223)
+### 1.3 The live Pi 5 card (172.16.10.223)
 
 FatFS::HardDisc, about 56 GB (a 64 GB card): 3.0 GB used, 52.9 GB free.
 
@@ -112,7 +112,7 @@ FatFS::HardDisc, about 56 GB (a 64 GB card): 3.0 GB used, 52.9 GB free.
 | $.Home | andy | |
 | $.Scratch | 1.68 GB, 9,890 files: kernel_* trial kernels, TryBoot5, ThemesNew, Unix0512, BootBackups, BoardFix | development leftovers |
 
-### 1.4 The live Pinebook Pro card (192.168.0.82)
+### 1.4 The live Pinebook Pro card (172.16.10.82)
 
 ADFS::HardDisc (G), about 14.6 GB: **84 MB free**. The disc is full. Any card update, AppStore install or log write is at risk until space is freed.
 

@@ -258,7 +258,7 @@ def users_page(autologin=False):
     for k, t in zip(cols, ("User name", "Full name", "Type", "Signed in", "Home", "Disc space")):
         s.text(hx + 8 + k, y + 32, t, size=22)
     s.rect(hx, y + 44, ww - 40, 170, W[0], W[3])
-    rows = [("andy", "Andy Timmins", "Administrator", "Yes, at the screen", "Encrypted, open", "4.2 of 10 GB"),
+    rows = [("alex", "Alex Morgan", "Administrator", "Yes, at the screen", "Encrypted, open", "4.2 of 10 GB"),
             ("sam", "Sam Taylor", "Standard", "No", "Encrypted, locked", "8.6 of 10 GB"),
             ("jo", "Jo Reed", "Standard", "No", "Not encrypted", "1.1 of 10 GB")]
     sel = 2 if autologin else 1

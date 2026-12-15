@@ -79,7 +79,7 @@ one network worker), a resumable put.
 
 ## Results
 
-Measured 10/12/2026 on the Pinebook Pro (192.168.0.141), host rd on Wi-Fi, old module then the
+Measured 10/12/2026 on the Pinebook Pro (172.16.10.141), host rd on Wi-Fi, old module then the
 new one loaded from $.Scratch with *RMKill/*RMLoad (the installed module and the board's boot
 are untouched; a reboot returns to the old one). Same files both times (a 50 MB random file, a
 tree of 2000 files of 100 B to 20 KB in 41 directories, 11.2 MB, and the 1920 by 1080 screen).

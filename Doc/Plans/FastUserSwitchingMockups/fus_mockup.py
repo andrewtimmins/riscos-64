@@ -33,7 +33,7 @@ from mockup import (L, SS, W, H, STYLES, dark_of, font, text, tw, rr, ring, shad
 OUT = sys.argv[1] if len(sys.argv) > 1 else '/projects/riscos-64/Backups/fus-mockups'
 
 PEOPLE = [  # name, full name, colour, status
-    ('andy', 'Andy Timmins', '#2F6FEB'),
+    ('andy', 'Alex Morgan', '#2F6FEB'),
     ('sam', 'Sam Taylor', '#D98A12'),
     ('jo', 'Jo Reed', '#2F9E58'),
 ]
@@ -123,7 +123,7 @@ def p1b_quick():
     frosted(img, (x, y, x + pw, y + ph), 16, A(hexc('#FBFBFC'), 0.9), blur=30)
     ring(img, (x, y, x + pw, y + ph), 16, st['menu_edge'], 1)
     avatar(img, x + 40, y + 42, 20, PEOPLE[0])
-    text(img, x + 72, y + 34, 'Andy Timmins', font(st['ui_bold'], 15), st['text'], 'lm')
+    text(img, x + 72, y + 34, 'Alex Morgan', font(st['ui_bold'], 15), st['text'], 'lm')
     text(img, x + 72, y + 54, 'Administrator  ·  2 other people signed in', font(st['ui'], 12), st['text2'], 'lm')
     bx, by = x + 16, y + 86
     for i, (lab, kind) in enumerate((('Lock', 'lock'), ('Switch user', 'switch'), ('Log off', 'out'))):
@@ -284,7 +284,7 @@ def p5_configure():
     f2 = font(st['ui_med'], 12)
     for cx_, t in ((fx + 16, 'User name'), (fx + 170, 'Full name'), (fx + 380, 'Type'), (fx + 520, 'Signed in')):
         text(img, cx_, gy + 18, t, f2, st['text2'], 'lm')
-    for i, (n, fn, ty, si) in enumerate((('andy', 'Andy Timmins', 'Administrator', 'Yes, at the screen'), ('sam', 'Sam Taylor', 'Standard', 'Yes'), ('jo', 'Jo Reed', 'Standard', 'No'))):
+    for i, (n, fn, ty, si) in enumerate((('andy', 'Alex Morgan', 'Administrator', 'Yes, at the screen'), ('sam', 'Sam Taylor', 'Standard', 'Yes'), ('jo', 'Jo Reed', 'Standard', 'No'))):
         yy = gy + 42 + i * 24
         if i == 0:
             rr(img, (fx + 8, yy - 11, fx + fw - 8, yy + 11), 5, fill=A(st['accent'], 0.14))
@@ -310,7 +310,7 @@ def p5_configure():
     group(img, st, fx, gy3, fw, 138, 'Signed in now')
     for cx_, t in ((fx + 16, 'Person'), (fx + 280, 'Since'), (fx + 380, 'Programs'), (fx + 490, 'Memory')):
         text(img, cx_, gy3 + 18, t, f2, st['text2'], 'lm')
-    for i, (n, since, progs, mem) in enumerate((('Andy Timmins (at the screen)', '19:40', '11', '312 MB'), ('Sam Taylor', '21:05', '4', '148 MB'))):
+    for i, (n, since, progs, mem) in enumerate((('Alex Morgan (at the screen)', '19:40', '11', '312 MB'), ('Sam Taylor', '21:05', '4', '148 MB'))):
         yy = gy3 + 44 + i * 24
         for cx_, t in ((fx + 16, n), (fx + 280, since), (fx + 380, progs), (fx + 490, mem)):
             text(img, cx_, yy, t, lab, st['text'], 'lm')
@@ -500,7 +500,7 @@ def c4_configure():
         rr(img, (gx + 10, gy - 9, gx + 14 + tw(t, cfont(13)) + 6, gy + 9), 0, fill=hexc(G1))
         text(img, gx + 14, gy, t, cfont(13), hexc(G7), 'lm')
     grp(fx, y + 60, w - 48, 110, 'Accounts')
-    for i, (a, b, c, d) in enumerate((('andy', 'Andy Timmins', 'Administrator', 'Yes'), ('sam', 'Sam Taylor', 'Standard', 'Yes'), ('jo', 'Jo Reed', 'Standard', 'No'))):
+    for i, (a, b, c, d) in enumerate((('andy', 'Alex Morgan', 'Administrator', 'Yes'), ('sam', 'Sam Taylor', 'Standard', 'Yes'), ('jo', 'Jo Reed', 'Standard', 'No'))):
         yy = y + 90 + i * 24
         if i == 0:
             rr(img, (fx + 8, yy - 11, fx + w - 56, yy + 11), 0, fill=hexc(G7))

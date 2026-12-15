@@ -274,7 +274,7 @@ board.
 this purpose (110 instructions, ObjAsm syntax: EQU, `^`/`#` maps, a MACRO, a 20-entry
 `ADD PC,PC,R0,LSL #2` event table, indirected icons and a menu in DCD/DCB data). `gmake` in
 that directory converts it (`asmport -fl`), builds it with the SDK as a static ELF at &8000
-and strips it to `work/AsmDemo,e1f`. Run on the Pi (192.168.0.76) with
+and strips it to `work/AsmDemo,e1f`. Run on the Pi (172.16.10.76) with
 `*WimpTask ADFS::HardDisc.$.Scratch.AsmPort.AsmDemo2`: the task starts, an icon bar icon
 appears, Select opens the window "ARM assembler demo", its button counts clicks (3 after
 three clicks, the label redrawn with `Wimp_ForceRedraw`), Menu shows the menu (Reset, Quit),

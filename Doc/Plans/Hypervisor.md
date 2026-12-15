@@ -1070,7 +1070,7 @@ TryBoot plan for the Pinebook (not run: the board was another agent's):
 7. `*VMTest` twice more, then leave the board booted on its installed kernel.
 
 TryBoot plan for the Pi 3 (not run: boards offline 11/12/2026): the same steps with the Pi's image, `rd`
-at 192.168.0.76, and these to read: "HAL: HAL_Init: CNTHPIRQ enabled on every core" and "hypervisor:
+at 172.16.10.76, and these to read: "HAL: HAL_Init: CNTHPIRQ enabled on every core" and "hypervisor:
 available ... GICv3 system registers absent"; `*VMTest` 62 checks with the deadline and guest timer checks under 1 ms
 (it was up to a tick before CNTHPIRQ); then vmrun with the RiscOS-64 guest (`gicv2-sw` in the `-debug`
 line, chosen by vmrun) to its prompt, and typing at it.  A hang at the first guest entry would point at

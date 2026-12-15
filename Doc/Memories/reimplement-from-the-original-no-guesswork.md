@@ -19,7 +19,7 @@ The standing instruction that came out of it:
 
 So, for every piece of OS behaviour:
 
-1. Find the original in `/Users/Andy/Projects/riscos-64/RiscOS` and read it
+1. Find the original in the 32-bit RISC OS source tree (`RiscOS`, beside this one) and read it
    before writing anything. Constants, layout metrics and algorithms come
    from there, not from what looks reasonable.
 2. Reimplement it in C, keeping its structure so it can be checked against

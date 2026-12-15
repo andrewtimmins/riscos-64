@@ -101,7 +101,7 @@ def p1_page():
     radio(img, st, FX, gy + 120, False, 'Any address')
     radio(img, st, FX + 160, gy + 120, True, 'Only these')
     text(img, LX, gy + 166, 'Addresses', lab, st['text'], 'lm')
-    field(img, st, FX, gy + 166 - st['ctl_h'] / 2, gw - (FX - gx) - 16, '192.168.0.0/24')
+    field(img, st, FX, gy + 166 - st['ctl_h'] / 2, gw - (FX - gx) - 16, '172.16.10.0/24')
     text(img, FX, gy + 194, 'a.b.c.d or a.b.c.d/bits, up to eight', small, st['text2'], 'lm')
     # Certificate
     gy = gy + 210 + 40
@@ -123,8 +123,8 @@ def p1_page():
     cols = (LX, LX + 150, LX + 330, LX + 460, LX + 560)
     for cx_, t in zip(cols, ('Person', 'From', 'State', 'Screen', 'Since')):
         text(img, cx_, gy + 18, t, f2, st['text2'], 'lm')
-    rows = (('Sam Taylor', '192.168.0.20', 'Connected', '1920 × 1080', '21:05'),
-            ('Jo Reed', '192.168.0.31', 'Disconnected', '1280 × 800', '18:40'))
+    rows = (('Sam Taylor', '172.16.10.20', 'Connected', '1920 × 1080', '21:05'),
+            ('Jo Reed', '172.16.10.31', 'Disconnected', '1280 × 800', '18:40'))
     for i, r in enumerate(rows):
         yy = gy + 46 + i * 28
         if i == 0:
@@ -150,7 +150,7 @@ def p2_lock():
     img = F.blurred(st, 0.10)
     F.clock(img, st)
     rows = [(PEOPLE[0], 'Signed in at this screen  ·  locked', 'lock'),
-            (PEOPLE[1], 'In use from 192.168.0.20', ''),
+            (PEOPLE[1], 'In use from 172.16.10.20', ''),
             (PEOPLE[2], 'Remote, disconnected at 18:40', '')]
     F.lock_card(img, st, W / 2.0 - 390, 400, 780, 420, 'Screen locked', rows, 2, PEOPLE[2],
                 'Disconnected: carries on here, as it was left', pw_dots=7, default='Sign in')
@@ -171,7 +171,7 @@ def p3_take_over():
     cx = (wx0 + wx1) / 2.0
     F.avatar(img, cx, wy0 + 52, 36, PEOPLE[1])
     text(img, cx, wy0 + 112, 'Sam Taylor', font(st['ui_bold'], 19), st['text'], 'mm')
-    text(img, cx, wy0 + 136, 'This desktop is in use from 192.168.0.20 (remote desktop).',
+    text(img, cx, wy0 + 136, 'This desktop is in use from 172.16.10.20 (remote desktop).',
          font(st['ui'], 12.5), st['text2'], 'mm')
     text(img, cx, wy0 + 156, 'Signing in here moves it to this screen and disconnects that computer.',
          font(st['ui'], 12.5), st['text2'], 'mm')
@@ -251,7 +251,7 @@ def c1_page():
     F.c_radio(img, FX, gy + 106, False, 'Any address')
     F.c_radio(img, FX + 150, gy + 106, True, 'Only these')
     text(img, LX, gy + 156, 'Addresses', t14, G7, 'lm')
-    F.c_field(img, FX, gy + 142, w - 24 - 24 - (FX - x) - 16 + 24, '192.168.0.0/24')
+    F.c_field(img, FX, gy + 142, w - 24 - 24 - (FX - x) - 16 + 24, '172.16.10.0/24')
     text(img, FX, gy + 184, 'a.b.c.d or a.b.c.d/bits, up to eight', t12, hexc('#444444'), 'lm')
     gy += 200 + 36
     grp(gy, 130, 'Certificate')
@@ -266,8 +266,8 @@ def c1_page():
     cols = (LX, LX + 140, LX + 300, LX + 430, LX + 540)
     for cx_, t in zip(cols, ('Person', 'From', 'State', 'Screen', 'Since')):
         text(img, cx_, gy + 22, t, F.cfont(13, True), G7, 'lm')
-    for i, r in enumerate((('sam', '192.168.0.20', 'Connected', '1920×1080', '21:05'),
-                           ('jo', '192.168.0.31', 'Disconnected', '1280×800', '18:40'))):
+    for i, r in enumerate((('sam', '172.16.10.20', 'Connected', '1920×1080', '21:05'),
+                           ('jo', '172.16.10.31', 'Disconnected', '1280×800', '18:40'))):
         yy = gy + 48 + i * 26
         if i == 0:
             rr(img, (x + 32, yy - 12, x + w - 32, yy + 12), 0, fill=G7)
@@ -295,7 +295,7 @@ def c2_lock():
     F.c_box(img, (x + 14, y + 44, x + 134, y + 164), F.G0)
     rr(img, (x + 40, y + 70, x + 108, y + 138), 34, fill=hexc('#2E9B2E'))
     text(img, x + 160, y + 62, 'riscos', F.cfont(22), G7, 'lm')
-    text(img, x + 160, y + 86, 'sam is in use from 192.168.0.20: signing in here moves it.', F.cfont(12),
+    text(img, x + 160, y + 86, 'sam is in use from 172.16.10.20: signing in here moves it.', F.cfont(12),
          hexc('#555555'), 'lm')
     text(img, x + 160, y + 124, 'User name', F.cfont(14), G7, 'lm')
     F.c_field(img, x + 240, y + 110, 150, 'sam')

@@ -269,7 +269,7 @@ a session to the new seat (Users_AttachSession, section 5.1):
 | none | a new session, signed in beside (FUS 14.8) but HEADLESS: Desktop started with the person's ids, overlay and login session, on the new seat, at the client's size | nothing at the console |
 | Disconnected | attached to the new seat; its canvas resized to the client's | nothing |
 | Background (someone else at the console) | attached to the new seat | nothing: it was not on the screen |
-| Console (the person is at the machine) | the console seat goes to the lock screen (the log-in window, nobody shown), then the session moves to the new seat | the screen shows the lock screen; the log-in window says "andy's desktop moved to 192.168.0.20 at 21:40" |
+| Console (the person is at the machine) | the console seat goes to the lock screen (the log-in window, nobody shown), then the session moves to the new seat | the screen shows the lock screen; the log-in window says "andy's desktop moved to 172.16.10.20 at 21:40" |
 | Remote, on another connection | moved to the new seat; the old connection is ended with ERRINFO_DISCONNECTED_BY_OTHERCONNECTION | the old client: "Your remote session was ended because another connection was made to it" (the client's own wording) |
 
 At the screen (lock screen, log-in window or Switch user), choosing a person
@@ -671,12 +671,12 @@ Search words: "rdp remote desktop windows terminal server".
   as a tick "May sign in with remote desktop" on the account (it edits the
   group, as the administrator tick edits wheel).
 - FUS's "Signed in now" group gains a "Where" column: "This screen",
-  "Remote: 192.168.0.20", "Disconnected".
+  "Remote: 172.16.10.20", "Disconnected".
 
 ### 9.3  Lock screen and log-in window (Mock-up 2, Mock-up 3, Classic 2)
 
 The people list says where each session is: "Signed in at this screen",
-"In use from 192.168.0.20", "Remote, disconnected at 18:40". Choosing one in
+"In use from 172.16.10.20", "Remote, disconnected at 18:40". Choosing one in
 use remotely shows Mock-up 3's prompt ("This desktop is in use from ...
 Signing in here moves it to this screen and disconnects that computer";
 button "Move it here"). Classic: the Accounts menu marks "(remote)" and
@@ -701,7 +701,7 @@ where and when.
 The person at the screen is not told about other people's remote sessions
 (privacy). The person whose session moved is told, on arrival: "Your desktop
 was moved here from this machine's screen at 21:40" or "... from
-192.168.0.20".
+172.16.10.20".
 
 ### 9.6  Mock-ups
 
