@@ -126,6 +126,62 @@ by building the same files into each program (for example
 in the SDK. A third-party page may use the same files (Apache 2.0
 licence) or any toolkit; only the plug-in protocol above is the interface.
 
+### The pages (15/12/2026)
+
+Every native page, from its `_ConfigText` and `_ConfigHelp` in its Messages; the published
+name is the directory in `!Boot.RO800Hook.Res.Configure` (`GNUmakefile`). Where a page
+is published under a 5.30 plug-in's name it takes that plug-in's place on this OS
+version; 5.30's own stays for older systems.
+
+| Page | Published as | Source directory | What it is for |
+|---|---|---|---|
+| Bin | `!BinSetup` | `BinSetup` | Choose whether deleted items go to the Bin, how long they are kept and how big the Bin may grow. |
+| Bluetooth | `!BTSetup` | `BTSetup` | Open !Bluetooth's devices window: scan for, pair and forget devices. |
+| Board | `!BoardSetup` | `BoardSetup` | See what this computer's board is, and to install this system to another disc. |
+| Camera | `!CamSetup` | `CameraSetup` | Choose the camera programs use, turn the cameras off, and set the picture. |
+| Casting | `!CastSetup` | `CastSetup` | Show this computer's screen and play its sound on a TV, a Miracast dongle or a Windows PC. |
+| Controllers | `!JoySetup` | `JoySetup` | See the game controllers connected and test their sticks and buttons. |
+| Desktops | `!DeskSetup` | `DeskSetup` | Choose how many desktops there are, how windows snap to the screen's edges, and how notifications are shown. |
+| Discs | `!DiscSetup` | `DiscManager` | See the discs attached to this computer, their partitions and how full they are. |
+| File sharing | `!ShareSetup` | `ShareSetup` | Choose which folders other computers on the network may use, and which file servers offer them. |
+| Filer | `!FilrSetup` | `FilerSetup` | Open the Filer configuration window: its windows, file operations, archives, search and thumbnails. |
+| Firewall | `!FireSetup` | `FireSetup` | Choose what other computers may reach on this one. The standard settings let the machines on your own network share files (ShareFS) and reach SSH, RDP (Remote Desktop), VNC, SMB, NFS, Remote, Phone (PhoneLink) and Cast (a TV or PC casting connects back), and nothing from further away. |
+| Icon bar | `!IconBarSetup` | `IconBarSetup` | Choose how the icon bar looks and behaves, which icons it shows, and its clock. |
+| Loader | `!BootLoader` | `BootLoader` | Choose the kernel the machine starts, try another once, and set the watchdog and boot screen. |
+| Memory | `!MemSetup` | `MemSetup` | Set compressed memory, which gives programs more room by compressing memory they are not using. |
+| Microphone | `!MicSetup` | `MicSetup` | Choose the microphone programs record from, set its level and test it. |
+| Mouse | `!MousSetup` | `MouseSetup` | Set the mouse's speed, double-click time and buttons, the scroll wheel, and the touchpad. |
+| Network | `!InetSetup` | `NetSetup` | See and change the network: the adapters (wired and Wi-Fi), routes, name servers and host names. |
+| Online Accounts | `!AcctSetup` | `AcctSetup` | Keep your cloud, web and SSH storage accounts (OneDrive, Google Drive, Dropbox, pCloud, Box, MEGA; WebDAV: Nextcloud, ownCloud, NAS boxes; SFTP: any SSH server); Network then lists them with its shares. |
+| Phone | `!PhoneSetup` | `PhoneSetup` | Pair an Android phone and choose what it shares with this computer: notifications, the clipboard, files and links, its battery, and the phone as a touchpad. |
+| Pinboard | `!PinSetup` | `PinSetup` | Choose the desktop's backdrop and wallpaper, its icons and widgets, and where iconised windows go. |
+| Printers | `!PrntSetup` | `PrntSetup` | Add printers, choose the default and set what each prints with: paper, two-sided, colour and quality. |
+| Processor | `!CPUSetup` | `CPUSetup` | Choose how fast the processors run, and to see their speed, load and temperature. |
+| RAID | `!RAIDSetup` | `RAIDSetup` | Join discs into RAID arrays that carry on when a disc fails, and to see and look after them. |
+| RAM discs | `!RAMSetup` | `RAMSetup` | See the RAM discs, to make and remove your own, and to set how much each may hold. |
+| RDP server | `!RDPSetup` | `RDPSetup` | Turn the RDP server on or off, choose who may sign in remotely and see who is. |
+| Scheduled jobs | `!JobSetup` | `JobSetup` | Have commands and programs run at a time: every day or week, every few minutes, once, or each time you log in. |
+| Screen | `!ScrnSetup` | `DisplaySetup` | Arrange the displays and choose each one's resolution, the monitor type, the screen blanker and the brightness. |
+| Security | `!SecSetup` | `SecSetup` | Choose which of the computer's protections are on, and to let an old program run as it did before them without turning a protection off for everything. |
+| Sound | `!SoundSetup` | `SoundSetup` | Choose where sound plays, its volume, the microphone's level and the system beep. |
+| Spelling | `!SpellSetup` | `SpellSetup` | Choose the language your spelling is checked in and to look after your own words. |
+| SSH server | `!SSHSetup` | `SSHSetup` | Turn the SSH server on or off and choose who may log in over the network. |
+| TaskWindow | `!TaskWinSetup` | `TaskWinSetup` | Choose the shell, terminal, font, colours and size of the task windows you open. |
+| Theme | `!ThmeSetup` | `ThemeSetup` | Open the theme setup window. |
+| Unix | `!UnixSetup` | `UnixSetup` | Choose the time zone and file permissions every Unix program on this computer uses. |
+| Users | `!LockSetup` | `UsersSetup` | Add or delete accounts, set passwords, choose administrators and who logs in automatically, and change each account's full name, user name, home, login shell, groups, editor and programs.  Saved passwords... shows what is in your keyring. |
+| Virtual machines | `!VMSetup` | `VMSetup` | Choose who may run virtual machines, where they are kept, how much of this computer they may use together, the images !VMs can download, and to see and stop the ones running. |
+| VNC server | `!VNCSetup` | `VNCSetup` | Turn the VNC server on or off, set its password and choose who may connect. |
+| Wayland | `!WaylandSetup` | `WaylandSetup` | Set up the Wayland server and how programs from the Unix world look. |
+| Windows | `!WindSetup` | `WindowSetup` | Open the windows and effects configuration window. |
+| Wine | `!WineSetup` | `WineSetup` | Change how Windows programs run for you: the Windows version, text size, drives and each program's settings. |
+
+40 pages. Also in the directory but not pages: `ConfigApp` (Configure itself) and
+`Properties` (the Filer's Properties window, started by `*FilerProperties`). Sound has
+two: `!SoundSetup` is listed in the Modern look and 5.30's `!SndSetup` in Classic
+(`c/configure`). 5.30's Boot, Fonts, Help, Keyboard and Time and date plug-ins are
+still used from `RO500Hook.Res.Configure`.
+
 ## Wimp messages
 
 | Message | Number | Status |

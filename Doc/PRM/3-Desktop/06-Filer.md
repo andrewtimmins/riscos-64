@@ -260,6 +260,7 @@ passed on as in RISC OS 5.30.
 | *Filer_DClickHold | Unchanged | |
 | *Filer_Visibility | Adds `-ShowSystem` and `-HideSystem` (`Filer$ShowSystem`): whether `RemovedInUse` at a disc's root is listed; hidden by default | |
 | *Filer_Thumbnails | New | `*Filer_Thumbnails [-On\|-Off] [-Limit <MB>] [-Video\|-NoVideo]`: large-icon displays show pictures of images and videos (Filer$Thumbnails) |
+| *Filer_Toolbar | New | `*Filer_Toolbar [-On\|-Off] [-PathBar\|-NoPathBar]`: whether new directory displays have a toolbar, and a path bar, across their top; with no switches says what is set (`c/toolbar`; Doc.Plans.FilerToolbar) |
 | *Filer_Folders | New | `*Filer_Folders [-NewWindow\|-SameWindow]`: whether a double-clicked folder opens a window of its own (the default) or is shown in the same window, with Parent, Backspace, Alt+Up, Alt+Left and Alt+Right (Filer$SameWindow; Doc.Plans.FilerToolbar 10) |
 | *Find | New | `*Find [-names] [-max <n>] <words>`: search the index from the command line |
 | *FileIndex | New | describe the index and the Indexer's state |

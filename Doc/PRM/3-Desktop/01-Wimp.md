@@ -369,7 +369,11 @@ on these RiscOS-64 services (`cmhg/WimpHdr`, `c/wimp`, `wimp_service`):
 ## * Commands
 
 RISC OS 5.30's commands and *Configure keywords from WimpFlags to
-WimpClickSubmenu are **unchanged**. *IconSprites, *ToolSprites, *WimpTask,
+WimpClickSubmenu (WimpFlags, WimpFont, WimpDragDelay, WimpDragMove,
+WimpDoubleClickDelay, WimpDoubleClickMove, WimpAutoMenuDelay, WimpMenuDragDelay,
+WimpIconBarSpeed, WimpIconBarAcceleration, WimpIconBarLayout, WimpSpritePrecedence,
+WimpButtonType, WimpIconiseButton, WimpAutoFrontIconBar, WimpAutoFrontDelay,
+WimpAutoScrollDelay, WimpClickSubmenu) are **unchanged**. *IconSprites, *ToolSprites, *WimpTask,
 *WimpPalette, *WimpVisualFlags and *WimpMode are as 5.30's (*WimpMode
 accepts a mode string through OS_ScreenMode 13). Changed and new:
 
@@ -384,6 +388,10 @@ accepts a mode string through OS_ScreenMode 13). Changed and new:
 | *WimpPlanes | New | Windows shown as hardware planes by the display's scaler: On, Off, Verify, Probe, Check, Surfaces, Covering, Measure |
 | *WimpSurfaces | New | Surface switches: Viewports, Translucent, Check, YUV, YUVPlane |
 | *WimpDesktops, *WimpDesktop | New | See [chapter 3](03-Desktops.md) |
+| *WimpMotion [Reduce On\|Off] [Corner On\|Off] [Overview] | New | The Modern look's motion (windows growing and shrinking, menus fading, snapped windows sliding, the window overview). Reduce On turns all of it off, with every animation that asks `Wimp$ReduceMotion`; Corner sets whether the top-left corner shows the overview; Overview shows it (Win+Tab does the same). Configure's Theme page sets them |
+| *WimpIconBar [-Panel\|-Strip] [-Size Small\|Medium\|Large] [-Wide\|-Fit] [-Frosted\|-Solid] [-Names\|-NoNames] [-AutoHide\|-NoAutoHide] [-Clock ...] [-Status\|-NoStatus] [-Hide\|-Show <task> <sprite>] [-ShowAll] | New | The icon bar's own settings (`Doc/Plans/IconBarPage`); with no arguments lists them and the hidden icons. Configure's Icon bar page sets them |
+| *WimpSession [-Show <n>\|-Start <n> <command>] | New | Lists the login sessions the Wimp knows and which is shown. -Show and -Start are root's, for testing: the Users module switches sessions (volume 1, chapter 14) |
+| *WimpSeat [-Create <w> <h>\|-Attach <seat> <session>\|-Input ...\|-Click ...\|-Save <seat> <file>\|-Destroy <seat>] | New | Lists the remote seats the Wimp serves (`Doc/Plans/RDPServer` 5.2); the switches, root's for testing, make it a seat driver |
 
 Full syntax and help text: `Sources/Desktop/Wimp/cmhg/WimpHdr`.
 

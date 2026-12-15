@@ -38,9 +38,10 @@ space. Differences are called out in the entry where they exist.
 | 6 | [The Filer, the Bin and search](06-Filer.md) | The Bin, Filer_Action's changes, the Filer's menu services, FileIndex (&82700), the search panel, the preview, creation times |
 | 7 | [Printing](07-Printing.md) | PDriver (PDF behind the 5.30 interface), PrintSpool (&82740), back ends, NetPrinters (&830C0), !Printers and its dialogue, libcups |
 | 8 | [Fonts](08-Fonts.md) | TrueType, OpenType, WOFF, WOFF2, Type 1 and colour fonts in the Font Manager; their names; emoji fallback; the start-up order |
-| 9 | [The Pinboard](09-Pinboard.md) | The Desktop folder, stacks, widgets, wallpapers, minimising to the window list |
-| 10 | [Configure pages](10-Configure.md) | Native Configure, -page and -find, how pages are listed, the uipage/uikit card toolkit |
+| 9 | [The Pinboard](09-Pinboard.md) | The Desktop folder, stacks, widgets, wallpapers, minimising to the window list, panels from any program (&83400) |
+| 10 | [Configure pages](10-Configure.md) | Native Configure, -page and -find, how pages are listed, the uipage/uikit card toolkit, the catalogue of pages |
 | 11 | [Programmer notes](11-ProgrammerNotes.md) | Looking right in Modern and Classic, the status area, notifications, being a Configure page, threads and locks |
+| 12 | [Spelling](12-SpellCheck.md) | The SpellCheck module (&82780), dictionaries and each person's words |
 
 ## Numbers in this volume that are RiscOS-64's own
 
@@ -52,6 +53,8 @@ All of these are recorded in `Doc/Plans/Allocations`.
 | SWI chunk | &82740 | PrintSpool |
 | SWI chunk | &82800 | Notify |
 | SWI chunk | &830C0 | NetPrinters |
+| SWI chunk | &82780 | SpellCheck |
+| SWI chunk | &83400 | Pinboard panels |
 | Reason | Wimp_Extend 64 to 68 | lock screen, surfaces, desktops, status item, window switcher |
 | Reason | Wimp_ReadSysInfo 20 (whole reason), 64 | task list, theme |
 | Reason | Wimp_Poll 64 | Surface_Event |
