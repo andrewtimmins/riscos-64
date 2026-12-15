@@ -116,6 +116,18 @@ discs", on by default.  Saved with the page's other Filer settings, as
 choices, which sets `Filer$DiscBadges` (1 or 0).  The Filer and !Network
 look at it once a second and redraw their icons when it changes.
 
+## 5a. Network shares (tnetfiler, 15/12/2026)
+
+Andy: "add the same little circles we have on the iconbar to the network shares so we know
+which protocol is in use".  !Network gives every share in its window the badge of its protocol,
+from the same table (FSColours' ShareFS, NFS, SMB, WebDAV, SFTP and Cloud lines, looked up by
+the protocol's filing system name, h.drives DRIVES_NETWORK_FS), in large, small and full info,
+and the icon bar's mounted shares had it already (disc_valid).  One function, proto_badge, makes
+the validation command for both, and both follow Filer$DiscBadges.  The window's icons are
+plotted with Wimp_PlotIcon as text-and-sprite icons with no text, so that the sprite and the
+badge are in the validation string; the badge comes first ("B332288;Sfile_bda"), because
+Wimp_PlotIcon takes the sprite's name as the rest of the string after S.
+
 ## 6. Through FSExtend (to be done when tfsfeat is merged)
 
 FSExtend (branch tfsfeat, Doc.Interface.FSExtensions, Doc.Plans.
