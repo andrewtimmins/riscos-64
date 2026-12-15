@@ -623,6 +623,25 @@ unsigned uhub_ports(const usbd_device_t *dev)
 
 static usb_hc_t *hc;
 
+/* The re-entry test's driver: its lock, and what its callback saw. */
+static usbd_pipe_t *reentry_pipe;
+static usbd_xfer_t *reentry_first, *reentry_second, *reentry_queued;
+static bool         reentry_held, reentry_inside;
+
+static void reentry_callback(usbd_xfer_t *x)
+{
+  if (reentry_held) {
+    reentry_inside = true;              /* the real driver spins here for ever */
+    return;
+  }
+  if (x != reentry_first)
+    return;
+  reentry_held = true;
+  reentry_queued = make_xfer(reentry_pipe, 8, USBD_SHORT_XFER_OK);
+  hc->ops->enqueue(hc, reentry_queued);
+  reentry_held = false;
+}
+
 static bool run_until(usbd_xfer_t *x, unsigned ticks)
 {
   for (unsigned i = 0; i < ticks; i++) {
@@ -806,6 +825,32 @@ int main(void)
   /* Bulk OUT and IN, a short IN, a stall, an abort. */
   po = make_pipe(d, 0x02, UE_BULK, 512);
   pb = make_pipe(d, 0x83, UE_BULK, 512);
+
+  /* A callback that queues another transfer with its driver's lock held
+   * (c.keyboard leds_done, set_leds), while a second of the driver's
+   * transfers is on the done list: the second is handed over after the
+   * first's callback has returned, not inside it, where it spun for the
+   * lock for ever (Pi 5, 14/12/2026, the legacy interrupt thread). */
+  {
+    dev0.ep[1].naks = 0;
+    dev0.ep[1].taken = 0;
+    reentry_pipe = pi;
+    reentry_first = make_xfer(pi, 8, USBD_SHORT_XFER_OK);
+    reentry_second = make_xfer(p0, 18, 0);
+    set_request(reentry_second, 0x80, 6, 0x100, 0, 18);
+    hc->ops->enqueue(hc, reentry_first);
+    hc->ops->enqueue(hc, reentry_second);
+    usb_hc_delay_us(2000);              /* both finish before the interrupt */
+    model_on_complete = reentry_callback;
+    hc->ops->interrupt(hc);
+    model_on_complete = NULL;
+    check(reentry_first->done && reentry_second->done && reentry_queued != NULL,
+          "two transfers finished in one interrupt, the first's callback queueing a third");
+    check(!reentry_inside, "the second is not handed over inside the first's callback");
+    dev0.ep[1].taken = 0;
+    run_until(reentry_queued, 10);
+    check(reentry_queued->done, "and the third finishes as any does");
+  }
   check(po->hc_priv != NULL && pb->hc_priv != NULL && mslot[slot].ep[4].type == EPT_BULK_OUT &&
             mslot[slot].ep[7].type == EPT_BULK_IN,
         "bulk OUT as DCI 4, bulk IN as DCI 7");

@@ -143,11 +143,15 @@ void usb_say(const char *line)
 usbd_xfer_t *completed[64];
 unsigned completed_count;
 
+void (*model_on_complete)(usbd_xfer_t *x);
+
 void usbd_transfer_complete(usbd_xfer_t *x)
 {
   if (completed_count < 64)
     completed[completed_count++] = x;
   x->done = true;
+  if (model_on_complete != NULL)
+    model_on_complete(x);
 }
 
 /* --- devices, pipes and transfers by hand ---------------------------------- */

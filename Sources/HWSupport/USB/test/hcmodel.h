@@ -87,6 +87,9 @@ int fake_transaction(fake_dev_t *d, unsigned address, unsigned endpoint, unsigne
 /* usbd things the drivers call, recorded. */
 extern usbd_xfer_t *completed[64];
 extern unsigned completed_count;
+/* Called as each is handed over, after it is recorded: a driver's
+ * callback, for a test that needs one. */
+extern void (*model_on_complete)(usbd_xfer_t *x);
 
 /* A device, pipe and transfer made by hand, as usbdi makes them. */
 usbd_device_t *make_device(usb_hc_t *hc, unsigned address, unsigned speed);
