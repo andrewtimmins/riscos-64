@@ -11,7 +11,8 @@ is driven. It covers:
   camera, GPIO, power, Wi-Fi and Bluetooth.
 
 Everything here was read from the source of branch `prm-system`
-(based on comb34, 05/12/2026). Paths are relative to the root of the
+(based on comb34, 05/12/2026); chapters 1, 11, 15 and 17 were brought up to the tree of
+15/12/2026. Paths are relative to the root of the
 tree. Where a plan or ReadMe disagrees with the code, the code wins and
 the difference is noted. RiscOS-64 is not associated with RISC OS Open
 Ltd. "RISC OS 5.30" means the 32-bit release used as the reference.
@@ -25,7 +26,7 @@ entry).
 | # | Chapter | What it covers |
 |---|---------|----------------|
 | 0 | [How storage fits together](00-Storage-Architecture.md) | The map: layers, kernel against modules, the life of one request, mount discovery, naming, concurrency, where to plug in, differences from FileCore |
-| 1 | [The VFS core and the block layer](01-VFS.md) | OS_VFS (&80) all reasons 0-60, format drivers (`vfs_driver_t`), block drivers, mount flags, partitions, locks, errors |
+| 1 | [The VFS core and the block layer](01-VFS.md) | OS_VFS (&80) all reasons 0-89, format drivers (`vfs_driver_t`), block drivers, mount flags, partitions, locks, errors |
 | 2 | [FileSwitch](02-FileSwitch.md) | FileSwitch on the file vectors, what changed from 5.30, filing-system modules and image filing systems on the VFS, OS_FSControl 64 (creation time) |
 | 3 | [POSIX files](03-POSIX-Files.md) | OS_Path (&88) and OS_Descriptor (&87), the `/FSNAME/Disc` name space, modes and RISC OS access, statx creation time, hard and symbolic links, extended attributes, FIFOs, locks |
 | 4 | [ADFS](04-ADFS.md) | Formats L to F+ and the new G format (entry layout, CRC-32C, creation-time record), `*CheckMap -Repair -AtBoot` |
@@ -35,11 +36,13 @@ entry).
 | 8 | [Remote filing systems](08-Remote-Filing-Systems.md) | CloudFS, SFTPFS, WebDAV, and the common `*_Client` SWI shape |
 | 9 | [Writing a filing system](09-Writing-a-Filing-System.md) | The recipe for a format driver: module, `vfs_driver_t`, probing, mounting, going away, disc operations |
 | 10 | [The HAL interface](10-HAL.md) | Kernel/HAL entry points, RiscOS-64's HAL entries 122-146 |
-| 11 | [Driver modules](11-Driver-Modules.md) | Rules for SMP-safe drivers (workers, locks, DMA memory), SDCard, NVMe, PCI, VCHIQ |
+| 11 | [Driver modules](11-Driver-Modules.md) | Rules for SMP-safe drivers (workers, locks, DMA memory), SDCard, NVMe, AHCI, Virtio, PCI, VCHIQ, BlockDevices (RISC OS 10's interface), StartOrder |
 | 12 | [USB](12-USB.md) | Controllers, class drivers, many input devices at once, Service_USB &80, USB SWIs for programs |
 | 13 | [Writing a block driver](13-Writing-a-Block-Driver.md) | `block_driver_t`, rules for read and write, the cache, adding and removing, partition and slice scans |
 | 14 | [ExtFS and UFS](14-ExtFS-UFS.md) | ext2/3/4 and UFS1/UFS2: what they accept, journal, read-only rules, Format, label containers |
+| 15 | [Encryption and quotas](15-Encryption-and-Quotas.md) | The kernel's key store, LUKS2 discs (Crypt, &83440), encrypted homes (fscrypt v2 policies), per-account quotas |
 | 16 | [RAID](16-RAID.md) | Software RAID 0, 1, 5 and 10 as block devices, md v1.2 metadata, SWIs &831C0 to &831CA |
+| 17 | [Btrfs, CDFS and filing system extensions](17-Btrfs-CDFS-FSExtend.md) | Btrfs read and write, CDFS (ISO 9660, Joliet, Rock Ridge, UDF), FSExtend (&83380) |
 | 20 | [Sound](20-Sound.md) | The sound architecture, drivers (BCMSound, HDMIAudio, RKSound/ES8316, USB Audio, A2DP), rates, latency, microphones, volume and !Volume, Configure pages, translated sound code, Linux audio, A/V sync |
 | 21 | [Sound streams (SoundStream)](21-SoundStream.md) | SoundStream SWIs &81EC0-&81EC8 in full |
 | 22 | [Video](22-Video.md) | GraphicsV drivers, multiple displays, DisplayLink, GPU drivers, VideoDecode and VideoEncode |
@@ -53,7 +56,7 @@ entry).
 
 | Area | Entries |
 |---|---|
-| OS_VFS | 52 reasons |
+| OS_VFS | 52 reasons (0 to 60) in full here; 61 to 89 summarised, in full in volume 1 chapter 11 |
 | OS_Path | 26 reasons |
 | OS_Descriptor | 32 reasons |
 | OS_FSControl | 64 |

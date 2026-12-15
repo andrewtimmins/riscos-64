@@ -41,8 +41,7 @@ flowchart LR
    - `OS_Worker 3` starts one at the level given in R5, up to 33
      (`WORKER_LEVEL_MOST`, `Sources/Kernel/h/worker`), for deadline
      work. Every audio path uses level 7 (`AUDIO_LEVEL`). Reason 3 is
-     implemented in `Sources/Kernel/c/worker` but is not yet in
-     `Sources/Kernel/SWIs`.
+     StartAt in `Sources/Kernel/SWIs` (volume 1, chapter 11).
 4. **Use your own locks.** Spin locks for short critical sections;
    `OS_Futex` or KernelLib mutexes for waits. **Never wait for hardware
    while holding the RISC OS lock.** The BCMSound header explains that
@@ -82,8 +81,8 @@ exempt.
 |---|---|
 | `*SDInfo` | The card in the slot |
 | `*SDSpeed [Test [<MB>]]` | Bus mode, voltage, clock, how UHS-I went |
-| `*SDTest` | Write, read back and compare |
-| `*EMMCImage` | RK3399: write a disc image to the eMMC from sector 0 (everything on it is lost) |
+| `*SDTest <file in a Scratch directory> [<MB> [<passes>]]` | Writes a file (16 MB, 4 passes unless told), reads every write back from the card and the whole file through the filing system, and deletes it |
+| `*EMMCImage <image file> Overwrite` | RK3399: writes a disc image to the eMMC from its first sector (everything on it is lost) |
 
 ### NVMe
 
@@ -96,6 +95,59 @@ exempt.
 
 `*NVMeInfo` gives model, serial number, firmware, size, sector size,
 capabilities, and commands sent, failed and timed out (**New**).
+`*NVMeFailWrites <n>` makes the next n writes fail without reaching the drive, as a
+failing drive does, to test that the block layer reports the lost write and the file
+operation fails (**New**).
+
+### AHCI (SATA)
+
+| | |
+|---|---|
+| Device | `SATA0` upwards, one per drive on an AHCI controller's ports |
+| Found by | the PCI bus (`Service_PCIBusReady`) |
+| Command | `*AHCIInfo`: each controller and the drives on its ports: model, serial number, firmware, size, command queuing, and the commands sent, failed and timed out |
+| Source | `Sources/HWSupport/AHCI` |
+
+### Virtio (virtual machines)
+
+`Virtio` is the virtio transport (MMIO and PCI) for QEMU and other virtual machines;
+`VirtioBlk` adds each virtio disc as a block device (`*VirtioBlkInfo`: transport, size,
+requests made); `VirtioInput` gives keyboard and pointer input; `VirtioNet` is in
+volume 5. All **New**.
+
+### BlockDevices (RISC OS 10's interface)
+
+`Sources/HWSupport/BlockDevices` (**New**) puts RISC OS 10's published BlockDevices
+interface, SWI chunk &5A6C0, on this system's block layer, so drivers and filing systems
+written for it work here (`Doc/Plans/BlockDevicesCompat`). Both ways:
+
+- every block device the kernel has is a BlockDevices device: Enumerate,
+  EnumerateChildren and Info list it; Read, Write and Verify go through the block layer
+  and its cache; DeviceOp gives identity, SMART and self-tests (OS_VFS 51 and 66);
+  MediaOp Flush and SectorOp TRIM are OS_VFS 43 and 60. Service_BlockDevices_DeviceAdded
+  and _Removed are issued as devices come and go;
+- a driver written for BlockDevices registers its drive with BlockDevice_Register and
+  it becomes a block device of the kernel's.
+
+SWIs (numbers in `h/blockdevices`): BlockDevice_Info, Read, Write, Verify, DeviceOp,
+MediaOp, SecurityOp, SectorOp, DriverOp, then Register, Deregister, Rescan, Enumerate and
+EnumerateChildren. `*BlockDevices` lists the devices with id, name, type, parent, size
+and description.
+
+### The start-up order (StartOrder)
+
+One module per board family (`BCM2837Start`, `BCM2712Start`, `RK3399Start`,
+`VirtStart`; `Sources/HWSupport/StartOrder`), each changing the order the board's own
+firmware tries its start-up discs in, its own way (the Pi 5's bootloader EEPROM
+BOOT_ORDER by its self-update, for example). `*StartOrder [<source>[,<source>...]
+[-Apply]]` shows the order; with a list of sources (HAL_BootDevices' numbers) it says
+what changing would do, and with `-Apply` makes the change (administrators only).
+Configure's Discs page uses it. **New**.
+
+### Encrypted discs (Crypt)
+
+The Crypt module unlocks LUKS2 discs as block devices of their own: see
+[Encryption and quotas](15-Encryption-and-Quotas.md).
 
 ### PCI
 
@@ -107,7 +159,7 @@ The PCI bus SWIs are **5.30**'s (`doc.PCI_API`), chunk &50380:
 | Command | Status |
 |---|---|
 | `*PCIDevices`, `*PCIInfo` | **5.30** |
-| `*PCIe [On]` | **New**: brings up the slot on a worker. Configure's Board page keeps `*PCIe On` in `Choices:Boot.PreDesk.PCIe`. |
+| `*PCIe [On\|Off]` | **New**: `On` brings up the slot (the Pinebook Pro's) on a worker and scans it; with no argument shows the link and the last steps taken. Configure's Board page keeps `*PCIe On` in `Choices:Boot.PreDesk.PCIe`. The link speed is `*Configure PCIeSpeed` (volume 1, chapter 9) |
 | Service_PCIBusReady | **New**: issued once the bus is up |
 
 `PCI_RAMAlloc` and `PCI_RAMFree` are the DMA memory allocator for
@@ -142,6 +194,14 @@ These are covered in their own chapters:
 - [Power: CPUPerf and Portable](25-Power.md)
 - [Wi-Fi](30-WiFi.md)
 - [Bluetooth](31-Bluetooth.md)
+
+The KBFlash module (chunk &82280, `Sources/Programmer/KBFlash`, **New**) updates the
+firmware of a Pinebook Pro's keyboard controller (SH68F83) and touchpad. SWIs
+KBFlash_State, Store, SetLayout, Update, Progress and Cancel
+(`Sources/Lib/OSLib-upstream/riscos64/swi/KBFlash.swi`); `*KBFlash Info | Resume |
+ISPInfo | Check <dir> | Backup <file> | ... | Step1 <dir> WRITE | Step2 ISO|ANSI <dir>
+WRITE | FlashKB <hexfile> WRITE`, nothing written without the word WRITE; Configure's
+Board page is the way in (`*Desktop_KBFlash` resumes an update there after a restart).
 
 The Joystick module (chunk &43F40, `Sources/HWSupport/Joystick/`)
 keeps 5.30's `Joystick_Read`, `CalibrateTopRight`, `CalibrateBottomLeft`

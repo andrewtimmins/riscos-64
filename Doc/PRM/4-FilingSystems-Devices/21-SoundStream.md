@@ -205,12 +205,29 @@ For driver modules only.
 If the device was running, `stop` is called first. Its streams then
 read &81EC6 once they are empty.
 
+### SoundStream_SystemSound (&81EC9)
+
+**New.** Plays one of the desktop's system sounds (`c/syssound`; `Doc/Plans/Accent` 6).
+
+| | Register | Meaning |
+|---|---|---|
+| On entry | R0 | the sound, 0 to 6 (Login, Notify, Error, BinEmpty, Screenshot, DeviceIn, DeviceOut), or pointer to its name |
+| On entry | R1 | bit 0 play even when system sounds are switched off; bits 8 to 15 the volume (0: `SystemSounds$Volume`) |
+
+Without bit 0, nothing is played while system sounds are off, and DeviceIn and DeviceOut
+are not played while the machine starts.
+
 ## * Commands
 
 ### *SoundStreams
 
 Shows each stream: its task, SharedSound handler, rate, bytes queued,
 written and played, and underruns.
+
+### *SystemSound
+
+`*SystemSound [<name>|-list]` plays a system sound at `SystemSounds$Volume`, even when
+they are switched off; with no name, or `-list`, lists them. **New.**
 
 ### *SoundInput
 

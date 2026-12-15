@@ -185,7 +185,7 @@ The sector cache writes back one second after the last write.
 The VFS core, for format drivers and front ends.
 
 - **Callers.** Modules only. A program's call gives &44E (NotPrivileged).
-  The exceptions are reasons 42 and 48 to 58, which copy data out
+  The exceptions are reasons 42, 48 to 58, 64 to 66, 77 and 78, which copy data out
   rather than hand back kernel pointers. They are listed under
   [Reasons a program may call](#reasons-a-program-may-call).
 - **Re-entrancy.** SMP-safe. Runs without the RISC OS lock (`safety SAFE`),
@@ -256,12 +256,41 @@ values in full).
 | 58 | Sectors | R1 device, R2 flags (WRITE 1, SYNC 2, RESCAN 4, `BOOT_OK`), R3 first sector, R4 count (at most 1 MB), R5 buffer | Raw sector I/O for disc images. Administrator only. |
 | 59 | Lock | R1 node (0 for all with R2 2/3), R2 what (0 set, 1 test, 2 release, 3 release all), R3 type (READ 0, WRITE 1, UNLOCK 2), R4 first byte, R5 last byte (all ones: to the end), R6 owner, R7 domain | Byte-range locks for file servers, shared with POSIX `fcntl` locks. Set never waits (&4DC). |
 | 60 | Discard | R1 device, R2 first sector, R3 count | TRIM. Privileged callers only. |
+| 61 | OwnWork | R1 1 start, 0 end | While it lasts, buffers the module hands the kernel are checked as its own, not the calling program's. Nests. FileSwitch brackets each filing system entry with it |
+| 62 | GrowQuery | R1 a partition's device | R0 1 if the "grow to fill the card" marker means this partition: its driver grows the filing system before mounting it for writing |
+| 63 | GrowDone | R1 a partition's device | The marker is taken out |
+| 64 | GrowRequest | R1 a whole device's name | Marker set: the next start grows its last partition. Administrator only. **Program-callable.** |
+| 65 | DeviceDescribe | R1 device name, R2 `vfs_device_node_t*`, R3 size | R0 kernel's size, or 0 if no such device. **Program-callable.** |
+| 66 | DeviceControl | R1 device name, R2 operation (`BLOCK_OP_`), R3 block, R4 size | The drive's driver does it (health, self-test, eject, lock); &566 NoDriveOp if it cannot. **Program-callable**; self-tests are an administrator's, eject and lock as DismountDisc |
+| 67 | MediaChanged | R1 whole device, R2 its sectors now | For a driver: the medium was changed; announced removed and added again |
+| 68 | MountFacts | R1 disc index, R2 buffer for the driver's name, R3 size | R0 next or 0, R1 `VFS_DRIVER_` flags, R2 driver version |
+| 69 | KeepStore | R1 mount, R2 store directory node, R3 excluded nodes, R4 how many | The Bin: where a disc keeps removed objects. Privileged |
+| 70 | KeepEvents | R1 buffer, R2 size, R3 flags | R0 records copied, R1 lost, R2 still waiting. Privileged |
+| 71 | KeepRules | | What programs' removals are not kept. Privileged |
+| 72 | KeyAdd | | Gives the kernel's key store a disc's or home's key; R0 a handle. Counted |
+| 73 | KeyRemove | R1 handle | One use given back; the last wipes the key |
+| 74 | KeyCrypt | R1 handle, data units | Encrypts or decrypts in place |
+| 75 | KeyFind | R1 name | The handle of a key held |
+| 76 | KeyEvict | R1 account | Every key of an account wiped (its last log-out) |
+| 77 | KeyList | | Steps through the keys held, without the keys. **Program-callable** |
+| 78 | QuotaGet | R1 "FS::Disc", R2 account (&FFFFFFFF own, &FFFFFFFE new accounts'), R3 `vfs_quota_t*` | R0 1 if quotas are on. **Program-callable** |
+| 79 | QuotaSet | R1, R2, R3 limits | Administrator only |
+| 80 | QuotaEnable | R1, R2 1 on (counted afresh) or 0 off | Administrator only |
+| 81 | QuotaList | R1, R2 0 or last, R3 `vfs_quota_t*` | R0 next. Administrator only |
+| 82 | PolicySet | R1 directory's full name, R2 24-byte policy | Encrypts an empty directory's tree from now on |
+| 83 | PolicyGet | R1, R2 24 bytes | R0 1 if encrypted, R1 1 if its key is held |
+| 84 | KeepUsage | | Bytes a disc's store holds, and the answer to a write that found it full |
+| 85 | XAttrGet | | A node's extended attribute, for a module |
+| 86 | XAttrList | | Lists a node's extended attributes |
+| 87 | XAttrSet | | Gives a node an extended attribute |
+| 88 | XAttrRemove | | Takes one away |
+| 89 | ChangeFeed | R1 reason (READ, WAKE, MARK, CLOSE) | FileSwitch's queue of changes it did not make (POSIX programs, servers), for its upcalls |
 
-The definition file (`Sources/Kernel/SWIs`) documents reasons 0-26,
-41, 42 and 44 in its own format. Reasons 32-40, 43 and 45-60 are
-documented only in `Sources/Lib/KernelLib/h/vfs` and implemented in
-`Sources/Kernel/c/osvfs` (the switch from line 243). This table is
-taken from those two files.
+Full register entries for every reason that `Sources/Kernel/SWIs` defines (0 to 26,
+32 to 61 and 69 to 89) are in volume 1, chapter 11, generated from that file. Reasons
+62 to 68 are defined only in `Sources/Lib/KernelLib/h/vfs`, the enumeration this table
+follows; all are implemented in `Sources/Kernel/c/osvfs`. Encryption (72 to 77, 82,
+83) and quotas (78 to 81) are described in chapter 15.
 
 #### Reasons a program may call
 
@@ -281,9 +310,15 @@ them:
 - 56 ReadPartitions
 - 57 WritePartitions
 - 58 Sectors
+- 64 GrowRequest
+- 65 DeviceDescribe
+- 66 DeviceControl
+- 77 KeyList
+- 78 QuotaGet
 
-Reasons 52, 53, 54 (repair), 55, 57 and 58 then check administrator
-rights (&46F). The list is the test at the top of `swi_vfs` in
+Reasons 52, 53, 54 (repair), 55, 57, 58 and 64 then check administrator
+rights (&46F). `h/vfs` says a program may call 68 MountFacts, but the test does not
+let it through: a program's call gives &44E. The list is the test at the top of `swi_vfs` in
 `Sources/Kernel/c/osvfs`.
 
 #### Errors

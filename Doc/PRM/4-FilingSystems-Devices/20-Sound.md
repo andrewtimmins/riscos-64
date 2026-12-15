@@ -151,8 +151,20 @@ as on 5.30.
 | BCMSound | Pi 3.5 mm jack, VideoCore "AUDS" service over VCHIQ | 8, 11.025, 12, 16, 22.05, 24, 32, 44.1, 48 kHz | yes: one channel, -1638 to +64 (dB×16) | 5.30 port, **Changed** destination |
 | HDMIAudio | Pi HDMI: the HAL's encoder MAI, fed by DMA | 32, 44.1, 48 kHz (CTA-861 basic audio) | no | **New** |
 | RKSound | RK3399 I2S1 + Everest ES8316 (Pinebook Pro) | 48 kHz only | codec gain | **New** |
+| PCMSound | Pi 3 40-pin header: the BCM2835 PCM/I2S block, DMA, to a DAC needing no set-up (PCM5102A, HiFiBerry DAC) | 48 kHz only | no | **New** |
+| RP1Sound | Pi 5 40-pin header: RP1's I2S0 on GPIO 18 to 21 with RP1's DMA, to a DAC (and from an ADC) needing no set-up. Written without the board; not yet heard | 48 kHz | no | **New** |
 | USB (uaudiodrv) | USB Audio Class 1/2 OUT endpoints | 48 kHz 16-bit if offered, else nearest | feature unit | **New** |
 | Bluetooth (a2dp) | A2DP sink (headphones, speakers), SBC | the stream's one rate | no | **New** |
+
+**The I2S header drivers** (`Sources/HWSupport/Sound/PCMSound`, `RP1Sound`) follow
+HDMIAudio's shape: a worker at level 7 keeps a ring of periods about 40 ms ahead of the
+DMA. The HAL describes the path and the codec (HAL_Audio). Commands, all **New**:
+
+| Command | Effect |
+|---|---|
+| `*AudioCodec [off\|hifiberry-dac\|generic]` | What is on the board's I2S connector: off, hifiberry-dac (a PCM5102A DAC) or generic (an I2S DAC and ADC needing no set-up). With no word, says which. Every board's I2S driver has it; Configure's Sound page writes it in `Boot.PreDesk.SndSetup` |
+| `*RP1SoundCodec [off\|hifiberry-dac\|generic]` | The same, RP1Sound's own name for it |
+| `*PCMSoundStats [-reset]`, `*RP1SoundStats [-reset]` | Periods played and filled, underruns, and the DMA and I2S registers (RP1Sound: also the codec and how each block's end was seen); `-reset` zeroes the counts |
 
 **BCMSound** (`Sources/HWSupport/Sound/BCMSound/c/module`) keeps
 5.30's messages and their order, its buffer bookkeeping, about 50 ms

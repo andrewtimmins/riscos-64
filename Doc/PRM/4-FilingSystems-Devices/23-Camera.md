@@ -6,12 +6,23 @@
 |---|---|
 | Module | Camera |
 | Chunk | &82600 (errors &82600 + Linux errno) |
-| Hardware | USB Video Class (UVC) cameras (`c/uvc`, `c/uvcparse`), through the USB client interface |
+| Hardware | USB Video Class (UVC) cameras (`c/uvc`, `c/uvcparse`), through the USB client interface; board cameras through camera engine modules (`h/camengine`), announced with Service_Hardware |
 | Linux | `/dev/video0` via Camera_V4L2 (`c/v4l2`) |
 | Source | `Sources/HWSupport/Camera/c/module` |
 
 The module is SMP-safe. Its SWIs run on the caller's thread.
 `Camera_Frame` may wait.
+
+### Camera engines
+
+A board's camera interface is a driver module of its own, a camera engine, so the
+Camera module names no board's hardware. **RP1Camera** (`Sources/HWSupport/RP1Camera`,
+**New**, from 13/12/2026) drives the Raspberry Pi 5's RP1 CSI-2 ports that HAL_Camera
+(HAL entry 152) offers: a DesignWare CSI-2 host and D-PHY, with RP1's DMA writing packed
+RAW10 frames; the sensor is started over I2C (OS_IICOp), and each frame is debayered to
+half-size YUYV in the module's worker, with its own exposure and white balance. Written
+without a board: what could not be checked is said in the log when relied on
+(`Doc/Plans/RaspberryPi5` 5.14).
 
 ## SWI calls
 

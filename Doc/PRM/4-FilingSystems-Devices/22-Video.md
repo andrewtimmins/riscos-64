@@ -17,6 +17,7 @@ kernel.
 | RKVideo | RK3399 VOP | Same command table as BCMVideo (`*NightLight`) | `Sources/Video/HWSupport/RKVideo/` |
 | RKDisplayPort | RK3399 eDP/DP | `*DPInfo` | `Sources/Video/HWSupport/RKDisplayPort/` |
 | DisplayLink | USB 2 DisplayLink adapters | see below | `Sources/Video/HWSupport/DisplayLink/` |
+| HDMI1Display | Pi 5: the second HDMI port as a further display, driven by the HAL (HAL_VideoHVS 32 to 38) | Its own framestore; a NeedsDamage head the Wimp composes onto (GraphicsV 33); pointer in the HAL's plane. Needs `max_framebuffers=2` and `hdmi_force_hotplug:1=1` in config.txt. `*HDMI1Info` | `Sources/Video/HWSupport/HDMI1Display/` |
 | VNCDisplay | A head seen only through VNC (test driver for heads with no scan-out) | in VNCServer | `Sources/Networking/VNCServer/c/display` |
 
 Modes change through the driver (GraphicsV), never by asking the
@@ -137,7 +138,10 @@ Errors are `&82640` + errno.
 | VideoEncode_Close | &82643 | R0 session | |
 | VideoEncode_V4L2 | &8264E | `/dev/video11` | |
 
-`*VEncInfo` (**New**).
+`*VEncInfo` describes the encoder: its block, what it can encode, its sessions and what it
+has encoded. `*VEncTest <frames> <file> [<width> <height> [<kbit/s>]]` encodes a moving
+test pattern to an H.264 Annex B file and gives the time per frame and CPU load (1280 by
+720 at 4000 kbit/s unless given). Both **New**.
 
 ## Related
 
