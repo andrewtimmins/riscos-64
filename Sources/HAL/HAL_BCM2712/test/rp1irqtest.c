@@ -96,7 +96,9 @@ int main(void)
 
   memset(&r, 0, sizeof r);
   r.rd = rd; r.wr = wr; r.trd = trd; r.twr = twr;
+  r.vectors = RP1IRQ_MSIX_LEAST;          /* RP1's table: 61 entries */
   memset(cfg, 0xFF, sizeof cfg);          /* as if the firmware had left things on */
+  memset(table, 0xEE, sizeof table);      /* past the table: never written */
   rp1irq_init(&r, 0xFFFFFFF000ull, 5);
 
   ok = true;
@@ -108,12 +110,17 @@ int main(void)
   CHECK("init: every line off; a level's acknowledge enable on, an edge's off", ok);
   CHECK("init: only the set and clear aliases written", direct_writes == 0);
   ok = true;
-  for (unsigned n = 0; n < 64; n++)
+  for (unsigned n = 0; n < RP1IRQ_MSIX_LEAST; n++)
     if (table[4 * n] != 0xFFFFF000u || table[4 * n + 1] != 0xFFu || table[4 * n + 2] != n ||
         table[4 * n + 3] != RP1IRQ_MSIX_MASK)
       ok = false;
   CHECK("init: each MSI-X entry the doorbell (&FF_FFFFF000), its own number, masked", ok);
   CHECK("init: an entry masked before its address and data change", before("T6.12", "T6.0"));
+  ok = true;
+  for (unsigned i = 4 * RP1IRQ_MSIX_LEAST; i < 4 * 64; i++)
+    if (table[i] != 0xEEEEEEEEu)
+      ok = false;
+  CHECK("init: nothing written past the table's 61 entries", ok);
 
   trace[0] = '\0';
   CHECK("enable 6: was off", !rp1irq_enable(&r, 6, true));
