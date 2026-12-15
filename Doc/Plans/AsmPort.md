@@ -4,7 +4,7 @@ Status: first version built and tested, 09/12/2026 (branch tasmport).
 Tool: `Tools/asmport/c/asmport` (host and board, one portable C99 file).
 Runtime header: `Sources/Lib/CLib/riscos64/h/asmport` (the SDK's `asmport.h`).
 Tests: `Tools/test/asmport` (`gmake test` in Tools).
-End-to-end proof: `Sources/Programmer/AsmPort` (a Wimp application in ARM assembler).
+End-to-end proof: `Examples/AsmPort` (a Wimp application in ARM assembler).
 
 ## What it is for
 
@@ -232,7 +232,7 @@ l_cloop:
 
 One C line per instruction, the source beside it, data as byte arrays with named
 address macros, a report on standard error (or `-r file`) and a summary at the top of
-the file. The Wimp demonstration's output is in `Sources/Programmer/AsmPort`.
+the file. The Wimp demonstration's output is in `Examples/AsmPort`.
 
 ## Tool
 
@@ -242,7 +242,7 @@ the file. The Wimp demonstration's output is in `Sources/Programmer/AsmPort`.
 machine itself. Exit status 1 if anything was not converted.
 
 Compile the output with the SDK: `$(CC) $(SDK_CFLAGS) -c out.c` and link with
-`$(SDK_LDFLAGS)` (`Sources/Programmer/AsmPort/GNUmakefile`). Options for the generated
+`$(SDK_LDFLAGS)` (`Examples/AsmPort/GNUmakefile`). Options for the generated
 code: `-DASMPORT_CHECK` (returns and 32-bit fits checked at run time), `-DASMPORT_HOST`
 (the program supplies `asm_host_swi`, for running on the build machine).
 
@@ -270,7 +270,7 @@ board.
 
 ## Demonstration: AsmDemo on the Pi (09/12/2026)
 
-`Sources/Programmer/AsmPort/s/DemoApp` is a Wimp application written in ARM assembler for
+`Examples/AsmPort/s/DemoApp` is a Wimp application written in ARM assembler for
 this purpose (110 instructions, ObjAsm syntax: EQU, `^`/`#` maps, a MACRO, a 20-entry
 `ADD PC,PC,R0,LSL #2` event table, indirected icons and a menu in DCD/DCB data). `gmake` in
 that directory converts it (`asmport -fl`), builds it with the SDK as a static ELF at &8000

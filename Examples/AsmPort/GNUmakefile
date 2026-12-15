@@ -18,10 +18,10 @@
 #   gmake          work/AsmDemo,e1f
 #   gmake clean
 
-include ../../../Tools/mk/aarch64.mk
-include ../../../Tools/mk/sdk.mk
+include ../../Tools/mk/aarch64.mk
+include ../../Tools/mk/sdk.mk
 
-TOOLS    := ../../../Tools
+TOOLS    := ../../Tools
 BIN      := $(TOOLS)/work/bin
 WORK     := work
 
