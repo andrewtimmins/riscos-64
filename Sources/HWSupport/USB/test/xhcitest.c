@@ -717,7 +717,7 @@ int main(void)
             (XHCI_CMD_RS | XHCI_CMD_INTE),
         "it runs, its interrupt on");
   check(reg[(OPB + XHCI_CONFIG) / 4] == SLOTS, "every slot it has is enabled (up to 16)");
-  check(erst_writes == 1 && ev_size == 64, "one event ring segment of 64 TRBs");
+  check(erst_writes == 1 && ev_size == 1024, "one event ring segment of 1024 TRBs");
   check((reg[(RTB + XHCI_IMAN) / 4] & XHCI_IMAN_IE) != 0, "interrupter 0 is on");
   {
     uint32_t *dcbaa = mem32(reg[(OPB + XHCI_DCBAAP) / 4]);
@@ -1045,9 +1045,9 @@ int main(void)
               fr[0][4].actual == 192 && fr[0][7].status == USBD_NORMAL_COMPLETION,
           "a missed service fails that packet only, found by the next one's event");
 
-    /* Forty more one after another: round the 256-TRB ring, none lost. */
+    /* 160 more one after another: round the 1024-TRB ring, none lost. */
     ok = true;
-    for (unsigned n = 0; n < 40 && ok; n++) {
+    for (unsigned n = 0; n < 160 && ok; n++) {
       dev0.ep[3].taken = 0;
       q[0] = make_xfer(qi, 8u * 192u, USBD_SHORT_XFER_OK);
       for (unsigned i = 0; i < 8; i++)
@@ -1057,8 +1057,12 @@ int main(void)
       hc->ops->enqueue(hc, q[0]);
       run_until(q[0], 5);
       ok = q[0]->done && q[0]->status == USBD_NORMAL_COMPLETION && q[0]->actual == 8u * 192u;
+      if (ok && n + 1u < 160u) {          /* the pool holds fewer than 160 at once */
+        hcd_dma_free(q[0]->request, 64u + 8u * 192u);
+        free(q[0]);
+      }
     }
-    check(ok, "forty transfers of eight packets, round the ring and its Link TRB");
+    check(ok, "160 transfers of eight packets, round the ring and its Link TRB");
 
     /* A packet across 64 KB: an Isoch TRB chained to a Normal one. */
     {
