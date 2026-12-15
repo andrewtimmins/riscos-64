@@ -51,7 +51,7 @@ From `Doc/Interface/ABI` ("What does not carry over") and the code:
 - 26-bit modes, R15 holding the PC and PSR, and mode switching (except inside the
   translator's 26-bit configuration).
 - The SWI number in the instruction: the number now travels in X10 (chapter 2).
-- One SVC stack at a fixed address. Each thread has its own 64 KB kernel stack.
+- One SVC stack at a fixed address. Each thread has its own 128 KB kernel stack.
 - "Interrupts off" as a lock outside the compatibility domain. Turning interrupts off
   affects only the CPU that does it.
 - Code in the RMA. The RMA is never executable; modules run from a separate module

@@ -14,7 +14,7 @@ SWI, service and error numbers RiscOS-64 has allocated itself are registered in
 
 Each volume has one line here; a volume's authors edit only their own line.
 
-- [Volume 1: The kernel](1-Kernel/README.md): the native ABI, the module format, tasks, threads, futexes and scheduling, multicore and the RISC OS lock, the pre-emptive desktop, signals, memory, system information and the boot, and every kernel SWI.
+- [Volume 1: The kernel](1-Kernel/README.md): the native ABI, the module format, tasks, threads, futexes and scheduling, multicore and the RISC OS lock, the pre-emptive desktop, signals, memory, system information and the boot, every kernel SWI, and users, keys and the protections.
 - [Volume 2: Translation](2-Translation/README.md): how 26-bit and 32-bit programs and modules run through the translator.
 - [Volume 3: The desktop](3-Desktop/README.md): the Window Manager and the desktop modules.
 - [Volume 4: Filing systems and devices](4-FilingSystems-Devices/README.md): the VFS core (OS_VFS) and block layer, FileSwitch on the file vectors, POSIX files (OS_Path, OS_Descriptor), ADFS with format G, FatFS/exFAT, NTFS, ExtFS, UFS, RAMFS and RAM discs, software RAID, writing filing systems and block drivers, ProcFS, PipeFS, ArchiveFS, MTPFS, PrintJob:, CloudFS/SFTPFS/WebDAV, the HAL interface, SMP-safe driver modules, USB, sound (SoundStream, drivers, microphones, volume, Linux audio), video and displays, camera, GPIO, power, Wi-Fi and Bluetooth.

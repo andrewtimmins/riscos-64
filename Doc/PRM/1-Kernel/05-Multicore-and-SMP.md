@@ -243,7 +243,7 @@ Gathered from the kernel's headers and the incidents recorded in its comments:
 7. **Do not keep floating point or SIMD state** outside an OS_SIMD claim, and keep
    nothing in the V registers across a SWI or a call into another module even inside
    one.
-8. **Keep stack use modest.** A kernel stack is 64 KB and is shared by every nested
+8. **Keep stack use modest.** A kernel stack is 128 KB and is shared by every nested
    SWI, command and handler on the thread; nested `*` commands run on the caller's
    stack.
 9. **Allow for your SWI being called while you are being finalised.** The kernel waits

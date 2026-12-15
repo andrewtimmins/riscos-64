@@ -81,7 +81,7 @@ Each is drawn from the kernel source's own record of a problem met.
 | Holding your own lock across a call that reaches other modules | Another task's code may want it while you wait for that code: the desktop stopped this way. Declare it with OS_Process 18 | `Sources/Kernel/h/thread` (`holds`) |
 | Waiting in a ticker | Every ticker on that CPU waits behind it; a ticker stuck 2 s is reported, and long enough ends the watchdog's pats | `Sources/Kernel/h/timers` |
 | Calling `timers_remove`/OS_Worker 2 holding a lock the routine takes | Both wait for the routine to finish: deadlock | `Sources/Kernel/h/timers`, `h/worker` |
-| Deep recursion or large arrays on the stack | A kernel stack is 64 KB, shared by every nested SWI, `*` command and handler on the thread; RISC OS 5.30's `!Boot` runs Obey files six deep | `Sources/Kernel/h/stacks` |
+| Deep recursion or large arrays on the stack | A kernel stack is 128 KB, shared by every nested SWI, `*` command and handler on the thread; RISC OS 5.30's `!Boot` runs Obey files six deep | `Sources/Kernel/h/stacks` |
 | Keeping per-CPU data across enabled interrupts | The thread may now be on another CPU (X18 is the CPU's) | `Doc/Interface/ABI`, `Sources/Kernel/h/cpu` |
 | Using interrupts off as a lock in SMP-safe code | It excludes nothing on other CPUs | `Doc/Interface/ABI` |
 | Assuming a callback runs on your thread | It runs on whichever thread next lets go of the lock, possibly before your next instruction | `Sources/Kernel/h/callback` |
@@ -99,9 +99,9 @@ These differences were found while writing this manual and corrected on
 
 | Topic | Now stated as the code does it |
 |---|---|
-| Kernel stack size | 64 KB in a 128 KB slot, the guard detected by bit 16 (`Doc/Interface/ABI`, `Doc/Kernel/Architecture`, `Sources/Kernel/ReadMe`; `h/memmap` `STACK_SIZE`, `STACK_SLOT`) |
+| Kernel stack size | 128 KB in a 256 KB slot, the guard detected by bit 17 (`Doc/Interface/ABI`, `Doc/Kernel/Architecture`, `Sources/Kernel/ReadMe`; `h/memmap` `STACK_SIZE`, `STACK_SLOT`) |
 | OS_VM writable and executable | Refused for RISC OS programs; allowed for POSIX programs, started through a dynamic loader or a subsystem's, and their forks (`Sources/Kernel/SWIs` &86 reason 4; `c/vm` `wx_allowed`). The code is intended (24/11/2026, JITs), so the definition was changed |
-| Missing reasons | OS_Worker 3, OS_VFS 32 to 60, OS_Process 19, OS_VM 10, OS_Hardware 2 to 5, OS_Memory 12 and 23 added to `Sources/Kernel/SWIs` from their handlers |
+| Missing reasons | OS_Worker 3, OS_VFS 32 to 60 (since then the definitions run to OS_VFS 89), OS_Process 19, OS_VM 10, OS_Hardware 2 to 5, OS_Memory 12 and 23 added to `Sources/Kernel/SWIs` from their handlers |
 | SWI safety PRIMARY | Treated as every level below SAFE: under the RISC OS lock on the calling CPU (`h/swi`, `Doc/Kernel/Architecture`; `c/swi` `call`) |
 | ELF loader | Programs naming an interpreter, and PIEs too big for application space, go in the private range (`h/elf` header; `c/elf`) |
 | Module interrupt handlers and tickers | A module's handler always takes the legacy path; its tickers are called holding the RISC OS lock; the kernel's own handlers run in the interrupt (`Doc/Kernel/Architecture`; `c/devices`, `c/ticker`) |

@@ -41,11 +41,13 @@ limit is on the sleep list and a wait queue at once, and whichever comes first w
 
 Source: `Sources/Kernel/h/thread`, `c/thread`, `h/stacks`, `h/memmap`.
 
-- Each thread has its own **kernel stack of 64 KB**, at the start of a 128 KB slot in
-  the stacks region (&FFFF_FF00_0000_0000); the 64 KB below each is never mapped, so an
-  overflow faults at once. The checked vectors see the SP in the guard (bit 16 set),
-  move to the CPU's overflow stack, report it and stop the CPU. (64 KB because RISC
-  OS 5.30's own `!Boot` runs Obey files six deep and ran off the end of 32 KB.)
+- Each thread has its own **kernel stack of 128 KB**, at the start of a 256 KB slot in
+  the stacks region (&FFFF_FF00_0000_0000); the 128 KB below each is never mapped, so an
+  overflow faults at once. The checked vectors see the SP in the guard (bit 17 set),
+  move to the CPU's overflow stack, report it and stop the CPU. (128 KB because nested
+  boot `*` commands with NFS, Users and FatFS ran off the end of 64 KB on the boards;
+  RISC OS 5.30's own `!Boot`, which runs Obey files six deep, had already outgrown
+  32 KB.)
 - A thread switch saves only what a C call preserves (X19 to X29, SP, X30), plus the
   floating-point and SIMD registers of a program thread (`thread_t.fp`, Q0 to Q31,
   FPCR, FPSR) and of a module's OS_SIMD claim.

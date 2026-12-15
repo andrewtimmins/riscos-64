@@ -33,7 +33,7 @@ pages are never executable at EL1 (SCTLR_EL1.WXN).
 | &FFFF_FC00_0000_0000 | Files' pages mapped for privileged code (OS_VM 8), 1 GB | EL1 | `SHAREDMAP_BASE` |
 | &FFFF_FD00_0000_0000 | The screen's framestore, not cached | EL1 | `SCREEN_BASE` |
 | &FFFF_FE00_0000_0000 | The system heap (256 MB): the kernel's own structures | EL1 | `SYSHEAP_BASE` |
-| &FFFF_FF00_0000_0000 | Kernel stacks: 64 KB each in a 128 KB slot, the lower 64 KB unmapped as a guard | EL1 | `STACKS_BASE` |
+| &FFFF_FF00_0000_0000 | Kernel stacks: 128 KB each in a 256 KB slot, the lower 128 KB unmapped as a guard | EL1 | `STACKS_BASE` |
 | &FFFF_FF80_0000_0000 | The OS image (the HAL, then the kernel) | EL1 | `IMAGE_BASE` |
 
 Everything a 32-bit program may be handed an address in is below 4 GB, so its pointers

@@ -2,9 +2,9 @@
 
 ## Introduction
 
-This chapter lists every kernel SWI number: the 17 RiscOS-64 adds, the RISC OS ones it
+This chapter lists every kernel SWI number: the 21 RiscOS-64 adds, the RISC OS ones it
 keeps (marked changed or as RISC OS 5.30), and the 13 it withdraws. It is made from
-`Sources/Kernel/SWIs`, the definitions the kernel's SWI table is built from (162
+`Sources/Kernel/SWIs`, the definitions the kernel's SWI table is built from (166
 SWIs defined, none planned), and checked against the handlers' files.
 
 - **new**: RiscOS-64's own; full entry in [chapter 11](11-SWIs-New.md).
@@ -41,6 +41,10 @@ volume for that module.
 | &8E | [OS_MessageQueue](11-SWIs-New.md#os_messagequeue-swi-8e) | new | SAFE | on | c/mqueue |
 | &8F | [OS_Subsystem](11-SWIs-New.md#os_subsystem-swi-8f) | new | SAFE | on | c/subsystem |
 | &90 | [OS_SIMD](11-SWIs-New.md#os_simd-swi-90) | new | SAFE | caller | c/simd |
+| &91 | [OS_Hypervisor](11-SWIs-New.md#os_hypervisor-swi-91) | new | SAFE | caller | c/oshypervisor |
+| &92 | [OS_Seat](11-SWIs-New.md#os_seat-swi-92) | new | SAFE | caller | c/seat |
+| &93 | [OS_BootOrder](11-SWIs-New.md#os_bootorder-swi-93) | new | SAFE | caller | c/bootorder |
+| &94 | [OS_Security](11-SWIs-New.md#os_security-swi-94) | new | SAFE | caller | c/security |
 
 ## Changed SWIs
 
@@ -220,7 +224,7 @@ A withdrawn SWI keeps its number defined, and calling it gives &1E6 "SWI &n not 
 ## Numbers not used
 
 Within &00 to &1FF, a number with neither a definition nor a withdrawal (for example
-&77 to &79, &91 to &BF and &EE to &FF) is not in the kernel's table and gives
+&77 to &79, &95 to &BF and &EE to &FF) is not in the kernel's table and gives
 "SWI not known" (`Sources/Kernel/c/swi`).
 
 ## Related

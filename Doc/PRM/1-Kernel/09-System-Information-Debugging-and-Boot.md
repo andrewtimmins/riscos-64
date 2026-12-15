@@ -35,9 +35,10 @@ extended ROM footer). None describes this machine, so none is answered: they giv
 | 8 | Platform | Changed | R0 = 5 (a machine with a HAL); R1 flags: bit 0 expansion cards, 1 PCI, 2 more than one processor, 3 software power off, 4 the OS runs from RAM, 5 rotated loads, 6 unaligned loads and stores; R2 which flags are defined (bits 0 to 6) |
 | 9 | ROMString | Changed | R1 = 0 or 6 the OS's name ("RISC OS 8.00"), 2 its build date, 7 the board (from `HAL_PlatformName`) |
 | 11 | Debug | Changed | R0 a function writing the character in X0 to the debug port, R1 one reading a character or giving -1. Both are ordinary AArch64 functions following AAPCS64 |
-| &40 | MemoryTotals | New | Fills a 72-byte block: +0 RAM, +8 free, +16 page cache, +24 kept program images, +32 block cache, +40 RMA mapped, +48 system heap mapped, +56 all application space paged in, +64 all private ranges given memory |
+| &40 | MemoryTotals | New | Fills a 96-byte block: +0 RAM, +8 free, +16 page cache, +24 kept program images, +32 block cache, +40 RMA mapped, +48 system heap mapped, +56 all application space paged in, +64 all private ranges given memory, +72 the most compressed memory may hold (0 if off), +80 what it holds, both before compression, +88 the memory that takes (OS_Memory &42) |
 | &56 (86) | InCommand | New | R0 = 1 if the calling thread is inside a module's `*` command or configuration keyword |
 | &57 (87) | ModuleLog | New | R1 a line (ended by a zero or control character). R0 = 1: the caller is in a command and should write the line on the VDU itself; 0: the line was taken for the kernel's log |
+| &58 (88) | Random | New | R1 a buffer, R2 how many bytes (at most 65536); R0 on exit how many were written. The same bytes as `/dev/urandom` (ChaCha20 keyed from HAL_Random, or timing jitter where the HAL has none), for a module on a thread with no task, which has no descriptors to open `/dev/urandom` with (`Sources/Kernel/c/random`) |
 
 ### The module log queue (reasons &56 and &57)
 
@@ -96,13 +97,21 @@ the boot has finished.
 
 ### Self-tests
 
-Every kernel self-test runs **at boot** and **again from `*SelfTest`**, so each check is
-written to be idempotent (it must pass the second time on a machine that has been in use).
+A normal kernel runs only **the boot checks** at boot: the minimum whose failure means
+carrying on could damage data or the boot cannot be trusted. Every self-test runs
+**from `*SelfTest`**, and at boot as well in a kernel built with `BOOT_SELFTESTS=1`
+(the QEMU test image, `Images/Common.mk`). Each check is written to be idempotent (it
+must pass the second time on a machine that has been in use).
 
-- At boot, `RISCOS_Start` runs `selftest_swis` once the MMU and locks are on, and the
-  boot thread runs the rest in order (threads, modules, processes, files, messages, and
-  so on to the boot log's own test), each logging a "milestone" line or "the ... self-test
-  failed (above)" (`Sources/Kernel/c/start`, `BOOT_TEST`).
+- At boot, `RISCOS_Start` runs `selftest_swis` once the MMU and locks are on, then the
+  boot thread runs threads, files (the VFS core on RAMFS and ResourceFS), string and
+  memory checks, trimmed to their core (`selftest_minimum`), and logs "boot checks: 5
+  passed (SWIs, threads, files, string, memory); the boot goes on", or what failed
+  (`Sources/Kernel/c/start`, `BOOT_CHECK`). The boot screen's `selftest=off` skips them
+  ("boot checks: skipped").
+- With `BOOT_SELFTESTS=1` the boot thread runs every suite in order (threads, modules,
+  processes, files, messages, and so on to the boot log's own test), each logging a
+  "milestone" line or "the ... self-test failed (above)" (`BOOT_TEST`).
 - `*SelfTest` runs the same checks on a kernel thread of its own (the "self-test run"
   thread), always, because the checks are written for the kernel's own context: a
   kernel thread of no task with no redirection, whose children are "started by the
@@ -172,6 +181,36 @@ Source: `Sources/Kernel/c/start` (`RISCOS_Start`, `start_virtual`, `start_thread
 - The boot thread's stack depth is measured and logged, because the boot file, the
   desktop it starts and every interrupt meanwhile run on it.
 
+### Configuration keywords added (new)
+
+The kernel's `*Configure` table is RISC OS 5.30's (`s.Arthur3`, Config_Table) in its
+order, with these added (`Sources/Kernel/c/configure`; locations in `h/cmos`). Writing
+any of them needs an administrator, as every CMOS write does.
+
+| Keyword | Values | Effect |
+|---|---|---|
+| `BootScreen` | `Splash` (default), `Text` | The start-up screen: the splash, or the log as text (CMOS &100 bit 0; `c/bootscreen`) |
+| `BootLook` | `Paper` (default), `Dark`, `Classic` | The splash's look. The Desktop module sets it from the theme it starts with, so the next start looks like the desktop it leads to (&100 bits 1 and 2) |
+| `BootAccent` | `Blue`, `Teal`, `Green`, `Amber`, `Orange`, `Red`, `Pink`, `Purple`, `Graphite` | Paper's accent colour on the splash, the Theme page's nine in its order (&100 bits 3 to 6) |
+| `Watchdog` | `<seconds>` or `Off` | The watchdog's count (above) |
+| `PCIeSpeed` | `Default`, `Gen3`, `Gen2`, `Gen1` | The PCIe connector's link speed, as Linux's `dtparam=pciex1_gen`; on the Pi 5 a link asked for at Gen 3 that does not hold is trained again at Gen 2 (CMOS &104 bits 0 and 1; `Sources/HWSupport/PCI/c/halpcie`, `Sources/HAL/HAL_BCM2712/c/pcie`). The Board page's PCIe group sets it |
+| `ModuleSigning` | `Off` (default), `Log`, `Refuse` | What `*RMLoad` does with a native module from a file, none of which is signed yet: load it; load it and say so in the log; refuse it. The ROM's modules, and those in its ResourceFS, always load. 26-bit and 32-bit modules run at EL0 in the translator and are never checked (CMOS &103 bits 6 and 7) |
+| `SecProgramCode` | `On` (default), `Off` | A program's code and HAL calls are kept out of EL1 (OS_ClaimDeviceVector, OS_Hardware, OS_Module32 1 from a program); excepted programs run as before |
+| `SecTrace` | `On`, `Off` | The debugger and Wimp_TransferBlock follow who may trace whom |
+| `SecPrivateAreas` | `On`, `Off` | Dynamic areas a module asks to be private are EL1 only |
+| `SecSafeBoot` | `On`, `Off` | The Filer runs only the safe part of a `!Boot` it sees away from the boot disc |
+| `SecRemoteDebugKey` | `On`, `Off` | RemoteDebug asks for its key |
+| `SecModuleFaults` | `On`, `Off` | A module's fault or hang ends the module, not the machine |
+
+The six `Sec` switches are bits 0 to 5 of CMOS &103, 0 for on, so a machine with nothing
+saved has every protection on. Everything reads them when it acts, so a change is used
+at once; each change is logged with who made it. OS_Security (&94, chapter 11) reads
+them and manages the exceptions: applications or program files for which the
+protections that concern a program are as they were before (`*SecException`, made at
+every start from `Choices:Boot.PreDesk.Security`, which the Configure Security page
+writes). Design: `Doc/Plans/Security`; source `Sources/Kernel/h/security`,
+`c/security`.
+
 ## Service calls
 
 | Service | Issued |
@@ -186,6 +225,8 @@ Source: `Sources/Kernel/c/start` (`RISCOS_Start`, `start_virtual`, `start_thread
 |---|---|
 | [OS_ReadSysInfo (&58)](12-SWIs-Existing.md#os_readsysinfo-swi-58) | Reasons above |
 | [OS_Debug (&89)](11-SWIs-New.md#os_debug-swi-89) | New |
+| [OS_BootOrder (&93)](11-SWIs-New.md#os_bootorder-swi-93) | New: which discs the board's firmware starts from |
+| [OS_Security (&94)](11-SWIs-New.md#os_security-swi-94) | New: the protections' switches and exceptions |
 | OS_Reset (&6A) | `*Reboot` |
 
 ## * Commands
@@ -198,6 +239,12 @@ Source: `Sources/Kernel/c/start` (`RISCOS_Start`, `start_virtual`, `start_thread
 | `*Watch` | `*Watch [<address> [<size>] [-Read\|-Any] \| -Off [<n>] \| -Peek <address> [<bytes>] \| -Hit <n>]` | Hardware watchpoints for every thread |
 | `*Reboot` | `*Reboot [-hang]` | Restarts; `-hang` stops the watchdog's pats instead |
 | `*Configure Watchdog` | `*Configure Watchdog <seconds> \| Off` | The watchdog's count |
+| `*SafeMode` | `*SafeMode` | Restarts in safe mode for one start: only the ROM's modules start, none is loaded from a file, and RemoteDebug does not listen. For administrators; `safemode` in `cmdline.txt` does the same at every start |
+| `*SecException` | `*SecException [Add <application> \| Remove <application> \| Clear]` | Lists or changes the programs excepted from the protections for programs (above). Changing them is for administrators |
+| `*CrashDump` | `*CrashDump <directory>` | Writes the report of the stop the last boot ended in, if its last words kept one, to a text file in the directory (Crash1, Crash2 ...), once a boot. The desktop's start runs it into `<Choices$Write>.CrashDumps` |
+| `*ReadAhead` | `*ReadAhead [<map> [<seq> [<worker> [<gap> [<chunk> [<during>]]]]]]` | Shows or sets how far the kernel reads ahead of what is asked for, and lists the disc reads by size since the last `*DropCaches` |
+| `*HibernateInfo` | `*HibernateInfo` | Describes the hibernation file, its image, and what this start found in it |
+| `*VMBoot` | `*VMBoot <file> [<seconds>]` | Runs a RiscOS-64 image for QEMU's `virt` machine as a guest of the hypervisor, with a small VMM in the kernel, and shows its console output in the log (chapter 11, OS_Hypervisor) |
 
 ## Programmer notes
 

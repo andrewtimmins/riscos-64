@@ -26,13 +26,17 @@ for anyone porting a RISC OS 5.30 module or program to it.
    areas, OS_VM, address spaces and ASIDs.
 9. [System information, debugging, self-tests and the boot](09-System-Information-Debugging-and-Boot.md):
    OS_ReadSysInfo (86 and 87, the module log queue), OS_Debug, the watchdog,
-   `*SelfTest`, `BOOTLOG.TXT`, and the boot sequence.
+   `*SelfTest`, `BOOTLOG.TXT`, the boot sequence, and the `*Configure` keywords added
+   (boot screen, PCIe speed, module signing, the protections).
 10. [SWI summary](10-SWI-Summary.md): every kernel SWI number, new, changed, as RISC OS
     5.30, or withdrawn.
-11. [SWI reference: SWIs new in RiscOS-64](11-SWIs-New.md): full entries, &80 to &90.
+11. [SWI reference: SWIs new in RiscOS-64](11-SWIs-New.md): full entries, &80 to &94.
 12. [SWI reference: RISC OS SWIs as RiscOS-64 has them](12-SWIs-Existing.md).
 13. [Programmer notes](13-Programmer-Notes.md): porting a 32-bit module, common pitfalls,
     and where the documents and the code disagree.
+14. [Users, sessions, keys and the protections](14-Users-and-Security.md): accounts and
+    log-in (the Users module), several people signed in, encrypted homes, the Keyring
+    module, seats and the protections' switches.
 
 ## Sources
 

@@ -3,7 +3,7 @@
 <!-- Generated from Sources/Kernel/SWIs by Doc/PRM/Tools/swimd.py, then checked by hand. Regenerate rather than edit the entries. -->
 
 This chapter gives the full entry for every kernel SWI that RiscOS-64 adds to the
-RISC OS set: OS_VFS (&80) to OS_SIMD (&90). The numbers are RiscOS-64's own; the
+RISC OS set: OS_VFS (&80) to OS_Security (&94). The numbers are RiscOS-64's own; the
 register of numbers is `Doc/Plans/Allocations`.
 
 ## How to read an entry
@@ -70,16 +70,26 @@ RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5; the number is RiscOS-6
 | &44F | BadReason | EINVAL | Bad OS_VFS call |
 | &52E | BadBlockDriver | EINVAL | Not a block driver this kernel knows, or not a block device |
 | &52F | BadBlockRange | EIO | The device could not be read |
-| &530 | BlockReadOnly | EROFS | That device is read only |
-| &531 | TooManyBlocks | ENOMEM | Too many block devices of that kind |
+| &53C | BlockReadOnly | EROFS | That device is read only |
+| &53D | TooManyBlocks | ENOMEM | Too many block devices of that kind |
 | &46F | NotAdministrator | EPERM | Only an administrator can do that |
 | &50D | NoDiscOp | ENOTSUP | &lt;fs&gt; cannot do that to a disc |
 | &510 | Running | ETXTBSY | That file is code a running program is using: write a new file and rename it over this one |
 | &50F | BootDisc | EBUSY | &lt;fs&gt;::&lt;disc&gt; is the disc the computer is running from, so it cannot be renamed now |
 | &512 | BootDevice | EBUSY | &lt;device&gt; is the device the computer is running from: type its name to format it |
 | &513 | BadPartitions | EINVAL | &lt;device&gt;'s partitions cannot be written: &lt;why&gt; |
+| &529 | FormatNotMounted | EIO | &lt;device&gt; was formatted as &lt;fs&gt;, but the new disc could not be mounted |
 | &514 | LoaderPartition | EPERM | &lt;device&gt;'s Loader partition is never moved, resized or deleted, nor written over |
 | &515 | BootPartitions | EBUSY | &lt;device&gt; is the device the computer is running from: type its name to change it |
+| &566 | NoDriveOp | ENOTSUP | That device's driver cannot do that |
+| &577 | KeyNone | ENOKEY | There is no such key: the disc or home is not open |
+| &578 | KeyFull | ENOSPC | Too many encrypted discs and homes are open |
+| &579 | KeyBad | EINVAL | Bad key, or a bad request to use one |
+| &57A | NotEncryptable | ENOTSUP | That disc cannot encrypt a directory |
+| &57B | DiscQuota | EDQUOT | Disc quota exceeded |
+| &57C | EncryptedOther | EEXIST | That directory is already encrypted, with another key |
+| &57D | EncryptNotEmpty | ENOTEMPTY | Only an empty directory can be encrypted |
+| &57E | EncryptedMove | EXDEV | Bad rename: an encrypted directory holds only what is encrypted with its key |
 | &113 | FilingSystemReadOnly | EROFS | The filing system &lt;fs&gt;: is read only |
 | &40F | FSNotSpecial | EINVAL | Filing system &lt;fs&gt;: does not support special fields |
 | &410 | CoreNotReadable | EFAULT | Outside the memory the caller may read |
@@ -156,6 +166,28 @@ RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5; the number is RiscOS-6
 | &3A | Sectors | SAFE | on | Reads or writes raw sectors of a device, by name. |
 | &3B | Lock | SAFE | on | Byte-range locks for a module, shared with programs' POSIX record locks. |
 | &3C | Discard | SAFE | on | Says a block device's sectors are no longer wanted (TRIM). |
+| &3D | OwnWork | SAFE | on | Starts or ends work the calling module does for itself on this thread. |
+| &45 | KeepStore | SAFE | on | Sets the directory a disc keeps removed objects in, and what is never kept. |
+| &46 | KeepEvents | SAFE | on | Reads the records of objects kept. |
+| &47 | KeepRules | SAFE | on | Sets what programs' removals are not kept. |
+| &48 | KeyAdd | SAFE | on | Gives the key store an encrypted disc's or home's key (Doc.Interface.Discs, "Encryption"). |
+| &49 | KeyRemove | SAFE | on | Gives one use of a key back; at the last it is wiped. |
+| &4A | KeyCrypt | SAFE | on | Encrypts or decrypts data units in place with a key. |
+| &4B | KeyFind | SAFE | on | Finds a key by its name. |
+| &4C | KeyEvict | SAFE | on | Wipes every key that opens for an account, whatever its count. |
+| &4D | KeyList | SAFE | on | Steps through the keys held, without the keys themselves. |
+| &4E | QuotaGet | SAFE | on | An account's use and limits on a disc (Doc.Interface.Discs, "Quotas"). |
+| &4F | QuotaSet | SAFE | on | Sets an account's limits on a disc.  Administrators only. |
+| &50 | QuotaEnable | SAFE | on | Turns a disc's quotas on (every object counted afresh) or off.  Administrators only. |
+| &51 | QuotaList | SAFE | on | Steps through a disc's accounts with their use and limits.  Administrators only. |
+| &52 | PolicySet | SAFE | on | Encrypts an empty directory's tree from now on (Doc.Interface.Discs, "Encrypted homes"). |
+| &53 | PolicyGet | SAFE | on | Says whether a directory is encrypted, and whether its home is open. |
+| &54 | KeepUsage | SAFE | on | The bytes a disc's store holds, and the answer to a write that found it full. |
+| &55 | XAttrGet | SAFE | on | Reads a node's extended attribute, for a module. |
+| &56 | XAttrList | SAFE | on | Lists a node's extended attributes, for a module. |
+| &57 | XAttrSet | SAFE | on | Gives a node an extended attribute, for a module. |
+| &58 | XAttrRemove | SAFE | on | Takes a node's extended attribute away, for a module. |
+| &59 | ChangeFeed | SAFE | on | FileSwitch's queue of changes it did not make (Doc.Interface.Discs, "Changes made outside FileSwitch"). |
 
 #### OS_VFS &00: AddDriver
 
@@ -186,7 +218,7 @@ RiscOS-64's own; &80 to &BF are unallocated in RISC OS 5; the number is RiscOS-6
 | On entry | R2 (X2) | pointer | the disc, as the driver knows it: passed to every operation |
 | On entry | R3 (X3) | string | the filing system RISC OS knows it by, "RAM" |
 | On entry | R4 (X4) | uint32 | that filing system's number, for errors and OS_Args |
-| On entry | R5 (X5) | string | the disc's name |
+| On entry | R5 (X5) | string | the disc's name: a character NameDisc would refuse becomes an underline |
 | On entry | R6 (X6) | uint64 | the ino of its root directory, $ |
 | On entry | R7 (X7) | bits32 | VFS_MOUNT_ flags: read-only; no disc name; takes special fields; R8 is the device (8) |
 | On entry | R8 (X8) | pointer | the block device the disc is on, if R7 has VFS_MOUNT_DEVICE |
@@ -317,7 +349,10 @@ A directory with a disc mounted at it gives that disc's root (Doc.Interface.Disc
 | On entry | R0 (X0) | uint32 | &0E |
 | On entry | R1 (X1) | pointer | the directory's node |
 | On entry | R2 (X2) | string | the name |
-| On entry | R3 (X3) | bits32 | VFS_REMOVE_ flags |
+| On entry | R3 (X3) | bits32 | VFS_REMOVE_ flags: 1 not if open, 2 for good, 4 a person's (kept), 8 a directory whole, 16 R4 given |
+| On entry | R4 (X4) | string | with flag 16: the object's full RISC OS name, for a kept object's record |
+
+On a disc with a keep store (&45) the object may be kept instead: renamed into the store on the same disc, with a record posted (&46).  The call's result is the same either way: what cannot be kept is removed as it would have been.
 
 #### OS_VFS &0F: Rename
 
@@ -727,7 +762,7 @@ A program may call it: anyone for a disc on a removable device that is not an SD
 | On entry | R0 (X0) | uint32 | &35 |
 | On entry | R1 (X1) | string | the filing system |
 | On entry | R2 (X2) | string | the disc's name |
-| On entry | R3 (X3) | string | the new name: 1 to 31 characters, none of space . : $ / & @ ^ % \ |
+| On entry | R3 (X3) | string | the new name: 1 to 31 characters, none of control characters, space . : $ / & @ ^ % \ |
 
 An administrator only.  FileSwitch's *NameDisc and OS_FSControl 50.
 
@@ -835,6 +870,293 @@ Set gives &4DC ("Part of that file is locked by another task") if another's lock
 
 The device's cache is written back, then its driver is told; nothing happens on a device whose driver cannot.
 
+#### OS_VFS &3D: OwnWork
+
+*Starts or ends work the calling module does for itself on this thread.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &3D |
+| On entry | R1 (X1) | uint32 | 1 start, 0 end |
+
+While it lasts, buffers the module hands the kernel (its stack, its workspace) are checked as a module's, not as the program's whose SWI the thread is in.  FileSwitch brackets each call to a filing system module's entries with it.  Calls nest; a SWI from a program inside it is the program's again.
+
+#### OS_VFS &45: KeepStore
+
+*Sets the directory a disc keeps removed objects in, and what is never kept.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &45 |
+| On entry | R1 (X1) | pointer | the mount |
+| On entry | R2 (X2) | pointer | the store directory's node, or 0 for none |
+| On entry | R3 (X3) | pointer | nodes of directories never kept from, or 0 |
+| On entry | R4 (X4) | uint32 | how many, at most 16 |
+
+The Bin module's (Doc.Interface.Discs, "Keeping removed objects"). Root's only (&46D).  The kernel makes &lt;uid&gt;.Files in the store.
+
+#### OS_VFS &46: KeepEvents
+
+*Reads the records of objects kept.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &46 |
+| On entry | R1 (X1) | pointer | a buffer for vfs_keep_event_t records |
+| On entry | R2 (X2) | uint64 | its size |
+| On entry | R3 (X3) | bits32 | 1 wait for a record, 2 wake whoever waits (nothing read) |
+| On exit | R0 (X0) | uint32 | how many records were copied |
+| On exit | R1 (X1) | uint32 | how many were lost since the last call (the queue was full) |
+| On exit | R2 (X2) | uint32 | how many are still waiting |
+
+With 1 it waits until a record is posted or another thread calls it with 2; a stopped thread's wait ends "Interrupted". Root's only (&46D).
+
+#### OS_VFS &47: KeepRules
+
+*Sets what programs' removals are not kept.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &47 |
+| On entry | R1 (X1) | pointer | a vfs_keep_rules_t, or 0 for the defaults |
+
+Root's only (&46D).  A person's removal (VFS_REMOVE_KEEP) passes over the rules.
+
+#### OS_VFS &48: KeyAdd
+
+*Gives the key store an encrypted disc's or home's key (Doc.Interface.Discs, "Encryption").* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &48 |
+| On entry | R1 (X1) | pointer | the key |
+| On entry | R2 (X2) | size | its length: 32 (Adiantum, AES-128-XTS) or 64 (AES-256-XTS) |
+| On entry | R3 (X3) | uint32 | its kind: 1 Adiantum, 2 AES-XTS |
+| On entry | R4 (X4) | uint32 | the account it opens for, &FFFFFFFF for a disc (everyone) |
+| On entry | R5 (X5) | pointer | 16 bytes naming it: a LUKS2 UUID's, an fscrypt identifier |
+| On entry | R6 (X6) | string | a label for people, or 0 |
+| On exit | R0 (X0) | uint64 | its handle |
+
+The kernel keeps the key in its own memory only; the caller wipes its copy.  The same name, kind and account again is counted, not added twice, and gives the same handle.
+
+#### OS_VFS &49: KeyRemove
+
+*Gives one use of a key back; at the last it is wiped.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &49 |
+| On entry | R1 (X1) | uint64 | the handle |
+
+#### OS_VFS &4A: KeyCrypt
+
+*Encrypts or decrypts data units in place with a key.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4A |
+| On entry | R1 (X1) | uint64 | the handle |
+| On entry | R2 (X2) | bits32 | 1 to decrypt; 2 the units' numbers count 512-byte sectors |
+| On entry | R3 (X3) | uint64 | the first unit's number (dm-crypt's plain64 sector) |
+| On entry | R4 (X4) | pointer | the buffer |
+| On entry | R5 (X5) | size | its length, whole units |
+| On entry | R6 (X6) | size | the unit: 16 to 4096 bytes, a power of two (32 or more for Adiantum) |
+| On entry | R7 (X7) | pointer | 16 bytes of a file's nonce (fscrypt), or 0 |
+
+#### OS_VFS &4B: KeyFind
+
+*Finds a key by its name.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4B |
+| On entry | R1 (X1) | pointer | the 16-byte name |
+| On entry | R2 (X2) | uint32 | its kind |
+| On exit | R0 (X0) | uint64 | the handle, or 0 |
+
+#### OS_VFS &4C: KeyEvict
+
+*Wipes every key that opens for an account, whatever its count.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4C |
+| On entry | R1 (X1) | uint32 | the account (another's: administrators only) |
+| On exit | R0 (X0) | uint32 | how many were wiped |
+
+#### OS_VFS &4D: KeyList
+
+*Steps through the keys held, without the keys themselves.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4D |
+| On entry | R1 (X1) | uint32 | 0, or what the last call gave |
+| On entry | R2 (X2) | pointer | a vfs_key_info_t to fill |
+| On exit | R0 (X0) | uint32 | the next to give, 0 at the end (R2 not filled) |
+
+A program may call it: nothing secret is given.
+
+#### OS_VFS &4E: QuotaGet
+
+*An account's use and limits on a disc (Doc.Interface.Discs, "Quotas").* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4E |
+| On entry | R1 (X1) | string | the disc, "FS::Disc" |
+| On entry | R2 (X2) | uint32 | the account; &FFFFFFFF the caller's own, &FFFFFFFE new accounts' limits |
+| On entry | R3 (X3) | pointer | a vfs_quota_t to fill |
+| On exit | R0 (X0) | bool | 1 if the disc has quotas on (R3 filled), 0 if not |
+
+A program may ask for its own; another account's is an administrator's.
+
+#### OS_VFS &4F: QuotaSet
+
+*Sets an account's limits on a disc.  Administrators only.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &4F |
+| On entry | R1 (X1) | string | the disc |
+| On entry | R2 (X2) | uint32 | the account, or &FFFFFFFE for new accounts |
+| On entry | R3 (X3) | pointer | a vfs_quota_t: its four limits are taken (0: none) |
+
+#### OS_VFS &50: QuotaEnable
+
+*Turns a disc's quotas on (every object counted afresh) or off.  Administrators only.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &50 |
+| On entry | R1 (X1) | string | the disc |
+| On entry | R2 (X2) | bool | 1 on, 0 off |
+
+#### OS_VFS &51: QuotaList
+
+*Steps through a disc's accounts with their use and limits.  Administrators only.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &51 |
+| On entry | R1 (X1) | string | the disc |
+| On entry | R2 (X2) | uint32 | 0, or what the last call gave |
+| On entry | R3 (X3) | pointer | a vfs_quota_t to fill |
+| On exit | R0 (X0) | uint32 | the next to give, 0 at the end |
+
+#### OS_VFS &52: PolicySet
+
+*Encrypts an empty directory's tree from now on (Doc.Interface.Discs, "Encrypted homes").* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &52 |
+| On entry | R1 (X1) | string | the directory's full name, RISC OS's or POSIX's |
+| On entry | R2 (X2) | pointer | 24 bytes: fscrypt's v2 policy (KernelLib h.fscrypt) |
+
+The directory's owner or an administrator, with the policy's key held (KeyAdd, kind 3) and opening for the caller; &57A on a format that cannot, &57C if it is encrypted with another key, &57D if it is not empty.  The same policy again is no change.
+
+#### OS_VFS &53: PolicyGet
+
+*Says whether a directory is encrypted, and whether its home is open.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &53 |
+| On entry | R1 (X1) | string | the directory's full name |
+| On entry | R2 (X2) | pointer | 24 bytes for its policy |
+| On exit | R0 (X0) | bool | 1 if it is encrypted (R2 filled), 0 if not |
+| On exit | R1 (X1) | bool | 1 if its key is held, 0 if not (the home is locked) |
+
+#### OS_VFS &54: KeepUsage
+
+*The bytes a disc's store holds, and the answer to a write that found it full.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &54 |
+| On entry | R1 (X1) | pointer | the mount |
+| On entry | R2 (X2) | int64 | the bytes now kept there, or -1 to leave the kernel's count |
+| On entry | R3 (X3) | bits32 | 1 this answers a need for room (VFS_KEEP_EVENT_NEED_SPACE) |
+| On exit | R2 (X2) | uint64 | the disc's free bytes, kept bytes not counted |
+| On exit | R3 (X3) | uint64 | its size |
+| On exit | R4 (X4) | uint64 | the bytes the kernel counts as kept |
+
+Kept bytes count as free in OS_VFS &17 Space and so in every front end's free space.  A write that finds the disc full posts a NEED_SPACE record and waits up to 5 s for the answer, then tries once more.  Root's only (&46D).
+
+#### OS_VFS &55: XAttrGet
+
+*Reads a node's extended attribute, for a module.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &55 |
+| On entry | R1 (X1) | pointer | the node |
+| On entry | R2 (X2) | string | the attribute's name |
+| On entry | R3 (X3) | pointer | a buffer, the module's own |
+| On entry | R4 (X4) | size | its size, 0 to ask the length only |
+| On exit | R0 (X0) | size | the value's whole length; what fits is copied |
+
+Checked by the calling task as OS_Path 20 is (user., trusted., security.); FileSwitch's copy carries attributes with these (OS_FSControl 67; Doc.Interface.Discs, "Copying keeps what the destination can hold").  &495 on a disc without them.
+
+#### OS_VFS &56: XAttrList
+
+*Lists a node's extended attributes, for a module.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &56 |
+| On entry | R1 (X1) | pointer | the node |
+| On entry | R2 (X2) | pointer | a buffer, or 0 |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | size | the whole list's length: names each ended by a zero |
+
+Only the names the caller could ask for: never riscos. (the system's own, as an encrypted file's context), trusted. only to root.  What fits is copied.
+
+#### OS_VFS &57: XAttrSet
+
+*Gives a node an extended attribute, for a module.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &57 |
+| On entry | R1 (X1) | pointer | the node |
+| On entry | R2 (X2) | string | the name |
+| On entry | R3 (X3) | pointer | the value |
+| On entry | R4 (X4) | size | its length, at most 65536 |
+| On entry | R5 (X5) | bits32 | 1 only if new, 2 only if there, 0 either |
+
+Checked as OS_Path 21 is, by the calling task.
+
+#### OS_VFS &58: XAttrRemove
+
+*Takes a node's extended attribute away, for a module.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &58 |
+| On entry | R1 (X1) | pointer | the node |
+| On entry | R2 (X2) | string | the name |
+
+Checked as OS_Path 23 is, by the calling task.
+
+#### OS_VFS &59: ChangeFeed
+
+*FileSwitch's queue of changes it did not make (Doc.Interface.Discs, "Changes made outside FileSwitch").* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &59 |
+| On entry | R1 (X1) | uint32 | 0 open (this thread reads), 1 read, 2 wake, 3 mark, 4 close |
+| On entry | R2 (X2) | pointer | read: a buffer for vfs_change_t records; mark: +1 or -1 |
+| On entry | R3 (X3) | size | read: its size |
+| On entry | R4 (X4) | bits32 | read: 1 wait for a record |
+| On exit | R0 (X0) | uint32 | read: how many records were copied |
+| On exit | R1 (X1) | uint32 | read: how many were lost since the last read |
+| On exit | R2 (X2) | uint32 | read: how many are still waiting |
+
+POSIX programs' changes (OS_Path, OS_Descriptor), by name, and modules' OS_VFS changes, as their disc, are queued while a reader has it open, so that FileSwitch issues UpCall 3 for them.  A change made inside a file vector call, or while the thread is marked, is FileSwitch's own and is not queued.  Lost records come back as one VFS_CHANGE_DISC record per disc (mount 0: every disc).  The reader's own UpCall 3 is not heard by inotify.  For FileSwitch only.
+
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osvfs.
 
 ### OS_Process (SWI &81)
@@ -899,6 +1221,7 @@ RiscOS-64's own, beside OS_VFS.  A task is a program in a process of its own, kn
 | &11 | Limits | SAFE | on | Reads or sets one of the caller's resource limits (getrlimit, setrlimit). |
 | &10 | Usage | SAFE | on | Where the CPUs' time has gone, and each task's time, threads and memory. |
 | &18 | Describe | SAFE | on | Describes a task: what /proc/&lt;pid&gt; shows (Doc.Plans.UnixEnv 2.3). |
+| &1A | DeleteMode | SAFE | on | Reads or sets whether what the caller removes may be kept (the Bin). |
 | &14 | ReadIds | SAFE | on | Reads a task's user and group ids (getuid, getresuid, getgroups). |
 | &15 | SetIds | SAFE | on | Sets the caller's user or group ids (setuid, setreuid, setresuid, and the gid calls). |
 | &16 | SetGroups | SAFE | on | Sets the caller's supplementary groups (setgroups). |
@@ -933,7 +1256,7 @@ How it starts, and its environment, are what the kernel asked for, in the callin
 | On exit | R0 (X0) | int64 | its return code, if waited for |
 | On exit | R1 (X1) | uint32 | its id |
 
-The attributes, as posix_spawn's: +0 flags (bit 0 in group +4, or a new one of its own if +4 is 0; bit 1 a new session and group of its own; bit 2 its first thread's mask is +8; bit 3 the signals in +16 go back to their defaults; bit 4 nobody will wait for it; bit 5 argv[0] is the string +24 points to; bit 6 argv is the array +32 points to; bit 7, from privileged code only, root's ids rather than the console's, Doc.Plans.Users2), +4 the group, +8 the mask, +16 the signals, each a bit n-1 for signal n, +24 with bit 5 a pointer to argv[0] (execve's, in place of the line's first word, the file's RISC OS name; at most 1023 characters), +32 with bit 6 a pointer to argv's pointers, ended by a null one (execve's argv: each string as it is, in place of the line's words, which cannot hold a double quote or a control character and stop at 1007 characters; at most 8192 strings of 64 KB in all).  The line is still what OS_GetEnv gives. Bit 4 is for a task that is not its starter's to wait for, such as one the desktop's boot sequence starts: *Wait at the prompt would otherwise wait for a task that never ends.
+The attributes, as posix_spawn's: +0 flags (bit 0 in group +4, or a new one of its own if +4 is 0; bit 1 a new session and group of its own; bit 2 its first thread's mask is +8; bit 3 the signals in +16 go back to their defaults; bit 4 nobody will wait for it; bit 5 argv[0] is the string +24 points to; bit 6 argv is the array +32 points to; bit 7, from privileged code only, root's ids rather than the console's, Doc.Plans.Users2), +4 the group, +8 the mask, +16 the signals, each a bit n-1 for signal n, +24 with bit 5 a pointer to argv[0] (execve's, in place of the line's first word, the file's RISC OS name; at most 1023 characters), +32 with bit 6 a pointer to argv's pointers, ended by a null one (execve's argv: each string as it is, in place of the line's words, which cannot hold a double quote or a control character and stop at 1007 characters; at most 8192 strings of 64 KB in all).  The line is still what OS_GetEnv gives. Bit 4 is for a task that is not its starter's to wait for, such as one the desktop's boot sequence starts: *Wait at the prompt would otherwise wait for a task that never ends. Bit 11 (14/12/2026): its first thread waits before its first instruction for a debugger to attach (OS_Debug 0), up to ten seconds, then stops there with a debug event (why 5).  How the Debugger module starts a program to debug the whole of it.
 
 #### OS_Process &02: Wait
 
@@ -998,6 +1321,9 @@ The block: +0 id, +4 parent's id (0 the kernel), +8 state (0 running, 1 waiting,
 |---|---|---|---|
 | On entry | R0 (X0) | uint32 | &06 |
 | On exit | R0 (X0) | int64 | how (as Start's R2), or -1 if it did not ask |
+| On exit | R1 (X1) | bits32 | Start's attribute flags, or 0 (14/12/2026): with bit 11 (for a |
+
+debugger) FileSwitch runs a debug image (&FD3) as the ELF program it is, not by its run action, which starts the debugger.
 
 #### OS_Process &07: SetGroup
 
@@ -1064,7 +1390,7 @@ The child is the parent as it stands: the same memory, the same open files (shar
 | On entry | R4 (X4) | address | where in it |
 | On entry | R5 (X5) | uint64 | how many |
 
-For modules: one task's memory is not another task's business.  It is what the Window Manager's Wimp_TransferBlock is made of, and what the desktop's data transfer protocol rests on (Desktop.Wimp). A task of 0 means that side is the caller's own memory, which is how a module reads a task it is not running in the middle of: the Window Manager fetches a menu's block out of the task that made it long after that task went back to polling. A page the task has never touched is an error and not a silent nothing, since application space is paged in as it is used.
+For modules, and for a program with one side its own memory (0) and the other a task it may trace (root, or the same user throughout: process_vm_readv and process_vm_writev).  It is what the Window Manager's Wimp_TransferBlock is made of, and what the desktop's data transfer protocol rests on (Desktop.Wimp). A task of 0 means that side is the caller's own memory, which is how a module reads a task it is not running in the middle of: the Window Manager fetches a menu's block out of the task that made it long after that task went back to polling. A page the task has never touched is an error and not a silent nothing, since application space is paged in as it is used.
 
 #### OS_Process &0D: CarryOn
 
@@ -1176,6 +1502,19 @@ Modelled on Linux's /proc/stat and /proc/&lt;pid&gt;/stat; every time is in nano
 
 The records are Lib.KernelLib h.procdesc's: the summary 240 bytes (ids, state, terminal as Linux numbers it, policy, ids, start time, CPU time, statm's pages, signals, name); argv and the environment the task started with, each string ended by a zero; names from the root, ended by a zero; a descriptor 296 bytes (number, kind, O_ flags, offset, device, inode, name as Linux's /proc/&lt;pid&gt;/fd names it); a run of memory 304 bytes; a thread 64 bytes.  As much as fits is given, whole records only.  For modules, and for a program about itself or a root program; the environment, descriptors and map only to root, the task itself, or the same real user (&46D), as Linux's ptrace access mode.
 
+#### OS_Process &1A: DeleteMode
+
+*Reads or sets whether what the caller removes may be kept (the Bin).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &1A |
+| On entry | R1 (X1) | uint32 | 0 to read, 1 to set |
+| On entry | R2 (X2) | uint32 | to set: 0 normal (the rules decide), 1 for good, 2 keep |
+| On exit | R0 (X0) | uint32 | the mode before |
+
+The caller's own; its children inherit it, and a chain keeps it. CLib will set 1 for RISCOS_BIN=0 and 2 for RISCOS_BIN=1.
+
 #### OS_Process &14: ReadIds
 
 *Reads a task's user and group ids (getuid, getresuid, getgroups).* SAFE; interrupts on while it runs.
@@ -1185,7 +1524,7 @@ The records are Lib.KernelLib h.procdesc's: the summary 240 bytes (ids, state, t
 | On entry | R0 (X0) | uint32 | &14 |
 | On entry | R1 (X1) | uint32 | the task, 0 for the caller, or -1 for the console's |
 | On entry | R2 (X2) | pointer | a block to fill, or 0 |
-| On entry | R3 (X3) | uint64 | its size |
+| On entry | R3 (X3) | size | its size |
 | On exit | R0 (X0) | uint32 | how many supplementary groups the task has |
 
 The block: +0 the real user id, +4 the effective, +8 the saved, +12 the real group id, +16 the effective, +20 the saved, then the supplementary groups, 4 bytes each, as many as fit (at most 32). Any task may read any task's, as Linux's /proc/&lt;pid&gt;/status. Each task has its own ids (Doc.Interface.Programs, "Users"): every task the kernel starts is user 0 and group 0, root, with no others; a start, a fork and a chain keep the caller's, and nothing else changes them but the task itself or a set-user-ID program.
@@ -1278,6 +1617,8 @@ RiscOS-64's own (Doc.Interface.Programs, "Threads").  For programs: a thread run
 | &0B | SetName | SAFE | on | Names a thread, for *Threads and debuggers. |
 | &0C | SetCancelEntry | SAFE | on | Sets where an asynchronously cancelled thread of the task goes. |
 | &0D | TaskScheduling | SAFE | on | Reads or sets a task's scheduling, as POSIX's sched_* calls do. |
+| &0E | Nice | SAFE | on | Reads or sets nice values (getpriority, setpriority). |
+| &0F | Barrier | SAFE | on | A memory barrier on every CPU running the task (membarrier). |
 
 #### OS_Thread &00: Create
 
@@ -1437,6 +1778,32 @@ It is entered with X0 where the thread was, on its own stack, and does not retur
 
 A task's scheduling is its first thread's: the one still running that was made first, as Linux's sched_setscheduler names the thread whose id is the process's.  Any task's may be read or set.  A task with no thread running (one that has ended) gives NoTask.  A new thread made with R6 -1, and a Fork's child, have the policy and priority of the thread that made them.
 
+#### OS_Thread &0E: Nice
+
+*Reads or sets nice values (getpriority, setpriority).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0E |
+| On entry | R1 (X1) | uint32 | which: 0 a task, 1 a group, 2 a user (PRIO_*) |
+| On entry | R2 (X2) | uint32 | who: the task, group or user id, 0 for the caller's |
+| On entry | R3 (X3) | int32 | the nice value to set, -20 to 19 |
+| On entry | R4 (X4) | uint32 | 0 to read, 1 to set |
+| On exit | R0 (X0) | int32 | read: the lowest nice value of those named |
+
+Time-shared threads run at priority 2 below 0, 1 from 0 to 9 and 0 from 10.  Lowering a value needs root or RLIMIT_NICE (13) (ProcAccessDenied, EACCES); another user's task needs root (ProcNotPermitted, EPERM).  NoTask if none is found.
+
+#### OS_Thread &0F: Barrier
+
+*A memory barrier on every CPU running the task (membarrier).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0F |
+| On entry | R1 (X1) | bits32 | bit 0: only say whether it can be done |
+
+Every other CPU takes an interrupt, with a full barrier, before it returns.  BadArgs on a machine without inter-processor interrupts.
+
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osthread.
 
 ### OS_Futex (SWI &83)
@@ -1471,6 +1838,7 @@ RiscOS-64's own (Doc.Interface.Programs, "Synchronisation").  What a program's l
 | &02 | Requeue | SAFE | on | Wakes some waiting on a word and moves the rest to another. |
 | &03 | LockPI | SAFE | on | Takes a priority-inheritance futex, waiting for it; a cancellation point. |
 | &04 | UnlockPI | SAFE | on | Gives a priority-inheritance futex to its highest-priority waiter. |
+| &05 | Robust | SAFE | on | Sets or reads a thread's robust futex list (set_robust_list). |
 
 #### OS_Futex &00: Wait
 
@@ -1533,6 +1901,21 @@ While it waits, the owner, and each owner it waits for in turn, runs at its prio
 | On entry | R1 (X1) | address | the word |
 
 With nobody waiting the program sets the word to 0 itself.
+
+#### OS_Futex &05: Robust
+
+*Sets or reads a thread's robust futex list (set_robust_list).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &05 |
+| On entry | R1 (X1) | address | the list's head, -1 to read, or -2 to mark its locks now and forget it |
+| On entry | R2 (X2) | uint64 | its length: 24, Linux's struct robust_list_head |
+| On entry | R3 (X3) | uint32 | to read: the thread, or 0 for the caller |
+| On exit | R0 (X0) | address | the head |
+| On exit | R1 (X1) | uint64 | the length |
+
+As the thread ends, however it ends (Exit, the task's end, an exec), each lock on the list whose word holds its id gets FUTEX_OWNER_DIED (bit 30) and one waiter is woken; a priority-inheritance lock (an entry with bit 0 set) is given to its highest-priority waiter.  At most 2048 entries are walked.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/futex.
 
@@ -2129,6 +2512,21 @@ RiscOS-64's own (Doc.Interface.Programs, "Files and I/O").  POSIX's front end on
 | &49F | TermNotYours | EPERM | That terminal is another session's, or this task cannot take it |
 | &46C | NotForeground | EIO | Only the foreground reads the keyboard |
 | &459 | Interrupted | EINTR | Interrupted |
+| &521 | WatchNotQueue | EINVAL | That is not a watch queue |
+| &522 | WatchNone | EINVAL | There is no such watch |
+| &523 | WatchExists | EEXIST | That object is watched by that queue already |
+| &524 | WatchesFull | ENOSPC | That queue has as many watches as it may |
+| &525 | WatchSmall | EINVAL | The buffer is too small for the next event |
+| &526 | WatchMask | EINVAL | Nothing to watch for |
+| &567 | RingBadRequest | EINVAL | Bad ring request |
+| &568 | RingBusy | EBUSY | That ring has as many requests as it can complete |
+| &569 | RingBad | EFAULT | The ring's memory cannot be read and written |
+| &56A | RingCancelled | ECANCELED | Cancelled |
+| &56B | RingRunning | EALREADY | That request is running |
+| &56C | RingNoRequest | ENOENT | There is no such request |
+| &56D | RingTimedOut | ETIMEDOUT | Timed out |
+| &56E | BlockAlign | EINVAL | A block device is read and written in whole sectors |
+| &56F | BlockMounted | EBUSY | Something is mounted on that device |
 
 **Reason codes** (in R0):
 
@@ -2166,6 +2564,18 @@ RiscOS-64's own (Doc.Interface.Programs, "Files and I/O").  POSIX's front end on
 | &16 | ReadAt | SAFE | on | Reads from a file at a position, leaving where the next read starts (pread). |
 | &17 | WriteAt | SAFE | on | Writes to a file at a position, leaving where the next write starts (pwrite). |
 | &18 | Sync | SAFE | on | Puts what has been written to a file on its disc (fsync, fdatasync, sync). |
+| &20 | TimerRead | SAFE | on | What is left of a timer descriptor's time (timerfd_gettime). |
+| &21 | SignalChange | SAFE | on | Changes the signals a signal descriptor reads (signalfd on one). |
+| &22 | PidOpen | SAFE | on | A descriptor on a task (pidfd_open): readable once it has ended. |
+| &23 | GetFrom | SAFE | on | A copy of another task's descriptor (pidfd_getfd). |
+| &24 | WatchCreate | SAFE | on | A queue of changes to watched files and directories (inotify_init1). |
+| &25 | Watch | SAFE | on | Watches a name, or changes its watch (inotify_add_watch). |
+| &26 | Unwatch | SAFE | on | Takes a watch off (inotify_rm_watch). |
+| &27 | WatchPending | SAFE | on | How many bytes a read of a watch queue would give (FIONREAD). |
+| &28 | RingCreate | SAFE | on | A ring of asynchronous requests, in the program's own memory (io_uring's layout). |
+| &29 | RingEnter | SAFE | on | Hands the kernel a ring's queued entries, and waits for completions if asked. |
+| &2A | BlockOpen | SAFE | on | A block device as a descriptor, for an administrator. |
+| &2B | DeviceSources | SAFE | on | The sources of descriptors with a name under /dev (RiscOS-64's own). |
 
 #### OS_Descriptor &00: Read
 
@@ -2587,6 +2997,163 @@ Opened with O_APPEND, the bytes go at the end, as Linux's do.
 
 A mapping's changed pages, then what the disc's cache holds back, are written before it returns; an error a deferred write met is given here.  Only a file has anything to write back (&494, EINVAL, as Linux gives for a pipe or a socket).
 
+#### OS_Descriptor &20: TimerRead
+
+*What is left of a timer descriptor's time (timerfd_gettime).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &20 |
+| On entry | R1 (X1) | int64 | the descriptor |
+| On exit | R2 (X2) | uint64 | nanoseconds until it next expires, 0 if disarmed |
+| On exit | R3 (X3) | uint64 | its interval in nanoseconds, 0 for one shot |
+
+#### OS_Descriptor &21: SignalChange
+
+*Changes the signals a signal descriptor reads (signalfd on one).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &21 |
+| On entry | R1 (X1) | int64 | the descriptor |
+| On entry | R2 (X2) | bits64 | the signals; SIGKILL and SIGSTOP are left out |
+
+#### OS_Descriptor &22: PidOpen
+
+*A descriptor on a task (pidfd_open): readable once it has ended.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &22 |
+| On entry | R1 (X1) | uint32 | the task |
+| On entry | R2 (X2) | bits32 | O_NONBLOCK, or 0 |
+| On exit | R0 (X0) | int64 | the descriptor, close-on-exec |
+
+Control (5) with R2 2 gives its kind, 15, and the task in R2. Reading one is BadReason (EINVAL).  NoTask (&455, ESRCH) if the task is not there.
+
+#### OS_Descriptor &23: GetFrom
+
+*A copy of another task's descriptor (pidfd_getfd).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &23 |
+| On entry | R1 (X1) | uint32 | the task |
+| On entry | R2 (X2) | int64 | its descriptor |
+| On exit | R0 (X0) | int64 | the caller's new descriptor, close-on-exec |
+
+Allowed as ptrace would be: root, or the same user throughout (ProcNotPermitted, EPERM).
+
+#### OS_Descriptor &24: WatchCreate
+
+*A queue of changes to watched files and directories (inotify_init1).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &24 |
+| On entry | R1 (X1) | bits32 | O_NONBLOCK (IN_NONBLOCK) and O_CLOEXEC (IN_CLOEXEC), or 0 |
+| On exit | R0 (X0) | int64 | the descriptor |
+
+Linux's inotify (Doc.Plans.WSLStyle, W2), in the VFS core: a watch hears every change made through the VFS, so a RISC OS program's through FileSwitch as well as a POSIX program's.  Read gives whole struct inotify_event records, Linux's: +0 wd, +4 mask, +8 cookie, +12 len (4 bytes each), then len bytes of name, 0-padded to a multiple of 16; a buffer too small for the next is &525.  Read waits for one unless O_NONBLOCK (PipeEmpty, EAGAIN); poll and epoll see it readable while it holds any.  Write is &4CD. Control (5) with R2 2 gives its kind, 16.  At most 16384 events wait; past that one IN_Q_OVERFLOW (&4000, wd -1) says some were lost.  An UpCall 3 (UpCall_ModifyingFile) for a change the VFS did not see is heard too; one with no name is IN_Q_OVERFLOW to every queue watching that filing system.
+
+#### OS_Descriptor &25: Watch
+
+*Watches a name, or changes its watch (inotify_add_watch).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &25 |
+| On entry | R1 (X1) | int64 | the queue's descriptor (&521 if it is not one) |
+| On entry | R2 (X2) | pointer | the name, from the task's current directory or R4's |
+| On entry | R3 (X3) | bits32 | Linux's IN_ mask: the events (IN_ALL_EVENTS &FFF) and flags |
+| On entry | R4 (X4) | int64 | a directory descriptor for a relative name, or -1 |
+| On exit | R0 (X0) | int64 | the watch's number (wd), from 1, never given twice by one queue |
+
+The flags: IN_ONLYDIR, IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_MASK_CREATE, IN_MASK_ADD, IN_ONESHOT. The caller must be able to read the object (cred, EACCES).  A second watch on one object by one queue changes the first, adding to its mask with IN_MASK_ADD; IN_MASK_CREATE refuses it (&523). No event in the mask is &526.  At most 8192 watches a queue (&524).
+
+#### OS_Descriptor &26: Unwatch
+
+*Takes a watch off (inotify_rm_watch).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &26 |
+| On entry | R1 (X1) | int64 | the queue's descriptor |
+| On entry | R2 (X2) | int32 | the watch's number |
+
+IN_IGNORED is queued for it.  A number the queue does not have, or no longer has, is &522 (EINVAL).
+
+#### OS_Descriptor &27: WatchPending
+
+*How many bytes a read of a watch queue would give (FIONREAD).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &27 |
+| On entry | R1 (X1) | int64 | the queue's descriptor |
+| On exit | R0 (X0) | size | the bytes of every event waiting |
+
+#### OS_Descriptor &28: RingCreate
+
+*A ring of asynchronous requests, in the program's own memory (io_uring's layout).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &28 |
+| On entry | R1 (X1) | pointer | the ring block, 8-byte aligned, or 0 to ask its size |
+| On entry | R2 (X2) | uint32 | entries, rounded up to a power of 2, 1 to 4096 |
+| On entry | R3 (X3) | bits32 | O_NONBLOCK: RingEnter never waits; or 0 |
+| On entry | R4 (X4) | int64 | an event counter's descriptor (eventfd) counted at each completion, or -1 |
+| On exit | R0 (X0) | int64 | the descriptor (R1 0: R1 out the block's size in bytes) |
+| On exit | R1 (X1) | size | R1 0 in: the bytes the block needs |
+
+RiscOS-64's own (Doc.Plans.FSFeatures 1, c.ioring).  The block: +0 sq_head (the kernel's), +4 sq_tail (the program's), +8 sq_mask, +12 sq_entries, +16 sq_flags, +20 sq_dropped, +24 cq_head (the program's), +28 cq_tail (the kernel's, a futex word woken at each completion), +32 cq_mask, +36 cq_entries (twice sq_entries), +40 cq_overflow, +44 cq_flags; at +64 the entries, 64 bytes each (Linux's struct io_uring_sqe), then the completions, 16 bytes each (struct io_uring_cqe: user_data, res, flags).  Opcodes, io_uring's: 0 NOP, 1 READV, 2 WRITEV, 3 FSYNC, 6 POLL_ADD, 7 POLL_REMOVE, 14 ASYNC_CANCEL, 22 READ, 23 WRITE (off -1: the descriptor's position); flags IOSQE_IO_DRAIN (2) and IOSQE_IO_LINK (4).  res is bytes, poll events or 0, or minus a RISC OS error number.  The ring is the task's: not given to a fork's child, closed by exec.  Requests run on the kernel's ring workers in the task's address space, many at once. Readable to poll and epoll while completions wait.
+
+#### OS_Descriptor &29: RingEnter
+
+*Hands the kernel a ring's queued entries, and waits for completions if asked.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &29 |
+| On entry | R1 (X1) | int64 | the ring's descriptor (&569 if it is not one) |
+| On entry | R2 (X2) | uint32 | how many queued entries to take |
+| On entry | R3 (X3) | uint32 | with R4 bit 0: wait until this many completions are waiting |
+| On entry | R4 (X4) | bits32 | bit 0 wait (IORING_ENTER_GETEVENTS), bit 2 copy the ring's last error block to R6 |
+| On entry | R5 (X5) | int64 | the wait's time out in nanoseconds, or -1 for ever |
+| On entry | R6 (X6) | pointer | bit 2: a buffer for an error block (256 bytes) |
+| On exit | R0 (X0) | uint32 | entries taken |
+
+At most cq_entries requests are outstanding or unread at once, so completions never overflow; none taken is &568 (EBUSY).  Only the ring's own task may enter it.  The wait is interruptible; a time out is &56D.
+
+#### OS_Descriptor &2A: BlockOpen
+
+*A block device as a descriptor, for an administrator.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &2A |
+| On entry | R1 (X1) | string | the device's name ("SD0", "VirtioBlk0/2") |
+| On entry | R2 (X2) | bits32 | O_RDONLY, O_WRONLY or O_RDWR, and O_CLOEXEC |
+| On exit | R0 (X0) | int64 | the descriptor |
+
+Read and written in whole sectors at sector positions (&56E otherwise), through the block layer's cache; a read stops at the end of the device.  Writing is refused while anything is mounted on the device or one of its partitions (&56F).  Sync (24) writes back what the cache holds for it.  NotAdministrator (&46F) for anyone else.
+
+#### OS_Descriptor &2B: DeviceSources
+
+*The sources of descriptors with a name under /dev (RiscOS-64's own).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &2B |
+| On entry | R1 (X1) | uint32 | the index, from 0 |
+| On entry | R2 (X2) | pointer | a buffer for the name ("dri/renderD128"), or 0 |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | int64 | the source (its module's SWI chunk), or -1 past the last |
+| On exit | R1 (X1) | uint32 | the next index |
+
+Such a source answers the device convention: its chunk + &E takes the ioctl (R0 0), the map (1), the export (2) and the munmap question (3), and its errors are the chunk plus Linux's errno.  The C library and the WaylandServer find GPUs, V4L2 devices and pads here (Doc.Interface.Programs).  A source with two names comes twice.  (&28 on tpi53d, renumbered at the 13/12/2026 merge: &28 to &2A are the rings and BlockOpen.)
+
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osdescriptor.
 
 ### OS_Path (SWI &88)
@@ -2667,6 +3234,7 @@ RiscOS-64's own (Doc.Interface.Programs, "Files and I/O").  Names from a root "/
 | &17 | RemoveXAttr | SAFE | on | Takes an extended attribute away (removexattr, lremovexattr, fremovexattr). |
 | &18 | FileMask | SAFE | on | The caller's file mode creation mask (umask). |
 | &19 | Space | SAFE | on | The disc an object is on: its free space and size (statfs, fstatfs). |
+| &1A | Root | SAFE | on | Reads or sets the task's root directory (chroot). |
 
 #### OS_Path &00: Open
 
@@ -2865,11 +3433,11 @@ Both halves are set: RISC OS's access bits, which every format keeps, and the mo
 | On entry | R6 (X6) | int64 | the directory, or -1 |
 | On entry | R7 (X7) | bits32 | AT_SYMLINK_NOFOLLOW &100 |
 
-A disc whose format has nowhere to keep an owner gives &532, which carries EPERM, rather than saying it did something it did not do.  ADFS G keeps one; nothing else here does.
+A disc whose format has nowhere to keep an owner gives &53E, which carries EPERM, rather than saying it did something it did not do.  ADFS G keeps one; nothing else here does.
 
 | Error | Name | errno | Message |
 |---|---|---|---|
-| &532 | NoOwners | EPERM | This disc has nowhere to keep an owner |
+| &53E | NoOwners | EPERM | This disc has nowhere to keep an owner |
 
 #### OS_Path &10: SetTimes
 
@@ -2912,7 +3480,7 @@ By the object's mode and owner as Stat gives them: the owner's bits if the user 
 | On entry | R0 (X0) | uint32 | &11 |
 | On entry | R1 (X1) | string | the name, from the task's current directory if not from "/" |
 | On entry | R2 (X2) | pointer | a buffer |
-| On entry | R3 (X3) | uint64 | its size |
+| On entry | R3 (X3) | size | its size |
 
 "." and ".." are gone and the root's own links followed: /tmp (the scrap directory, &lt;Wimp$ScrapDir&gt;), any other name at the root that is not a mount (&lt;UnixFS$/name&gt;'s directory, as UnixLib has them: /bin is &lt;UnixFS$/bin&gt;) and /dev/shm, and symbolic links.  It is the name the VFS has the object under, /FSNAME/DiscName/..., which exec turns into FileSwitch's to start a program.  The object must be there.
 
@@ -3019,6 +3587,19 @@ Open with O_CREAT, MakeDirectory and MakeNode make an object with the mode asked
 
 The block: +0 free bytes and +8 the disc's size (uint64 each), +16 its VFS_MOUNT_ flags (1 read only, &20000000 nosuid), +20 the filing system's number, +24 the sector size of the device it is on (0 for none), +28 bit 0 the free space and size are known, bit 1 the object is on a disc, +32 the filing system's name (16 bytes, zero ended), +48 the disc's identity (OS_Path 1's +96, the st_dev), +56 0.  Below a mount point it is the mounted disc, as Linux's statfs.  The root, /dev and its devices, and a descriptor on a pipe, a socket or a device are on no disc: bit 1 clear, the rest 0.  A disc whose driver cannot say its free space (a FileSwitch filing system without the multi-FS entries) leaves bit 0 clear and is no error; CLib's statfs then gives ENOSYS, as Linux does for a filing system with no statfs.  The same space as OS_FSControl 55 gives for the disc.
 
+#### OS_Path &1A: Root
+
+*Reads or sets the task's root directory (chroot).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &1A |
+| On entry | R1 (X1) | uint32 | 0 to read, 1 to set |
+| On entry | R2 (X2) | string | to set: the directory; to read: a buffer |
+| On entry | R3 (X3) | uint32 | to read: the buffer's size |
+
+Setting is for root (ProcNotPermitted, EPERM, otherwise).  The task's names, absolute ones, absolute links' and its current directory's, are then under it, ".." goes no higher, and getcwd, Canonical and directory descriptors' names are as seen from it. /dev stays the system's.  A current directory outside the new root becomes the root.  Fork, Start and chaining keep it.  Read, it is the real name, or "/".
+
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/ospath.
 
 ### OS_Debug (SWI &89)
@@ -3072,6 +3653,8 @@ RiscOS-64's own (Doc.Interface.Programs, "Debugging").  For modules, not program
 | &0C | Threads | SAFE | on | Says every thread, what it waits for and where it runs, on the debug port. |
 | &0D | Progress | SAFE | on | Says that a source of the module's has made progress, for the watchdog. |
 | &0E | Stalled | SAFE | on | Says that the module's own work has stopped for good. |
+| &0F | Interrupt | SAFE | on | Stops an attached task's threads as they next return to the program. |
+| &10 | ListThreads | SAFE | on | Lists an attached task's threads. |
 
 #### OS_Debug &00: Attach
 
@@ -3109,8 +3692,8 @@ Events waiting for a task it gives up go with it; with 0, the handle goes too.
 | On entry | R8 (X8) | uint32 | the debugger's handle |
 | On exit | R0 (X0) | uint32 | the task it happened in, or 0 if none came in time |
 | On exit | R1 (X1) | uint32 | the thread, which is now stopped |
-| On exit | R2 (X2) | uint32 | why: 0 a breakpoint, 1 a step finished, 2 a watchpoint, 3 a fault, 4 the task ended |
-| On exit | R3 (X3) | uint32 | the signal a fault raises (h.signal), for why 3 |
+| On exit | R2 (X2) | uint32 | why: 0 a breakpoint, 1 a step finished, 2 a watchpoint, 3 a fault, 4 the task ended, 5 interrupted (reason 15, or at the first instruction of a task started with OS_Process 1 attribute bit 11) |
+| On exit | R3 (X3) | uint32 | the signal a fault raises (h.signal), for why 3; the return code, for why 4 |
 | On exit | R4 (X4) | address | where: the instruction, or the address a watchpoint watched |
 
 #### OS_Debug &03: ReadRegisters
@@ -3270,6 +3853,35 @@ Once the boot has finished, the watchdog's pats end, after every thread is said 
 | Error | Name | errno | Message |
 |---|---|---|---|
 | &1B0 | BadParameters | EINVAL | No line |
+
+#### OS_Debug &0F: Interrupt
+
+*Stops an attached task's threads as they next return to the program.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0F |
+| On entry | R1 (X1) | uint32 | the task |
+| On entry | R2 (X2) | uint32 | a thread of it, or 0 for every one |
+| On entry | R8 (X8) | uint32 | the debugger's handle |
+
+Each stops with an event, why 5 (interrupted), at the instruction it would run next.  One running is sent there at once; one waiting in a SWI has its wait ended, and the SWI is called again once it is resumed, as for a signal with SA_RESTART.  A debugger's pause, and how it holds every thread when one stops.  RiscOS-64's own (14/12/2026).
+
+#### OS_Debug &10: ListThreads
+
+*Lists an attached task's threads.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &10 |
+| On entry | R1 (X1) | uint32 | the task |
+| On entry | R2 (X2) | uint32 | a thread, or 0 for the first |
+| On entry | R3 (X3) | pointer | 24 bytes for the thread's name, or 0 |
+| On entry | R8 (X8) | uint32 | the debugger's handle |
+| On exit | R0 (X0) | uint32 | the next thread after R2, by id, or 0 when there are no more |
+| On exit | R1 (X1) | uint32 | its state: 0 running or ready, 1 waiting in the kernel, 2 stopped at a debug event |
+
+RiscOS-64's own (14/12/2026), for a debugger's list of threads.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/osdebug.
 
@@ -3572,6 +4184,9 @@ RiscOS-64's own.  For modules, not programs.  The kernel does no drawing: it ask
 | &0D | WritePalette | SAFE | on | Writes palette entries, for GraphicsV 10 and 11. |
 | &10 | SetTimings | SAFE | on | Sets or vets a mode from its VIDC list, for GraphicsV 2 and 19. |
 | &13 | Desktop | SAFE | on | Which VDU state the calling thread's screen output goes through (RiscOS-64's own). |
+| &18 | ProgramText | SAFE | on | Whether a program's text reaches the screen while the desktop holds it. |
+| &1A | FrontStore | SAFE | on | The framestore behind the back store, for a 2D engine's present. |
+| &19 | BackStore | SAFE | on | The back store: its damage table, what its presents cost, or a present now. |
 | &16 | MousePosition | SAFE | on | Puts the mouse at a point, keeping its buffer. |
 | &15 | MouseBox | SAFE | on | Sets the mouse's box directly: the canvas of every display. |
 | &14 | VSyncFrom | SAFE | on | Which display's VSync is the OS's: Event_VSync and OS_Byte 19. |
@@ -3591,8 +4206,9 @@ RiscOS-64's own.  For modules, not programs.  The kernel does no drawing: it ask
 | On exit | R4 (X4) | size | the bytes from one row to the next |
 | On exit | R5 (X5) | uint32 | the bits for each pixel |
 | On exit | R6 (X6) | uint32 | 0 if blue comes first in a pixel, 1 if red does |
+| On exit | R7 (X7) | bits32 | bit 0: nothing written is cleaned; bit 1: the screen is the back store (reason &19) |
 
-The framestore is normal memory that is not cached, so a byte written to it is a byte the display shows, with no cache to clean and no flushing to do.
+The framestore is normal cached memory, and a writer cleans what it writes for the display, unless R7 bit 0 is set: then nothing is cleaned.  That is either a framestore mapped normal and not cached (the HAL's HAL_VIDEO_NOT_CACHED), where a byte written is a byte the display shows, or, with bit 1 too, the back store: where the HAL's framestore holds one screen and is not cached (the Pi 5's firmware one, 12/12/2026), R0 and R1 are a store in RAM, cached, two banks of the mode, which the kernel presents to the framestore (reason &19).
 
 #### OS_Screen &01: Register
 
@@ -3762,6 +4378,53 @@ The list's timings go to the HAL whole (HAL_VideoSetMode), so a display the ARM 
 
 5.30 has one VDU state, which the Wimp leaves in VDU 5 with the default windows after each redraw, so a desktop task's plain text is VDU 5 text at the graphics cursor.  Here the console keeps a state of its own (the * prompt, the boot, the command window) and the desktop has another, as 5.30's: the Wimp gives a task's thread the desktop's at Wimp_Initialise (1) and takes it back at Wimp_CloseDown (0), and sets it aside while the command window has the screen (2, 3).  The Wimp's own drawing (reason 4 off) goes through the console's as before.  Passed to the VDU driver (h.screen, desktop).  Andy's ruling, 18/11/2026.
 
+#### OS_Screen &18: ProgramText
+
+*Whether a program's text reaches the screen while the desktop holds it.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &18 |
+| On entry | R1 (X1) | int32 | 0 to keep it off, 1 to let it through, -1 to read it |
+| On exit | R0 (X0) | uint32 | what it was |
+
+While the desktop holds the screen (reason 3 has turned the log off, or the boot screen is up), the text a program, a module or an Obey file writes on the screen through OS_WriteC (characters 32 and above, and the codes that move a text cursor) goes to the port and the log, not over the desktop: only the VDU sequences reach the screen, as for the * prompt's own text.  The Window Manager's drawing and a task's redraw (reason 4 off), output switched to a sprite, a task window and a redirected command are not affected. The Window Manager lets it through (1) while its command window has the screen or a program has changed the screen mode, which is where 5.30 shows a program's text, and keeps it off (0, the default) the rest of the time.  RiscOS-64's own (tfault, 07/12/2026: Andy, "an OS fix").
+
+#### OS_Screen &1A: FrontStore
+
+*The framestore behind the back store, for a 2D engine's present.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &1A |
+| On exit | R0 (X0) | pointer | its logical address (normal, not cached), or 0 with no back store |
+| On exit | R1 (X1) | size | its size in bytes (one bank) |
+| On exit | R2 (X2) | address | its physical address, one contiguous run |
+| On exit | R3 (X3) | size | the bytes from one row to the next |
+| On exit | R4 (X4) | uint32 | 1 if red comes first there: the present exchanges red and blue |
+
+RiscOS-64's own (13/12/2026), for the V3D module's Attach and the VDU driver's present by the engine (reason &19, 2 to 5).
+
+#### OS_Screen &19: BackStore
+
+*The back store: its damage table, what its presents cost, or a present now.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &19 |
+| On entry | R1 (X1) | uint32 | 0 to describe it, 1 to present now; 2 to 6 the engine's present (below) |
+| On exit | R0 (X0) | uint32 | 0: 1 if the screen is the back store; 1: the bytes copied to the framestore |
+| On exit | R1 (X1) | pointer | 0: the damage table (KernelLib h.screendamage), on every machine; 1: the nanoseconds it took |
+| On exit | R2 (X2) | uint64 | 0: how many presents so far |
+| On exit | R3 (X3) | uint64 | 0: the bytes they copied |
+| On exit | R4 (X4) | uint64 | 0: the last one's nanoseconds |
+| On exit | R5 (X5) | uint64 | 0: the longest's |
+| On exit | R6 (X6) | uint64 | 0: all of them together |
+| On exit | R7 (X7) | uint64 | 0: the bytes found by comparing, which nobody marked |
+| On exit | R8 (X8) | uint64 | 0: how many copied a whole bank (another bank shown) |
+
+Where the framestore holds one screen and is not cached, the screen is a store in RAM, cached, two banks (reason 0, R7 bit 1), mapped where the framestore would be: ScreenStart, the screen dynamic area, the translated tasks' screen, a sprite grab and OS_ReadPoint all see it.  The present copies what changed in the bank on show (OS_Byte 113) to the framestore: what writers marked in the damage table (the VDU driver everything it draws, the Window Manager each frame it composes, the Font Manager its text), and what nobody marked, found by comparing the store with a shadow of the framestore, a sixth of the rows at each present.  The kernel's thread presents 60 times a second; the Window Manager asks at the end of each frame.  The table's word for each row of the store is (end &lt;&lt; 16) \| start in 4-byte units, end exclusive, &0000FFFF for none; it marks nothing where there is no back store (its size, +24, is 0).  cmdline.txt "backstore=off" turns it off.  RiscOS-64's own (12/12/2026). The engine's present (13/12/2026): the VDU driver registers a worker with R1 4, R2 its OS_Worker handle (0 to stop), and the kernel then wakes it where it would copy the marks itself; R1 2 takes them (R2 a block of x0, y0, x1, y1 words, pixels from the bank's top left, R3 how many fit; out R0 how many, R1 the bank's offset, R2 1 to exchange red and blue), R1 3 gives them back copied by the engine and R1 5 for the CPU to copy (R2 the block, R3 how many); R1 6 reads the counts.  A worker that takes nothing for 100 ms after a wake is passed by.  The worker is used only with "backstore=engine" in cmdline.txt; otherwise the CPU copies.
+
 #### OS_Screen &16: MousePosition
 
 *Puts the mouse at a point, keeping its buffer.* SAFE; interrupts on while it runs.
@@ -3867,7 +4530,7 @@ RiscOS-64's own.  For the translator (Sources.Programmer.Translator), which runs
 | On entry | R1 (X1) | pointer | its image, from which the kernel takes a copy |
 | On entry | R2 (X2) | size | its size |
 | On entry | R3 (X3) | address | where it is, in the area |
-| On entry | R4 (X4) | uint64 | its private word's value, for *Modules |
+| On entry | R4 (X4) | address | its private word's address, in the area (0 if not started) |
 
 #### OS_Module32 &03: Remove
 
@@ -4451,6 +5114,7 @@ RiscOS-64's own (Doc.Plans.KernelSIMD).  Privileged code is built -mgeneral-regs
 | &01 | End | SAFE | caller | Gives it back (modules only). |
 | &02 | Entries | SAFE | caller | The functions Begin and End call, for direct calls (modules only). |
 | &03 | Features | SAFE | caller | The processors' floating point and SIMD features (programs too). |
+| &04 | ModuleFeatures | SAFE | caller | What module code may use inside a claim, SVE among it (modules only). |
 
 #### OS_SIMD &00: Begin
 
@@ -4494,5 +5158,697 @@ Plain AAPCS64 functions at EL1: no lock, never waiting, X18 kept.
 | On exit | R0 (X0) | bits64 | Linux's AT_HWCAP bits: what every CPU has |
 | On exit | R1 (X1) | bits64 | Linux's AT_HWCAP2 bits |
 
+#### OS_SIMD &04: ModuleFeatures
+
+*What module code may use inside a claim, SVE among it (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On exit | R0 (X0) | bits64 | Linux's AT_HWCAP bits, as reason 3, with SVE (bit 22) if every CPU may run it at EL1 |
+| On exit | R1 (X1) | bits64 | Linux's AT_HWCAP2 bits, with SVE2 (bit 1) likewise |
+| On exit | R2 (X2) | uint32 | the shortest SVE vector among the CPUs, in bytes; 0 without SVE |
+
+The features a module chooses its code by, from the ID registers (ID_AA64PFR0_EL1, ID_AA64ZFR0_EL1), never from a board's or CPU's name.  SVE is turned on at EL1 only (CPACR_EL1.ZEN 01) and only where EL2 is this kernel's stub, whose HAL leaves it untrapped and ZCR_EL2 at the longest vector; programs are not offered it (AT_HWCAP and reason 3 leave it out), since a thread's switch keeps only V0-V31.  So a claim keeps only those too: SVE code runs with IRQs masked (DAIF.I) for bounded stretches, so that nothing else on the CPU uses the Z, P or FFR registers meanwhile (KernelLib h.simd, _kernel_simd_sve_*).  A virtual machine's guest that uses SVE is not protected from this.
+
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/simd.
+
+### OS_Hypervisor (SWI &91)
+
+*Virtual machines: create them, give them memory and CPUs, run them.*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts as the caller had them.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Doc.Plans.Hypervisor, Doc.Interface.Hypervisor).  The kernel stays at EL1 and a small EL2 stub switches between the host and a guest: a VM is a stage 2 map (guest physical to host memory), up to 8 virtual CPUs and the guest's registers.  A virtual CPU is run by the thread that calls Run, which returns when the guest does something the caller must act on; the exit block says what (MMIO with its address, size, direction and register; a hypercall that is not PSCI; WFI; a system register; shutdown; failure).  PSCI (CPU_ON, CPU_OFF, SYSTEM_OFF, SYSTEM_RESET and the queries) and physical interrupts are finished inside Run.  A guest reaches only the memory the hypervisor gave its map; a guest fault ends that VM and never the host.  Everything but Info needs an administrator, or an account in the group "may run VMs" (kvm); a VM belongs to the task that made it and goes when that task ends.  The call that makes the machine run is the one that needs the CPU's EL2: Info says if there is one.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &530 | HypNotAvailable | ENODEV | Virtual machines are not available: this computer did not start the OS at EL2 |
+| &531 | HypNotPermitted | EPERM | Only an administrator, or an account that may run virtual machines, may do that |
+| &532 | HypBadVM | ENOENT | There is no such virtual machine |
+| &533 | HypBadVCPU | ENOENT | There is no such virtual CPU |
+| &534 | HypNoMemory | ENOMEM | Not enough memory for the hypervisor |
+| &535 | HypBadArgs | EINVAL | Bad argument to OS_Hypervisor |
+| &536 | HypRange | EINVAL | That guest address range is not available |
+| &537 | HypBusy | EBUSY | That virtual CPU is running already |
+| &538 | HypNotRunnable | EINVAL | That virtual CPU cannot run: it is not started, or the virtual machine has ended |
+| &539 | HypBadReason | EINVAL | Bad OS_Hypervisor call |
+| &53A | HypTooMany | ENOSPC | Too many virtual machines or virtual CPUs |
+| &53B | HypPrivileged | EPERM | That is for modules, not programs |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Info | SAFE | on | Whether virtual machines can run here (anyone may ask). |
+| &01 | Create | SAFE | on | Makes a virtual machine with no memory and no CPUs. |
+| &02 | Destroy | SAFE | on | Stops a machine, and gives back its memory and tables. |
+| &03 | AllocMemory | SAFE | on | Gives the machine RAM at a guest address: zeroed, contiguous in the host. |
+| &04 | MapPhysical | SAFE | on | Maps host physical memory into the machine (modules only). |
+| &05 | Unmap | SAFE | on | Removes what is mapped in a range (RAM it allocated there goes back). |
+| &06 | WriteMemory | SAFE | on | Copies bytes into the machine's memory. |
+| &07 | ReadMemory | SAFE | on | Copies bytes out of the machine's memory. |
+| &08 | AddCPU | SAFE | on | Adds a virtual CPU, off until started. |
+| &09 | StartCPU | SAFE | on | Starts a virtual CPU at an address, in EL1 with the MMU off. |
+| &0A | GetRegs | SAFE | on | Reads a stopped CPU's registers. |
+| &0B | SetRegs | SAFE | on | Writes a stopped CPU's registers. |
+| &0C | Run | SAFE | on | Runs a CPU until the guest needs the caller; the exit block says why. |
+| &0D | Interrupt | SAFE | on | Asserts or clears a virtual IRQ or FIQ line to a CPU. |
+| &0E | Stop | SAFE | on | Asks a machine's CPUs to leave the guest (Run returns 5), or lets them go on. |
+| &0F | State | SAFE | on | How a machine and one of its CPUs stand. |
+| &10 | SelfTest | SAFE | on | Runs the hypervisor's own checks (*VMTest); administrators only. |
+| &11 | Option | SAFE | on | Sets an option of a machine. |
+| &12 | Protect | SAFE | on | Changes the access of mapped pages (mprotect). |
+
+#### OS_Hypervisor &00: Info
+
+*Whether virtual machines can run here (anyone may ask).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On exit | R0 (X0) | bits32 | bit 0 available (EL2 was ours), bit 1 the CPU has the GICv3 system registers |
+| On exit | R1 (X1) | uint32 | the stub's version (major in bits 8 up) |
+| On exit | R2 (X2) | uint32 | virtual machines that exist |
+| On exit | R3 (X3) | uint32 | the most there can be |
+| On exit | R4 (X4) | uint32 | virtual CPUs in them |
+
+#### OS_Hypervisor &01: Create
+
+*Makes a virtual machine with no memory and no CPUs.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | bits32 | flags: 0 |
+| On entry | R2 (X2) | uint32 | address bits of the guest physical space, 31 to 39 |
+| On exit | R0 (X0) | uint32 | the machine's handle |
+
+#### OS_Hypervisor &02: Destroy
+
+*Stops a machine, and gives back its memory and tables.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &02 |
+| On entry | R1 (X1) | uint32 | the machine |
+
+#### OS_Hypervisor &03: AllocMemory
+
+*Gives the machine RAM at a guest address: zeroed, contiguous in the host.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address, page aligned |
+| On entry | R3 (X3) | uint64 | bytes, a multiple of 4096 |
+| On entry | R4 (X4) | bits32 | bit 0 read, 1 write, 2 execute |
+
+#### OS_Hypervisor &04: MapPhysical
+
+*Maps host physical memory into the machine (modules only).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address, page aligned |
+| On entry | R3 (X3) | uint64 | host physical address, page aligned |
+| On entry | R4 (X4) | uint64 | bytes |
+| On entry | R5 (X5) | bits32 | bit 0 read, 1 write, 2 execute, 3 device memory |
+
+#### OS_Hypervisor &05: Unmap
+
+*Removes what is mapped in a range (RAM it allocated there goes back).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &05 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address, page aligned |
+| On entry | R3 (X3) | uint64 | bytes |
+
+#### OS_Hypervisor &06: WriteMemory
+
+*Copies bytes into the machine's memory.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &06 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address |
+| On entry | R3 (X3) | pointer | the bytes |
+| On entry | R4 (X4) | uint64 | how many |
+
+#### OS_Hypervisor &07: ReadMemory
+
+*Copies bytes out of the machine's memory.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &07 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address |
+| On entry | R3 (X3) | pointer | where to put them |
+| On entry | R4 (X4) | uint64 | how many |
+
+#### OS_Hypervisor &08: AddCPU
+
+*Adds a virtual CPU, off until started.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &08 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | what the guest reads as its MPIDR (0: its number) |
+| On exit | R0 (X0) | uint32 | the CPU's number in the machine |
+
+#### OS_Hypervisor &09: StartCPU
+
+*Starts a virtual CPU at an address, in EL1 with the MMU off.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &09 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU |
+| On entry | R3 (X3) | uint64 | guest physical entry address |
+| On entry | R4 (X4) | uint64 | X0 for the guest |
+
+#### OS_Hypervisor &0A: GetRegs
+
+*Reads a stopped CPU's registers.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0A |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU |
+| On entry | R3 (X3) | uint32 | 0 X0-X30, SP_EL1, PC, PSTATE (34 words); 1 system registers (24 words: SCTLR, TTBR0, TTBR1, TCR, MAIR, AMAIR, VBAR, CONTEXTIDR, CPACR, TPIDR_EL0, TPIDR_EL1, TPIDRRO, ESR, FAR, PAR, AFSR0, AFSR1, CSSELR, SPSR_EL1, ELR_EL1, SP_EL0, CNTKCTL, CNTV_CTL, CNTV_CVAL); 2 FPCR, FPSR, V0-V31 (66 words) |
+| On entry | R4 (X4) | pointer | words of 64 bits |
+| On entry | R5 (X5) | uint32 | how many words there is room for |
+
+#### OS_Hypervisor &0B: SetRegs
+
+*Writes a stopped CPU's registers.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0B |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU |
+| On entry | R3 (X3) | uint32 | as GetRegs |
+| On entry | R4 (X4) | pointer | the words |
+| On entry | R5 (X5) | uint32 | how many there are |
+
+#### OS_Hypervisor &0C: Run
+
+*Runs a CPU until the guest needs the caller; the exit block says why.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0C |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU |
+| On entry | R3 (X3) | pointer | the exit block (112 bytes, Doc.Interface.Hypervisor): after an MMIO load or system register read, its data word is what the guest gets |
+| On exit | R0 (X0) | uint32 | the exit reason: 1 MMIO, 2 HVC, 3 SMC, 4 WFI, 5 interrupted (run again), 6 system register, 7 shutdown, 8 failed |
+
+The call may be long.  It is a thread's own: run each CPU on a thread of its own (OS_Thread), as the caller's.  A signal or *Kill ends the wait at the next exit.
+
+#### OS_Hypervisor &0D: Interrupt
+
+*Asserts or clears a virtual IRQ or FIQ line to a CPU.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0D |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU |
+| On entry | R3 (X3) | uint32 | 0 IRQ, 1 FIQ |
+| On entry | R4 (X4) | uint32 | 1 asserted, 0 not |
+
+#### OS_Hypervisor &0E: Stop
+
+*Asks a machine's CPUs to leave the guest (Run returns 5), or lets them go on.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0E |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | 1 stop, 0 carry on |
+
+#### OS_Hypervisor &0F: State
+
+*How a machine and one of its CPUs stand.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0F |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the CPU to report |
+| On exit | R0 (X0) | uint32 | the machine: 0 live, 1 shut down by its guest, 2 ended by a failure |
+| On exit | R1 (X1) | uint32 | why it ended: the failure cause (1 instruction abort, 2 data abort without a syndrome, 3 permission, 4 stage 1 walk, 5 SError, 6 unknown, 7 illegal state, 8 undefined), or 0 off, 1 reset |
+| On exit | R2 (X2) | uint32 | how many CPUs |
+| On exit | R3 (X3) | uint32 | the CPU: 0 off, 1 ready, 2 running, 3 dead |
+
+#### OS_Hypervisor &10: SelfTest
+
+*Runs the hypervisor's own checks (*VMTest); administrators only.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &10 |
+| On exit | R0 (X0) | uint32 | how many failed |
+
+#### OS_Hypervisor &11: Option
+
+*Sets an option of a machine.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &11 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint32 | the option: 0 Run returns (reason 5) after each physical interrupt that took the CPU out of the guest, for a caller that looks at its timers once a host tick |
+| On entry | R3 (X3) | uint64 | the value: 1 on, 0 off |
+
+#### OS_Hypervisor &12: Protect
+
+*Changes the access of mapped pages (mprotect).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &12 |
+| On entry | R1 (X1) | uint32 | the machine |
+| On entry | R2 (X2) | uint64 | guest physical address, page aligned |
+| On entry | R3 (X3) | uint64 | bytes |
+| On entry | R4 (X4) | bits32 | bit 0 read, 1 write, 2 execute, 3 device memory |
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/oshypervisor.
+
+### OS_Seat (SWI &92)
+
+*Seats: where a login session is shown and worked (the console, or a remote screen).*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts as the caller had them.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Doc.Plans.RDPServer 3 and 4; Doc.Interface.Seats).  Seat 0 is the console: the machine's displays and everything KeyV and PointerV carry.  Seats 1 to 7 are remote: each is made by a module (RDPServer, one for each connection) with a screen of its own that has no scan-out, and gets its input only from that module.  A login session is attached to at most one remote seat; a task whose session is attached to seat N reads seat N's keyboard buffer, key states, mouse and escape condition (OS_ReadC, OS_Byte 15, 21, 121, 128, 129, 145, 152, OS_Mouse, OS_Word 21, OS_Pointer 2), and the VDU answers OS_ReadModeVariable -1, OS_ReadVduVariables and OS_ScreenMode 1 with seat N's screen, and refuses it a mode change to another size.  Everything else is seat 0, exactly as before: the kernel's threads, the * prompt, the machine's tasks and every session not attached. The reasons that change a seat are for modules only; Input, Destroy and SetMode need the token Create gave.  KernelLib h.seat has the numbers.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &560 | SeatBadReason | EINVAL | Bad OS_Seat call |
+| &561 | SeatNotPermitted | EPERM | OS_Seat's changing reasons are for modules |
+| &562 | SeatNone | ENOENT | There is no such seat |
+| &563 | SeatToken | EPERM | That seat is another module's |
+| &564 | SeatFull | ENOSPC | Every seat is in use |
+| &565 | SeatMode | EPERM | The screen of a remote seat is its client's: its mode cannot be changed from here |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Create | SAFE | caller | Makes a remote seat with a screen of the size given (modules only). |
+| &01 | Destroy | SAFE | caller | Ends a remote seat; its session, if any, is shown nowhere (modules only). |
+| &02 | Input | SAFE | caller | Gives a remote seat an event of input from its client (modules only). |
+| &03 | ReadInput | SAFE | caller | The next event of input a remote seat was given, for the desktop (modules only). |
+| &04 | Attach | SAFE | caller | Shows a login session on a remote seat, or no session (modules only). |
+| &05 | Which | SAFE | caller | The seat a task is on. |
+| &06 | Info | SAFE | caller | What a seat is. |
+| &07 | SetMode | SAFE | caller | Gives a remote seat's screen a new size, the client's (modules only). |
+| &08 | Use | SAFE | caller | The calling thread reads input from, and asks the VDU about, the seat given (modules only). |
+| &09 | SessionSeat | SAFE | caller | The remote seat a login session is shown on. |
+| &0A | StateWord | SAFE | caller | Two words that say, without a SWI, whether any task can be on a remote seat (modules only). |
+
+#### OS_Seat &00: Create
+
+*Makes a remote seat with a screen of the size given (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On entry | R1 (X1) | bits32 | flags: 0 |
+| On entry | R2 (X2) | uint32 | width in pixels, 64 to 8192 |
+| On entry | R3 (X3) | uint32 | height in pixels, 64 to 8192 |
+| On entry | R4 (X4) | address | the seat's framestore (32 bits a pixel), or 0 for none yet |
+| On entry | R5 (X5) | uint32 | bytes from one row to the next, or 0 for width times 4 |
+| On exit | R0 (X0) | uint32 | the seat, 1 to 7 |
+| On exit | R1 (X1) | bits64 | its token, for Destroy, Input and SetMode |
+
+Its mouse starts in the centre of its screen, two OS units a pixel.
+
+#### OS_Seat &01: Destroy
+
+*Ends a remote seat; its session, if any, is shown nowhere (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | uint32 | the seat |
+| On entry | R2 (X2) | bits64 | its token |
+
+#### OS_Seat &02: Input
+
+*Gives a remote seat an event of input from its client (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &02 |
+| On entry | R1 (X1) | uint32 | the seat |
+| On entry | R2 (X2) | bits64 | its token |
+| On entry | R3 (X3) | uint32 | the kind: 0 key (R4 the low-level key number, R5 1 down or 0 up), 1 character (R4) for the keyboard buffer, 2 the pointer at R4, R5 in OS units from the bottom left of the seat's screen, 3 buttons (R4: bit 0 right, 1 middle, 2 left), 4 wheels (R4 x, R5 y, positive right and up) |
+| On entry | R4 (X4) | uint32 | as R3 says |
+| On entry | R5 (X5) | uint32 | as R3 says |
+
+The escape character, with escape enabled, raises the seat's own escape condition.  No event is raised and KeyV and PointerV are not called: they are the console's.  The event is kept for ReadInput too.
+
+#### OS_Seat &03: ReadInput
+
+*The next event of input a remote seat was given, for the desktop (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+| On entry | R1 (X1) | uint32 | the seat |
+| On exit | R0 (X0) | uint32 | the kind, as Input's R3, or -1 for none |
+| On exit | R1 (X1) | uint32 | as Input's R4 |
+| On exit | R2 (X2) | uint32 | as Input's R5 |
+| On exit | R3 (X3) | uint32 | when, in centiseconds of the monotonic time |
+| On exit | R4 (X4) | uint32 | events lost since the seat was made, because nobody read them |
+
+#### OS_Seat &04: Attach
+
+*Shows a login session on a remote seat, or no session (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On entry | R1 (X1) | uint32 | the seat, 1 to 7; 0 takes the session off any remote seat (back to the console) |
+| On entry | R2 (X2) | uint32 | the login session, or 0 for none |
+| On exit | R0 (X0) | uint32 | the remote seat the session was on before, or 0 |
+| On exit | R1 (X1) | uint32 | the session the seat showed before, or 0 |
+
+#### OS_Seat &05: Which
+
+*The seat a task is on.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &05 |
+| On entry | R1 (X1) | uint32 | the task, or 0 for the caller |
+| On exit | R0 (X0) | uint32 | its seat: 0 the console |
+
+#### OS_Seat &06: Info
+
+*What a seat is.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &06 |
+| On entry | R1 (X1) | uint32 | the seat |
+| On exit | R0 (X0) | bits32 | bit 0 it exists, bit 1 it is the console (whose screen the VDU describes), bit 2 a session is attached |
+| On exit | R1 (X1) | uint32 | the session attached, or the console's login session for seat 0 |
+| On exit | R2 (X2) | uint32 | width in pixels (0 for the console) |
+| On exit | R3 (X3) | uint32 | height in pixels |
+| On exit | R4 (X4) | address | its framestore, to modules only (0 to programs) |
+| On exit | R5 (X5) | uint32 | bytes from one row to the next |
+| On exit | R6 (X6) | uint32 | XEigFactor |
+| On exit | R7 (X7) | uint32 | YEigFactor |
+| On exit | R8 (X8) | uint32 | the count of changes to every seat's screen and session |
+
+#### OS_Seat &07: SetMode
+
+*Gives a remote seat's screen a new size, the client's (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &07 |
+| On entry | R1 (X1) | uint32 | the seat |
+| On entry | R2 (X2) | bits64 | its token |
+| On entry | R3 (X3) | uint32 | width in pixels |
+| On entry | R4 (X4) | uint32 | height in pixels |
+| On entry | R5 (X5) | address | its framestore, or 0 |
+| On entry | R6 (X6) | uint32 | bytes from one row to the next, or 0 |
+
+#### OS_Seat &08: Use
+
+*The calling thread reads input from, and asks the VDU about, the seat given (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &08 |
+| On entry | R1 (X1) | uint32 | the seat, or -1 to go back to its task's |
+| On exit | R0 (X0) | uint32 | the seat it was told to use before, or -1 |
+
+For the Window Manager, which serves every seat, and for the self-test.
+
+#### OS_Seat &09: SessionSeat
+
+*The remote seat a login session is shown on.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &09 |
+| On entry | R1 (X1) | uint32 | the session |
+| On exit | R0 (X0) | uint32 | the seat, or 0 for none |
+
+#### OS_Seat &0A: StateWord
+
+*Two words that say, without a SWI, whether any task can be on a remote seat (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &0A |
+| On exit | R0 (X0) | address | the mask of remote seats with a session attached (bit N for seat N), then the count of changes |
+
+While the first word is 0 every caller is on seat 0.
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/seat.
+
+### OS_BootOrder (SWI &93)
+
+*The start-up order: which discs the board's firmware starts from, read and changed.*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts as the caller had them.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Doc.Interface.BootDevices 3).  The sources are HAL_BootDevices' (HAL entry 153) numbers; an order is up to eight of them as bytes, first first, &FF after the last.  Every reason but Register is answered by the board's start-up module (BCM2712Start, BCM2837Start, RK3399Start, VirtStart), which registers with Register; with none registered they give BootOrderNone.  Apply, Undo, Recovery and Enable are an administrator's.  KernelLib h.bootorder has the records and numbers.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &570 | BootOrderBadReason | EINVAL | Bad OS_BootOrder call |
+| &571 | BootOrderNotPermitted | EPERM | Only an administrator may change the start-up order |
+| &572 | BootOrderNone | ENOTSUP | This computer's start-up order cannot be changed here |
+| &573 | BootOrderNoRecovery | ENOTSUP | This computer's start-up firmware has no recovery disc |
+| &574 | BootOrderKey | EACCES | The start-up order was not confirmed |
+| &575 | BootOrderFrozen | EROFS | The start-up firmware will not take a change (it is frozen) |
+| &576 | BootOrderFailed | EIO | The start-up order could not be changed |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Read | SAFE | caller | The order now, and the firmware's own words for it. |
+| &01 | Plan | SAFE | caller | What changing to an order would do; nothing is written. |
+| &02 | Apply | SAFE | caller | Makes the change a plan describes (administrators only). |
+| &03 | Undo | SAFE | caller | Puts back the order the last Apply replaced (administrators only). |
+| &04 | Recovery | SAFE | caller | Writes to a disc what returns the start-up firmware to its factory state (administrators only). |
+| &05 | Enable | SAFE | caller | Enables a source that cannot be disabled again (administrators only). |
+| &08 | Register | SAFE | caller | A start-up module offers to answer (modules only). |
+
+#### OS_BootOrder &00: Read
+
+*The order now, and the firmware's own words for it.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On entry | R1 (X1) | address | 8 bytes for the order |
+| On entry | R2 (X2) | address | a buffer for the firmware's words, or 0 |
+| On entry | R3 (X3) | uint32 | its size |
+| On exit | R0 (X0) | bits32 | flags: bit 0 the firmware will not take a change, bit 1 a change waits for the next start, bit 2 an earlier order is kept |
+
+#### OS_BootOrder &01: Plan
+
+*What changing to an order would do; nothing is written.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | address | the order wanted, 8 bytes |
+| On entry | R2 (X2) | address | a boot_order_plan_t, its size word set |
+
+#### OS_BootOrder &02: Apply
+
+*Makes the change a plan describes (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &02 |
+| On entry | R1 (X1) | address | the plan, as Plan gave it |
+| On entry | R2 (X2) | uint32 | its key: the plan's CRC-32 (h.bootorder boot_order_plan_crc) |
+
+#### OS_BootOrder &03: Undo
+
+*Puts back the order the last Apply replaced (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+
+#### OS_BootOrder &04: Recovery
+
+*Writes to a disc what returns the start-up firmware to its factory state (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On entry | R1 (X1) | string | the disc, as "FatFS::RECOVERY" |
+
+#### OS_BootOrder &05: Enable
+
+*Enables a source that cannot be disabled again (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &05 |
+| On entry | R1 (X1) | uint32 | the source |
+| On entry | R2 (X2) | uint32 | its key (h.bootorder boot_order_enable_key) |
+
+#### OS_BootOrder &08: Register
+
+*A start-up module offers to answer (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &08 |
+| On entry | R1 (X1) | address | a boot_order_provider_t, or 0 to withdraw |
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/bootorder.
+
+### OS_Security (SWI &94)
+
+*The protections' switches and the programs excepted from them.*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts as the caller had them.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Doc.Plans.Security; Kernel h.security).  Each protection is a bit of CMOS &103, 0 for on (*Configure SecProgramCode, SecTrace, SecPrivateAreas, SecSafeBoot, SecRemoteDebugKey, SecModuleFaults, ModuleSigning); everything that enforces one reads it when it acts.  An exception is an application or program file, by its full name, that the protections for programs leave as it was before them.  Changing either is an administrator's, and said in the log.  Configure's Security page uses it.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &580 | SecurityBadReason | EINVAL | Bad OS_Security call |
+| &581 | SecurityNotPermitted | EPERM | Only an administrator may change the protections |
+| &582 | SecurityBadName | EINVAL | An exception is a full name, as ADFS::HardDisc4.$.Apps.!Old |
+| &583 | SecurityFull | ENOSPC | There is no room for another exception |
+| &584 | ModuleUnsigned | EPERM | The module is not signed, and this computer loads only signed modules |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Read | SAFE | caller | The switches. |
+| &01 | Task | SAFE | caller | Whether a task is excepted. |
+| &02 | Name | SAFE | caller | Whether a full name (an application or a file in one) is excepted. |
+| &03 | List | SAFE | caller | The exceptions. |
+| &04 | Add | SAFE | caller | Excepts an application (administrators only). |
+| &05 | Remove | SAFE | caller | Ends an exception (administrators only). |
+| &06 | Clear | SAFE | caller | Ends every exception (administrators only). |
+| &07 | Set | SAFE | caller | Changes switches (administrators only). |
+
+#### OS_Security &00: Read
+
+*The switches.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On exit | R0 (X0) | bits32 | bit n protection n on (0 ProgramCode, 1 Trace, 2 PrivateAreas, 3 SafeBoot, 4 RemoteDebugKey, 5 ModuleFaults); bits 8-9 ModuleSigning (0 Off, 1 Log, 2 Refuse); bit 16 the caller is excepted |
+
+#### OS_Security &01: Task
+
+*Whether a task is excepted.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | uint32 | the task's id, or 0 for the caller |
+| On exit | R0 (X0) | uint32 | 1 if it is excepted, else 0 |
+
+#### OS_Security &02: Name
+
+*Whether a full name (an application or a file in one) is excepted.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &02 |
+| On entry | R1 (X1) | string | the name |
+| On exit | R0 (X0) | uint32 | 1 if it is excepted, else 0 |
+
+#### OS_Security &03: List
+
+*The exceptions.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+| On entry | R1 (X1) | address | a buffer, or 0 |
+| On entry | R2 (X2) | size | its size |
+| On exit | R2 (X2) | size | the bytes needed: each name ending with a zero, then a zero |
+
+#### OS_Security &04: Add
+
+*Excepts an application (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On entry | R1 (X1) | string | its full name |
+
+#### OS_Security &05: Remove
+
+*Ends an exception (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &05 |
+| On entry | R1 (X1) | string | its full name |
+| On exit | R0 (X0) | uint32 | 1 if it was there |
+
+#### OS_Security &06: Clear
+
+*Ends every exception (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &06 |
+
+#### OS_Security &07: Set
+
+*Changes switches (administrators only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &07 |
+| On entry | R1 (X1) | bits32 | which: Read's bits 0-5 and 8-9 |
+| On entry | R2 (X2) | bits32 | their new values, as Read gives them |
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/security.
 

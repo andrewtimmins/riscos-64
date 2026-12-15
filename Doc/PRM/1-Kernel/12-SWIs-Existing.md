@@ -2201,7 +2201,7 @@ Goes to UpCallV (vector &1D).  Where a service call says that something has happ
 | On entry | R9 (X9) | uint32 | the vector |
 | On exit | R0 (X0) | any | to R8, and the flags, as its claimant left them |
 
-KeyV (&13) and PointerV (&26) have the kernel's own claimant at the bottom, which a mouse driver reports to, as on 32-bit RISC OS: KeyV 1 and 2 with R1 a key going up and down, keys &70, &71 and &72 being the left, middle and right buttons, each change queued in the mouse's buffer (OS_Mouse) and raising Event_Mouse; and PointerV 3 (Report) with R2 and R3 the movement in counts, which the multipliers scale, or with "Abso" (&6F736241) in R4 a position. Not yet: KeyV 0 and the characters a key makes, which a keyboard here puts in the buffer itself (OS_Byte 153), and PointerV 0 and 9.
+KeyV (&13) and PointerV (&26) have the kernel's own claimant at the bottom, which a mouse driver reports to, as on 32-bit RISC OS: KeyV 1 and 2 with R1 a key going up and down, keys &70, &71 and &72 being the left, middle and right buttons, each change queued in the mouse's buffer (OS_Mouse) and raising Event_Mouse; and PointerV 3 (Report) with R2 and R3 the movement in counts, which the multipliers scale, or with "Abso" (&6F736241) in R4 a position. With "Unit" (&74696E55) in R4 the movement is in OS units and the multipliers (MouseStep) are not applied: a touchpad's, whose driver has its own speed. Not yet: KeyV 0 and the characters a key makes, which a keyboard here puts in the buffer itself (OS_Byte 153), and PointerV 0 and 9.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/vectors.
 
@@ -2867,6 +2867,7 @@ The 32-bit kernel answers sixteen reasons, and eleven of them describe an Acorn 
 | &40 | MemoryTotals | SAFE | caller | The machine's memory, in bytes: what /proc/meminfo shows. |
 | &56 | InCommand | SAFE | caller | Whether the calling thread is inside a module's * command or keyword. |
 | &57 | ModuleLog | SAFE | caller | A module's log line: to the kernel's log, or back to the caller. |
+| &58 | Random | SAFE | caller | Random bytes from the kernel's generator, from any thread. |
 
 #### OS_ReadSysInfo &1: Configured
 
@@ -2925,9 +2926,9 @@ Both are ordinary AArch64 functions, not the 32-bit kernel's ARM routines: they 
 | On entry | R0 (X0) | uint32 | &40 |
 | On entry | R1 (X1) | pointer | a block to fill |
 | On entry | R2 (X2) | uint64 | its size |
-| On exit | R0 (X0) | uint64 | the size of the whole block, 72 bytes |
+| On exit | R0 (X0) | uint64 | the size of the whole block, 96 bytes |
 
-RiscOS-64's own.  +0 RAM, +8 free, +16 the page cache, +24 kept program images (within the page cache), +32 the block cache, +40 the RMA mapped, +48 the system heap mapped, +56 every task's application space paged in, +64 every task's private range given memory.
+RiscOS-64's own.  +0 RAM, +8 free, +16 the page cache, +24 kept program images (within the page cache), +32 the block cache, +40 the RMA mapped, +48 the system heap mapped, +56 every task's application space paged in, +64 every task's private range given memory; from 04/12/2026 +72 the most compressed memory may hold (0 if it is off), +80 what it holds, both before compression, +88 the memory that takes (OS_Memory &42).
 
 #### OS_ReadSysInfo &56: InCommand
 
@@ -2951,6 +2952,23 @@ RiscOS-64's own (04/12/2026).  What a module says inside one is the answer to th
 | On exit | R0 (X0) | uint32 | 1 if the caller is inside a * command or keyword (reason &56) and should write the line on the VDU itself; 0 if it was taken |
 
 RiscOS-64's own (05/12/2026; KernelLib h.modlog).  A line taken is copied into a ring and said in the kernel's log, stamped as its own lines are, by the "module log" thread, so the call never waits for the serial port (Kernel h.modulelog).  A full ring loses the line, and the next one said says how many were lost.
+
+#### OS_ReadSysInfo &58: Random
+
+*Random bytes from the kernel's generator, from any thread.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &58 |
+| On entry | R1 (X1) | pointer | where to put them |
+| On entry | R2 (X2) | uint32 | how many, at most 65536 |
+| On exit | R0 (X0) | uint32 | how many were put there (R2) |
+
+RiscOS-64's own (15/12/2026).  The same bytes as /dev/urandom (Kernel c.random: ChaCha20 keyed from HAL_Random, or timing jitter where the HAL has none), for a module on a thread with no task, which has no descriptors to open /dev/urandom with: a format driver making an encrypted directory's nonce, the Users module wrapping a home's key.
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &4BE | NoRandom | EIO | This machine has no source of random numbers |
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/sysinfo.
 
@@ -3348,7 +3366,7 @@ Every field has to match the registration.
 **Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts on while it runs.
 Each reason has its own level, given in its heading.
 
-**Callers:** restricted; a caller of the wrong kind gets NotPrivileged (&4A0): "Only a module may map hardware".
+**Callers:** restricted; a caller of the wrong kind gets NotPrivileged (&4A0): "Only a module may do cache maintenance for DMA"; NotPrivileged (&4A0): "Only a module may map hardware".
 
 A page number is the physical address divided by the page size, which is what it means on a kernel with page tables and no CAM map. Reasons 9, 12, 14, 15, 17 to 20 and 22 to 24 are not answered: 9 names Acorn's controllers of the 1980s, 12, 14, 15, 22 and 23 belong with the physical memory pools this kernel does not have, 17 and 18 decode the ARM's access bits, 19 (DMAPrep) wants a DMA manager to be built with, and 20 and 24 are compatibility settings and range checks.
 
@@ -3376,6 +3394,8 @@ A page number is the physical address divided by the page size, which is what it
 | &10 | AreaInfo | SAFE | on | Where one of the kernel's low-level areas is. |
 | &40 | Convert64 | SAFE | on | As Convert, with 64-bit entries. |
 | &41 | LogicalToPhysical | SAFE | on | One logical address, whatever maps it. |
+| &43 | DMACache | SAFE | on | Cache maintenance for DMA to and from cacheable memory (Doc.Interface.DMA). |
+| &42 | Swap | SAFE | on | Reads or sets compressed memory (Doc.Plans.Swap). |
 
 #### OS_Memory &C: RecommendPage
 
@@ -3522,6 +3542,37 @@ The 32-bit kernel's reason 64 keeps the page number in one word and each address
 | Error | Name | errno | Message |
 |---|---|---|---|
 | &FC | BadAddress | EFAULT | Address not recognised |
+
+#### OS_Memory &43: DMACache
+
+*Cache maintenance for DMA to and from cacheable memory (Doc.Interface.DMA).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &43 |
+| On entry | R1 (X1) | uint32 | bits 0-7: 0 the device will read it (clean), 1 the device will write it (clean and invalidate), 2 the device has written it (invalidate); bit 8: R2 is a list |
+| On entry | R2 (X2) | address | the start, or the list: R3 pairs of 64-bit words (address, length) |
+| On entry | R3 (X3) | uint64 | the length in bytes, or how many pairs |
+
+RiscOS-64's own.  By virtual address to the point of coherency, which reaches every CPU's caches; a line only partly in a range is cleaned as well as invalidated, so nothing beside it is lost. 5.30's reason 19 (DMAPrep) walks a scatter list through the caller's routines; this is the cache half of it, by range.
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &4A0 | NotPrivileged | EPERM | Only a module may do cache maintenance for DMA |
+
+#### OS_Memory &42: Swap
+
+*Reads or sets compressed memory (Doc.Plans.Swap).* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &42 |
+| On entry | R1 (X1) | uint32 | 0 read, 1 set |
+| On entry | R2 (X2) | pointer | read: a block to fill; set: bit 0 on |
+| On entry | R3 (X3) | uint64 | read: its size; set: the most to hold, in bytes before compression (0 keeps it) |
+| On exit | R0 (X0) | uint64 | read: the size of the whole block, 72 bytes |
+
+RiscOS-64's own.  The block: +0 flags (bit 0 on, bit 1 a swap file), +8 the most it may hold and +16 what it holds, both before compression, +24 the memory that takes, +32 pages compressed since the start, +40 pages put back, +48 pages kept because they did not compress, +56 and +64 the swap file's size and use (0: stage 2).  Setting is an administrator's (root or wheel); turning it off puts every page back first, as far as memory allows.  Reasons 0, 64 and 65 on an address in a task's own space keep that task's pages where they are for the rest of its life, since a driver may give the page to hardware.
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/memory.
 

@@ -16,7 +16,7 @@ follows volume 2 instead.
 | Parameters | R0 to R9 | X0 to X9 |
 | Error | V set, R0 -> error block | V set, X0 -> error block |
 | Result flags | N, Z, C, V in the PSR | N, Z, C, V in NZCV (bits 31 to 28, the same positions) |
-| Privileged stack | one SVC stack | the calling thread's own kernel stack, 64 KB |
+| Privileged stack | one SVC stack | the calling thread's own kernel stack, 128 KB |
 | Module format | 32-bit offsets, ARM code | the same header, AArch64 code, flags table required |
 | Module statics | copied into the RMA by the CMHG veneers | the module's own writable segment |
 | Programs | Absolute (`&FF8`) at &8000 | AArch64 ELF executables at &8000 |
