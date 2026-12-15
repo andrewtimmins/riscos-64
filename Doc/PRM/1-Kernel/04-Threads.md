@@ -252,6 +252,7 @@ None.
 | `*Threads` | Lists every thread: state, CPU, priority, what each waiting thread waits for and where (return addresses from its saved X29 and X30), where a running thread is (its CPU interrupted to see), and who holds the RISC OS lock, how deep, where it was taken and how many wait |
 | `*CPUs` | Lists the CPUs, what each has done and the thread each runs |
 | `*Profile Start [<rate>] \| Stop \| Report [-Raw]` | Samples every CPU (1000 times a second by default, a multiple of 100 up to 10000) and reports where time went by CPU, task, image and place |
+| `*LockStats [-Reset]` | The RISC OS lock since the start or the last `-Reset`: how much of the time it was held, every outermost hold and every wait counted into bands of length (under 10 us up to 1 s and over), and the 16 longest holds and 16 longest waits, each with its thread, where the lock was taken (image+offset, for `Tools/pi/profsym`) and what for (a SWI, a service call, a ticker's routine, a vector, a command, a code variable, callbacks), the time spent in callbacks inside a hold, and for a wait the holder when it began. Always on; kept by the holder as it lets go, so it costs a counter read and a few compares a hold. `-Reset` clears the counts after listing them |
 
 ## Programmer notes
 
