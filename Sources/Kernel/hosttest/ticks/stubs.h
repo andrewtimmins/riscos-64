@@ -5,6 +5,7 @@
 #include <stdbool.h>
 typedef int (*irq_handler_fn)(int, void *);
 void irq_claim(int device, irq_handler_fn fn, void *arg);
+static inline void irq_name(int device, const char *name) { (void)device; (void)name; }
 bool profile_wanted(unsigned cpu);
 bool profile_interrupt(void *c);
 bool deadline_precise(void);

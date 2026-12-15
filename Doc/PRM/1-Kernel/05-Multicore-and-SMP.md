@@ -253,6 +253,46 @@ Gathered from the kernel's headers and the incidents recorded in its comments:
 10. **Long work for a program must be interruptible.** Check OS_Signal 9 (Stopping)
     between pieces and return "Interrupted" (&459) when the task is ending.
 
+### Silent interrupts
+
+Source: `Sources/Kernel/c/irq` (`irq_device_work`), `Sources/Lib/KernelLib/h/irqwork`.
+
+A driver that polls as well as taking its interrupt keeps working when the interrupt
+never arrives, and nothing shows it. On the Pi 5, EtherGEM and the RP1 xHCIs took no
+interrupts for months while the network and USB ran on their pollers (audit,
+15/12/2026). So the kernel checks:
+
+- A driver with a polling fallback calls **OS_Interrupts 0** (Work), through
+  `irq_work(device, transfers, name)` in KernelLib `h.irqwork`, with the work it
+  finished that its interrupt should have announced: transfers, received frames,
+  periods, decodes or commands, found by its poll or its timed-out sleep. Calls may be
+  batched, and a call with no work only names the device.
+- While a claimed device has had **no interrupt at all**, once its driver has reported
+  32 transfers the kernel logs, once:
+  `<driver>: interrupt N never came after M transfers: polling`.
+- The answer is the device's interrupts so far, so a driver can stay quick until its
+  interrupt has come. Each driver also stops reporting once its own handler has run.
+
+Wired in: USB (DWC, EHCI, OHCI and xHCI, each controller by its own interrupt),
+EtherGEM, RP1Sound, RP1Camera, SDCard (Pi 5 SDHCI), WiFi, VDecHantro, VDecRKVDEC,
+VDecRPIVID and RGA.
+
+Each device's **owner** is the part of the kernel that claimed it (the tick, the
+deadline timer, the IPI, the console UART: `irq_name`), or the title of the module
+whose handler claimed it with OS_ClaimDeviceVector (looked up at the claim and at
+each release), and beside it the driver's own name given with Work. **`*Interrupts`**
+lists every device that is claimed or has interrupted: number, interrupts since the
+start, reported transfers, owner and driver, marked "never interrupted: polled" where
+the line above was logged, or "unclaimed" for a device that interrupted with no
+handler (it was disabled). OS_Interrupts 1 (Read) gives the same for one device.
+
+USB also keeps its frame ticker at every centisecond until each claimed controller's
+interrupt has come once: before 15/12/2026 a claim was enough to slow it to 25 cs
+once the bus had been quiet for a second, so on the Pi 5 a key or a mouse movement
+after a pause could wait up to 250 ms. `*USBInfo` gives each controller's own
+interrupts, ticker runs and transfers on a line of their own, and the ticker's
+period now.
+
 ## Service calls
 
 None are specific to SMP. Every service call runs holding the RISC OS lock.
@@ -263,6 +303,7 @@ None are specific to SMP. Every service call runs holding the RISC OS lock.
 |---|---|
 | OS_IntOn (&13), OS_IntOff (&14) | Modules only (&4E9 "Only a module may turn interrupts off" from a program); affect the calling CPU only |
 | OS_ClaimDeviceVector (&4B), OS_ReleaseDeviceVector (&4C) | Handlers run on legacy interrupt threads under the lock |
+| OS_Interrupts (&95) | Work a device's interrupt should have announced (drivers); each device's interrupts, owner and reported work |
 | OS_AddCallBack (&54), OS_RemoveCallBack (&5F) | Callbacks run at the last release of the lock |
 | OS_Process 15 (MayWait), 18 (Holding) | Whether a thread may wait; declaring a lock other tasks' code may want |
 | OS_Worker (&8D) | Threads for SMP-safe modules |
@@ -273,6 +314,7 @@ None are specific to SMP. Every service call runs holding the RISC OS lock.
 | Command | Effect |
 |---|---|
 | `*CPUs` | Each CPU: what it has done and the thread it runs |
+| `*Interrupts` | Each claimed or interrupting device: its interrupts, reported transfers, owner (module or kernel part) and driver; devices whose interrupt never came are marked |
 | `*Threads` | Every thread, and the RISC OS lock's holder and waiters |
 | `*CPUOffline <n> \| All`, `*CPUOnline <n> \| All`, `*CPUTest <n>` | Take CPUs out of service and back; test it (administrators) |
 
