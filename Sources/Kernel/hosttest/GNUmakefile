@@ -29,6 +29,7 @@
 #   lsesstest   h.loginrule: where a task's login session comes from, who sets it
 #   seektest    h.sourceseek: a sized source's seek (a PRIME descriptor), Linux's dma-buf rules
 #   fsfeedtest  c.fsfeed: the queue of changes made outside FileSwitch (OS_VFS 89)
+#   irqtest     c.irq: the silent-interrupt check, owners, OS_Interrupts
 #   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
@@ -38,7 +39,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -117,6 +118,11 @@ work/fsfeedtest: fsfeedtest.c ../c/fsfeed ../h/fsfeed $(KLH)/vfs | work/inc
 
 clean:
 	rm -rf work
+
+# c.irq with stand-ins for the kernel calls (irqs/), and the real h.irq.
+work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
+	@ln -sf $(KH)/irq work/inc/irq.h
+	$(CC) $(CFLAGS) -iquote irqs -o $@ irqtest.c -x c ../c/irq -x none
 
 work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h

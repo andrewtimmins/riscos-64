@@ -3,7 +3,7 @@
 <!-- Generated from Sources/Kernel/SWIs by Doc/PRM/Tools/swimd.py, then checked by hand. Regenerate rather than edit the entries. -->
 
 This chapter gives the full entry for every kernel SWI that RiscOS-64 adds to the
-RISC OS set: OS_VFS (&80) to OS_Security (&94). The numbers are RiscOS-64's own; the
+RISC OS set: OS_VFS (&80) to OS_Interrupts (&95). The numbers are RiscOS-64's own; the
 register of numbers is `Doc/Plans/Allocations`.
 
 ## How to read an entry
@@ -5852,3 +5852,56 @@ RiscOS-64's own (Doc.Plans.Security; Kernel h.security).  Each protection is a b
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/security.
 
+
+### OS_Interrupts (SWI &95)
+
+*Each device's interrupts, who has it, and the work its driver says it has done.*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts as the caller had them.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Kernel h.irq, "Silent interrupts").  A driver with a polling fallback says with Work what it has finished that its interrupt should have announced; while the device it claimed has had no interrupt at all, the kernel says so once in the log, as "&lt;driver&gt;: interrupt N never came after M transfers: polling", after 32 transfers.  *Interrupts lists what Read gives.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &585 | InterruptsBadReason | EINVAL | Bad OS_Interrupts call |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Work | SAFE | caller | Counts work a device's interrupt should have announced (modules only). |
+| &01 | Read | SAFE | caller | A device's interrupts, owner and reported work. |
+
+#### OS_Interrupts &00: Work
+
+*Counts work a device's interrupt should have announced (modules only).* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On entry | R1 (X1) | uint32 | the device number |
+| On entry | R2 (X2) | uint32 | transfers (or packets, frames, commands) finished since the last call; 0 only names |
+| On entry | R3 (X3) | string | the driver's name for the device, as "EtherGEM", or 0 to keep the one given |
+| On exit | R0 (X0) | uint64 | the device's interrupts since the start |
+
+#### OS_Interrupts &01: Read
+
+*A device's interrupts, owner and reported work.* SAFE; interrupts as the caller had them.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | uint32 | the device number |
+| On entry | R2 (X2) | address | a buffer for two names, each ending with a zero: the owner (the claiming module's title, or the kernel's part), then the driver's name given with Work; or 0 |
+| On entry | R3 (X3) | size | its size |
+| On exit | R0 (X0) | uint64 | its interrupts since the start |
+| On exit | R1 (X1) | uint64 | the transfers its driver has reported with Work |
+| On exit | R2 (X2) | bits32 | bit 0 claimed, bit 1 by OS_ClaimDeviceVector, bit 2 said to be polled for want of its interrupt |
+| On exit | R3 (X3) | int32 | how many devices there are (HAL_IRQMax, as the kernel uses it) |
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/irq.

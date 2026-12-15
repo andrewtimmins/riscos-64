@@ -45,6 +45,7 @@ volume for that module.
 | &92 | [OS_Seat](11-SWIs-New.md#os_seat-swi-92) | new | SAFE | caller | c/seat |
 | &93 | [OS_BootOrder](11-SWIs-New.md#os_bootorder-swi-93) | new | SAFE | caller | c/bootorder |
 | &94 | [OS_Security](11-SWIs-New.md#os_security-swi-94) | new | SAFE | caller | c/security |
+| &95 | [OS_Interrupts](11-SWIs-New.md#os_interrupts-swi-95) | new | SAFE | caller | c/irq |
 
 ## Changed SWIs
 
