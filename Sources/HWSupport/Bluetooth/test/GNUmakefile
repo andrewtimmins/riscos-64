@@ -6,13 +6,19 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
-SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm
-all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest
+SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm ldacenc
+# The vendored codecs (Doc.Plans.BluetoothFull 3), built for the host.
+LDAC    := ../../../Lib/libldac/upstream
+LDACINC := -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc
+LDACOBJ := work/ldac/ldaclib.o work/ldac/ldacBT.o work/ldac/ldacBT_abr.o
+all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/codectest
 	./work/bttest
+	./work/codectest
 	./work/voicetest
 	./work/hcitest
 	./work/kbdtest
 	./work/uartdwtest
+.PHONY: work/inc
 work/inc:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
@@ -20,8 +26,16 @@ work/inc:
 work/kinc/machname.h:
 	@mkdir -p work/kinc
 	@ln -s "$$(cd ../../../Lib/KernelLib && pwd)/h/machname" $@
-work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc work/kinc/machname.h
-	$(CC) $(CFLAGS) -Iwork/kinc -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
+work/ldac/%.o: $(LDAC)/src/%.c
+	@mkdir -p work/ldac
+	$(CC) -O2 -w $(LDACINC) -c -o $@ $<
+work/ldac/ldacBT_abr.o: $(LDAC)/abr/src/ldacBT_abr.c
+	@mkdir -p work/ldac
+	$(CC) -O2 -w $(LDACINC) -c -o $@ $<
+work/codectest: codectest.c ../c/ldacenc $(LDACOBJ) | work/inc
+	$(CC) $(CFLAGS) -Isimdinc $(LDACINC) -o $@ codectest.c -x c ../c/ldacenc -x none $(LDACOBJ) -lm
+work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) $(LDACOBJ) | work/inc work/kinc/machname.h
+	$(CC) $(CFLAGS) -Iwork/kinc -Isimdinc $(LDACINC) -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none $(LDACOBJ) -ldl -lm
 # c.keyboard with the OS's calls recorded (kbdtest.c, kbdinc) and the USB
 # driver's key map it shares: every key along KeyV.
 VOICE   := at sbc msbc sco hfp sppmap

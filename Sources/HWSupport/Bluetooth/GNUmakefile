@@ -31,9 +31,18 @@ KERNELLIB     := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap audiopref
+SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap audiopref ldacenc
 OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
+
+# The vendored codecs (Doc.Plans.BluetoothFull 3), floating point, built
+# with SIMD_CFLAGS and called only inside OS_SIMD claims (c.ldacenc): Sony's
+# libldac from AOSP (its three files that include the rest), Apache 2.0.
+LDAC     := ../../Lib/libldac/upstream
+CODEC_OBJECTS := $(OBJ)/ldac/ldaclib.o $(OBJ)/ldac/ldacBT.o $(OBJ)/ldac/ldacBT_abr.o
+CODEC_CFLAGS  := $(filter-out -Werror -Wshadow -Wstrict-prototypes -Wextra,$(SIMD_CFLAGS)) -fno-math-errno -w \
+                 -Icodecinc -I$(KERNELLIB)/$(WORK)/inc
+OBJECTS  += $(CODEC_OBJECTS)
 
 SOUND    := ../Sound/Common
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc -I$(WORK)/dciinc
@@ -70,6 +79,16 @@ $(OBJ)/BluetoothHdr.o: $(OBJ)/BluetoothHdr.s
 
 $(OBJ)/%.o: c/% $(OBJ)/BluetoothHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/ldac/%.o: $(LDAC)/src/%.c | libraries headers
+	@mkdir -p $(OBJ)/ldac
+	$(CC) $(CODEC_CFLAGS) -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc -c -o $@ $<
+
+$(OBJ)/ldac/ldacBT_abr.o: $(LDAC)/abr/src/ldacBT_abr.c | libraries headers
+	@mkdir -p $(OBJ)/ldac
+	$(CC) $(CODEC_CFLAGS) -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc -c -o $@ $<
+
+$(OBJ)/ldacenc.o: CFLAGS += -I$(LDAC)/inc -I$(LDAC)/abr/inc
 
 $(OBJ)/keymap.o: $(USB)/c/keymap $(OBJ)/BluetoothHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<

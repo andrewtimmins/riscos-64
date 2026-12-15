@@ -1387,6 +1387,7 @@ static const uint8_t *last_sig(uint16_t their_cid, size_t *n)
 
 static unsigned pref_sbc(const bdaddr_t *a)  { (void)a; return AVDTP_PREF_SBC; }
 static unsigned pref_auto(const bdaddr_t *a) { (void)a; return AVDTP_PREF_AUTO; }
+static unsigned pref_xq(const bdaddr_t *a)   { (void)a; return AVDTP_PREF_SBC_XQ; }
 
 static void test_avdtp_initiator(void)
 {
@@ -1586,6 +1587,125 @@ static void test_avdtp_xq(void)
   CHECK(o != NULL && n == 14 && o[10] == 0x21 && o[13] == 53, "XQ: Configure's SBC keeps joint stereo at 53");
   avdtp_disconnected(&the_conn);
   l2cap_reset();
+  avdtp_set_preference(NULL);
+}
+
+/* LDAC (Doc.Plans.BluetoothFull 5.2): a second SEP of ours (SEID 2) with
+ * the vendor codec; chosen before SBC where the sink has it, and taken
+ * when the sink configures it. */
+static void test_avdtp_ldac(void)
+{
+  uint16_t       sig;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[40], label;
+  static const uint8_t ldac_cap[] = { 0x07, 10, 0x00, 0xFF, 0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x3C, 0x07 };
+
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_ldac(true);
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 1005);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+  d[2] = 4 << 2; d[3] = 1 << 3;
+  d[4] = 5 << 2; d[5] = 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 5 << 2, "LDAC: SEP 5 asked too");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0;
+  memcpy(d + 4, ldac_cap, sizeof ldac_cap);
+  data_in(sig, d, 4 + sizeof ldac_cap);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 18 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[3] == 2 << 2 &&
+        o[6] == 0x07 && o[7] == 10 && o[8] == 0x00 && o[9] == 0xFF && o[10] == 0x2D && o[11] == 0x01 &&
+        o[12] == 0 && o[13] == 0 && o[14] == 0xAA && o[15] == 0 && o[16] == 0x20 && o[17] == 0x01,
+        "LDAC: Set Configuration of their SEP 5 from our SEP 2: vendor &0000012D codec &00AA, 44.1 kHz, stereo");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+  data_in(sig, d, 2);
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_LDAC && c->rate_hz == 44100 && c->ldac_mode == 0x01,
+          "LDAC: the configuration kept: LDAC 44.1 kHz stereo");
+  }
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x06 && o[2] == 5 << 2, "LDAC: Open of their SEP 5");
+  avdtp_disconnected(&the_conn);
+
+  /* Configure says SBC XQ: the LDAC SEP is passed over */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_xq);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 1005);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 5 << 2; d[3] = 1 << 3; d[4] = 4 << 2; d[5] = 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02; d[2] = 0x01; d[3] = 0;
+  memcpy(d + 4, ldac_cap, sizeof ldac_cap);
+  data_in(sig, d, 4 + sizeof ldac_cap);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[2] == 4 << 2 && o[3] == 1 << 2 && o[10] == 0x24 && o[13] == 47,
+        "LDAC: Configure's SBC XQ: their SBC SEP 4 at XQ from our SEP 1");
+  avdtp_disconnected(&the_conn);
+
+  /* the sink configures our LDAC SEP itself */
+  l2cap_reset();
+  avdtp_start();
+  sent_count = 0;
+  sig = incoming(0x0019, 0x0090);
+  d[0] = 0x50; d[1] = 0x01;
+  data_in(sig, d, 2);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 6 && o[2] == (1 << 2) && o[4] == (2 << 2) && o[5] == 0,
+        "LDAC: Discover answered with SEP 1 (SBC) and SEP 2 (LDAC), both sources");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 2 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 16 && o[4] == 0x07 && o[5] == 10 && o[7] == 0xFF && o[8] == 0x2D && o[12] == 0xAA &&
+        o[14] == 0x30 && o[15] == 0x07, "LDAC: SEP 2's capabilities: LDAC at 44.1 and 48 kHz, every channel mode");
+  d[0] = 0x70; d[1] = 0x03; d[2] = 2 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, ldac_cap, sizeof ldac_cap);
+  d[6 + 10] = 0x10; d[6 + 11] = 0x02;          /* 48 kHz, dual channel */
+  data_in(sig, d, 6 + sizeof ldac_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 2 && o[0] == 0x72, "LDAC: the sink's Set Configuration of SEP 2 accepted");
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_LDAC && c->rate_hz == 48000 && c->ldac_mode == 0x02,
+          "LDAC: taken as given: 48 kHz dual channel");
+  }
+  d[0] = 0x80; d[1] = 0x04; d[2] = 2 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 16 && o[0] == 0x82 && o[14] == 0x10 && o[15] == 0x02, "LDAC: Get Configuration says it back");
+  d[0] = 0x90; d[1] = 0x06; d[2] = 1 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && o[0] == 0x93, "LDAC: Open of SEP 1 when SEP 2 is the one configured is rejected");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_ldac(false);
   avdtp_set_preference(NULL);
 }
 
@@ -2393,6 +2513,7 @@ int main(void)
   test_avrcp_outgoing();
   test_avdtp_initiator();
   test_avdtp_xq();
+  test_avdtp_ldac();
   test_avdtp_acceptor();
   test_sdp_a2dp_record();
   test_h4();
