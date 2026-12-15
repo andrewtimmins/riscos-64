@@ -31,11 +31,21 @@
  * it is.  The card's own protocol is c.sdhci's: the same commands in the
  * same order, since a card does not care which controller asks.
  *
- * Nothing waits on an interrupt: as in c.sdhci the registers are watched,
- * against the clock, and the module's lock (c.sd) keeps one command at a
- * time.  So the controller's interrupt enables in SDHCFG are only what
- * makes the status bits appear (BUSY_IRPT needs BUSY_IRPT_EN), and the
- * interrupt line itself is never claimed.
+ * Interrupts (15/12/2026), where c.sd could claim them (said in the log):
+ * as Linux's bcm2835.c, the end of an R1b's busy is SDHOST's BUSY_IRPT,
+ * and a DMA transfer's end is the DMA channel's own interrupt (INTEN on
+ * the chain's last control block, c.bcmdma); a write's last block on the
+ * card is BLOCK_IRPT, the interrupt the original's Resume_FinalBlock waits
+ * on, enabled only while that is waited for.  A command's response has no
+ * interrupt on this controller and is still watched, as Linux's
+ * bcm2835_read_wait_sdcmd watches it.  The handler (sdhost_irq) only
+ * takes the IRPT bits out of SDHSTS into irq_hsts (so the level line
+ * drops; Linux's bcm2835_irq clears them the same way) and wakes the
+ * thread, which reads SDHSTS through hsts() as it read the register
+ * before; each sleep is at most 10 ms, so a lost interrupt costs 10 ms,
+ * not the transfer.  Without the claims, everything is watched against
+ * the clock as before, and the module's lock (c.sd) keeps one command at
+ * a time either way.
  *
  * Data: whole sectors by DMA through c.bcmdma's bounce buffer, the whole
  * of each transfer, as the 32-bit HAL does it with the read threshold at
@@ -118,6 +128,70 @@ static void write32(unsigned at, uint32_t v)
   *(volatile uint32_t *)(regs + at) = v;
 }
 
+/* The interrupts (above).  irq_hsts holds IRPT bits the handler took out
+ * of SDHSTS; hsts() is SDHSTS as the code below has always read it. */
+bool                     sdhost_irq_on, sdhost_dma_irq_on;
+uint32_t                 sdhost_irq_count, sdhost_irq_sleeps, sdhost_irq_wakes,
+                         sdhost_irq_timeouts;
+static volatile uint32_t irq_hsts;
+static volatile uint32_t irq_seq;
+
+static uint32_t hsts(void)
+{
+  return read32(SDHSTS) | __atomic_load_n(&irq_hsts, __ATOMIC_ACQUIRE);
+}
+
+static void clear_hsts(uint32_t bits)
+{
+  __atomic_and_fetch(&irq_hsts, ~bits, __ATOMIC_ACQ_REL);
+  write32(SDHSTS, bits);
+}
+
+/* From c.sd's vector handler, for either line (SDHOST's or the DMA
+ * channel's): 1 if it was one of this driver's. */
+int sdhost_irq(void)
+{
+  int mine = 0;
+
+  if (regs != NULL) {
+    uint32_t sts = read32(SDHSTS), cfg = hcfg, got = 0;
+    if ((sts & SDHSTS_BUSY_IRPT) != 0 && (cfg & SDHCFG_BUSY_IRPT_EN) != 0)
+      got |= SDHSTS_BUSY_IRPT;
+    if ((sts & SDHSTS_BLOCK_IRPT) != 0 && (cfg & SDHCFG_BLOCK_IRPT_EN) != 0)
+      got |= SDHSTS_BLOCK_IRPT;
+    if (got != 0) {
+      __atomic_or_fetch(&irq_hsts, got, __ATOMIC_ACQ_REL);
+      write32(SDHSTS, got);
+      mine = 1;
+    }
+  }
+  if (have_dma && bcmdma_irq(&dma))
+    mine = 1;
+  if (mine) {
+    __atomic_add_fetch(&sdhost_irq_count, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&irq_seq, 1u, __ATOMIC_RELEASE);
+    (void)_swix(OS_Futex, _INR(0, 2), 0x101L, (long)(uintptr_t)&irq_seq, 1L);   /* wake */
+  }
+  return mine;
+}
+
+/* Asleep until an interrupt comes or ns pass, unless one came since seq
+ * was read (the caller reads seq, then looks at the registers, then
+ * calls this: an interrupt in between ends the wait at once). */
+static void sleep_for_interrupt(uint32_t seq, int64_t ns)
+{
+  int r;
+
+  sdhost_irq_sleeps++;
+  r = runtime_futex_wait(&irq_seq, seq, ns);
+  if (__atomic_load_n(&irq_seq, __ATOMIC_ACQUIRE) != seq)
+    sdhost_irq_wakes++;
+  else if (r == 2)
+    sdhost_irq_timeouts++;
+}
+
+#define IRQ_SLEEP_NS 10000000             /* 10 ms */
+
 static void say(const char *line)
 {
   modlog_say(line);                   /* the VDU in a command, else the log (KernelLib h.modlog) */
@@ -197,26 +271,55 @@ static void nap(int64_t ns)
  * writes we can rely on the DATAMODE test above to pass when the final
  * block interrupt has been received"); forcing DATAMODE on a WRITESTART1
  * seen then could cut the last block short.  So a write only waits. */
+/* With the interrupt, a write sleeps for BLOCK_IRPT (the original's
+ * "final block interrupt"), enabled for this wait only and looked for at
+ * least every millisecond: whether the enable, set once the DMA is over,
+ * catches a block already finished is not known (the Pi 3 was not on the
+ * network when this was written, 15/12/2026), so a sleep is kept short
+ * here rather than costing a write 10 ms. */
+#define BLOCK_SLEEP_NS 1000000            /* 1 ms */
+
 static bool wait_transfer_complete(unsigned limit_cs, bool write)
 {
   long start = now_cs();
+  bool block_irq = false;
+  bool ok = false;
 
   for (unsigned i = 0;; i++) {
+    uint32_t seq = __atomic_load_n(&irq_seq, __ATOMIC_ACQUIRE);
     bool     late = run_out(start, i, limit_cs);
     uint32_t edm = read32(SDEDM);
     uint32_t fsm = edm & SDEDM_FSM_MASK;
 
-    if (fsm == SDEDM_FSM_IDENTMODE || fsm == SDEDM_FSM_DATAMODE)
-      return true;
+    if (fsm == SDEDM_FSM_IDENTMODE || fsm == SDEDM_FSM_DATAMODE) {
+      ok = true;
+      break;
+    }
     if (!write && (fsm == SDEDM_FSM_READWAIT || fsm == SDEDM_FSM_WRITESTART1 ||
                    fsm == SDEDM_FSM_READDATA)) {
       write32(SDEDM, edm | SDEDM_FORCE_DATA_MODE);
       (void)read32(SDDATA);
-      return true;
+      ok = true;
+      break;
     }
     if (late)
-      return false;
+      break;
+    if (write && i > 1000 && sdhost_irq_on) {
+      if (!block_irq) {
+        block_irq = true;
+        hcfg |= SDHCFG_BLOCK_IRPT_EN;
+        write32(SDHCFG, hcfg);
+        continue;                       /* look once more with it on */
+      }
+      sleep_for_interrupt(seq, BLOCK_SLEEP_NS);
+    }
   }
+  if (block_irq) {
+    hcfg &= ~SDHCFG_BLOCK_IRPT_EN;
+    write32(SDHCFG, hcfg);
+    clear_hsts(SDHSTS_BLOCK_IRPT);
+  }
+  return ok;
 }
 
 /* After a failure: FSM forced back to DATAMODE, the FIFO flushed, every
@@ -237,7 +340,7 @@ static void recover(void)
    * this costs it nothing: read while the level says there is something. */
   for (unsigned i = 0; i < 64 && SDEDM_FIFO_FILL(read32(SDEDM)) != 0; i++)
     (void)read32(SDDATA);
-  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  clear_hsts(SDHSTS_CLEAR_MASK);
   if (have_dma)
     bcmdma_abort(&dma);
 }
@@ -284,9 +387,10 @@ static bool wait_busy_command(uint32_t *sdcmd, bool *busy_over)
 
   *busy_over = false;
   for (unsigned i = 0;; i++) {
-    bool late = run_out(start, i, WRITE_WAIT_CS);
+    uint32_t seq = __atomic_load_n(&irq_seq, __ATOMIC_ACQUIRE);
+    bool     late = run_out(start, i, WRITE_WAIT_CS);
     *sdcmd = read32(SDCMD);
-    if ((read32(SDHSTS) & SDHSTS_BUSY_IRPT) != 0) {
+    if ((hsts() & SDHSTS_BUSY_IRPT) != 0) {
       *busy_over = true;
       /* "Spin briefly if necessary for NEW_FLAG to clear" (Resume_WaitCMD12) */
       return wait_command(sdcmd);
@@ -295,6 +399,8 @@ static bool wait_busy_command(uint32_t *sdcmd, bool *busy_over)
       return true;
     if (late)
       return false;
+    if (i > 1000 && sdhost_irq_on)
+      sleep_for_interrupt(seq, IRQ_SLEEP_NS);   /* BUSY_IRPT */
   }
 }
 
@@ -310,12 +416,12 @@ static _kernel_oserror *send(unsigned index, uint32_t argument, unsigned flags,
   if (!wait_command(&sdcmd))
     return &timed_out;
   /* "Clear any error flags" */
-  if ((read32(SDHSTS) & SDHSTS_ERROR_MASK) != 0)
-    write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  if ((hsts() & SDHSTS_ERROR_MASK) != 0)
+    clear_hsts(SDHSTS_CLEAR_MASK);
   /* An R1b's end is BUSY_IRPT (wait_busy_command): none left from before
    * may be taken for it. */
-  if ((flags & R_MASK) == R_48BUSY && (read32(SDHSTS) & SDHSTS_BUSY_IRPT) != 0)
-    write32(SDHSTS, SDHSTS_BUSY_IRPT);
+  if ((flags & R_MASK) == R_48BUSY && (hsts() & SDHSTS_BUSY_IRPT) != 0)
+    clear_hsts(SDHSTS_BUSY_IRPT);
 
   if ((flags & (D_READ | D_WRITE)) != 0) {
     write32(SDHBCT, block_size);
@@ -360,19 +466,19 @@ static _kernel_oserror *finish(unsigned index, uint32_t argument, unsigned flags
       snprintf(line, sizeof line,
                "SD: command %u with &%08X: no response in %u cs: SDCMD &%08X, SDHSTS &%08X, SDEDM &%08X",
                index, (unsigned)argument, (unsigned)(busy ? WRITE_WAIT_CS : CMD_WAIT_CS),
-               (unsigned)sdcmd, (unsigned)read32(SDHSTS), (unsigned)read32(SDEDM));
+               (unsigned)sdcmd, (unsigned)hsts(), (unsigned)read32(SDEDM));
       sd_say_later(line);
     }
     recover();
     return &timed_out;
   }
   if ((sdcmd & SDCMD_FAIL_FLAG) != 0 && (flags & R_STOP) != 0 && busy_over) {
-    write32(SDHSTS, SDHSTS_ERROR_MASK);
+    clear_hsts(SDHSTS_ERROR_MASK);
     sdcmd &= ~SDCMD_FAIL_FLAG;
   }
   if ((sdcmd & SDCMD_FAIL_FLAG) != 0) {
-    sdhsts = read32(SDHSTS);
-    write32(SDHSTS, SDHSTS_ERROR_MASK);
+    sdhsts = hsts();
+    clear_hsts(SDHSTS_ERROR_MASK);
     /* An R3 has no CRC, and the controller reports one as wrong (Linux
      * ignores CRC7 on the op-cond command; s.SDIO only reports it when
      * the command asked for a CRC check). */
@@ -393,14 +499,19 @@ static _kernel_oserror *finish(unsigned index, uint32_t argument, unsigned flags
   if (busy && !busy_over) {
     long start = now_cs();
     for (unsigned i = 0;; i++) {
-      bool late = run_out(start, i, WRITE_WAIT_CS);
-      if ((read32(SDHSTS) & SDHSTS_BUSY_IRPT) != 0)
+      uint32_t seq = __atomic_load_n(&irq_seq, __ATOMIC_ACQUIRE);
+      bool     late = run_out(start, i, WRITE_WAIT_CS);
+      if ((hsts() & SDHSTS_BUSY_IRPT) != 0)
         break;
+      if (!late && i > 1000 && sdhost_irq_on) {
+        sleep_for_interrupt(seq, IRQ_SLEEP_NS);   /* BUSY_IRPT */
+        continue;
+      }
       if (late) {
         char line[140];
         snprintf(line, sizeof line,
                  "SD: command %u with &%08X: busy for %u cs after its response: SDHSTS &%08X, SDEDM &%08X",
-                 index, (unsigned)argument, (unsigned)WRITE_WAIT_CS, (unsigned)read32(SDHSTS),
+                 index, (unsigned)argument, (unsigned)WRITE_WAIT_CS, (unsigned)hsts(),
                  (unsigned)read32(SDEDM));
         sd_say_later(line);
         recover();
@@ -409,7 +520,7 @@ static _kernel_oserror *finish(unsigned index, uint32_t argument, unsigned flags
     }
   }
   if (busy)
-    write32(SDHSTS, SDHSTS_BUSY_IRPT);
+    clear_hsts(SDHSTS_BUSY_IRPT);
 
   if (response != NULL) {
     if ((flags & R_MASK) == R_136) {
@@ -480,7 +591,7 @@ static _kernel_oserror *reset_controller(void)
   write32(SDARG, 0);
   write32(SDTOUT, 0xF00000u);          /* "a big enough value so we don't hit it" */
   write32(SDCDIV, 0);
-  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  clear_hsts(SDHSTS_CLEAR_MASK);
   write32(SDHCFG, 0);
   write32(SDHBCT, 0);
   write32(SDHBLC, 0);
@@ -519,7 +630,7 @@ static bool pio_read(uint32_t *to, unsigned n, unsigned limit_cs)
       bool late = run_out(start, i, limit_cs);
       if (SDEDM_FIFO_FILL(read32(SDEDM)) != 0)
         break;
-      if ((read32(SDHSTS) & (SDHSTS_CRC16_ERROR | SDHSTS_FIFO_ERROR |
+      if ((hsts() & (SDHSTS_CRC16_ERROR | SDHSTS_FIFO_ERROR |
                              SDHSTS_REW_TIME_OUT)) != 0)
         return false;
       if (late)
@@ -578,13 +689,14 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffe
     /* Four lines, a bit each a clock: two clocks a byte. */
     uint64_t bus_ns = card.clock != 0 ? (uint64_t)bytes * 2u * 1000000000u / card.clock : 0;
     napping = bus_ns >= NAP_FROM_NS;
-    if (napping)
+    if (napping && !sdhost_dma_irq_on)
       nap((int64_t)(bus_ns - bus_ns / 8u));
   }
   for (unsigned i = 0;; i++) {
+    uint32_t       seq = __atomic_load_n(&irq_seq, __ATOMIC_ACQUIRE);
     bool           late = run_out(start, i, limit);
     bcmdma_state_t s = bcmdma_state(&dma);
-    uint32_t       sts = read32(SDHSTS);
+    uint32_t       sts = hsts();
     if (s == BCMDMA_DONE)
       break;
     if (s == BCMDMA_FAILED) {
@@ -599,7 +711,9 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffe
       where = "the DMA did not finish";
       break;
     }
-    if (napping && i > 1000)
+    if (i > 1000 && sdhost_dma_irq_on)
+      sleep_for_interrupt(seq, IRQ_SLEEP_NS);   /* the channel's end (INTEN) */
+    else if (napping && i > 1000)
       nap(NAP_NS);
   }
 
@@ -615,9 +729,9 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffe
    * multi-block read on a Pi 3B+ fail with SDHSTS &08 and the data
    * already correctly in memory, while QEMU, whose FIFO never
    * complains, passed. */
-  if (where == NULL && (read32(SDHSTS) & SDHSTS_CRC16_ERROR) != 0)
+  if (where == NULL && (hsts() & SDHSTS_CRC16_ERROR) != 0)
     where = "the data's CRC was wrong";
-  if (where == NULL && (read32(SDHSTS) & SDHSTS_FIFO_ERROR) != 0)
+  if (where == NULL && (hsts() & SDHSTS_FIFO_ERROR) != 0)
     where = "the controller's FIFO reported an error";
 
   if (where == NULL && !wait_transfer_complete(write ? WRITE_WAIT_CS : FSM_WAIT_CS, write))
@@ -630,13 +744,13 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffe
     snprintf(line, sizeof line,
              "SD: %s of %u blocks at sector %llu stopped, %s: SDHSTS &%08X, SDEDM &%08X, "
              "DMA CS &%08X", write ? "write" : "read", (unsigned)count,
-             (unsigned long long)sector, where, (unsigned)read32(SDHSTS),
+             (unsigned long long)sector, where, (unsigned)hsts(),
              (unsigned)read32(SDEDM), (unsigned)*(volatile uint32_t *)(dma.regs + DMACH_CS));
     sd_say_later(line);
     recover();
     if (count > 1)
       (void)command(CMD_STOP_TRANSMISSION, 0, R_48BUSY | R_STOP, NULL);
-    write32(SDHSTS, SDHSTS_CLEAR_MASK);
+    clear_hsts(SDHSTS_CLEAR_MASK);
     /* The engine itself refused a read: once, the 128-bit writes to
      * memory are given up (c.bcmdma, bcmdma_narrow: QEMU's engine) and
      * the same read is tried again. */
@@ -652,7 +766,7 @@ static _kernel_oserror *transfer(uint64_t sector, uint32_t count, uint8_t *buffe
     if (e != NULL)
       return write ? &bad_write : &bad_read;
   }
-  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  clear_hsts(SDHSTS_CLEAR_MASK);
 
   if (!write)
     memcpy(buffer, dma.buffer, dma_bytes);
@@ -804,7 +918,7 @@ static _kernel_oserror *switch_func(uint32_t argument, uint8_t *to)
     recover();
     return &bad_read;
   }
-  write32(SDHSTS, SDHSTS_CLEAR_MASK);
+  clear_hsts(SDHSTS_CLEAR_MASK);
   memcpy(to, words, sizeof words);
   return NULL;
 }
@@ -922,7 +1036,7 @@ static _kernel_oserror *identify(void)
              finish(ACMD_SD_STATUS, 0, R_48, NULL) != NULL)
       card.status_why = "ACMD13 was refused";
     else if (pio_read(words, 16, READ_WAIT_CS) && wait_transfer_complete(FSM_WAIT_CS, false)) {
-      write32(SDHSTS, SDHSTS_CLEAR_MASK);
+      clear_hsts(SDHSTS_CLEAR_MASK);
       sd_status_decode(&card, (const uint8_t *)words);
     } else {
       card.status_why = "its 64 bytes did not come";
@@ -961,6 +1075,7 @@ _kernel_oserror *sdhost_start(uint64_t at, uint32_t clock, uint64_t dma_regs,
     if (!bcmdma_probe_width(&dma))
       say("SD: the DMA engine refuses 128-bit writes to memory (QEMU's does); 32-bit from here");
   }
+  dma.interrupt_at_end = sdhost_dma_irq_on;
   return NULL;
 }
 
