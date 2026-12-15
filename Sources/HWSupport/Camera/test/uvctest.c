@@ -125,6 +125,19 @@ static void parse_tests(void)
   CHECK(m == &d.mode[1]);
   m = uvc_pick(&d, 0, 0, 0);
   CHECK(m == &d.mode[0]);
+  /* Any format, two of one size: the faster; the first if as fast. */
+  m = uvc_pick(&d, 0, 640, 480);
+  CHECK(m == &d.mode[1]);
+  {
+    uvc_desc_t slow = d;
+    for (unsigned i = 0; i < slow.mode[1].intervals; i++)
+      slow.mode[1].interval[i] = 2000000u;
+    slow.mode[1].default_interval = 2000000u;
+    m = uvc_pick(&slow, 0, 640, 480);
+    CHECK(m == &slow.mode[2]);
+    m = uvc_pick(&slow, UVC_FOURCC_MJPG, 640, 480);
+    CHECK(m == &slow.mode[1]);
+  }
   a = uvc_pick_alt(&d, 800);
   CHECK(a != NULL && a->alternate == 2);
   a = uvc_pick_alt(&d, 5000);
