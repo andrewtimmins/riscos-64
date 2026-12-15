@@ -27,7 +27,7 @@ each kind of program.
   libraries. The kernel maps a program's pages from the page cache as
   they are touched, reading 128 KB around each miss, and keeps recently
   run programs' pages (`Sources/Kernel/h/progimage`; noted in
-  `Sources/Ports/apps/UnixGUI/launch`). Large Linux applications are
+  `Ports/apps/UnixGUI/launch`). Large Linux applications are
   SD-card bound at first start; the second start is much faster.
 - **Allocation.** CLib's malloc is mimalloc: about 83 ns a malloc and
   free on a Pi 3B+ with one thread, and it scales across threads
@@ -78,7 +78,7 @@ each kind of program.
 | What | Where |
 |------|-------|
 | The kernel's and modules' log (boot, `klog`, self-tests, LinuxSubsystem's first-call and unanswered-call lines) | The serial port |
-| A `$.Apps.Linux` application's output | `$XDG_RUNTIME_DIR/<App>.log`, else `$HOME/.cache/appsunix/<App>.log`, else `/tmp/<App>-<uid>.log` (`Sources/Ports/apps/UnixGUI/launch`) |
+| A `$.Apps.Linux` application's output | `$XDG_RUNTIME_DIR/<App>.log`, else `$HOME/.cache/appsunix/<App>.log`, else `/tmp/<App>-<uid>.log` (`Ports/apps/UnixGUI/launch`) |
 | A Windows desktop program's output | `$HOME/.cache/appswin/<name>.log` (`!Win.bin.winrun`) |
 | WaylandServer protocol trace for a client | Set `WaylandServer$Trace` to the client's name (`Sources/Desktop/WaylandServer/c/server`) |
 

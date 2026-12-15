@@ -296,9 +296,9 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 - **Static programs** run directly. **Dynamic glibc programs** run as native tasks on CLib's glibc-compatible loader, with Debian's libraries held in `!Unix` and `!UnixGUI`.
 - **Wayland and X.** Our own Wayland server is part of the desktop (`Sources/Desktop/WaylandServer`): xdg shell, decorations, popups as menus, subsurfaces, the clipboard, input and resizing. **Xwayland** runs X11 programs. GTK 3, Qt 6, SDL 2 and Electron-style programs work on top.
 - **A Unix tree.** `!Unix` is `/usr` for programs: coreutils, bash and dash, GCC, git, Python 3, Perl, Neovim and the rest of a developer's environment; `!UnixGUI` carries the GUI runtime. Each Linux GUI program lives in `$.Apps.Linux` as an application you can double-click.
-- **Programs in the tree's recipes** (`Sources/Ports`): AbiWord, Audacity, Claws Mail, Evince, Firefox, Foot, Geany, GIMP, Gnumeric, Inkscape, LibreOffice, Lite XL, Mousepad, mpv, Neovim, SuperTuxKart, Doom, Heretic and Hexen ports, and a WebKitGTK browser. Chromium, VS Code, VLC and KiCad have also been run on the Pinebook Pro in testing; their packaging is not yet in `main`.
+- **Programs in the tree's recipes** (`Ports`): AbiWord, Audacity, Claws Mail, Evince, Firefox, Foot, Geany, GIMP, Gnumeric, Inkscape, LibreOffice, Lite XL, Mousepad, mpv, Neovim, SuperTuxKart, Doom, Heretic and Hexen ports, and a WebKitGTK browser. Chromium, VS Code, VLC and KiCad have also been run on the Pinebook Pro in testing; their packaging is not yet in `main`.
 - **Apps follow your theme.** Light and dark themes, title-bar buttons and fonts carry through to GTK programs. A Wayland Configure page sets how Linux windows are framed.
-- **App Store.** `!AppStore` browses and installs packages from a signed repository (`.rpk` packages built by `Sources/Ports`), including Debian-derived applications, and Windows applications.
+- **App Store.** `!AppStore` browses and installs packages from a signed repository (`.rpk` packages built by `Ports`), including Debian-derived applications, and Windows applications.
 - **`pkg`** installs and updates the Unix tree from the same signed repository.
 
 ### Windows programs (Wine)
@@ -326,7 +326,7 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 - **Makefile helpers**: `CUtil`, `CApp`, `CModule` and `CLibrary`.
 - **Examples** in [`Examples`](Examples): Hello, desktop applications, Window, Editor, drag and drop, files, graphics, sound, threads, POSIX, modules, networking (`Fetch`), C++, OSLib and RISC_OSLib demos, one program per chapter of the guide.
 - **Porting old RISC OS programs**: `portcheck` finds what a 32-bit source needs changed; **`asmport`** (`Examples/AsmPort`) turns ARM assembler into C; and DDE-style command-line front ends (`ddecc`, `ddelink`, `amu`, `ddeproject`), written from scratch and containing nothing from the commercial Acorn DDE, accept familiar project files. Binaries need no porting at all: the translator runs them.
-- **Porting Linux and BSD programs**: pkg-config, a CMake toolchain file, an autoconf `config.site` and a Meson cross file are provided, and chapter 18 explains typed file names. About 170 recipes in `Sources/Ports` show real examples, from libraries to GIMP and LibreOffice.
+- **Porting Linux and BSD programs**: pkg-config, a CMake toolchain file, an autoconf `config.site` and a Meson cross file are provided, and chapter 18 explains typed file names. About 170 recipes in `Ports` show real examples, from libraries to GIMP and LibreOffice.
 - **Native examples of ported apps**: `Draw`, `Paint` and `Chars` have been ported to the C interfaces (in preview).
 - **Debugging**: the Debugger module, a GDB stub, throwback, and a remote debug protocol (`rd`).
 - **Documentation**: the SDK guide (18 chapters), the interface documents in `Doc/Interface`, and a programmer's reference manual.
@@ -374,7 +374,7 @@ gmake test                # boot it in QEMU and check the boot log and fault tes
 gmake image               # an SD card image (see Doc/Testing/CardImage)
 ```
 
-`gmake image` builds the card's parts (the SDK, the App Store and the Unix tree) first; the Unix and GUI trees come from the ports build (`gmake ports` in `Sources/Ports`, which is long).
+`gmake image` builds the card's parts (the SDK, the App Store and the Unix tree) first; the Unix and GUI trees come from the ports build (`gmake ports` in `Ports`, which is long).
 
 ### Pinebook Pro
 

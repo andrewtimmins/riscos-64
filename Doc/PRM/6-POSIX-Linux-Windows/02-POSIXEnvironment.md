@@ -185,7 +185,7 @@ UnixLib does (`riscos64/syscalls/src/riscos/sys_types.c`):
 - `RISCOS_TYPE_SUFFIX=0` (or `off`, `no`) in a program's environment
   turns this off for that program. `/usr/bin/git` is a launcher that
   sets it to 0 unless already set, so a checkout keeps names such as
-  `!Run,feb` (`Sources/Ports/recipes/git/files/gitlaunch.c`).
+  `!Run,feb` (`Ports/recipes/git/files/gitlaunch.c`).
 
 ### Processes
 

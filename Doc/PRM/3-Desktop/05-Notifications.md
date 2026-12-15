@@ -220,7 +220,7 @@ for 150 cs (`OSD_CS`).
 
 See [chapter 11](11-ProgrammerNotes.md), "Sending notifications". Linux
 programs reach the same module through `!Unix`'s libnotify and notify-send
-(`Sources/Ports/recipes/libnotify`).
+(`Ports/recipes/libnotify`).
 
 ## Related
 

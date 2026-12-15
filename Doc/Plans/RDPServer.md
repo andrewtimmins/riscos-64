@@ -510,11 +510,11 @@ clicks", "a drag on seat 0 continues while seat 1 types", and so on.
 | Licence | Apache 2.0 | ours, Apache 2.0 |
 
 Recommendation (decision 2, taken): port FreeRDP 3 as a library in
-Sources/Ports (static, CLib), and build RDPSession, our program on it.
+Ports (static, CLib), and build RDPSession, our program on it.
 RDPServer, the module, holds no protocol code.
 
 TLS: FreeRDP's tls.c uses OpenSSL's BIO. Two choices: build the OpenSSL port
-already in Sources/Ports/recipes/openssl into RDPSession, or give tls.c a BIO
+already in Ports/recipes/openssl into RDPSession, or give tls.c a BIO
 on AcornSSL's server side (AcornSSL_CreateSession on the accepted socket,
 the certificate and key from the RDP server's store). Recommendation
 (decision 3, taken): AcornSSL, so there is one TLS stack and one
@@ -764,7 +764,7 @@ fixed here. One display/Wimp agent at a time (design-before-display-work).
 
 | Track | Agent | Hours | Delivers by 08:00 | Depends on |
 |---|---|---|---|---|
-| A | trdp-port | 0 to 6 | R4: FreeRDP 3 static on CLib, AcornSSL BIO, NTLM hook, sample server answering xfreerdp in QEMU | nothing (Sources/Ports only) |
+| A | trdp-port | 0 to 6 | R4: FreeRDP 3 static on CLib, AcornSSL BIO, NTLM hook, sample server answering xfreerdp in QEMU | nothing (Ports only) |
 | B | trdp-seat | 0 to 5 | R1: OS_Seat, per-seat input and screen description, kernel self-test | nothing (Kernel, Video/Render/VDU) |
 | C | trdp-page | 0 to 3 | R6's page (!RDPSetup) against *RDPServer's commands as specified in 6.2, mock-up compared; lock screen and Task Manager strings | nothing (Configure only); talks to a stub until D lands |
 | D | trdp-wimp | 2 to 8 | R2 for the items needed to show and work one remote seat: compose into a seat framestore, per-seat menus/drags/pointer/keys, icon bar per session, leak test cases | B's OS_Seat header (agreed in this document) |

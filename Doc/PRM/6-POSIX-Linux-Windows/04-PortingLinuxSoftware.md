@@ -3,7 +3,7 @@
 ## Introduction
 
 Linux and Unix software is ported to RiscOS-64 by rebuilding it from its
-upstream release with the SDK. The machinery is `Sources/Ports`: one
+upstream release with the SDK. The machinery is `Ports`: one
 recipe per piece of software, a builder (`mkpkg`) that turns recipes into
 signed packages (`.rpk`), a repository builder (`mkrepo`), the package
 manager `pkg` that installs them into the Unix tree, and `mkappsunix`,
@@ -35,11 +35,11 @@ flowchart LR
 
 | Tool | What it does | Source |
 |------|--------------|--------|
-| `mkpkg [-f] [-n] [-w work] recipe...` | Builds each recipe and every recipe it needs (makedepends), in order, each only if its input hash changed | `Sources/Ports/mkpkg`, `lib/build` |
-| `mkrepo [-w work] [--no-build] [--partial] [recipe...]` | Builds every recipe, makes and checks the signed repository, installs `@base` into an empty root and verifies it | `Sources/Ports/mkrepo` |
-| `gmake ports` | `mkrepo` for everything | `Sources/Ports/GNUmakefile` |
-| `pkg` | On the machine: `update`, `install <pkg|file|@group>`, `remove`, `upgrade`, `list`, `search`, `info`, `files`, `owner` for the packages of `!Unix` | `Sources/Ports/pkg/c/main` |
-| `mkappsunix [-p pkgs] out` | Makes `!UnixGUI` and the `$.Apps.Linux` applications from packages | `Sources/Ports/apps/mkappsunix`, `mkappsunix-apps` |
+| `mkpkg [-f] [-n] [-w work] recipe...` | Builds each recipe and every recipe it needs (makedepends), in order, each only if its input hash changed | `Ports/mkpkg`, `lib/build` |
+| `mkrepo [-w work] [--no-build] [--partial] [recipe...]` | Builds every recipe, makes and checks the signed repository, installs `@base` into an empty root and verifies it | `Ports/mkrepo` |
+| `gmake ports` | `mkrepo` for everything | `Ports/GNUmakefile` |
+| `pkg` | On the machine: `update`, `install <pkg|file|@group>`, `remove`, `upgrade`, `list`, `search`, `info`, `files`, `owner` for the packages of `!Unix` | `Ports/pkg/c/main` |
+| `mkappsunix [-p pkgs] out` | Makes `!UnixGUI` and the `$.Apps.Linux` applications from packages | `Ports/apps/mkappsunix`, `mkappsunix-apps` |
 
 `pkg` is for `!Unix` only. RISC OS applications and Debian applications
 are not `pkg` packages: Debian applications go through `mkdebapp` and
@@ -54,12 +54,12 @@ by the sha256 of its `libc.a`; `lib/common`).
 The build runs in a user namespace with an empty `binfmt_misc`, so no
 `configure` can run a RiscOS-64 test program under the host's
 qemu-user: configure scripts must be told the answers
-(`Sources/Ports/ReadMe`, "Building").
+(`Ports/ReadMe`, "Building").
 
 ### The recipe format
 
 A recipe is a bash fragment, `recipes/<name>/Recipe`, sourced after
-`lib/common` and the helpers (`Sources/Ports/ReadMe`, "Writing a
+`lib/common` and the helpers (`Ports/ReadMe`, "Writing a
 recipe"). Fields:
 
 | Field | Meaning |
@@ -112,8 +112,8 @@ reproducible: every mtime is the recipe's last commit time.
 
 **Input hash and the `lib/` rule.** The Build-Id covers the recipe
 directory, `lib/`, the sources' sha256, `inputs=`, the makedepends'
-Build-Ids and the SDK's `libc.a` (`Sources/Ports/ReadMe`). So **any edit
-under `Sources/Ports/lib/` rebuilds every package**, and so does any
+Build-Ids and the SDK's `libc.a` (`Ports/ReadMe`). So **any edit
+under `Ports/lib/` rebuilds every package**, and so does any
 change to CLib's `libc.a`. Make `lib/` changes deliberately and in
 batches.
 
@@ -197,28 +197,28 @@ Control and Files), optional `.pkg/Scripts/*`, then the payload. The
 repository is `Index` (xz, signed by `Index.sig`, valid 30 days, with
 `Group-<name>` fields for `pkg install @<name>`) and `packages/`. The
 installed database is `usr/lib/pkg/installed/<name>` and
-`etc/pkg/world`. Full formats: `Sources/Ports/ReadMe`, "The formats".
+`etc/pkg/world`. Full formats: `Ports/ReadMe`, "The formats".
 
-Groups (`Sources/Ports/groups`): `base` (every machine's `!Unix`: the
+Groups (`Ports/groups`): `base` (every machine's `!Unix`: the
 tools, CLib, `gcc`, `binutils`, `python3`, `perl`, `git`, and the core
 shared objects Linux programs need), `devel`, `gui`.
 
 ### Packaging a desktop program: `$.Apps.Linux` and `!UnixGUI`
 
-`mkappsunix` (`Sources/Ports/apps/mkappsunix`) makes:
+`mkappsunix` (`Ports/apps/mkappsunix`) makes:
 
 - `Resources/!UnixGUI`, for `$.!Boot.Resources`: what GUI programs share:
   GTK 3's data, the RISC OS GTK theme, DejaVu fonts, XKB data, GSettings
   schemas, fontconfig's configuration, the icon themes, Xwayland, the GUI
   shared objects Debian programs need (`lib/`), and the launcher. Its
-  `!Boot` sets `UnixFS$/opt/unixgui` (`Sources/Ports/apps/UnixGUI/!Boot,feb`).
+  `!Boot` sets `UnixFS$/opt/unixgui` (`Ports/apps/UnixGUI/!Boot,feb`).
 - `Apps.Linux/!App` for each program: `!Run`, `!Boot`, `!Help`, sprites made
   from the package's own freedesktop (hicolor) icon by `png2sprite.py`,
   `bin/<program>`, its own `share/` and `etc/`, and an optional
   `Launch` file of quirks.
 
 Each `!Run` is `WimpTask Sh /opt/unixgui/launch <App$Dir> <App> <program> %*0`.
-The launcher (`Sources/Ports/apps/UnixGUI/launch`):
+The launcher (`Ports/apps/UnixGUI/launch`):
 
 - detaches at once, so the Filer is not held waiting for a `Wimp_Poll`
   a Wayland program never makes;
@@ -238,11 +238,11 @@ To add an application, write an `app_<Name>` function in
 `mkappsunix-apps` (GIMP's is the full example) or follow the simpler
 entries in `mkappsunix` itself, and add an `apps/<Name>/` directory with
 `!Boot,feb`, `!Help,fff`, `!Run,feb` and `Launch` (see
-`Sources/Ports/apps/Mousepad`).
+`Ports/apps/Mousepad`).
 
 ### Worked example 1: a command-line program (nano)
 
-`Sources/Ports/recipes/nano/Recipe`:
+`Ports/recipes/nano/Recipe`:
 
 ```bash
 name=nano
@@ -271,7 +271,7 @@ window configured as an ANSI terminal.
 
 ### Worked example 2: a GTK 3 program on shared objects (Mousepad)
 
-`Sources/Ports/recipes/mousepad/Recipe` adds to the same shape:
+`Ports/recipes/mousepad/Recipe` adds to the same shape:
 
 - `makedepends="gtksourceview4-dev"`, `depends="gtk3"`, `link=shared`;
 - `CPPFLAGS="$CPPFLAGS -D__linux__ -D__unix__"` for the GLib/GTK stack;
@@ -281,7 +281,7 @@ window configured as an ANSI terminal.
 
 `mkappsunix` then makes `$.Apps.Linux.!Mousepad`, whose `Launch` copies
 GtkSourceView's commoner language files into RAM before the first start
-(`Sources/Ports/apps/Mousepad/Launch`). Its `!Help` notes that the window
+(`Ports/apps/Mousepad/Launch`). Its `!Help` notes that the window
 has the Wimp's own furniture: a plain GTK 3 window draws no shadow, so
 the WaylandServer gives it the Wimp's frame.
 
@@ -328,7 +328,7 @@ resamples or keeps a volume of its own. The architecture is in
 | SDL2_mixer | On our SDL2 | Nothing |
 | PortAudio | `recipes/portaudio`: a RiscOS-64 host API on SoundStream, any rate 8 to 192 kHz (SoundStream resamples); `libportaudio.so.2` under Debian's soname | Nothing; Audacity uses it |
 | PulseAudio client API (`libpulse.so.0`, `libpulse-simple.so.0`, `libpulse-mainloop-glib.so.0`) | `recipes/libpulse`: our own client libraries with no server, all 388 names of Debian's libpulse0 17.0 under `PULSE_0`. A `pa_stream` is one SoundStream stream (`files/stream.c`); a record stream is a SoundStream input stream; volume is `SharedSound_HandlerVolume`; the one sink's volume is SoundControl's mixer. Only the sample format and channel layout are converted (to 16-bit stereo), never the rate | For a port with a choice of backend, build its PulseAudio backend (or SDL), not ALSA. Debian programs (Firefox, Chromium, VLC, mpv, GStreamer, libcanberra) need nothing |
-| ALSA (`libasound.so.2`) | Debian's own libasound, carried by the program, with ALSA's `default` PCM and control as Debian's alsa-plugins `pulse` plugins (`!UnixGUI.lib.alsa-lib`) on our libpulse: the launcher adds `share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` and sets `ALSA_PLUGIN_DIR` (`Sources/Ports/apps/UnixGUI/launch`). One SoundStream stream per PCM, no mixing, resampling or volume in ALSA | Do not build an ALSA backend for a port; use SDL, PortAudio or PulseAudio. Debian ALSA programs need nothing |
+| ALSA (`libasound.so.2`) | Debian's own libasound, carried by the program, with ALSA's `default` PCM and control as Debian's alsa-plugins `pulse` plugins (`!UnixGUI.lib.alsa-lib`) on our libpulse: the launcher adds `share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` and sets `ALSA_PLUGIN_DIR` (`Ports/apps/UnixGUI/launch`). One SoundStream stream per PCM, no mixing, resampling or volume in ALSA | Do not build an ALSA backend for a port; use SDL, PortAudio or PulseAudio. Debian ALSA programs need nothing |
 | PipeWire's own API, OSS `/dev/dsp`, JACK | Not provided | Use one of the above |
 
 Note on ALSA: this is `Doc/Plans/LinuxBinaries` 6.2's plan, done on
@@ -382,7 +382,7 @@ statically (`recipes/glgears`) or uses its shared objects.
 
 ## Related
 
-- `Sources/Ports/ReadMe` (the authoritative reference), `Doc/Plans/Packages`.
+- `Ports/ReadMe` (the authoritative reference), `Doc/Plans/Packages`.
 - [Chapter 3](03-SDK.md) for the SDK, [Chapter 5](05-LinuxSubsystem.md)
   for Debian binaries.
 - [Volume 4](../4-FilingSystems-Devices/): SoundStream, SharedSound,

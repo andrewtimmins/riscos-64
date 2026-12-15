@@ -5,7 +5,7 @@
 **Approved by Andy, 13/12/2026: every recommendation in section 4 (decisions 1 to 19 as recommended). Decision 20's licence questions are the directors'; the items they cover (CLib26, the distributor's address in SOURCES, !SparkPlug and HardDisc4's !SparkFS) stay off the image until they are answered.** Implemented on branch tcard; where the implementation differs from the text below, the commits say why.
 
 Sources read:
-- the main-line merge tree `/projects/riscos-64/RiscOS-64-tmerge` at 1f4f8ef33 (Tools/pi/mkimage and mkimage.list, Tools/pi5/mkcard and card, Tools/rk3399/mkcard, mkvendor and card.list, Tools/card/common.list, mkparts and cardupdate, Tools/cardcheck, Tools/parity, Images/Common.mk, Images/Parity.exceptions, the three boards' GNUmakefiles, Tools/mkdiscapps, Sources/Ports/apps/mkappsunix, the AppStore, Tools/sdkdist, Tools/licence/components, Licensing, Doc/Plans/FreshMachine.md and Users2);
+- the main-line merge tree `/projects/riscos-64/RiscOS-64-tmerge` at 1f4f8ef33 (Tools/pi/mkimage and mkimage.list, Tools/pi5/mkcard and card, Tools/rk3399/mkcard, mkvendor and card.list, Tools/card/common.list, mkparts and cardupdate, Tools/cardcheck, Tools/parity, Images/Common.mk, Images/Parity.exceptions, the three boards' GNUmakefiles, Tools/mkdiscapps, Ports/apps/mkappsunix, the AppStore, Tools/sdkdist, Tools/licence/components, Licensing, Doc/Plans/FreshMachine.md and Users2);
 - the staged discs `Images/BCM2837/work/disc`, `Images/RK3399/work/disc` and `Images/RK3399/work/harddisc/2`;
 - the two live boards, read-only over rd (Cat, Count, Free): the Pi 5 at 192.168.0.223 and the Pinebook Pro at 192.168.0.82. No Pi 3 was online.
 
@@ -83,10 +83,10 @@ PreDesktop and Tasks.SDKSetup are taken from RO800Hook.
 - **Licensing** and **$.Licences** (NOTICES, NOTICES-Unix, SOURCES).
 - **Empty folders**: $.Public, $.Scratch and $.AppsWin.
 
-**State of the parts in tmerge tonight.** The ports' long build has not run here: Sources/Ports/work/pkgs holds 7 packages. So the following are all PENDING:
+**State of the parts in tmerge tonight.** The ports' long build has not run here: Ports/work/pkgs holds 7 packages. So the following are all PENDING:
 - !AppStore (glib failed because meson is missing);
 - !UnixGUI and AppsUnix ("no mousepad package");
-- the full !Unix (@base; there is no Sources/Ports/work/root);
+- the full !Unix (@base; there is no Ports/work/root);
 - the SDK's native GCC.
 
 The Pinebook's staged `harddisc/2` (12:08) shows this: 327 MB, of which Developer is 210 MB, with AppsUnix empty and no !UnixGUI. A card built from tmerge now would be correct in shape but would not show off the Unix side at all.
@@ -300,7 +300,7 @@ Set up to build straight away:
 | cc, c++, link (our drivers over GCC) | Tools/sdkdist, SDKFront, sdkrun | yes | yes | Pinebook only |
 | ddecc, ddelink, ddeproject, amu (DDE-style command names, our own code, Apache) | Tools/dde | yes | yes | Pinebook only |
 | cmhg, resgen, modlink, swigen, asmport, portcheck | Tools/cmhg, resgen, modlink, swigen, asmport, portcheck | yes | yes | Pinebook only |
-| GCC 16.2, binutils, make (native) | Sources/Ports recipes gcc, binutils, make | GNU (ruled in) | in the ports build, PENDING in tmerge | both boards, in !Unix.aarch64-elf |
+| GCC 16.2, binutils, make (native) | Ports recipes gcc, binutils, make | GNU (ruled in) | in the ports build, PENDING in tmerge | both boards, in !Unix.aarch64-elf |
 | CLib (musl plus our RISC OS layer), KernelLib | Sources/Lib/CLib, KernelLib | yes (musl is MIT, ruled in as part of CLib) | yes | Pinebook only |
 | RISC_OSLib | Sources/Lib/RISC_OSLib | RISC OS Open's library, ported | yes | Pinebook only |
 | OSLib headers and liboslib | Sources/Lib/OSLib-upstream (the real OSLib 7.00, GPL with linking exception) with our SWI definitions added | **no**: third-party | yes | Pinebook only |
@@ -363,11 +363,11 @@ Everything that names AppsUnix or AppsWin must change: 85 files in the tree. The
 
 | Where | What changes |
 |---|---|
-| Sources/Ports/apps/AppStore/appstore.py | APPSTORE_APPS default `<Boot$Dir>.^.Apps.Linux`; the fallback list `/ADFS/HardDisc/Apps/Linux`; the user target `$HOME/Apps/Linux`; messages |
+| Ports/apps/AppStore/appstore.py | APPSTORE_APPS default `<Boot$Dir>.^.Apps.Linux`; the fallback list `/ADFS/HardDisc/Apps/Linux`; the user target `$HOME/Apps/Linux`; messages |
 | AppStore/winstore.py | APPSTORE_APPSWIN becomes `Apps/Windows`; messages |
 | AppStore !Run, !Help, Messages | the path it sets and the text |
-| Sources/Ports/apps/mkappsunix | output `<out>/Apps/Linux` |
-| Sources/Ports/apps/Win/mkwinapp | output path |
+| Ports/apps/mkappsunix | output `<out>/Apps/Linux` |
+| Ports/apps/Win/mkwinapp | output path |
 | Win/bin/winapps | WIN_APPSWIN default, `$HOME/AppsWin` becomes `$HOME/Apps/Windows`, and the `"/AppsWin/" not in real` test |
 | Win/!Help, WindowsSubsystem ReadMe | text |
 | mkdebapp/debcore.py, ReadMe | target folder |
@@ -491,7 +491,7 @@ Tools/pi5/card goes. The Pi 5's development overrides become the shared Tools/ca
 1. **One list.** Partition 2 is defined only by `Tools/card/common.list`; mkimage.list and card.list keep only p1 lines. The Pi 5 joins it. CARD_LISTS in Tools/parity gives BCM2712 the Pi image list, as now, but the Pi image now really holds the Pi 5's p1 too.
 2. **The shared parts are required.** For a release (`RELEASE=1`), cardcheck turns PENDING into failure: no `?` source may be missing. The ports' long build becomes a prerequisite of `gmake image` for release. CARD_ALLOW_PENDING stays for development only.
 3. **Parity covers the finished images, not only work/disc.** A new `Tools/parity --images` lists partition 2 of each board's finished image (mtools or gdisc) and compares names, types and SHA-256 across boards. Any difference not in Parity.exceptions fails the build. Today's check would not have caught the !UnixGUI 421 MB difference or the missing !Win, because those came from hand installs, not from the build. The image check makes the build the only source.
-4. **Licences.** `licence audit` gains a card pass: every top-level item and every application on partition 2 must match a `components` block with `in: card` (or a Sources/Ports recipe). A missing block fails the build. mkvendor's PERSONAL scan and the never-ship list (2.7) run on every image, not only the vendor one.
+4. **Licences.** `licence audit` gains a card pass: every top-level item and every application on partition 2 must match a `components` block with `in: card` (or a Ports recipe). A missing block fails the build. mkvendor's PERSONAL scan and the never-ship list (2.7) run on every image, not only the vendor one.
 5. **Names.** The build fails on any staged name that FatFS or ADFS cannot hold, such as ":" in man3. The POSIX mapping must carry it (decision 9).
 6. **Paths.** A grep check in `gmake parity` fails on a hard-coded `/ADFS/HardDisc` or `ADFS::HardDisc` in Sources outside tests.
 7. **One command.** `gmake release` at Images builds every board's ROM, `boot`, the ports parts, the SDK and the images, then parity `--images`, cardcheck and the licence audit. Andy's "one command, right every time" (12/12).

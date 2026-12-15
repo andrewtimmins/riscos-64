@@ -443,7 +443,7 @@ $(TESTOUT)/t_cxx.elf: test/cxx/t_cxx $(SPECS) $(SDKDIR)/lib/libstdc++.a $(SDKDIR
 
 # t_cxxrt (test/cxxrt): the shared C++ runtime, linked dynamically as a port
 # with link=shared is, against the clib recipe's libstdc++.so.6 and
-# libgcc_s.so.1 (CXXRT=<their directory>, e.g. Sources.Ports'
+# libgcc_s.so.1 (CXXRT=<their directory>, e.g. Ports'
 # work/p/clib/root/usr/lib), with a shared object of its own that throws.
 # Run on the board with the runtime beside it (LD_LIBRARY_PATH).
 CXXRTOUT := $(TESTOUT)/cxxrt

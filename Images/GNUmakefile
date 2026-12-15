@@ -33,7 +33,7 @@
 #                     (Tools.parity --images), every item on the card named
 #                     in Tools.licence components (licence card) and the
 #                     notices up to date (licence check).  The ports'
-#                     packages (gmake ports in Sources/Ports) come first.
+#                     packages (gmake ports in Ports) come first.
 #
 # PORTSWORK (FreeRDP and SANE for !Remote and !Scan) and PKGS (the ports'
 # packages for mkparts) are passed on.  A part the ports' long build has
@@ -50,7 +50,7 @@ allboards: parts $(BOARDS)
 	@$(MAKE) --no-print-directory parity
 
 parts:
-	PKGS=$(or $(PKGS),$(ROOT)/Sources/Ports/work/pkgs) bash $(ROOT)/Tools/card/mkparts
+	PKGS=$(or $(PKGS),$(ROOT)/Ports/work/pkgs) bash $(ROOT)/Tools/card/mkparts
 
 # One board at a time: each builds the shared components in its own
 # order, and two at once would race in the same work folders.
@@ -73,12 +73,12 @@ cards: allboards
 
 CARD_VERSION ?= dev
 DATE         := $(shell date +%d%m%Y)
-PKGDIR       := $(or $(PKGS),$(ROOT)/Sources/Ports/work/pkgs)
+PKGDIR       := $(or $(PKGS),$(ROOT)/Ports/work/pkgs)
 PI_IMAGE     := $(ROOT)/Images/BCM2837/work/RiscOS-64-$(CARD_VERSION)-pi-$(DATE).img
 PBP_IMAGE    := $(ROOT)/Images/RK3399/work/RiscOS-64-$(CARD_VERSION)-pbp-$(DATE).img
 release:
 	@test -n "$(wildcard $(PKGDIR)/gcc-[0-9]*.rpk)" || \
-	  { echo "release: the ports' packages are not built (gmake ports in Sources/Ports first)"; exit 1; }
+	  { echo "release: the ports' packages are not built (gmake ports in Ports first)"; exit 1; }
 	$(MAKE) allboards
 	$(MAKE) -C BCM2712 image RELEASE=1 CARD_VERSION=$(CARD_VERSION)
 	$(MAKE) -C RK3399 card RELEASE=1 CARD_VERSION=$(CARD_VERSION)

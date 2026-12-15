@@ -216,14 +216,14 @@ parity:
 # work/disc/!Boot and work/disc/Apps, for Tools/card/common.list; the
 # check's table in work/disc/rmensure.  UtilityModule's version is the
 # kernel's OS_VERSION.  UNIXROOT=<dir>: !Unix from packages, a root that
-# Sources.Ports.mkrepo installed @base into (Sources/Ports/work/root); its
+# Ports.mkrepo installed @base into (Ports/work/root); its
 # usr is !Unix, with the package database, and its etc and var the Choices
 # template; CLib's libc.so and ld-musl come from the clib package there.
 # Without the ports' root the card's !Unix is thin (Tools.cardcheck says
 # so).  USR=<dir>: a /usr laid out by hand instead.
 DESKBOOT  := $(S)/SystemRes/DesktopBoot
 USR       ?=
-PORTSROOT := $(abspath $(ROOT)/Sources/Ports/work/root)
+PORTSROOT := $(abspath $(ROOT)/Ports/work/root)
 UNIXROOT  ?= $(if $(wildcard $(PORTSROOT)/usr/bin),$(PORTSROOT))
 OSVER     := $(shell sed -n 's/^\#define OS_VERSION  *"\(.*\)"/\1/p' $(KERNEL)/h/version)
 

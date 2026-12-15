@@ -14,7 +14,7 @@
 #
 # drmtri: the DRM device through libdrm, from a program (c.drm,
 # drmtri.c).  Built with the SDK (Sources.Lib.CLib: gmake) against the
-# libdrm package's files (Sources.Ports: ./mkpkg libdrm), whose usr/ is
+# libdrm package's files (Ports: ./mkpkg libdrm), whose usr/ is
 # LIBDRM:
 #
 #   gmake LIBDRM=<dir with include/xf86drm.h, include/libdrm, lib/libdrm.a>

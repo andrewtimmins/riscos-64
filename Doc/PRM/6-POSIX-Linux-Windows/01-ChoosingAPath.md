@@ -21,7 +21,7 @@ There are five paths for a program you build or bring today:
 |------|--------------------|----------------|---------|----------------|
 | A. Native RISC OS | Your own C (or C++) | A static AArch64 ELF on CLib, using the SWIs and the Wimp | A native task | Anywhere, usually an application directory (`!App`) |
 | B. Native with POSIX | Your own C, or portable C code | The same static ELF, also using POSIX calls | A native task | Anywhere |
-| C. Ported Linux software | Upstream source | A package (`.rpk`) built by a recipe in `Sources/Ports`; desktop programs also wrapped as `$.Apps.Linux.!App` | A native task (static or dynamic on CLib) | `!Boot.Resources.!Unix` (`/usr`), `$.Apps.Linux` |
+| C. Ported Linux software | Upstream source | A package (`.rpk`) built by a recipe in `Ports`; desktop programs also wrapped as `$.Apps.Linux.!App` | A native task (static or dynamic on CLib) | `!Boot.Resources.!Unix` (`/usr`), `$.Apps.Linux` |
 | D. Unmodified Linux AArch64 binary | Debian 13 arm64 `.deb`, or any Linux AArch64 executable | Nothing: the binary is used as shipped | A native task on CLib's glibc front door (dynamic), or a LinuxSubsystem task (static) | `$.Apps.Linux` (made by the AppStore or `mkdebapp`), or anywhere for a command |
 | E. ARM64 Windows program | A Windows ARM64 `.exe` or `.msi` | Nothing: the program is used as shipped | Wine (Debian's), itself a path D program | `$.Apps.Windows`, or anywhere (double-click) |
 
@@ -33,7 +33,7 @@ flowchart TD
     Q2 -- "yes, C source" --> A[Path A: native RISC OS on CLib]
     Q2 -- no --> Q3{Is it a Unix or Linux program?}
     Q3 -- "yes, and you want it to feel native" --> B[Path B: rewrite the front end as a Wimp program, keep the POSIX core]
-    Q3 -- "yes, keep its own toolkit (GTK, Qt, SDL, ncurses)" --> C[Path C: a recipe in Sources/Ports]
+    Q3 -- "yes, keep its own toolkit (GTK, Qt, SDL, ncurses)" --> C[Path C: a recipe in Ports]
     Q1 -- no --> Q4{What is the binary?}
     Q4 -- "RISC OS 26/32-bit" --> T
     Q4 -- "Linux AArch64 (Debian arm64)" --> D[Path D: run it unmodified]
@@ -92,12 +92,12 @@ socket, and the RISC OS name and type helpers in one program.
 ### Path C: Linux software rebuilt from source
 
 The program's upstream release is built with the SDK by a recipe in
-`Sources/Ports/recipes/<name>/Recipe`, which `mkpkg` turns into a signed
+`Ports/recipes/<name>/Recipe`, which `mkpkg` turns into a signed
 package (`.rpk`) that `pkg` installs into the Unix tree
-(`Sources/Ports/ReadMe`; [Chapter 4](04-PortingLinuxSoftware.md)).
+(`Ports/ReadMe`; [Chapter 4](04-PortingLinuxSoftware.md)).
 Command-line programs then live in `!Boot.Resources.!Unix`, which POSIX
 programs see as `/usr`. Desktop programs (GTK 3, SDL, Qt through Debian)
-are also wrapped by `Sources/Ports/apps/mkappsunix` as
+are also wrapped by `Ports/apps/mkappsunix` as
 `$.Apps.Linux.!App` application directories that start through the shared
 launcher in `!Boot.Resources.!UnixGUI`.
 
@@ -112,7 +112,7 @@ launcher in `!Boot.Resources.!UnixGUI`.
   `*` prompt or `/bin/sh`), or an application in `$.Apps.Linux` with its
   own freedesktop icon made into sprites, opening Wayland windows on the
   desktop. GTK 3 programs draw in the RISC OS theme
-  (`Sources/Ports/recipes/gtk3-theme-riscos`) and take the Wimp's frame
+  (`Ports/recipes/gtk3-theme-riscos`) and take the Wimp's frame
   unless they draw their own (see "Window frames" below).
 
 ### Path D: an unmodified Linux AArch64 binary
@@ -134,14 +134,14 @@ mechanisms, chosen by the kernel as it loads the program
   CLib's own translation (`Sources/LinuxSubsystem/ReadMe`).
 
 Desktop applications are laid out as `$.Apps.Linux.!App` by
-`Sources/Ports/apps/mkdebapp` on the host, or by `!AppStore` on the
+`Ports/apps/mkdebapp` on the host, or by `!AppStore` on the
 machine (same code, `debcore.py`), which fetches the `.deb` files from
 Debian, checks their signatures, and carries the libraries we do not
 provide inside the application.
 
 - **Pros.** No porting at all: Firefox, Chromium, LibreOffice, GIMP,
   galculator and SuperTuxKart were brought this way
-  (`Sources/Ports/apps/mkdebapp/ReadMe`). Debian's security updates
+  (`Ports/apps/mkdebapp/ReadMe`). Debian's security updates
   apply.
 - **Cons.** Larger (each application carries its own share of Debian
   libraries); the program sees a Linux machine, so it knows nothing of
@@ -167,11 +167,11 @@ WaylandServer ([Chapter 6](06-WindowsSubsystem.md)).
 
 - **Pros.** Windows ARM64 programs run as their makers ship them
   (PuTTY, Notepad++, 7-Zip are in the AppStore's Windows catalogue,
-  `Sources/Ports/apps/AppStore/wincatalogue`).
+  `Ports/apps/AppStore/wincatalogue`).
 - **Cons.** ARM64 only. x86-64 and 32-bit x86 programs are refused by
   name; there is no x86 emulator (`Sources/WindowsSubsystem/c/module`).
   Direct3D is left out of `!Win` (no GL for wined3d yet,
-  `Sources/Ports/apps/Win/mkwin`). Each person has their own Wine prefix,
+  `Ports/apps/Win/mkwin`). Each person has their own Wine prefix,
   made at first run.
 - **What users see.** Double-clicking an `.exe` runs it; Start-menu
   shortcuts a program's installer makes become `$.Apps.Windows.!App`
@@ -196,9 +196,9 @@ WaylandServer ([Chapter 6](06-WindowsSubsystem.md)).
 
 | Place | What | Made by |
 |-------|------|---------|
-| `!Boot.Resources.!Unix` | The Unix tree: `/usr` (also `/lib`, `/bin`, `/sbin` through `UnixFS$`), installed by `pkg` | `Sources/SystemRes/DesktopBoot/Unix/App/!Boot,feb`; `Sources/Ports` |
-| `!Boot.Resources.!UnixGUI` | The shared GUI runtime: GTK 3 data, the RISC OS GTK theme, fonts, XKB, schemas, Xwayland, the launcher; `/opt/unixgui` | `Sources/Ports/apps/UnixGUI`, `mkappsunix` |
-| `!Boot.Resources.!Win` | Debian's Wine and its ARM64 PE DLLs; `/opt/win` | `Sources/Ports/apps/Win/mkwin` |
+| `!Boot.Resources.!Unix` | The Unix tree: `/usr` (also `/lib`, `/bin`, `/sbin` through `UnixFS$`), installed by `pkg` | `Sources/SystemRes/DesktopBoot/Unix/App/!Boot,feb`; `Ports` |
+| `!Boot.Resources.!UnixGUI` | The shared GUI runtime: GTK 3 data, the RISC OS GTK theme, fonts, XKB, schemas, Xwayland, the launcher; `/opt/unixgui` | `Ports/apps/UnixGUI`, `mkappsunix` |
+| `!Boot.Resources.!Win` | Debian's Wine and its ARM64 PE DLLs; `/opt/win` | `Ports/apps/Win/mkwin` |
 | `$.Apps.Linux.!App` | One desktop program, ported (C) or Debian's (D) | `mkappsunix`, `mkdebapp`, `!AppStore` |
 | `$.Apps.Windows.!App` | One Windows program | `mkwinapp`, `!Win.bin.winapps`, `!AppStore` |
 | `Choices:Unix` (`<Boot$ChoicesRW>.Unix`) | `/etc`, `/var`, `/root`, `/usr/local` | `!Unix.!Boot` |

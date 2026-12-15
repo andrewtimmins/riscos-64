@@ -31,7 +31,7 @@ HB         := ../../../../../Lib/harfbuzz/upstream/test
 FACE_FONTS := $(wildcard /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
                 /usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf \
                 /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf \
-                ../../../../../Ports/recipes/font-inter/Inter-Regular.ttf \
+                ../../../../../../Ports/recipes/font-inter/Inter-Regular.ttf \
                 /usr/share/fonts/opentype/urw-base35/NimbusRoman-Regular.otf \
                 /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc \
                 $(HB)/subset/data/fonts/AdobeVFPrototype.otf \

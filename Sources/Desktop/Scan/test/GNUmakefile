@@ -19,7 +19,7 @@
 # only the test and net backends, in work/sane (a few minutes, once).
 # Needs the host's libpng and libjpeg (and their headers).
 
-RECIPE  := ../../../Ports/recipes/sane-backends
+RECIPE  := ../../../../Ports/recipes/sane-backends
 CACHE   ?= /projects/riscos-64/ports-cache
 RELEASE := sane-backends-1.4.0
 WORK    := work

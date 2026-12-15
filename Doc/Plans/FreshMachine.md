@@ -24,15 +24,15 @@ card from main; should it be there.
 | !Boot (5.30 universal + RO800Hook) | Tools/mkboot from SystemRes/DesktopBoot, Reference zip | yes | yes | yes |
 | !Boot.Choices | Pi: Tools/pi/card/!Boot/Choices (a copy of RO800Hook's template plus the Pi screen/backdrop/NetTime); PBP: none, SetChoices copies the template at first boot | yes | template at first boot | yes; common part from one place, screen mode per board |
 | !Boot.Loader | mount point for partition 1 | yes | yes | yes |
-| Resources.!Unix (usr) | Sources/Ports recipes (@base) via mkboot --unixroot; today mkboot --usr nothing, so only unix-app, passwd, su, sudo, keyring, locate, libc.so | thin | thin | full @base (see Open) |
-| Resources.!UnixGUI | Sources/Ports/apps/mkappsunix (unixgui_theme, libs_gui, Xwayland) | NO | NO | yes (Andy's finding) |
+| Resources.!Unix (usr) | Ports recipes (@base) via mkboot --unixroot; today mkboot --usr nothing, so only unix-app, passwd, su, sudo, keyring, locate, libc.so | thin | thin | full @base (see Open) |
+| Resources.!UnixGUI | Ports/apps/mkappsunix (unixgui_theme, libs_gui, Xwayland) | NO | NO | yes (Andy's finding) |
 | Resources.!Fonts, !ThemeDefs, !Internet, !Certs, !Scrap, !System(.800), !Unicode, !PrintDefs, Configure, Wimp | mkboot | yes | yes | yes |
 | Resources.!Bin | tbinloc (not merged) | no | no | yes once tbinloc merges; created by Users at log-in (bin-lives-in-boot) |
 | !Boot.RO800Hook.Apps.!SciCalc | Reference HardDisc4 (32-bit, for the translator) | yes | yes | yes |
 | !Boot.RO800Hook.Apps.!Edit, !Draw, !Paint, !Chars | Sources/Apps/Edit, Draw, Paint, Chars (native), via Tools/mkdiscapps | yes | yes | yes. The OS's own applications are in its hook, not $.Apps (Andy 10/12/2026); the older hooks' 32-bit copies are for the older OSes and are untouched; cardcheck fails a card with any of them in $.Apps |
 | Apps.Configure pages | ROM ResourceFS + Resources.Configure | ROM | ROM | nothing more |
 | Apps.!Camera, !Remote, !Scan, !Recorder | Tools/mkdiscapps | yes | yes | yes |
-| Apps.!AppStore | Sources/Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
+| Apps.!AppStore | Ports/apps/AppStore/mkappstore | NO | NO (vendor only) | yes |
 | Apps.Linux | mkappsunix | NO | NO | yes, with !Mousepad and !Foot (decision below) |
 | Apps.Windows | @dir | yes | NO | yes (group wheel 0775 on ADFS G) |
 | Public, Scratch | @dir | yes | NO | yes |
@@ -78,7 +78,7 @@ Bin folders, DDE (commercial).
   CARD_ALLOW_PENDING=1.
 * Tools/card/mkparts builds the App Store, !UnixGUI with Apps.Linux, and the
   SDK from the tree into Tools/card/work and Tools/sdkdist/work.
-* The Makefiles use the ports' root (Sources/Ports/work/root) as !Unix (@base)
+* The Makefiles use the ports' root (Ports/work/root) as !Unix (@base)
   when it exists.
 
 ## QEMU proof (09/12/2026, rq instance 6, RQ_HOME /projects/riscos-64/qemu-tfresh)

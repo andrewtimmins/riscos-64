@@ -17,7 +17,7 @@
 #   gmake dist          both: the Linux cross SDK and the board's RiscOS64SDK
 #   gmake linux         the Linux one only
 #   gmake board         the board's only (needs the native gcc, binutils
-#                       and make packages: cd Sources/Ports && ./mkpkg gcc binutils make)
+#                       and make packages: cd Ports && ./mkpkg gcc binutils make)
 #   gmake resources     the applications' sprites and the examples'
 #                       Templates (mkres), after changing mkres
 #   gmake clean

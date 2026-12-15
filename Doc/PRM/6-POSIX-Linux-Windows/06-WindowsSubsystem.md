@@ -77,7 +77,7 @@ command works on its caller's stack.
 
 ### !Win
 
-`!Boot.Resources.!Win` is made by `Sources/Ports/apps/Win/mkwin` from
+`!Boot.Resources.!Win` is made by `Ports/apps/Win/mkwin` from
 Debian 13 arm64 packages, each checked against the Debian index's
 SHA256. Left out: the X11, ALSA, GStreamer, gphoto2, pcap, OpenCL, CAPI
 and smart-card drivers; Direct3D (wined3d needs GL we do not give it
@@ -88,7 +88,7 @@ removes the minimise button from Wine's own frame (Wine 10.0's Wayland
 driver cannot minimise; `mkwin-win32u`, `patches/`). The PE DLLs' DWARF
 is stripped (about 140 MB in all).
 
-`!Win.!Boot` (`Sources/Ports/apps/Win/!Boot,feb`) sets `Win$Dir`,
+`!Win.!Boot` (`Ports/apps/Win/!Boot,feb`) sets `Win$Dir`,
 `UnixFS$/opt/win`, `UnixFS$/usr/share/wine` (Wine's NLS files),
 `UnixFS$/run/user` to `tmpfs:$.shm.run` if not set, and
 `PosixEnv$WIN_WIMPFRAME` as a macro of `Win$WimpFrame`. Without the
@@ -108,7 +108,7 @@ module (an older ROM) it provides `*WinRun` and the run types by alias.
 
 A `$.Apps.Windows.!App` is made by `winappcore.py` from three places that
 share it: `winapps` (after each run, from the Start-menu shortcuts a
-program's installer made), `Sources/Ports/apps/Win/mkwinapp` (on the
+program's installer made), `Ports/apps/Win/mkwinapp` (on the
 host, from a portable program: `mkwinapp program.exe --name App
 [--files DIR]`), and `!AppStore` (the Windows catalogue). Its contents:
 
@@ -126,7 +126,7 @@ host, from a portable program: `mkwinapp program.exe --name App
 
 ### The AppStore's Windows section
 
-`Sources/Ports/apps/AppStore/wincatalogue` lists Windows ARM64 programs
+`Ports/apps/AppStore/wincatalogue` lists Windows ARM64 programs
 fetched from their makers' own addresses, each checked against a
 SHA-256 (the maker's published sum where there is one): kind `exe` (one
 portable program), `zip` (a portable zip) or `setup` (an installer run
@@ -175,7 +175,7 @@ Windows programs' sound goes through Wine's PulseAudio driver
 out), which loads our `libpulse.so.0` in `!UnixGUI.lib`, which writes to
 SoundStream. So a Windows program's sound is one SharedSound stream like
 any other program's, with no mixing, resampling or volume of its own in
-the path (`Sources/Ports/apps/Win/mkwin`, 28/11/2026). XAudio2, X3DAudio
+the path (`Ports/apps/Win/mkwin`, 28/11/2026). XAudio2, X3DAudio
 and XACT DLLs are not carried. The architecture is in
 [Volume 4](../4-FilingSystems-Devices/) ([Sound](../4-FilingSystems-Devices/20-Sound.md), [SoundStream](../4-FilingSystems-Devices/21-SoundStream.md)).
 

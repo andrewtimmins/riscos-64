@@ -15,7 +15,7 @@
  */
 
 /* RDPSession: one RDP connection (Doc.Plans.RDPServer 6.2, phase R5), on
- * FreeRDP 3's server library (Sources.Ports recipe freerdp).  Started by the
+ * FreeRDP 3's server library (Ports recipe freerdp).  Started by the
  * RDPServer module for each connection it accepts, with an unprivileged
  * account's ids (nobody), as
  *

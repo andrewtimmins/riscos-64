@@ -110,7 +110,7 @@ Get-Job-Attributes, Cancel-Job.  It takes PDF; each document is saved under
 on that printer.  No log-on and no TLS yet: the page says it is open to the
 local network.
 
-## 3. P6: libcups (Sources.Ports.recipes.libcups)
+## 3. P6: libcups (Ports.recipes.libcups)
 
 libcups.so.2 under Debian's soname, on PrintSpool with no CUPS server (as
 libpulse is on SoundStream).  Our own code from CUPS's published API.

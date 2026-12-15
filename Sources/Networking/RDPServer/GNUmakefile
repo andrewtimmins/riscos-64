@@ -14,7 +14,7 @@
 #
 # RDPServer (Doc.Plans.RDPServer 6.2): the module, and in its ResourceFS
 # files RDPSession, the program that speaks the protocol for one
-# connection, on FreeRDP's server library (Sources.Ports recipe freerdp:
+# connection, on FreeRDP's server library (Ports recipe freerdp:
 # ./mkpkg freerdp first; PORTSWORK names another ports work directory).
 #
 #   c/module c/sha256     the module (KernelLib)
@@ -35,7 +35,7 @@ LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 RESDIR    ?= RDPServer
 CFLAGS    += -DRESDIR='"$(RESDIR)"'
 
-PORTSWORK ?= ../../Ports/work
+PORTSWORK ?= ../../../Ports/work
 # RDP_PORTSWORK: FreeRDP from another ports work directory than the one
 # the card's apps take (13/12/2026: the RDP server's FreeRDP has the server
 # NTLM verify hook, trdpusers', where !Remote's and !Scan's come from
@@ -66,7 +66,7 @@ FORCE:
 # --- RDPSession ---------------------------------------------------------------
 
 $(FREERDP)/lib/libfreerdp-server3.a:
-	@echo "RDPServer: no FreeRDP in $(RDP_PORTSWORK) (Sources/Ports: ./mkpkg freerdp)" >&2; exit 1
+	@echo "RDPServer: no FreeRDP in $(RDP_PORTSWORK) (Ports: ./mkpkg freerdp)" >&2; exit 1
 
 $(OBJ)/session_%.o: session/%.c session/keys.h $(SDK_LIBS) $(FREERDP)/lib/libfreerdp-server3.a
 	@mkdir -p $(OBJ)
@@ -103,7 +103,7 @@ $(WORK)/resdir.$(RESDIR):
 	touch $@
 
 # RDPSession goes into the module's ResourceFS files when FreeRDP has been
-# built (Sources/Ports: ./mkpkg freerdp); without it the module is built
+# built (Ports: ./mkpkg freerdp); without it the module is built
 # alone, says so when started, and runs <RDPServer$Session> if that is set.
 ifneq ($(wildcard $(FREERDP)/lib/libfreerdp-server3.a),)
 SESSION   := $(WORK)/RDPSession,e1f

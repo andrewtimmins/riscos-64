@@ -39,7 +39,7 @@ one SharedSound handler, and SharedSound steps it to the output rate,
 applies its volume and mixes it with every other handler (comment at
 the top of `Sources/HWSupport/Sound/SoundStream/c/module`). The
 PulseAudio library adds no mixing, resampling or volume of its own
-(`Sources/Ports/recipes/libpulse/files/stream.c`). The 8-bit
+(`Ports/recipes/libpulse/files/stream.c`). The 8-bit
 SoundChannels path sits beside SharedSound, not on top of it. Both are
 called from the same SoundDMA buffer fill.
 
@@ -379,7 +379,7 @@ flowchart LR
   SHS --> DMA2[SoundDMA] --> HW[default controller]
 ```
 
-- **PulseAudio** (`Sources/Ports/recipes/libpulse`). RiscOS-64's own
+- **PulseAudio** (`Ports/recipes/libpulse`). RiscOS-64's own
   `libpulse.so.0`, `libpulse-simple.so.0` and
   `libpulse-mainloop-glib.so.0`. They export all 388 names of Debian's
   libpulse0 17.0 under `PULSE_0`, and there is no server.
@@ -393,14 +393,14 @@ flowchart LR
   - Record streams are SoundStream input streams, with one source per
     SoundStream input plus a monitor source that cannot be recorded
     from (`files/context.c`).
-- **SDL2** (`Sources/Ports/recipes/sdl2/files/SDL_riscosaudio.c`).
+- **SDL2** (`Ports/recipes/sdl2/files/SDL_riscosaudio.c`).
   Opens at the output's own rate, 16-bit stereo, so SDL does any
   conversion. Its audio thread is paced by `SoundStream_Write` waiting
   on a full ring.
 - **PortAudio**:
-  `Sources/Ports/recipes/portaudio/files/pa_riscos_soundstream.c`.
+  `Ports/recipes/portaudio/files/pa_riscos_soundstream.c`.
 - **ALSA** (`Doc/Plans/LinuxBinaries` 6.2). A Debian program using
-  Debian's `libasound.so.2` directly plays through SoundStream: the launcher (`Sources/Ports/apps/UnixGUI/launch`, after `prepare`) appends
+  Debian's `libasound.so.2` directly plays through SoundStream: the launcher (`Ports/apps/UnixGUI/launch`, after `prepare`) appends
   `/opt/unixgui/share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` (after the
   program's own `alsa.conf`, or Debian's in `!UnixGUI.share.alsa` for one that
   carries none) and sets `ALSA_PLUGIN_DIR` to `/opt/unixgui/lib/alsa-lib`.
@@ -415,7 +415,7 @@ flowchart LR
 ### Video and audio synchronisation (mpv and hardware decode)
 
 - mpv is built with SDL audio only. ALSA, Pulse and PipeWire are off
-  (`Sources/Ports/recipes/mpv/Recipe`).
+  (`Ports/recipes/mpv/Recipe`).
 - Its audio clock is therefore whatever SDL reports. The RiscOS-64
   SDL driver has no delay query of its own; it relies on
   `SoundStream_Write` pacing.

@@ -406,7 +406,7 @@ Message_PrintSpoolOpen to the first.
 
 ## libcups (new, for Linux programs)
 
-`libcups.so.2` (`Sources/Ports/recipes/libcups`, `files/cups.c`) is
+`libcups.so.2` (`Ports/recipes/libcups`, `files/cups.c`) is
 RiscOS-64's own CUPS client library on PrintSpool, written from CUPS's
 published API documentation, with no CUPS server. Debian programs
 (LibreOffice, Chromium, Wine's winspool) see the machine's printers and

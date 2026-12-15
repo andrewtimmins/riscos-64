@@ -230,8 +230,8 @@ veneers are made.
 
 The same toolchain is packaged to run on RiscOS-64 itself: `gcc`,
 `binutils` (with `gmp`, `mpfr`, `mpc`), `make` and the Unix tools a
-configure script needs are recipes in `Sources/Ports`
-(`Sources/Ports/ReadMe`, "The recipes"). Installed in `/usr`,
+configure script needs are recipes in `Ports`
+(`Ports/ReadMe`, "The recipes"). Installed in `/usr`,
 `gcc hello.c -o hello` needs no flags: the driver reads a specs file
 made from `riscos64.specs` with its names made `/usr`'s. `cc1` and
 `cc1plus` are linked `-appspace-high`. A native `configure` needs
@@ -240,7 +240,7 @@ compiler").
 
 The SDK's compiler defines neither `__linux__` nor `__unix__`. Ports that
 choose musl-on-Linux's interfaces by those macros (GLib, GTK, SDL,
-fontconfig) pass them explicitly in their recipes (`Sources/Ports/ReadMe`,
+fontconfig) pass them explicitly in their recipes (`Ports/ReadMe`,
 "GUI ports").
 
 ## Programmer notes

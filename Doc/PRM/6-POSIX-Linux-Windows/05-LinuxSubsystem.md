@@ -255,9 +255,9 @@ names modules answer (OS_Descriptor 31), such as the GPU's
 Debian packages are not installed with `pkg` (which is for our own
 `.rpk` packages in `!Unix`, [Chapter 4](04-PortingLinuxSoftware.md)).
 Debian desktop applications are made into `$.Apps.Linux.!App` by
-`Sources/Ports/apps/mkdebapp` on the host, and by `!AppStore` on the
+`Ports/apps/mkdebapp` on the host, and by `!AppStore` on the
 machine, which calls the same `build()` in `debcore.py`
-(`Sources/Ports/apps/mkdebapp/ReadMe`):
+(`Ports/apps/mkdebapp/ReadMe`):
 
 1. **Index.** `InRelease` of trixie, trixie-updates and trixie-security
    over HTTPS, its OpenPGP signature checked with Debian's archive keys;
@@ -309,7 +309,7 @@ and [SoundStream](../4-FilingSystems-Devices/21-SoundStream.md), for the archite
 - **PulseAudio programs** (Firefox, Chromium, VLC, mpv, GStreamer's
   pulsesink, libcanberra, SDL's pulse driver): our `libpulse.so.0`,
   `libpulse-simple.so.0` and `libpulse-mainloop-glib.so.0` in
-  `!UnixGUI.lib`, with no server (`Sources/Ports/recipes/libpulse`). A
+  `!UnixGUI.lib`, with no server (`Ports/recipes/libpulse`). A
   `pa_stream` is one SoundStream stream, named after the program; the
   server is reported as one sink.
 - **SDL programs**: our `libSDL2-2.0.so.0` with the `riscos` audio driver.
@@ -318,7 +318,7 @@ and [SoundStream](../4-FilingSystems-Devices/21-SoundStream.md), for the archite
 - **ALSA programs**: Debian's `libasound.so.2`, carried by the
   applications that need it, gets ALSA's default device as Debian's
   alsa-plugins `pulse` plugin on our libpulse (`Doc/Plans/LinuxBinaries`
-  6.2): the launcher (`Sources/Ports/apps/UnixGUI/launch`, after `prepare`) appends
+  6.2): the launcher (`Ports/apps/UnixGUI/launch`, after `prepare`) appends
   `/opt/unixgui/share/alsa/riscos.conf` to `ALSA_CONFIG_PATH` (after the
   program's own `alsa.conf`, or Debian's in `!UnixGUI.share.alsa` for one that
   carries none) and sets `ALSA_PLUGIN_DIR` to `/opt/unixgui/lib/alsa-lib`.

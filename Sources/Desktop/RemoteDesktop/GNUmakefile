@@ -18,7 +18,7 @@
 # c.plugin, as !Network is; VNCServer's c.des and Lib.zlib's inflate
 # compiled in.  "gmake test": test.rfbtest on this computer.
 #
-# RDP (c.rdp) is FreeRDP's, static, from the ports' work (Sources.Ports:
+# RDP (c.rdp) is FreeRDP's, static, from the ports' work (Ports:
 # ./mkpkg freerdp, which Tools.mkdiscapps runs): libfreerdp-client3,
 # libfreerdp3 and libwinpr3, on OpenSSL's libssl and libcrypto and zlib.
 # PORTSWORK names another ports work directory.
@@ -33,7 +33,7 @@ CFG  := ../../SystemRes/DesktopBoot/Configure
 VNC  := ../../Networking/VNCServer
 ZLIB := ../../Lib/zlib/upstream
 ZSRC := adler32 crc32 inflate inffast inftrees zutil
-PORTSWORK ?= ../../Ports/work
+PORTSWORK ?= ../../../Ports/work
 PORTS := $(abspath $(PORTSWORK))/p
 FREERDP := $(PORTS)/freerdp/root/usr
 RDP_INC := -I$(FREERDP)/include/freerdp3 -I$(FREERDP)/include/winpr3 \
@@ -78,7 +78,7 @@ $(OBJ)/rdp.o: c/rdp $(HEADERS) $(SDK_LIBS) $(FREERDP)/lib/libfreerdp3.a
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -Wno-strict-prototypes -Wno-shadow -Wno-unused-parameter -Wno-deprecated-declarations -I$(WORK)/inc $(RDP_INC) -x c -c -o $@ $<
 $(FREERDP)/lib/libfreerdp3.a:
-	@echo "RemoteDesktop: no FreeRDP in $(PORTSWORK) (Sources/Ports: ./mkpkg freerdp)" >&2; exit 1
+	@echo "RemoteDesktop: no FreeRDP in $(PORTSWORK) (Ports: ./mkpkg freerdp)" >&2; exit 1
 $(OBJ)/plugin.o: $(CFG)/c/plugin $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<

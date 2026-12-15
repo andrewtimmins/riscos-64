@@ -51,7 +51,7 @@ sys.path.insert(0, HERE)
 import elfabi  # noqa: E402
 
 TREE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-MKDEB = os.path.join(TREE, "Sources", "Ports", "apps", "mkdebapp")
+MKDEB = os.path.join(TREE, "Ports", "apps", "mkdebapp")
 PORTS_CACHE = os.environ.get("PORTS_CACHE", "/projects/riscos-64/ports-cache")
 CACHE = os.environ.get("ABICHECK_CACHE") or os.path.join(PORTS_CACHE, "debian-abi")
 DEBCACHE = os.path.join(PORTS_CACHE, "debian-trixie-arm64")
