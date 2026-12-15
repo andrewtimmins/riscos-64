@@ -115,6 +115,31 @@ avoid waiting; the pre-filter is called without the lock; the other five
 filter types are not called (`Doc/Interface/Desktop`, "What may be waited
 for under the Wimp's lock"; `c/wimp`, `poll`).
 
+**What the Wimp itself keeps out of its lock.** Measured in October 2026,
+every other task's poll stalled behind whatever the lock covered. The rules
+the code now follows:
+
+- Slow work is done before the lock is taken or after it is let go: the
+  compositor's blits to the screen (`c/redraw`, the screen's own one-at-a-time
+  claim), Wimp_OpenTemplate's file read (`c/template`) and sprite file loads.
+- The SWIs that only draw in the caller's output with the desktop's colours
+  (Wimp_SetColour and its kin) take no lock (`c/wimp`).
+- **Lock order:** the Wimp's lock, then the VDU's. A thread holding the VDU's
+  lock (inside an OS_RemoveCursors bracket, for example) must not wait for the
+  Wimp's (`c/redraw`).
+- The thread changing the screen mode is recorded with the lock held, not as
+  a flag for the machine, so the service call the change causes knows who
+  holds the lock (`c/wimp`).
+- A window that is being deleted ends any drag of it first
+  (`wimp_drag_forget`, `c/input`). Diagnostics are printed with OS_Write0
+  from the prompt's thread, not on a task thread whose output may be off.
+- The VDU driver takes the software pointer off the screen only when the
+  output is the screen (`VDU c/pointer`). Taking it off for every VDU byte was
+  most of the cost of painting window furniture into buffers.
+
+`*TaskInfo` reports the counters (composite and furniture time, lock sleeps)
+these measurements came from.
+
 ### Old-style tasks
 
 A task that calls Wimp_Initialise without "TASK" in R1 is kept as version 0,

@@ -18,11 +18,11 @@
 #   gmake    work/SecFault (a module that faults on request) and
 #            work/SecProbe (a program that tries the machine-wide calls)
 
-include ../../../Tools/mk/aarch64.mk
+include ../../Tools/mk/aarch64.mk
 
-TOOLS     := ../../../Tools
+TOOLS     := ../../Tools
 BIN       := $(TOOLS)/work/bin
-KERNELLIB := ../../../Sources/Lib/KernelLib
+KERNELLIB := ../../Sources/Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
 CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc

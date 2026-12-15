@@ -47,7 +47,7 @@ pictures: /projects/riscos-64/Backups/fus-mockups, see section 9).
   Shut down with others signed in warns, listing them, and needs an
   administrator.
 - Limits: 2 sessions on the Pi 3 (1 GB, and swap or zram is NOT on the
-  boards yet: ModernGaps A1, Doc.Plans.ModernGaps-Audit line 34), 4 on the
+  boards yet: ModernGaps A1, as audited 04/12/2026), 4 on the
   Pinebook Pro (4 GB), memory-derived and admin-lowerable.
 - Honest cost: this is a Wimp, Users, Wayland, Notify and sound change that
   touches every list the Wimp walks. About four weeks of agent work in
@@ -258,7 +258,7 @@ Paths are under Sources/ in the tree; "c.x" files have no extension.
 - Display: one head set on GraphicsV (Doc.Plans.Displays 1.1); mode and
   palette are machine state.
 - Hourglass (Video/Render/Hourglass) is one for the screen.
-- Swap or zram: not on the boards (Doc.Plans.ModernGaps-Audit:34).
+- Swap or zram: not on the boards (ModernGaps audit, 04/12/2026).
 
 ### 2.6  Doc.Interface.Desktop and cooperative tasks
 
