@@ -63,22 +63,27 @@ $(OBJ)/%.o: c/% $(OBJ)/FilerHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-# KernelLib's h.drives alone (plain C: the network filing systems, which
-# !Network gives their icons), not its other headers, which are the
-# kernel side's and would shadow CLib's.
+# KernelLib's h.drives (plain C: the network filing systems, which
+# !Network gives their icons) and h.fsbadge (the discs' badges' colours,
+# Doc.Plans.FSBadge) alone, not its other headers, which are the kernel
+# side's and would shadow CLib's.
 $(OBJ)/sdkinc/drives.h: $(KERNELLIB)/h/drives
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
 # And its property lists and FSExtend's numbers (h.fsx, h.fsextend,
-# Doc.Interface.FSExtensions), plain C too, with c.fsx built in.
+# Doc.Interface.FSExtensions), plain C too, with c.fsx built in; and the
+# disc badges' colours (h.fsbadge, Doc.Plans.FSBadge).
 $(OBJ)/sdkinc/fsx.h: $(KERNELLIB)/h/fsx
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 $(OBJ)/sdkinc/fsextend.h: $(KERNELLIB)/h/fsextend
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
-SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h
+$(OBJ)/sdkinc/fsbadge.h: $(KERNELLIB)/h/fsbadge
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h $(OBJ)/sdkinc/fsbadge.h
 
 $(OBJ)/sdk/fsx.o: $(KERNELLIB)/c/fsx $(SDKINC) $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
@@ -145,6 +150,7 @@ RES_EXTRA := $(WORK)/Filer,e1f Resources.Filer.Filer \
              $(WORK)/Thumbnailer,e1f Resources.Filer.Thumbnailer \
              Resources/UK/Templates,fec Resources.Filer.Templates \
              Resources/UK/Messages Resources.Filer.Messages \
+             Resources/FSColours Resources.Filer.FSColours \
              $(WORK)/BinSprites,ff9 Resources.Filer.BinSprites \
              $(WORK)/ToolSprites,ff9 Resources.Filer.ToolSprites
 include $(TOOLS)/mk/resources.mk
