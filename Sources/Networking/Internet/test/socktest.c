@@ -59,6 +59,8 @@ static int     pkts_out;
 void          inet_lock(void) {}
 void          inet_unlock(void) {}
 unsigned long inet_now(void) { return now_cs; }
+uint32_t      inet_ms(void) { return (uint32_t)(now_cs * 10u); }
+void          inet_wake_ms(uint32_t ms) { (void)ms; }
 void          inet_changed(void) {}
 void          inet_socket_changed(void) {}
 void          inet_async_event(int id, uint16_t port) { (void)id; (void)port; }
@@ -339,7 +341,7 @@ int main(void)
   /* 3b. The window (06/12/2026, twifirate): a receiver that does not
    * read takes a whole 64 KB window (h.inet SB_RCV_BYTES; it was 16 KB,
    * which held Wi-Fi to 16 KB a round trip) while the sender keeps up to
-   * 32 KB more in its own ring (SB_SND_BYTES); then everything written
+   * 64 KB more in its own ring (SB_SND_BYTES); then everything written
    * arrives, in order, as the receiver reads. */
   {
     static uint8_t out[300000], in[300000];
@@ -364,10 +366,10 @@ int main(void)
     }
     printf("window: %u bytes written with nothing read, %u in the receiver's ring, %u in the "
            "sender's\n", written, socktab[s]->rcv.count, socktab[c]->snd.count);
-    CHECK(socktab[s]->rcv.size == 65535u && socktab[s]->rcv.count > 60000u,
+    CHECK(socktab[s]->rcv.size == SB_RCV_BYTES && socktab[s]->rcv.count > 60000u,
           "window: the receiver took %u of a %u-byte ring", socktab[s]->rcv.count,
           socktab[s]->rcv.size);
-    CHECK(socktab[c]->snd.size == 32768u && written > 90000u,
+    CHECK(socktab[c]->snd.size >= SB_SND_BYTES && written > 120000u,
           "window: %u written (a %u-byte send ring)", written, socktab[c]->snd.size);
     for (int round = 0; round < 5000 && got < sizeof out; round++) {
       n = sw(Socket_Read, s, (long)(in + got), (long)(sizeof in - got), &e);

@@ -1,0 +1,633 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Host test of modern TCP (c.tcp, Doc.Plans.NetworkStack): both ends of
+ * each connection are this stack's, joined by a simulated path with a
+ * delay each way, a bottleneck rate with a queue, and losses chosen by
+ * the test; every segment is looked at on the way (its options, window,
+ * flags).  The clock is a millisecond one, run a millisecond at a time.
+ *
+ *   build with -fsanitize=address,undefined (the GNUmakefile does).
+ */
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../c/socket"
+#include "../c/tcp"
+#include "../c/udp"
+#include "../c/cksum"
+#include "../c/ip6"
+#include "../c/firewall"
+#include "v6stubs.h"
+
+/* --- what the rest of the stack would be ------------------------------------ */
+
+inet_stats_t   inetstat;
+ifnet_t        ifnets[IFNETS];
+ifnet_t       *loif = &ifnets[0];
+static route_t lo_route;
+static uint32_t now_ms = 100000;
+static int     pkts_out;
+
+void          inet_lock(void) {}
+void          inet_unlock(void) {}
+unsigned long inet_now(void) { return now_ms / 10u; }
+uint32_t      inet_ms(void) { return now_ms; }
+void          inet_wake_ms(uint32_t ms) { (void)ms; }
+void          inet_changed(void) {}
+void          inet_socket_changed(void) {}
+void          inet_async_event(int id, uint16_t port) { (void)id; (void)port; }
+void          inet_poll_locked(void) {}
+int           inet_sleep(unsigned long cs) { (void)cs; return INET_CANNOT; }
+void          inet_say(const char *line) { (void)line; }
+int           inetstat_sysctl(_kernel_swi_regs *r) { (void)r; return EINVAL; }
+char         *inet_ntoa_r(uint32_t a, char *buf) { sprintf(buf, "%08x", a); return buf; }
+ifnet_t      *if_by_name(const char *name) { (void)name; return NULL; }
+ifnet_t      *if_for_address(uint32_t a) { return a == loif->addr ? loif : NULL; }
+void          if_set_address(ifnet_t *ifp, uint32_t a, uint32_t m, uint32_t b)
+{ (void)ifp; (void)a; (void)m; (void)b; }
+route_t      *rtalloc(uint32_t dst) { (void)dst; return &lo_route; }
+int           route_add(uint32_t d, uint32_t m, uint32_t g, unsigned f)
+{ (void)d; (void)m; (void)g; (void)f; return 0; }
+int           route_delete(uint32_t d, uint32_t m) { (void)d; (void)m; return 0; }
+void          route_if_changed(ifnet_t *ifp) { (void)ifp; }
+int           route_add_if(uint32_t d, uint32_t m, ifnet_t *i, unsigned f)
+{ (void)d; (void)m; (void)i; (void)f; return 0; }
+uint32_t      ip_source_for(uint32_t dst) { (void)dst; return loif->addr; }
+bool          igmp_member(const struct ifnet *ifp, uint32_t g) { (void)ifp; (void)g; return false; }
+int           igmp_join(struct socket *so, uint32_t g, uint32_t i) { (void)so; (void)g; (void)i; return 0; }
+int           igmp_drop(struct socket *so, uint32_t g, uint32_t i) { (void)so; (void)g; (void)i; return 0; }
+void          igmp_drop_all(struct socket *so) { (void)so; }
+struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return loif; }
+void          icmp_error(pkt_t *p, unsigned t, unsigned c) { (void)t; (void)c; pkt_free(p); }
+uint16_t      ip_next_id(void) { return 1; }
+void          if_loop_output(pkt_t *p) { pkt_free(p); }
+bool          inet_aton_(const char *s, uint32_t *a, const char **end)
+{ (void)s; (void)a; (void)end; return false; }
+uint32_t      in_pseudo(uint32_t src, uint32_t dst, unsigned proto, size_t len)   /* c.ip's */
+{
+  return (src >> 16) + (src & 0xFFFFu) + (dst >> 16) + (dst & 0xFFFFu) + proto + (uint32_t)len;
+}
+int           ip_output_if(ifnet_t *ifp, pkt_t *p, uint32_t s, uint32_t d, unsigned pr, unsigned t)
+{ (void)ifp; (void)s; (void)d; (void)pr; (void)t; pkt_free(p); return 0; }
+int           ip_output_fragment(pkt_t *p, uint32_t s, uint32_t d, unsigned pr, unsigned t,
+                                 bool b, uint16_t id, uint16_t fw)
+{ (void)s; (void)d; (void)pr; (void)t; (void)b; (void)id; (void)fw; pkt_free(p); return 0; }
+
+static _kernel_oserror swi_bad = { 1, "no such SWI here" };
+_kernel_oserror *_swix(int swi_no, unsigned int mask, ...)
+{
+  (void)mask;
+  return swi_no == OS_Descriptor ? NULL : &swi_bad;
+}
+
+pkt_t *pkt_get(void)
+{
+  pkt_t *p = calloc(1, sizeof *p);
+  if (p != NULL) {
+    p->data = p->buf + PKT_HEAD;
+    pkts_out++;
+  }
+  return p;
+}
+size_t pkt_total(const pkt_t *p)
+{
+  size_t n = 0;
+  for (; p != NULL; p = p->more)
+    n += p->len;
+  return n;
+}
+void pkt_free(pkt_t *p)
+{
+  if (p == NULL)
+    return;
+  pkt_free(p->more);
+  pkts_out--;
+  free(p);
+}
+void pkt_free_list(pkt_t *p)
+{
+  while (p != NULL) {
+    pkt_t *n = p->next;
+    pkt_free(p);
+    p = n;
+  }
+}
+
+/* --- the path ------------------------------------------------------------------ */
+
+#define SERVER_PORT 5001
+/* Direction 0 is towards the server (the client's sending), 1 back. */
+typedef struct {
+  uint32_t delay_ms;          /* one way */
+  uint32_t rate;              /* bytes a millisecond, 0 for no bottleneck */
+  uint32_t queue;             /* bytes the bottleneck holds, 0 for no limit */
+  uint32_t busy_until_us;     /* the bottleneck's, in microseconds of now_ms */
+} dir_t;
+static dir_t dirs[2];
+
+/* A segment as it went, parsed. */
+typedef struct {
+  int      dir;
+  unsigned flags, win, len, hl;
+  uint32_t seq, ack;
+  bool     mss, ws, ts, sackperm;
+  unsigned mssv, wsv, nsack;
+  uint32_t tsval, tsecr, sack[4][2];
+} seg_t;
+
+/* The test's say over each segment: drop it (true). */
+static bool (*drop_hook)(const seg_t *s);
+static void (*seen_hook)(const seg_t *s);
+static unsigned tail_drops;
+
+/* Each direction a FIFO: its segments arrive in the order they went. */
+#define QSIZE 65536u
+static struct q { pkt_t *p; uint32_t src, dst, at_us; } q[2][QSIZE];
+static unsigned qh[2], qt[2], qn;
+
+static void parse(const uint8_t *th, size_t len, seg_t *s)
+{
+  memset(s, 0, sizeof *s);
+  s->dir = get16(th + 2) == SERVER_PORT ? 0 : 1;
+  s->seq = get32(th + 4);
+  s->ack = get32(th + 8);
+  s->hl = (th[12] >> 4) * 4u;
+  s->flags = th[13];
+  s->win = get16(th + 14);
+  s->len = (unsigned)len - s->hl;
+  for (unsigned o = 20; o < s->hl;) {
+    unsigned k = th[o];
+    if (k == 0)
+      break;
+    if (k == 1) {
+      o++;
+      continue;
+    }
+    unsigned ol = th[o + 1];
+    if (k == 2) { s->mss = true; s->mssv = get16(th + o + 2); }
+    if (k == 3) { s->ws = true; s->wsv = th[o + 2]; }
+    if (k == 4) s->sackperm = true;
+    if (k == 8) { s->ts = true; s->tsval = get32(th + o + 2); s->tsecr = get32(th + o + 6); }
+    if (k == 5)
+      for (unsigned i = 0; i < (ol - 2) / 8 && i < 4; i++, s->nsack++) {
+        s->sack[i][0] = get32(th + o + 2 + 8 * i);
+        s->sack[i][1] = get32(th + o + 6 + 8 * i);
+      }
+    o += ol;
+  }
+}
+
+int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl, bool bc)
+{
+  seg_t    s;
+  dir_t   *d;
+  uint32_t now_us = now_ms * 1000u, start, size;
+
+  (void)ttl; (void)bc;
+  if (proto != IPPROTO_TCP || qn >= QSIZE - 1) {
+    pkt_free(p);
+    return proto != IPPROTO_TCP ? 0 : ENOBUFS;
+  }
+  parse(p->data, p->len, &s);
+  if (seen_hook != NULL)
+    seen_hook(&s);
+  if (drop_hook != NULL && drop_hook(&s)) {
+    pkt_free(p);
+    return 0;
+  }
+  d = &dirs[s.dir];
+  size = (uint32_t)p->len + 40u;
+  start = (int32_t)(d->busy_until_us - now_us) > 0 ? d->busy_until_us : now_us;
+  if (d->rate != 0) {
+    if (d->queue != 0 && (uint64_t)(start - now_us) * d->rate / 1000u > d->queue) {
+      tail_drops++;
+      pkt_free(p);
+      return 0;
+    }
+    d->busy_until_us = start + size * 1000u / d->rate;
+    start = d->busy_until_us;
+  }
+  q[s.dir][qt[s.dir]++ % QSIZE] = (struct q){ p, src, dst, start + d->delay_ms * 1000u };
+  qn++;
+  return 0;
+}
+
+/* Due segments delivered (in the order sent) and the timers run, for ms
+ * milliseconds. */
+static void deliver_due(void)
+{
+  uint32_t now_us = now_ms * 1000u;
+
+  for (;;) {
+    int d = -1;
+    for (int i = 0; i < 2; i++)
+      if (qh[i] != qt[i] && (int32_t)(q[i][qh[i] % QSIZE].at_us - now_us) <= 0 &&
+          (d < 0 || (int32_t)(q[i][qh[i] % QSIZE].at_us - q[d][qh[d] % QSIZE].at_us) < 0))
+        d = i;
+    if (d < 0)
+      return;
+    struct q s = q[d][qh[d]++ % QSIZE];
+    qn--;
+    tcp_input(s.p, s.src, s.dst, 0);
+  }
+}
+
+static void pump(uint32_t ms)
+{
+  for (uint32_t t = 0; t <= ms; t++) {
+    deliver_due();
+    if (t < ms) {
+      now_ms++;
+      tcp_timer();
+    }
+  }
+}
+
+static void path(uint32_t delay_ms, uint32_t rate, uint32_t queue)
+{
+  for (int i = 0; i < 2; i++)
+    dirs[i] = (dir_t){ delay_ms, rate, queue, 0 };
+}
+
+/* --- the program's side ------------------------------------------------------ */
+
+static int  fails, checks;
+#define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
+                            printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static long sw(unsigned swi, long r0, long r1, long r2, long r3, long r4, int *err)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+
+  memset(&r, 0, sizeof r);
+  r.r[0] = r0; r.r[1] = r1; r.r[2] = r2; r.r[3] = r3; r.r[4] = r4;
+  e = socket_swi((int)(swi - Socket_00), &r);
+  *err = e == NULL ? 0 : (int)(e->errnum - 0x20E00);
+  return r.r[0];
+}
+
+static sockaddr_in_t addr(uint16_t port)
+{
+  sockaddr_in_t a = { 16, AF_INET, htons_(port), htonl_(0x7F000001u), { 0 } };
+  return a;
+}
+
+static int nbio_socket(void)
+{
+  int  e, one = 1;
+  long s = sw(Socket_Creat, AF_INET, SOCK_STREAM, 0, 0, 0, &e);
+  if (e != 0)
+    return -e;
+  sw(Socket_Ioctl, s, (long)FIONBIO, (long)&one, 0, 0, &e);
+  return (int)s;
+}
+
+static int listener = -1;
+
+static int listen_on(void)
+{
+  sockaddr_in_t a = addr(SERVER_PORT);
+  int           e, s = nbio_socket();
+  sw(Socket_Bind, s, (long)&a, sizeof a, 0, 0, &e);
+  CHECK(e == 0, "bind %d", e);
+  sw(Socket_Listen, s, 5, 0, 0, 0, &e);
+  CHECK(e == 0, "listen %d", e);
+  return s;
+}
+
+/* A connection made: c the client's end, s the server's; false if not. */
+static bool connect_pair(int *c, int *s, uint32_t wait_ms)
+{
+  sockaddr_in_t a = addr(SERVER_PORT), from;
+  int           e, from_len = sizeof from;
+
+  *c = nbio_socket();
+  sw(Socket_Connect, *c, (long)&a, sizeof a, 0, 0, &e);
+  pump(wait_ms);
+  *s = (int)sw(Socket_Accept, listener, (long)&from, (long)&from_len, 0, 0, &e);
+  return e == 0;
+}
+
+static void close_pair(int c, int s)
+{
+  int e;
+  sw(Socket_Close, c, 0, 0, 0, 0, &e);
+  sw(Socket_Close, s, 0, 0, 0, 0, &e);
+  pump(500);
+}
+
+static unsigned count_all(void)
+{
+  unsigned n = 0;
+  for (unsigned i = 0; i < SOALLSIZE; i++)
+    n += soall[i] != NULL;
+  return n;
+}
+
+/* Bulk: total bytes from c to s, the receiver reading everything every
+ * millisecond, the sender keeping its ring full.  Returns the ms taken
+ * (0 if it did not finish in limit_ms), and checks every byte. */
+static uint8_t *pattern;
+static uint32_t bulk(int c, int s, unsigned total, uint32_t limit_ms)
+{
+  static uint8_t in[1 << 20];
+  unsigned written = 0, got = 0;
+  uint32_t start = now_ms;
+  bool     same = true;
+  int      e;
+
+  while (got < total && now_ms - start < limit_ms) {
+    long n;
+    if (written < total) {
+      n = sw(Socket_Write, c, (long)(pattern + written), (long)(total - written), 0, 0, &e);
+      if (e == 0 && n > 0)
+        written += (unsigned)n;
+    }
+    do {
+      n = sw(Socket_Read, s, (long)in, sizeof in, 0, 0, &e);
+      if (e == 0 && n > 0) {
+        if (memcmp(in, pattern + got, (size_t)n) != 0)
+          same = false;
+        got += (unsigned)n;
+      }
+    } while (e == 0 && n > 0);
+    pump(1);
+#ifdef TCP_DEBUG
+    if ((now_ms - start) % 1000 == 0) {
+      tcpcb_t *tp = socktab[c]->tcb;
+      printf("bulk %u ms: got %u cwnd %u ssthresh %u snd_wnd %u flight %u sndcount %u sndsize %u rcvsize %u rcvcount %u\n",
+             now_ms - start, got, tp->snd_cwnd, tp->snd_ssthresh, tp->snd_wnd, tp->snd_max - tp->snd_una,
+             socktab[c]->snd.count, socktab[c]->snd.size, socktab[s]->rcv.size, socktab[s]->rcv.count);
+    }
+#endif
+  }
+  CHECK(same, "bulk: the bytes that arrived are not what was sent");
+  return got == total ? now_ms - start : 0;
+}
+
+/* --- the tests ----------------------------------------------------------------- */
+
+static seg_t syn, synack, firstdata;
+static unsigned data_segs, data_with_ts;
+static uint32_t max_win_seen[2];
+static void watch_hs(const seg_t *s)
+{
+  if ((s->flags & (TH_SYN | TH_ACK)) == TH_SYN)
+    syn = *s;
+  else if ((s->flags & (TH_SYN | TH_ACK)) == (TH_SYN | TH_ACK))
+    synack = *s;
+  else if (s->len > 0) {
+    if (data_segs++ == 0)
+      firstdata = *s;
+    data_with_ts += s->ts;
+  }
+  if ((s->flags & TH_SYN) == 0 && s->win > max_win_seen[s->dir])
+    max_win_seen[s->dir] = s->win;
+}
+
+/* 1. RFC 7323's options on the handshake and after; the window scaled. */
+static void test_options(void)
+{
+  int c, s;
+  memset(&syn, 0, sizeof syn);
+  seen_hook = watch_hs;
+  path(1, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  CHECK(syn.mss && syn.mssv == 1460, "SYN's MSS %u", syn.mssv);
+  CHECK(syn.ws && syn.wsv == 7, "SYN's window scale %d %u", syn.ws, syn.wsv);
+  CHECK(syn.ts && syn.tsval != 0 && syn.tsecr == 0, "SYN's timestamps %d %u %u", syn.ts, syn.tsval, syn.tsecr);
+  CHECK(syn.win == 65535, "SYN's window %u (unscaled, at most 65535)", syn.win);
+  CHECK(synack.ws && synack.wsv == 7 && synack.ts && synack.tsecr == syn.tsval,
+        "SYN-ACK: ws %d/%u ts %d echo %u (SYN's %u)", synack.ws, synack.wsv, synack.ts, synack.tsecr, syn.tsval);
+  data_segs = data_with_ts = 0;
+  max_win_seen[0] = max_win_seen[1] = 0;
+  CHECK(bulk(c, s, 200000, 5000) != 0, "200 KB over a 2 ms path");
+  CHECK(data_segs > 0 && data_with_ts == data_segs, "%u of %u data segments with timestamps", data_with_ts, data_segs);
+  CHECK(firstdata.len == 1448, "a full segment carries %u bytes (1460 less 12 of timestamps)", firstdata.len);
+  CHECK(max_win_seen[1] == SB_RCV_BYTES >> 7 || max_win_seen[1] > SB_RCV_BYTES >> 7,
+        "the receiver's window field %u (its 64 KB ring >> 7 is %u)", max_win_seen[1], SB_RCV_BYTES >> 7);
+  CHECK(socktab[s]->tcb->snd_scale == 7 && socktab[c]->tcb->snd_scale == 7, "both ends scale by 7");
+  close_pair(c, s);
+  seen_hook = NULL;
+}
+
+/* 2. Autotuning: over a 100 ms round trip with no bottleneck, the receive
+ * ring grows from 64 KB until the window keeps the path full, and the
+ * transfer runs at many times 64 KB a round trip. */
+#ifdef TCP_DEBUG
+static void trace(const seg_t *s)
+{
+  static int lines;
+  if (lines++ < 70)
+    printf("%u %s seq %u ack %u len %u win %u fl %x\n", now_ms, s->dir ? "<-" : "->", s->seq, s->ack, s->len, s->win, s->flags);
+}
+#endif
+static void test_autotune(void)
+{
+  int      c, s;
+  uint32_t ms;
+  unsigned total = 30u << 20;
+
+  path(50, 0, 0);
+#ifdef TCP_DEBUG
+  seen_hook = trace;
+#endif
+  CHECK(connect_pair(&c, &s, 200), "connect over 100 ms");
+  ms = bulk(c, s, total, 60000);
+  CHECK(ms != 0, "30 MB over 100 ms did not finish in 60 s");
+  printf("autotune: 30 MB over a 100 ms round trip in %u ms (%.1f MB/s; 64 KB a round trip is 0.66);"
+         " rings %u (receive) %u (send)\n", ms, ms ? total / 1e3 / ms : 0.0,
+         socktab[s]->rcv.size, socktab[c]->snd.size);
+  CHECK(socktab[s]->rcv.size >= (2u << 20), "the receive ring grew only to %u", socktab[s]->rcv.size);
+  CHECK(socktab[c]->snd.size >= (2u << 20), "the send ring grew only to %u", socktab[c]->snd.size);
+  CHECK(ms != 0 && total / 1e3 / ms > 10.0, "30 MB at %.1f MB/s", ms ? total / 1e3 / ms : 0.0);
+  close_pair(c, s);
+}
+
+/* 3. SO_RCVBUF stops the receive ring growing (and sizes it). */
+static void test_rcvbuf(void)
+{
+  int      c, s, e, v = 32768;
+  uint32_t ms;
+  int      l2;
+  sockaddr_in_t a = addr(SERVER_PORT + 1), from;
+  int      from_len = sizeof from;
+
+  path(50, 0, 0);
+  l2 = nbio_socket();
+  sw(Socket_Setsockopt, l2, SOL_SOCKET, SO_RCVBUF, (long)&v, 4, &e);
+  CHECK(e == 0, "SO_RCVBUF %d", e);
+  sw(Socket_Bind, l2, (long)&a, sizeof a, 0, 0, &e);
+  sw(Socket_Listen, l2, 5, 0, 0, 0, &e);
+  c = nbio_socket();
+  sw(Socket_Connect, c, (long)&a, sizeof a, 0, 0, &e);
+  pump(200);
+  s = (int)sw(Socket_Accept, l2, (long)&from, (long)&from_len, 0, 0, &e);
+  CHECK(e == 0, "accept %d", e);
+  ms = bulk(c, s, 2u << 20, 60000);
+  CHECK(ms != 0, "2 MB with a fixed ring");
+  CHECK(socktab[s]->rcv.size == 65536 && !socktab[s]->rcv_auto,
+        "SO_RCVBUF 32768 (65536 as Linux doubles it) on the listener: the accepted ring is %u, auto %d",
+        socktab[s]->rcv.size, socktab[s]->rcv_auto);
+  close_pair(c, s);
+  sw(Socket_Close, l2, 0, 0, 0, 0, &e);
+  pump(100);
+}
+
+/* 4. PAWS: a copy of an old segment, timestamp and all, sent again after
+ * the sequence numbers it carried have come round, is dropped. */
+static pkt_t   *saved;
+static uint32_t saved_src, saved_dst;
+static bool keep_first_data(const seg_t *s)
+{
+  (void)s;
+  return false;
+}
+static void test_paws(void)
+{
+  int      c, s, e;
+  unsigned before;
+  uint8_t  buf[4096];
+  long     n;
+  uint32_t seq;
+  tcpcb_t *tp;
+
+  path(1, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  CHECK(bulk(c, s, 10000, 2000) != 0, "10 KB");
+  tp = socktab[s]->tcb;
+  /* A segment that is "new" by its sequence number (rcv_nxt) but has a
+   * timestamp older than ts_recent: as one from a previous use of the
+   * sequence space would be. */
+  {
+    pkt_t   *p = pkt_get();
+    uint8_t *th = p->data;
+    naddr_t  l, f;
+    seq = tp->rcv_nxt;
+    memset(th, 0, 32 + 100);
+    put16(th, socktab[c]->lport);
+    put16(th + 2, SERVER_PORT);
+    put32(th + 4, seq);
+    put32(th + 8, tp->snd_nxt);
+    th[12] = (32 / 4) << 4;
+    th[13] = TH_ACK;
+    put16(th + 14, 1000);
+    th[20] = 1; th[21] = 1; th[22] = 8; th[23] = 10;
+    put32(th + 24, tp->ts_recent - 1000);
+    put32(th + 28, 0);
+    memset(th + 32, 'X', 100);
+    p->len = 132;
+    so_local(socktab[c], &l);
+    so_foreign(socktab[c], &f);
+    put16(th + 16, in_cksum(th, p->len, na_pseudo(&l, &f, IPPROTO_TCP, p->len)));
+    before = inetstat.tcps_rcvduppack;
+    tcp_input(p, 0x7F000001u, 0x7F000001u, 0);
+  }
+  pump(5);
+  CHECK(inetstat.tcps_rcvduppack == before + 1, "PAWS did not count it a duplicate");
+  CHECK(tp->rcv_nxt == seq, "PAWS let an old segment's bytes in");
+  n = sw(Socket_Read, s, (long)buf, sizeof buf, 0, 0, &e);
+  CHECK(e != 0 || n <= 0, "the receiver read %ld bytes of an old segment", n);
+  (void)keep_first_data; (void)saved; (void)saved_src; (void)saved_dst;
+  close_pair(c, s);
+}
+
+/* 5. A peer that offers neither window scaling nor timestamps (a 4.4BSD
+ * SYN, MSS alone): the SYN-ACK answers with the MSS alone and the window
+ * stays within 16 bits, unscaled. */
+static seg_t answer;
+static void watch_answer(const seg_t *s)
+{
+  if (s->dir == 1)
+    answer = *s;
+}
+static void test_old_peer(void)
+{
+  pkt_t   *p = pkt_get();
+  uint8_t *th = p->data;
+  naddr_t  l = { false, 0x7F000001u, { { 0 } }, 0 }, f = l;
+
+  path(1, 0, 0);
+  memset(th, 0, 24);
+  put16(th, 40000);
+  put16(th + 2, SERVER_PORT);
+  put32(th + 4, 12345);
+  th[12] = (24 / 4) << 4;
+  th[13] = TH_SYN;
+  put16(th + 14, 8192);
+  th[20] = 2; th[21] = 4; put16(th + 22, 1460);
+  p->len = 24;
+  put16(th + 16, in_cksum(th, p->len, na_pseudo(&l, &f, IPPROTO_TCP, p->len)));
+  memset(&answer, 0, sizeof answer);
+  seen_hook = watch_answer;
+  tcp_input(p, 0x7F000001u, 0x7F000001u, 0);
+  seen_hook = NULL;
+  CHECK((answer.flags & (TH_SYN | TH_ACK)) == (TH_SYN | TH_ACK), "no SYN-ACK");
+  CHECK(answer.mss && !answer.ws && !answer.ts && !answer.sackperm,
+        "the SYN-ACK to an old peer: mss %d ws %d ts %d sackperm %d", answer.mss, answer.ws,
+        answer.ts, answer.sackperm);
+  CHECK(answer.hl == 24, "header %u bytes", answer.hl);
+  /* The connection stays half open: let the SYN-ACK retransmissions and
+   * the connection-establishment timer end it. */
+  {
+    unsigned i;
+    for (i = 0; i < 400 && count_all() > 1; i++)
+      pump(1000);
+    CHECK(count_all() == 1, "the half-open connection is still there (%u sockets)", count_all());
+  }
+  while (qn > 0)
+    pump(100);
+}
+
+
+int main(void)
+{
+  int e;
+
+  loif->used = true;
+  loif->flags = IFF_UP | IFF_LOOPBACK | IFF_RUNNING;
+  loif->addr = 0x7F000001u;
+  loif->netmask = 0xFF000000u;
+  loif->mtu = 1500;
+  strcpy(loif->name, "lo0");
+  lo_route = (route_t){ true, 0x7F000000u, 0xFF000000u, 0, RTF_UP, loif, 0 };
+  pattern = malloc(64u << 20);
+  for (unsigned i = 0; i < (64u << 20); i++)
+    pattern[i] = (uint8_t)(i * 7u + (i >> 8) + (i >> 16));
+
+  listener = listen_on();
+  test_options();
+  test_autotune();
+  test_rcvbuf();
+  test_paws();
+  test_old_peer();
+
+  sw(Socket_Close, listener, 0, 0, 0, 0, &e);
+  pump(70000);
+  pump(70000);
+  CHECK(count_all() == 0, "%u sockets left at the end", count_all());
+  CHECK(pkts_out == 0, "%d packets not given back", pkts_out);
+  free(pattern);
+  printf("tcptest: %d checks, %s\n", checks, fails == 0 ? "all passed" : "FAILED");
+  if (fails != 0)
+    printf("tcptest: %d FAILED\n", fails);
+  return fails != 0;
+}

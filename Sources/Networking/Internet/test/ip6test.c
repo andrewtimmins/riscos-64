@@ -64,6 +64,8 @@ static int     pkts_out;
 void          inet_lock(void) {}
 void          inet_unlock(void) {}
 unsigned long inet_now(void) { return now_cs; }
+uint32_t      inet_ms(void) { return (uint32_t)(now_cs * 10u); }
+void          inet_wake_ms(uint32_t ms) { (void)ms; }
 void          inet_changed(void) {}
 void          inet_socket_changed(void) {}
 void          inet_async_event(int id, uint16_t port) { (void)id; (void)port; }
