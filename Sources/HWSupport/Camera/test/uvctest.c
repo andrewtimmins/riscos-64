@@ -256,6 +256,22 @@ static void asm_tests(void)
     pkt(&a, 3, j, 10, false);
     CHECK(got_frames == 2 && got_bytes[1] == 710);
   }
+  /* A packet lost on the bus (usbdi hands it on empty, with an error)
+   * spoils the frame it falls in, and only that one. */
+  {
+    unsigned long dropped = a.dropped;
+    uint8_t s[700];
+    memset(s, 0x55, sizeof s);
+    s[0] = 0xFF; s[1] = 0xD8;
+    pkt(&a, 0, s, 700, false);
+    uvc_asm_packet(&a, s, 0, true);
+    pkt(&a, 2, s + 2, 100, false);
+    CHECK(got_frames == 2 && a.lost == 1 && a.dropped == dropped + 1);
+    uvc_asm_packet(&a, s, 0, true);     /* between frames: nothing to spoil */
+    pkt(&a, 1, s, 700, false);
+    pkt(&a, 3, s + 2, 100, false);
+    CHECK(got_frames == 3 && a.lost == 2 && a.dropped == dropped + 1);
+  }
   /* Empty microframes are nothing. */
   uvc_asm_packet(&a, data, 0, false);
   CHECK(a.bad_headers == 0);

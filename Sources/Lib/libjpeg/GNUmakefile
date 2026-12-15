@@ -15,10 +15,16 @@
 #
 # libjpeg-turbo 3.2.1 (upstream/, as released 27/10/2026) for native
 # programs, on the SDK (Sources.Lib.CLib, port.mk) and zlib (Sources.Lib.zlib,
-# installed in the SDK first).  C only: upstream's SIMD is not built
-# (WITH_SIMD=0), so this is libjpeg-turbo's portable C.  riscos64/ holds
-# jconfig.h, jconfigint.h and jversion.h as upstream's CMake makes them for
-# this machine (testlist.py, at its head, says how), and the test suite.
+# installed in the SDK first),
+# with its Arm Neon extensions (simd/arm, C intrinsics, as upstream's
+# simd/CMakeLists.txt builds them for arm64: 15/12/2026, for !Camera's
+# 1920x1080 MJPEG preview).  riscos64/ holds jconfig.h, jconfigint.h and
+# jversion.h as upstream's CMake makes them for this machine with
+# WITH_SIMD=1 (testlist.py, at its head, says how), neon-compat.h as it
+# makes it from simd/arm/neon-compat.h.in (GCC 16 has all three
+# intrinsics it tests for), and the test suite.  On arm64 upstream's
+# expected results do not depend on WITH_SIMD (FLOATTEST8 is fp-contract
+# either way), so the suite's table is unchanged.
 #
 #   gmake          work/libjpeg.a (the libjpeg API, 8, 12 and 16-bit),
 #                  work/libturbojpeg.a (the TurboJPEG API, beside it), and
@@ -27,7 +33,13 @@
 #                  turbojpeg.h into the SDK
 
 PORT         := jpeg
-PORT_SOURCES := $(addprefix upstream/,src/jaricom.c src/jcapimin.c src/jcarith.c src/jchuff.c src/jcicc.c src/jcinit.c src/jclhuff.c src/jcmarker.c src/jcmaster.c src/jcomapi.c src/jcparam.c src/jcphuff.c src/jctrans.c src/jdapimin.c src/jdarith.c src/jdatadst.c src/jdatasrc.c src/jdhuff.c src/jdicc.c src/jdinput.c src/jdlhuff.c src/jdmarker.c src/jdmaster.c src/jdphuff.c src/jdtrans.c src/jerror.c src/jfdctflt.c src/jmemmgr.c src/jmemnobs.c src/jpeg_nbits.c src/wrapper/jcapistd-12.c src/wrapper/jcapistd-16.c src/wrapper/jcapistd-8.c src/wrapper/jccoefct-12.c src/wrapper/jccoefct-8.c src/wrapper/jccolor-12.c src/wrapper/jccolor-16.c src/wrapper/jccolor-8.c src/wrapper/jcdctmgr-12.c src/wrapper/jcdctmgr-8.c src/wrapper/jcdiffct-12.c src/wrapper/jcdiffct-16.c src/wrapper/jcdiffct-8.c src/wrapper/jclossls-12.c src/wrapper/jclossls-16.c src/wrapper/jclossls-8.c src/wrapper/jcmainct-12.c src/wrapper/jcmainct-16.c src/wrapper/jcmainct-8.c src/wrapper/jcprepct-12.c src/wrapper/jcprepct-16.c src/wrapper/jcprepct-8.c src/wrapper/jcsample-12.c src/wrapper/jcsample-16.c src/wrapper/jcsample-8.c src/wrapper/jdapistd-12.c src/wrapper/jdapistd-16.c src/wrapper/jdapistd-8.c src/wrapper/jdcoefct-12.c src/wrapper/jdcoefct-8.c src/wrapper/jdcolor-12.c src/wrapper/jdcolor-16.c src/wrapper/jdcolor-8.c src/wrapper/jddctmgr-12.c src/wrapper/jddctmgr-8.c src/wrapper/jddiffct-12.c src/wrapper/jddiffct-16.c src/wrapper/jddiffct-8.c src/wrapper/jdlossls-12.c src/wrapper/jdlossls-16.c src/wrapper/jdlossls-8.c src/wrapper/jdmainct-12.c src/wrapper/jdmainct-16.c src/wrapper/jdmainct-8.c src/wrapper/jdmerge-12.c src/wrapper/jdmerge-8.c src/wrapper/jdpostct-12.c src/wrapper/jdpostct-16.c src/wrapper/jdpostct-8.c src/wrapper/jdsample-12.c src/wrapper/jdsample-16.c src/wrapper/jdsample-8.c src/wrapper/jfdctfst-12.c src/wrapper/jfdctfst-8.c src/wrapper/jfdctint-12.c src/wrapper/jfdctint-8.c src/wrapper/jidctflt-12.c src/wrapper/jidctflt-8.c src/wrapper/jidctfst-12.c src/wrapper/jidctfst-8.c src/wrapper/jidctint-12.c src/wrapper/jidctint-8.c src/wrapper/jidctred-12.c src/wrapper/jidctred-8.c src/wrapper/jquant1-12.c src/wrapper/jquant1-8.c src/wrapper/jquant2-12.c src/wrapper/jquant2-8.c src/wrapper/jutils-12.c src/wrapper/jutils-16.c src/wrapper/jutils-8.c )
+PORT_SOURCES := $(addprefix upstream/,src/jaricom.c src/jcapimin.c src/jcarith.c src/jchuff.c src/jcicc.c src/jcinit.c src/jclhuff.c src/jcmarker.c src/jcmaster.c src/jcomapi.c src/jcparam.c src/jcphuff.c src/jctrans.c src/jdapimin.c src/jdarith.c src/jdatadst.c src/jdatasrc.c src/jdhuff.c src/jdicc.c src/jdinput.c src/jdlhuff.c src/jdmarker.c src/jdmaster.c src/jdphuff.c src/jdtrans.c src/jerror.c src/jfdctflt.c src/jmemmgr.c src/jmemnobs.c src/jpeg_nbits.c src/wrapper/jcapistd-12.c src/wrapper/jcapistd-16.c src/wrapper/jcapistd-8.c src/wrapper/jccoefct-12.c src/wrapper/jccoefct-8.c src/wrapper/jccolor-12.c src/wrapper/jccolor-16.c src/wrapper/jccolor-8.c src/wrapper/jcdctmgr-12.c src/wrapper/jcdctmgr-8.c src/wrapper/jcdiffct-12.c src/wrapper/jcdiffct-16.c src/wrapper/jcdiffct-8.c src/wrapper/jclossls-12.c src/wrapper/jclossls-16.c src/wrapper/jclossls-8.c src/wrapper/jcmainct-12.c src/wrapper/jcmainct-16.c src/wrapper/jcmainct-8.c src/wrapper/jcprepct-12.c src/wrapper/jcprepct-16.c src/wrapper/jcprepct-8.c src/wrapper/jcsample-12.c src/wrapper/jcsample-16.c src/wrapper/jcsample-8.c src/wrapper/jdapistd-12.c src/wrapper/jdapistd-16.c src/wrapper/jdapistd-8.c src/wrapper/jdcoefct-12.c src/wrapper/jdcoefct-8.c src/wrapper/jdcolor-12.c src/wrapper/jdcolor-16.c src/wrapper/jdcolor-8.c src/wrapper/jddctmgr-12.c src/wrapper/jddctmgr-8.c src/wrapper/jddiffct-12.c src/wrapper/jddiffct-16.c src/wrapper/jddiffct-8.c src/wrapper/jdlossls-12.c src/wrapper/jdlossls-16.c src/wrapper/jdlossls-8.c src/wrapper/jdmainct-12.c src/wrapper/jdmainct-16.c src/wrapper/jdmainct-8.c src/wrapper/jdmerge-12.c src/wrapper/jdmerge-8.c src/wrapper/jdpostct-12.c src/wrapper/jdpostct-16.c src/wrapper/jdpostct-8.c src/wrapper/jdsample-12.c src/wrapper/jdsample-16.c src/wrapper/jdsample-8.c src/wrapper/jfdctfst-12.c src/wrapper/jfdctfst-8.c src/wrapper/jfdctint-12.c src/wrapper/jfdctint-8.c src/wrapper/jidctflt-12.c src/wrapper/jidctflt-8.c src/wrapper/jidctfst-12.c src/wrapper/jidctfst-8.c src/wrapper/jidctint-12.c src/wrapper/jidctint-8.c src/wrapper/jidctred-12.c src/wrapper/jidctred-8.c src/wrapper/jquant1-12.c src/wrapper/jquant1-8.c src/wrapper/jquant2-12.c src/wrapper/jquant2-8.c src/wrapper/jutils-12.c src/wrapper/jutils-16.c src/wrapper/jutils-8.c \
+                simd/arm/jccolor-neon.c simd/arm/jcgray-neon.c simd/arm/aarch64/jchuff-neon.c \
+                simd/arm/jcphuff-neon.c simd/arm/jcsample-neon.c simd/arm/jdcolor-neon.c \
+                simd/arm/jdmerge-neon.c simd/arm/jdsample-neon.c simd/arm/jfdctfst-neon.c \
+                simd/arm/jfdctint-neon.c simd/arm/jidctfst-neon.c simd/arm/jidctint-neon.c \
+                simd/arm/jidctred-neon.c simd/arm/jquanti-neon.c simd/arm/aarch64/jsimdcpu.c \
+                simd/jsimd.c )
 PORT_HEADERS := upstream/src/jpeglib.h=jpeglib.h riscos64/jconfig.h=jconfig.h \
                 upstream/src/jmorecfg.h=jmorecfg.h upstream/src/jerror.h=jerror.h \
                 upstream/src/turbojpeg.h=turbojpeg.h

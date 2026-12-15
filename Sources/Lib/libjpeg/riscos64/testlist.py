@@ -3,7 +3,7 @@
 # from the CTestTestfile.cmake upstream's CMakeLists.txt writes when it is
 # configured for this machine:
 #   cmake -DCMAKE_TOOLCHAIN_FILE=<one naming aarch64-elf-gcc with the SDK>
-#         -DWITH_SIMD=0 -DENABLE_SHARED=0 -DCMAKE_BUILD_TYPE=Release upstream
+#         -DWITH_SIMD=1 -DENABLE_SHARED=0 -DCMAKE_BUILD_TYPE=Release upstream
 #   riscos64/testlist.py <that build directory>/CTestTestfile.cmake upstream
 # Every test is kept, in upstream's order.  A program is named by what it
 # is (cjpeg, djpeg, jpegtran, tjunittest, tjbench, example, md5cmp, or

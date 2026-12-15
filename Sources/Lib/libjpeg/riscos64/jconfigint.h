@@ -71,9 +71,9 @@
 #define D_ARITH_CODING_SUPPORTED 1
 
 /* Use accelerated SIMD routines. */
-/* #undef WITH_SIMD */
+#define WITH_SIMD 1
 
-#define SIMD_ARCHITECTURE  NONE
+#define SIMD_ARCHITECTURE  ARM64
 
 /* #undef WITH_SIMDE */
 
