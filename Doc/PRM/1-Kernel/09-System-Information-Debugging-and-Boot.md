@@ -145,6 +145,8 @@ From `Sources/Kernel/c/bootlog`:
   counters (per-CPU ticks and interrupts, the busiest interrupts, the RISC OS lock, the
   throttling).
 - The file has a fixed 16 KB header describing the machine, then the log.
+- `*BootLog` reads the same kept bytes back at any time (`c/bootlog`, `bootlog_lines`), so a
+  board with neither serial nor BOOTLOG.TXT still shows every line the boot logged.
 
 ### The boot sequence
 
@@ -237,6 +239,7 @@ writes). Design: `Doc/Plans/Security`; source `Sources/Kernel/h/security`,
 | `*Threads`, `*Tasks`, `*CPUs` | | Chapters 3 to 5 |
 | `*Profile` | `*Profile Start [<rate>] \| Stop \| Report [-Raw]` | Sampling profiler |
 | `*Watch` | `*Watch [<address> [<size>] [-Read\|-Any] \| -Off [<n>] \| -Peek <address> [<bytes>] \| -Hit <n>]` | Hardware watchpoints for every thread |
+| `*BootLog` | `*BootLog [-Last <n>] [<text>]` | Lists the kernel's log as kept in memory (the boot's first MB and the last MB since, the same bytes BOOTLOG.TXT gets): every line, or those holding the text; with `-Last`, only the last n. Reads back what the boot said on any board, through rd, with no serial line and no BOOTLOG.TXT |
 | `*Reboot` | `*Reboot [-hang]` | Restarts; `-hang` stops the watchdog's pats instead |
 | `*Configure Watchdog` | `*Configure Watchdog <seconds> \| Off` | The watchdog's count |
 | `*SafeMode` | `*SafeMode` | Restarts in safe mode for one start: only the ROM's modules start, none is loaded from a file, and RemoteDebug does not listen. For administrators; `safemode` in `cmdline.txt` does the same at every start |
