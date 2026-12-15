@@ -352,12 +352,32 @@ client, answered by `keyringd` (`Doc/Plans/Keyring` 5).
 
 **Scanning: SANE.** `recipes/sane-backends` (libsane, scanimage, saned).
 
-**File dialogues.** There is no RISC OS save-box or portal integration
-for Linux programs: the launcher sets `GTK_USE_PORTAL=0`, so GTK programs
-use GTK's own file chooser on POSIX names, which include every mounted
-disc as `/FSNAME/DiscName`. Files reach a program by being dropped on
-its icon in a Filer window (the launcher passes them as POSIX names) and
-through Wayland drag and drop.
+**File dialogues.** The WaylandServer serves the published file chooser portal
+(org.freedesktop.portal.FileChooser, version 3; `Sources/Desktop/WaylandServer/c/portal`)
+as RISC OS Save and Open boxes: the Save box is 5.30's Toolbox "Save as" and works by
+Message_DataSave to a Filer window; the Open box takes a file dropped on it and has
+Browse. `!UnixGUI`'s launcher sets `GTK_USE_PORTAL=1` when the portal is on the session
+bus and `UNIXGUI_PORTAL` is not 0, so GTK 3's GtkFileChooserNative and GTK 4's dialogs
+use it; the GTK module `riscos-gtk-chooser` (`Ports/recipes/riscos-gtk-chooser`, added
+to `GTK_MODULES` by the launcher) turns GTK 3's own GtkFileChooserDialogs into portal
+calls too. With `UNIXGUI_PORTAL=0`, or no portal, GTK's own dialogs are used, on POSIX
+names, which include every mounted disc as `/FSNAME/DiscName`.
+
+**Drag and drop between Linux and RISC OS programs** (`c/server`). A file dragged from
+the Filer onto a Linux window (Message_DataLoad), or data from a RISC OS program's Save
+box (Message_DataSave, answered with `<Wimp$Scrap>`), is dropped the Wayland way, as a
+`text/uri-list` offer. A Linux program's drag becomes a RISC OS drag; let go over a
+RISC OS window, the first file or the text is given by Message_DataSave. Files dropped on
+a program's icon in a Filer window reach it as POSIX names.
+
+**Menu bars as RISC OS menus** (`c/appmenu`). Menu over a Linux window opens the
+program's menu bar as a Wimp menu, read over the session bus from the published
+com.canonical.dbusmenu or org.gtk.Menus interfaces; Adjust keeps it open, as RISC OS
+menus stay.
+
+**WaylandServer_Log** (&81E80) puts R0's line on the serial log, never the screen, for
+the server program. `*WaylandServer [Start | Stop | Status | Desktop On|Off |
+Keymap <name>|Auto]` controls the server.
 
 **GPU.** `recipes/mesa` is Mesa 25.2.8 with softpipe, vc4 (Raspberry Pi,
 through the V3D module's `/dev/dri/renderD128`,

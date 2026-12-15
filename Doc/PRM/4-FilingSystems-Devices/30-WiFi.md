@@ -88,6 +88,7 @@ SMP-safe. Programs may call all of them. An **administrator** is root
 | WiFi_Networks | &81CD0 | R0 reason: 0 enumerate (R1 index, R2 44-byte buffer: name[36], uid, flags; out R1 next or -1); 1 remember (R1 name, R2 passphrase or PMK, R3 bit 0 auto, bit 1 PMK); 2 forget (adder or administrator); 3 move (R2 new place; administrator); 4 AutoJoin (R1 -1 read, 0/1 set: administrator); 5 set flags | Changes are written before return (&81CDB if not) |
 | WiFi_Off | &81CD1 | | Leaves, link down, chip powered off (administrator) |
 | WiFi_Hotspot | &81CD2 | R0 0 off; 1 on (R1 name, R2 passphrase or 0, R3 channel or 0); 2 status | for 2: R0 state, R1 clients, R2 name, R3 channel, R4 reason text, R5 capabilities |
+| WiFi_P2P | &81CD3 | Wi-Fi Direct beside the joined network (`c/p2p`; `Doc/Plans/Casting` P.4). R0 reason: 0 on (R1 name, R2, R3 capabilities); 1 off; 2 find (R1 seconds); 3 stop; 4 read peer (R1 index, R2 buffer, R3 size); 5 find a peer by address (R1, R2 buffer, R3 size); 6 connect (R1 address, R2 method, R3 PIN, R4 group owner wanted); 7 disconnect; 8 status; 9 the Wi-Fi Display element (R1, R2 length); 10 listen (R1 seconds). Reasons other than 4, 5 and 8 are an administrator's | 4: R1 next index or -1 |
 
 **Errors a program may test for:**
 
@@ -114,6 +115,8 @@ SMP-safe. Programs may call all of them. An **administrator** is root
 | `*WiFiLeave` | Leave the network |
 | `*WiFiHotspot [On <name> [<passphrase>\|- [<channel>]] \| Off \| Status]` | Access point |
 | `*WiFiTest [-drop]` | Self-tests |
+| `*WiFiP2P [On [<name>] \| Off \| Find [<s>] \| Listen [<s>] \| Stop \| Peers \| Connect <address> [PBC\|PIN [<pin>]] [GO] \| Disconnect \| Status]` | Wi-Fi Direct (P2P), beside the joined network; Cast uses it for Miracast |
+| `*Desktop_WiFi` | Starts the Wi-Fi icon-bar helper (the desktop does this) |
 | `*Desktop_WiFi` | The !WiFi icon bar helper |
 
 ## Service calls

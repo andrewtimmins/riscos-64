@@ -49,6 +49,9 @@ flowchart LR
 
 ### Interfaces
 
+- The DCI 4 drivers in the tree: EtherUSB (USB Ethernet), EtherGEM (the Pi 5's Gigabit
+  Ethernet through RP1, `*EtherGEMInfo`), VirtioNet (QEMU, `*VirtioNetInfo`), WiFi (volume
+  4) and WireGuard (chapter 7). Each shows its address, link and frame counts.
 - Every DCI 4 driver unit becomes an interface named from its
   `dib_name` and `dib_unit`, for example:
   - `ej0`: USB Ethernet;

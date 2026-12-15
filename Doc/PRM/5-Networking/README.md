@@ -29,6 +29,7 @@ Entries are marked **5.30** (unchanged: see the RISC OS 5.30 PRM),
 | 7 | [WireGuard](07-WireGuard.md) | The VPN module, its routes and DNS, SWIs and commands |
 | 8 | [Other network services](08-Other-Services.md) | MimeMap, NetTime, NetPrinters |
 | 9 | [Programmer notes](09-Programmer-Notes.md) | Choosing an interface, rules for network modules, DCI 4 without MbufManager, descriptors from module handles |
+| 10 | [Phones, casting and remote desktop](10-Phones-Casting-RDP.md) | PhoneLink (&83100), ADB (&83140), Cast (&83080), RDPServer (&83300), `*MachineName` |
 
 ## What has full register-level entries
 
