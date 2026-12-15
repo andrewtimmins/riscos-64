@@ -199,7 +199,7 @@ handlers); any other `dlopen` is refused in a static program.
 ### Building a module
 
 Modules link KernelLib, not CLib (`Sources/Lib/KernelLib/ReadMe`). The
-pattern, from `Sources/Windows/WindowsSubsystem/GNUmakefile`:
+pattern, from `Sources/WindowsSubsystem/GNUmakefile`:
 
 1. `cmhg -I <KernelLib>/work/inc -o work/o/<Name>Hdr.s -d work/o/<Name>Hdr.h cmhg/<Name>Hdr`:
    the module header, tables and veneers as GNU assembler, and the C
@@ -252,7 +252,7 @@ fontconfig) pass them explicitly in their recipes (`Sources/Ports/ReadMe`,
 - Put strings the Wimp keeps pointers to in `appspace_malloc` memory or
   static arrays.
 - A module that sets `module-is-smp-safe` must protect its own state
-  with its own spinlocks or atomics; see `Sources/Linux/LinuxSubsystem/c/module`
+  with its own spinlocks or atomics; see `Sources/LinuxSubsystem/c/module`
   for a small example.
 
 ## Related

@@ -10,7 +10,7 @@ of LinuxSubsystem. The Windows program is a PE image that Wine maps
 inside its own task. Wine draws through its Wayland driver on the
 WaylandServer.
 
-The WindowsSubsystem module (`Sources/Windows/WindowsSubsystem`, in ROM
+The WindowsSubsystem module (`Sources/WindowsSubsystem`, in ROM
 on both boards: `Images/BCM2837/GNUmakefile`, `Images/RK3399/GNUmakefile`)
 is RISC OS's side: file types, double-click, `*WinRun` and `*WinStatus`.
 It contains no Wine code.
@@ -43,7 +43,7 @@ flowchart LR
 
 ### What the module does
 
-From `Sources/Windows/WindowsSubsystem/c/module` and `c/types`:
+From `Sources/WindowsSubsystem/c/module` and `c/types`:
 
 - At initialisation it sets `File$Type_FD9` (MSDOSexe) and
   `Alias$@RunType_FD9` to `WimpTask WinRun %*0`, so double-clicking a
@@ -229,7 +229,7 @@ Errors:
 | &82002 | NotARM | <file> is a Windows program for <machine>, and only ARM64 Windows programs run yet |
 | &82003 | TooLong | The command line is too long |
 
-Source: `Sources/Windows/WindowsSubsystem/c/module`,
+Source: `Sources/WindowsSubsystem/c/module`,
 `Resources/UK/Messages`.
 
 ### *WinStatus
@@ -257,6 +257,6 @@ x86 need an emulator that does not exist yet.
 
 ## Related
 
-- `Sources/Windows/WindowsSubsystem/ReadMe`, `Doc/Plans/WindowsSubsystem`.
+- `Sources/WindowsSubsystem/ReadMe`, `Doc/Plans/WindowsSubsystem`.
 - [Chapter 5](05-LinuxSubsystem.md): the glibc front door Wine runs on.
 - [Chapter 1](01-ChoosingAPath.md): when to choose Windows.

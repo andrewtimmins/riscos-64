@@ -13,7 +13,7 @@ all: work/hello.exe work/winhello.exe work/wintone.exe work/wingpu.exe
 # (Configure c.winereg), shell links, icons to sprites, $.Apps.Windows from
 # shortcuts and !AppStore's Windows catalogue (test_win.py).  DL: a
 # directory holding the catalogue's downloads, for their checks too.
-WS  := ../../../../Windows/WindowsSubsystem
+WS  := ../../../../WindowsSubsystem
 CFG := ../../../../SystemRes/DesktopBoot/Configure
 .PHONY: hosttest
 hosttest: work/hosttest work/papertest

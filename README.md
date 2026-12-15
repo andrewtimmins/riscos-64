@@ -292,7 +292,7 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 
 ### LinuxSubsystem
 
-- A relocatable module (`Sources/Linux/LinuxSubsystem`) that runs **Linux AArch64 binaries**. The kernel recognises a Linux program (the ELF's ABI tag) and routes its system calls to the module, which answers them with CLib's own POSIX translation: files, sockets, threads, signals and the terminal behave as they do for native programs.
+- A relocatable module (`Sources/LinuxSubsystem`) that runs **Linux AArch64 binaries**. The kernel recognises a Linux program (the ELF's ABI tag) and routes its system calls to the module, which answers them with CLib's own POSIX translation: files, sockets, threads, signals and the terminal behave as they do for native programs.
 - **Static programs** run directly. **Dynamic glibc programs** run as native tasks on CLib's glibc-compatible loader, with Debian's libraries held in `!Unix` and `!UnixGUI`.
 - **Wayland and X.** Our own Wayland server is part of the desktop (`Sources/Desktop/WaylandServer`): xdg shell, decorations, popups as menus, subsurfaces, the clipboard, input and resizing. **Xwayland** runs X11 programs. GTK 3, Qt 6, SDL 2 and Electron-style programs work on top.
 - **A Unix tree.** `!Unix` is `/usr` for programs: coreutils, bash and dash, GCC, git, Python 3, Perl, Neovim and the rest of a developer's environment; `!UnixGUI` carries the GUI runtime. Each Linux GUI program lives in `$.Apps.Linux` as an application you can double-click.
@@ -303,7 +303,7 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 
 ### Windows programs (Wine)
 
-- **WindowsSubsystem** (`Sources/Windows/WindowsSubsystem`) runs **Windows ARM64 programs** through Wine (Debian's, unchanged). Double-clicking an `.exe` or `.msi` starts it; installed programs appear as applications in `$.Apps.Windows`. A Wine Configure page sets the Windows version and per-program settings.
+- **WindowsSubsystem** (`Sources/WindowsSubsystem`) runs **Windows ARM64 programs** through Wine (Debian's, unchanged). Double-clicking an `.exe` or `.msi` starts it; installed programs appear as applications in `$.Apps.Windows`. A Wine Configure page sets the Windows version and per-program settings.
 - x86 and x86-64 Windows programs are refused by name for now; they need an x86 emulation layer, which is planned.
 
 ### Virtual machines (in preview)

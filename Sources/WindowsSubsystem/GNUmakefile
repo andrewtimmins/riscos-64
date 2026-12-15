@@ -16,11 +16,11 @@
 # WindowsSubsystem: Windows ARM64 programs run by Wine (Doc.Plans.
 # WindowsSubsystem; ReadMe).  The module and its Messages in ResourceFS.
 
-include ../../../Tools/mk/aarch64.mk
+include ../../Tools/mk/aarch64.mk
 
-TOOLS    := ../../../Tools
+TOOLS    := ../../Tools
 BIN      := $(TOOLS)/work/bin
-KERNELLIB := ../../Lib/KernelLib
+KERNELLIB := ../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module types

@@ -131,7 +131,7 @@ mechanisms, chosen by the kernel as it loads the program
 - A **static** Linux program (EI_OSABI 3, Linux's ABI tag note, Go's
   build id note, or fixed at a non-RISC OS address) is claimed for the
   LinuxSubsystem module, whose helper answers every system call with
-  CLib's own translation (`Sources/Linux/LinuxSubsystem/ReadMe`).
+  CLib's own translation (`Sources/LinuxSubsystem/ReadMe`).
 
 Desktop applications are laid out as `$.Apps.Linux.!App` by
 `Sources/Ports/apps/mkdebapp` on the host, or by `!AppStore` on the
@@ -169,7 +169,7 @@ WaylandServer ([Chapter 6](06-WindowsSubsystem.md)).
   (PuTTY, Notepad++, 7-Zip are in the AppStore's Windows catalogue,
   `Sources/Ports/apps/AppStore/wincatalogue`).
 - **Cons.** ARM64 only. x86-64 and 32-bit x86 programs are refused by
-  name; there is no x86 emulator (`Sources/Windows/WindowsSubsystem/c/module`).
+  name; there is no x86 emulator (`Sources/WindowsSubsystem/c/module`).
   Direct3D is left out of `!Win` (no GL for wined3d yet,
   `Sources/Ports/apps/Win/mkwin`). Each person has their own Wine prefix,
   made at first run.

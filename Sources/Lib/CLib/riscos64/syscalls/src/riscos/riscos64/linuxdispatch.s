@@ -5,7 +5,7 @@
 // SIMD registers are saved below it, since the C code may use them, and
 // put back before OS_Subsystem 7 (Resume) carries the program on with the
 // block's registers, X0 the answer.  As LinuxSubsystem's helper's
-// helper_dispatch (Sources.Linux.LinuxSubsystem helper s.start).
+// helper_dispatch (Sources.LinuxSubsystem helper s.start).
 
 .global __riscos_linux_dispatch
 .hidden __riscos_linux_dispatch

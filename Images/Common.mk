@@ -68,7 +68,7 @@ COMMON_CORE := \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Desktop/Free:Free \
   Programmer/Obey:Obey Programmer/BootCmds:BootCmds Programmer/Users:Users \
   Programmer/Scheduler:Scheduler Programmer/Squash:Squash Programmer/Translator:Translator \
-  Linux/LinuxSubsystem:LinuxSubsystem Windows/WindowsSubsystem:WindowsSubsystem \
+  LinuxSubsystem:LinuxSubsystem WindowsSubsystem:WindowsSubsystem \
   Programmer/Keyring:Keyring FileSys/FSExtend:FSExtend FileSys/FSXDemo:FSXDemo \
   Programmer/DDEUtils:DDEUtils Desktop/SpellCheck:SpellCheck \
   Utilities/Terminal:Terminal Utilities/Dash:Dash \

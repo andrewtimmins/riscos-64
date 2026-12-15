@@ -21,12 +21,12 @@
 # library, for the self-test.  The helper and LinuxTest are in the
 # module's own ResourceFS files, beside its Messages.
 
-include ../../../Tools/mk/aarch64.mk
+include ../../Tools/mk/aarch64.mk
 
-TOOLS    := ../../../Tools
+TOOLS    := ../../Tools
 BIN      := $(TOOLS)/work/bin
-KERNELLIB := ../../Lib/KernelLib
-KERNEL   := ../../Kernel
+KERNELLIB := ../Lib/KernelLib
+KERNEL   := ../Kernel
 WORK     := work
 OBJ      := $(WORK)/o
 RES      := $(WORK)/res

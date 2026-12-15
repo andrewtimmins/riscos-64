@@ -7,7 +7,7 @@ arm64 programs and libraries as Debian ships them, and static Linux
 programs such as Go binaries. Nothing of Linux or glibc is in the tree;
 only Linux's published ABI facts (system-call numbers, structure layouts,
 flag values) and glibc's symbol names and versions are used
-(`Sources/Linux/LinuxSubsystem/ReadMe`, "Licence"; `Sources/Lib/CLib/ReadMe`,
+(`Sources/LinuxSubsystem/ReadMe`, "Licence"; `Sources/Lib/CLib/ReadMe`,
 "glibc's front door").
 
 There are three mechanisms, and which one applies is decided by the
@@ -98,7 +98,7 @@ sequenceDiagram
     K-->>P: carries on at PC, every register but X0 as it was
 ```
 
-Source: `Sources/Linux/LinuxSubsystem/c/module` (`linux_syscall`),
+Source: `Sources/LinuxSubsystem/c/module` (`linux_syscall`),
 `helper/start.s`, `helper/helper.c` (`helper_syscall`). The helper starts
 first: it relocates itself, calls LinuxSubsystem_Attach with the address
 of its table, and jumps to the program's entry with Linux's start
@@ -458,7 +458,7 @@ magic or version, or the table cannot be read).
 
 May be called from a Linux task only. SMP-safe (`module-is-smp-safe`);
 the table address is kept in the task's per-task subsystem data, so
-tasks do not interfere. Source: `Sources/Linux/LinuxSubsystem/c/module`
+tasks do not interfere. Source: `Sources/LinuxSubsystem/c/module`
 (`attach`).
 
 ### LinuxSubsystem_SelfTest (SWI &81F81)
@@ -513,7 +513,7 @@ Writes each Linux system call the task makes, its number, first six
 arguments and PC, to the log (the serial port). Up to 8 tasks may be
 traced at once; a task's trace ends when it ends.
 
-Source for both: `Sources/Linux/LinuxSubsystem/cmhg/LinuxSubsystemHdr`,
+Source for both: `Sources/LinuxSubsystem/cmhg/LinuxSubsystemHdr`,
 `c/module` (`status`, `trace`).
 
 ## Programmer notes
@@ -531,7 +531,7 @@ Source for both: `Sources/Linux/LinuxSubsystem/cmhg/LinuxSubsystemHdr`,
 
 ## Related
 
-- `Sources/Linux/LinuxSubsystem/ReadMe`, `Sources/Lib/CLib/ReadMe`,
+- `Sources/LinuxSubsystem/ReadMe`, `Sources/Lib/CLib/ReadMe`,
   `Doc/Plans/LinuxBinaries`, `Doc/Plans/LinuxSubSystem` (plans; the code
   wins).
 - [Chapter 6](06-WindowsSubsystem.md): Wine is a dynamic glibc program

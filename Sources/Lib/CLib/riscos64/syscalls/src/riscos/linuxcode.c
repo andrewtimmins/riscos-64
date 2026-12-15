@@ -16,7 +16,7 @@
  * read and a read through the library are one call, with one answer.
  *
  * This is what LinuxSubsystem's helper does for a static Linux program
- * (Sources.Linux.LinuxSubsystem helper c.helper), but with nothing in
+ * (Sources.LinuxSubsystem helper c.helper), but with nothing in
  * front of CLib's code: here the program is a musl or glibc-mode program
  * on this very library, its TLS is the library's, and its threads are the
  * library's threads, so every call CLib answers is answered as for our
