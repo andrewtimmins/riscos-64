@@ -1,5 +1,8 @@
 # Btrfs
 
+State at 15/12/2026: Built: the Btrfs module (Sources/FileSys/Btrfs), read
+and write; see PRM 4.17.
+
 Andy, 11/12/2026: Btrfs support as a filing system.  A format driver
 module on the VFS core, beside ExtFS, UFS, FatFS and NTFS
 (`Sources/FileSys/Btrfs`).  Filing system name **Btrfs**, number **165**

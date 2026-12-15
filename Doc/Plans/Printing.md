@@ -1,5 +1,8 @@
 # Printing
 
+State at 15/12/2026: Built: PDriver as PDF, PrintSpool and the back ends;
+see PRM 3.7.
+
 05/12/2026 (tprint1, plan approved by Andy at ~01:50).  The facts about
 RISC OS 5.30's printing that this rests on are in Doc.Plans.Printing-530.md.
 

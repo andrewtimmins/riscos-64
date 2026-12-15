@@ -1,5 +1,8 @@
 # UFS: UFS1 and UFS2
 
+State at 15/12/2026: Built: the UFS module (Sources/FileSys/UFS); see PRM
+4.14.
+
 Andy, 10/12/2026: "can we add UFS to our filing system support please?
 UFS - can we support all versions of UFS... !configures disc will need to
 be updated too... oh and make sure its been updated for ext as well please."

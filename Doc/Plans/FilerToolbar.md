@@ -1,5 +1,9 @@
 # Filer toolbar, menu review and Properties window
 
+State at 15/12/2026: Built: *Filer_Toolbar and the toolbar (Filer
+c.toolbar), the Properties window (*FilerProperties) and Users_AdminFileOp;
+see PRM 3.6 and 1.14.
+
 Status: APPROVED by Andy 10/12/2026 (answers in section 8); build not started. Mock-ups: Doc/Plans/FilerToolbarMockups/ (copies in
 /projects/riscos-64/Backups/filer-mockups/; `mkmockups.py` redraws them in
 the Paper theme with the subtle warm focused title, plus one Classic).

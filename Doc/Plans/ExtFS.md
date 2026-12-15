@@ -1,5 +1,8 @@
 # ExtFS: ext2, ext3 and ext4
 
+State at 15/12/2026: Built: the ExtFS module (Sources/FileSys/ExtFS); see
+PRM 4.14.
+
 Andy, 09/12/2026: "we need to support ext3/ext4 - can we implement ExtFS
 please".  A format driver module on the VFS core, beside FatFS and NTFS
 (`Sources/FileSys/ExtFS`).  Filing system name ExtFS, number 163 (free in

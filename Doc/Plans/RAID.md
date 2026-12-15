@@ -1,6 +1,9 @@
 Software RAID
 =============
 
+State at 15/12/2026: Built: the RAID module (Sources/HWSupport/RAID, SWIs
+&831C0); see PRM 4.16.
+
 Andy, 09/12/2026: "yeah lets implement software raid... add the required
 changes to the !configure pages (for raid setup/management, etc)".
 Written 09/12/2026 by traid.  Licence: Apache 2.0.  Written from the

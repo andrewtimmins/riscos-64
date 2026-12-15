@@ -1,5 +1,8 @@
 # Hypervisor and virtual machines (10/12/2026, branch thyp)
 
+State at 15/12/2026: Built: OS_Hypervisor (&91) and !VMs; see PRM 1.11 and
+Doc.Interface.Hypervisor.
+
 Andy approved the plan on 10/12/2026 ("lets make a start on this").  This
 document is Phase 0 of it: the design, complete enough to build from.  Phase 1
 (RiscOS-64 as a guest on QEMU's `virt` machine) is built and its status is in
