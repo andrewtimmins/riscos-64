@@ -63,8 +63,14 @@ static const usbd_driver_t *const drivers[] = { &uhub_driver, &ukbd_driver, &ums
                                                 &qmi_driver, &ucons_driver, &uaudio_driver };
 #define DRIVERS (sizeof drivers / sizeof drivers[0])
 
-/* The most of a configuration descriptor that is kept. */
-#define CDESC_MAX 1024u
+/* All of a configuration descriptor is kept, as Linux's
+ * usb_get_configuration reads wTotalLength bytes (drivers/usb/core/
+ * config.c; 16 bits, USB 2.0 table 9-10).  Until 15/12/2026 only the
+ * first 1024 bytes were, which cut a Logitech StreamCam's (&046D &0893)
+ * off part way through its MJPEG frame descriptors: its streaming
+ * interface's alternate settings 1 to n, every isochronous endpoint, and
+ * its audio interfaces were never seen, and the camera was taken for a
+ * bulk one with no endpoint. */
 
 static usbd_device_t *devices;
 static uint8_t        addresses[128];       /* which are taken; 0 is everybody's */
@@ -366,6 +372,120 @@ void *usb_isoc_mem_alloc(unsigned bytes, uint64_t *bus);
 void  usb_isoc_mem_free(void *at);
 #define ISOC_MEM_BYTES (33u * 7u * 4096u)   /* c.ehci: 32 iTDs' 7 pages, and the iTDs */
 
+/* --- isochronous streams of transfers ------------------------------------ */
+
+/* A controller with isochronous transfers but no stream of its own (the
+ * xHCI, the DWC: h.usbhc isoc_start NULL) streams as Linux's uvcvideo
+ * does (drivers/media/usb/uvc/uvc_video.c, uvc_video_start_transfer and
+ * uvc_video_complete): UVC_URBS transfers of UVC_MAX_PACKETS packets
+ * each kept queued (uvcvideo.h: 5 and 32), each packet the endpoint's
+ * max packet times its transactions a microframe; as each comes back its
+ * packets go to the callback in order and it is queued again.  The
+ * packets live in the pipe's isoc_mem (the shared 256 KB of c.usb could
+ * not hold 5 x 32 x 3 KB); each transfer's setup block stays in the
+ * shared memory, where usbd_free_xfer gives it back. */
+#define STREAM_XFERS   5u
+#define STREAM_PACKETS 32u
+
+typedef struct {
+  usbd_xfer_t      *xfer[STREAM_XFERS];
+  usbd_isoc_frame_t frames[STREAM_XFERS][STREAM_PACKETS];
+  unsigned          packet;               /* bytes a packet: max packet x mult */
+  volatile int      busy;                 /* transfers queued or being handed back */
+} isoc_stream_t;
+
+static void stream_done(usbd_xfer_t *x, void *priv, int status)
+{
+  usbd_pipe_t   *p = priv;
+  isoc_stream_t *st = p->isoc_stream;
+  const uint8_t *at = x->buffer;
+
+  if (status != USBD_CANCELLED && !p->closing) {
+    for (unsigned i = 0; i < x->nframes; i++) {
+      unsigned n = x->frames[i].actual;
+      int      s = x->frames[i].status;
+      p->isoc_packets++;
+      if (s != USBD_NORMAL_COMPLETION) {
+        p->isoc_errors++;
+        s = USBD_IOERROR;
+      }
+      p->isoc_bytes += n;
+      if (p->isoc_callback != NULL)
+        p->isoc_callback(p->isoc_priv, at, s == USBD_NORMAL_COMPLETION ? n : 0, s);
+      at += x->frames[i].length;
+    }
+    for (unsigned i = 0; i < x->nframes; i++)
+      x->frames[i].length = (uint16_t)st->packet;
+    usbd_setup_isoc_xfer(x, p, p, x->frames, x->nframes, 0, stream_done);
+    if (usbd_transfer(x) == USBD_IN_PROGRESS) {
+      if (p->closing)
+        hcd_abort(x, USBD_CANCELLED);     /* closed meanwhile: it comes back here */
+      return;                             /* still the stream's */
+    }
+    p->isoc_missed += x->nframes;
+  }
+  __atomic_sub_fetch(&st->busy, 1, __ATOMIC_RELEASE);   /* the last look at it */
+}
+
+/* With the pipe aborted: its transfers freed once every one has come
+ * back (a transfer may sit on the controller's done list a moment after
+ * the abort, c.xhci deliver); one that never does is left, not freed. */
+static void stream_free(usbd_pipe_t *p)
+{
+  isoc_stream_t *st = p->isoc_stream;
+
+  if (st == NULL)
+    return;
+  for (unsigned long until = now_cs() + 20;
+       __atomic_load_n(&st->busy, __ATOMIC_ACQUIRE) > 0 && (long)(now_cs() - until) < 0;)
+    hcd_poll();
+  p->isoc_stream = NULL;
+  if (__atomic_load_n(&st->busy, __ATOMIC_ACQUIRE) > 0)
+    return;
+  for (unsigned i = 0; i < STREAM_XFERS; i++)
+    if (st->xfer[i] != NULL) {
+      st->xfer[i]->size = 512u;           /* what usbd_alloc_xfer(dev, 0) gave */
+      usbd_free_xfer(st->xfer[i]);
+    }
+  free(st);
+}
+
+static int stream_start(usbd_pipe_t *p)
+{
+  isoc_stream_t *st = calloc(1, sizeof *st);
+  unsigned       packet = p->max_packet * p->isoc_mult, each = STREAM_PACKETS * packet;
+  unsigned       bytes = (STREAM_XFERS * each + 4095u) & ~4095u;
+
+  if (st == NULL)
+    return USBD_NOMEM;
+  st->packet = packet;
+  p->isoc_stream = st;
+  p->isoc_mem = usb_isoc_mem_alloc(bytes, &p->isoc_mem_bus);
+  if (p->isoc_mem == NULL)
+    return USBD_NOMEM;
+  p->isoc_mem_size = bytes;
+  for (unsigned i = 0; i < STREAM_XFERS; i++) {
+    usbd_xfer_t *x = usbd_alloc_xfer(p->device, 0);
+    if (x == NULL)
+      return USBD_NOMEM;
+    st->xfer[i] = x;
+    x->buffer = p->isoc_mem + (size_t)i * each;
+    x->buffer_dma = p->isoc_mem_bus + (uint64_t)i * each;
+    x->size = each;
+  }
+  for (unsigned i = 0; i < STREAM_XFERS; i++) {
+    for (unsigned k = 0; k < STREAM_PACKETS; k++)
+      st->frames[i][k].length = (uint16_t)packet;
+    usbd_setup_isoc_xfer(st->xfer[i], p, p, st->frames[i], STREAM_PACKETS, 0, stream_done);
+    __atomic_add_fetch(&st->busy, 1, __ATOMIC_ACQ_REL);
+    if (usbd_transfer(st->xfer[i]) != USBD_IN_PROGRESS) {
+      __atomic_sub_fetch(&st->busy, 1, __ATOMIC_RELEASE);
+      return USBD_INVAL;                  /* no isochronous transfers on this controller */
+    }
+  }
+  return USBD_NORMAL_COMPLETION;
+}
+
 int usbd_open_pipe_isoc(usbd_interface_t *iface, unsigned endpoint, void *priv,
                         usbd_isoc_callback *callback, usbd_pipe_t **pipe)
 {
@@ -386,6 +506,15 @@ int usbd_open_pipe_isoc(usbd_interface_t *iface, unsigned endpoint, void *priv,
     p->isoc_mult = 3u;
   p->isoc_callback = callback;
   p->isoc_priv = priv;
+  if (!hcd_isoc_streams(p)) {
+    status = stream_start(p);
+    if (status != USBD_NORMAL_COMPLETION) {
+      usbd_close_pipe(p);
+      return status;
+    }
+    *pipe = p;
+    return USBD_NORMAL_COMPLETION;
+  }
   p->isoc_mem = usb_isoc_mem_alloc(ISOC_MEM_BYTES, &p->isoc_mem_bus);
   if (p->isoc_mem == NULL) {
     usbd_close_pipe(p);
@@ -429,6 +558,7 @@ void usbd_close_pipe(usbd_pipe_t *pipe)
   if (pipe->repeat != NULL && pipe->repeat->done && pipe->repeat->next == NULL)
     usbd_free_xfer(pipe->repeat);
   pipe->repeat = NULL;
+  stream_free(pipe);                      /* its transfers came back cancelled above */
   if (pipe->isoc_mem != NULL) {
     usb_isoc_mem_free(pipe->isoc_mem);   /* the controller has let go (hcd_pipe_close) */
     pipe->isoc_mem = NULL;
@@ -661,7 +791,7 @@ int usbd_set_config_index(usbd_device_t *dev, unsigned index)
     return status;
   if (got < sizeof head || head.total < sizeof head)
     return USBD_SHORT_XFER;
-  total = head.total > CDESC_MAX ? CDESC_MAX : head.total;
+  total = head.total;
   cdesc = malloc(total);
   if (cdesc == NULL)
     return USBD_NOMEM;
@@ -693,7 +823,7 @@ bool usbd_config_has_class(usbd_device_t *dev, unsigned index, unsigned cls, uns
   if (usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, index, &head, sizeof head, &got) !=
           USBD_NORMAL_COMPLETION || got < sizeof head || head.total < sizeof head)
     return false;
-  total = head.total > CDESC_MAX ? CDESC_MAX : head.total;
+  total = head.total;
   if ((cdesc = malloc(total)) == NULL)
     return false;
   if (usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, index, cdesc, total, &got) ==
@@ -926,7 +1056,7 @@ int usbd_new_device_try(usbd_device_t *parent, unsigned port, unsigned speed,
     usb_configuration_descriptor_t head;
     status = usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, 0, &head, sizeof head, &got);
     if (status == USBD_NORMAL_COMPLETION && got >= sizeof head && head.total >= sizeof head) {
-      unsigned total = head.total > CDESC_MAX ? CDESC_MAX : head.total;
+      unsigned total = head.total;
       dev->cdesc = malloc(total);
       if (dev->cdesc != NULL &&
           usbd_get_descriptor(dev, USB_DESC_CONFIGURATION, 0, dev->cdesc, total, &got) ==
