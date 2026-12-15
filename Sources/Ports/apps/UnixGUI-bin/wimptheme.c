@@ -30,7 +30,21 @@
  *
  * Exit status 1, nothing printed, when the Wimp cannot be asked (no
  * desktop, or a Wimp without reason 64): the launcher then goes by the
- * PosixEnv$ variables alone, as before. */
+ * PosixEnv$ variables alone, as before.
+ *
+ * "wimptheme -font" prints the desktop font instead, as a Pango font
+ * name, for the Linux programs' own while the desktop is Classic:
+ *
+ *   Homerton 11.25
+ *
+ * from Wimp_ReadSysInfo 8 (the desktop font's handle, 0 the System font)
+ * and Font_ReadDefn (its identifier and size).  The family is the
+ * identifier's first part and the style the rest, RISC OS's Medium being
+ * the regular weight, as bin/riscosfonts names the faces it writes for
+ * fontconfig (UnixGUI-bin/riscosfonts.c).  The size is in Pango's
+ * points, at its 96 to the inch, for the same height on the screen as
+ * the desktop's at RISC OS's 90 (two OS units, 1/180 inch, a pixel).
+ * Exit status 1, nothing printed, for the System font or no answer. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,10 +99,48 @@ static int linux_too(void)
   return on;
 }
 
-int main(void)
+#define Font_ReadDefn    0x40083
+
+static int desktop_font(void)
+{
+  long  r[10];
+  char  id[256], out[300] = "";
+  char *dot, *w;
+  long  size16;
+
+  riscos_clear_regs(r);
+  r[0] = 8;
+  if ((riscos_swi(Wimp_ReadSysInfo | RISCOS_X_BIT, r) & RISCOS_FLAG_V) || r[0] <= 0)
+    return 1;
+  r[1] = (long)id;
+  r[3] = 0;
+  if (riscos_swi(Font_ReadDefn | RISCOS_X_BIT, r) & RISCOS_FLAG_V)
+    return 1;
+  size16 = r[2];
+  id[sizeof id - 1] = 0;
+  for (char *p = id; *p; p++)
+    if (*p < 32) { *p = 0; break; }
+  if (id[0] == 0 || size16 <= 0)
+    return 1;
+  dot = strchr(id, '.');
+  if (dot != NULL)
+    *dot++ = 0;
+  snprintf(out, sizeof out, "%s", id);
+  for (w = dot != NULL ? strtok(dot, ".") : NULL; w != NULL; w = strtok(NULL, "."))
+    if (strcmp(w, "Medium") != 0 && strcmp(w, "Regular") != 0)
+      snprintf(out + strlen(out), sizeof out - strlen(out), " %s", w);
+  /* 1/16 point at 90 to the inch, in points at 96: 90/(16*96) = 15/256 */
+  printf("%s %ld.%02ld\n", out, size16 * 15 / 256, (size16 * 15 % 256) * 100 / 256);
+  return 0;
+}
+
+int main(int argc, char **argv)
 {
   long          r[10];
   unsigned long flags, accent;
+
+  if (argc > 1 && strcmp(argv[1], "-font") == 0)
+    return desktop_font();
 
   riscos_clear_regs(r);
   r[0] = 64;

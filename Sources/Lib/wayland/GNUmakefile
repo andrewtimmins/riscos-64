@@ -37,7 +37,11 @@
 # wayland-drm.xml (src/egl/wayland/wayland-drm; Copyright 2008-2011
 # Kristian Hoegsberg and Intel, MIT-style, its notice in the generated
 # files), by which Mesa's EGL finds the DRM device the server's GPU
-# buffers come from (Doc.Plans.GPU, "DRM device for Mesa"):
+# buffers come from (Doc.Plans.GPU, "DRM device for Mesa"); and, for
+# Linux programs' menu bars as RISC OS menus (tappmenu, 14/12/2026), our
+# own descriptions of KDE's org_kde_kwin_appmenu (Qt, Firefox) and of
+# GTK's gtk_shell1 version 1 (set_dbus_properties), made as
+# server-decoration's was:
 #
 #   wayland-scanner server-header|client-header|private-code <xml> <out>
 #
@@ -54,11 +58,11 @@ PORT_SOURCES := $(addprefix upstream/src/,connection.c wayland-util.c wayland-os
                 fractional-scale-v1-protocol.c presentation-time-protocol.c \
                 linux-dmabuf-v1-protocol.c server-decoration-protocol.c \
                 riscos-scroll-v1-protocol.c riscos-menu-v1-protocol.c \
-                wayland-drm-protocol.c)
+                wayland-drm-protocol.c kde-appmenu-protocol.c gtk-shell-protocol.c)
 PROTOCOL_HEADERS := wayland-server-protocol.h wayland-client-protocol.h \
                     $(foreach p,xdg-shell viewporter xdg-decoration-unstable-v1 \
                       fractional-scale-v1 presentation-time linux-dmabuf-v1 server-decoration \
-                      riscos-scroll-v1 riscos-menu-v1 wayland-drm,\
+                      riscos-scroll-v1 riscos-menu-v1 wayland-drm kde-appmenu gtk-shell,\
                       $(p)-server-protocol.h $(p)-client-protocol.h)
 PORT_HEADERS := $(foreach h,wayland-server.h wayland-server-core.h wayland-client.h \
                   wayland-client-core.h wayland-util.h,upstream/src/$(h)=$(h)) \

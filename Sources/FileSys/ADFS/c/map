@@ -241,6 +241,7 @@ static _kernel_oserror *object_at_walk(const adfs_disc_t *d, uint32_t address,
 
       if (e != NULL)
         return e;
+      __atomic_add_fetch(&adfs_cache_stats.zone_walks, 1, __ATOMIC_RELAXED);
       if ((e = zone_walk(d, zone, map, looking, &look, &stop)) != NULL)
         return e;
       if (stop)
@@ -293,6 +294,129 @@ static bool collecting(void *context, uint32_t id, uint64_t disc_offset, uint64_
   return false;
 }
 
+/* A window: the fragments of one id from the one that holds offset, as
+ * many as a slot keeps, walked for from the object's home zone. */
+typedef struct {
+  adfs_runs_t *r;
+  uint64_t     offset;
+  uint64_t     seen;                      /* bytes of the object passed over */
+  bool         started, full;
+} window_t;
+
+static bool windowing(void *context, uint32_t id, uint64_t disc_offset, uint64_t bytes)
+{
+  window_t *w = context;
+
+  if (id != w->r->id)
+    return false;
+  if (!w->started) {
+    if (w->offset >= w->seen + bytes) {
+      w->seen += bytes;
+      return false;
+    }
+    w->started = true;
+    w->r->base = w->seen;
+  }
+  if (w->r->count == ADFS_RUN_FRAGS) {
+    w->full = true;
+    return true;
+  }
+  w->r->disc[w->r->count] = disc_offset;
+  w->r->bytes[w->r->count] = bytes;
+  w->r->count++;
+  return false;
+}
+
+/* r (id and gen set, nothing else) made the window that holds offset;
+ * none (r->count 0) if the object ends before it.  The walk stops at
+ * WINDOW_ZONES zones past the one offset is in, full or not: the last
+ * window of an object would otherwise walk every zone of the disc to
+ * learn that nothing more follows (a window not whole only means another
+ * walk for what is past it). */
+#define WINDOW_ZONES 8u
+
+static _kernel_oserror *window_walk(const adfs_disc_t *d, uint32_t start_zone, uint64_t offset,
+                                    adfs_runs_t *r)
+{
+  window_t w = { r, offset, 0, false, false };
+  uint32_t from = 0;
+
+  r->window = true;
+  for (uint32_t n = 0; n < d->zones && !w.full; n++) {
+    if (w.started && n - from >= WINDOW_ZONES)
+      return NULL;                        /* not whole: more may follow */
+    if (!w.started)
+      from = n;
+    uint32_t         zone = (start_zone + n) % d->zones;
+    uint8_t          map[SECTOR_MAX];
+    bool             stop = false;
+    _kernel_oserror *e = zone_read(d, zone, map);
+
+    if (e != NULL)
+      return e;
+    __atomic_add_fetch(&adfs_cache_stats.zone_walks, 1, __ATOMIC_RELAXED);
+    if ((e = zone_walk(d, zone, map, windowing, &w, &stop)) != NULL)
+      return e;
+    r->zones = n + 1u;
+  }
+  r->whole = !w.full;                     /* the object ends in it */
+  return NULL;
+}
+
+/* The slot for r, under runs_lock: a window replaces a window of the same
+ * object (a reader goes on through it), the first fragments replace their
+ * own; else an empty or stale slot, else the least recently used. */
+static void runs_keep(adfs_disc_t *d, adfs_runs_t *r)
+{
+  adfs_runs_t *slot = NULL;
+
+  for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
+    if (d->runs[i].id == r->id && d->runs[i].window == r->window)
+      slot = &d->runs[i];
+  for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
+    if (d->runs[i].id == 0 || d->runs[i].gen != r->gen)
+      slot = &d->runs[i];
+  if (slot == NULL) {
+    slot = &d->runs[0];
+    for (unsigned i = 1; i < ADFS_RUNS; i++)
+      if (d->runs[i].used < slot->used)
+        slot = &d->runs[i];
+  }
+  r->used = ++d->runs_clock;
+  *slot = *r;
+}
+
+/* Where offset is in a kept window of id at gen: true and the answer, or
+ * false (under runs_lock). */
+static bool window_find(adfs_disc_t *d, uint32_t id, uint64_t gen, uint64_t offset,
+                        uint64_t *disc_offset, uint64_t *run, bool *past)
+{
+  for (unsigned i = 0; i < ADFS_RUNS; i++) {
+    adfs_runs_t *w = &d->runs[i];
+    uint64_t     seen;
+
+    if (w->id != id || w->gen != gen || !w->window || offset < w->base)
+      continue;
+    seen = w->base;
+    for (uint32_t k = 0; k < w->count; k++) {
+      if (offset < seen + w->bytes[k]) {
+        *disc_offset = w->disc[k] + (offset - seen);
+        *run = w->bytes[k] - (offset - seen);
+        w->used = ++d->runs_clock;
+        return true;
+      }
+      seen += w->bytes[k];
+    }
+    if (w->whole) {
+      *past = true;                       /* at or after the object's end */
+      *disc_offset = 0;
+      *run = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
 /* Where the byte offset bytes into an object is, on a new map.  The same
  * walk as object_at_walk, zone by zone from the object's home zone, but
  * what each zone said of the object is kept (h.adfs, adfs_runs_t), and
@@ -302,9 +426,10 @@ static bool collecting(void *context, uint32_t id, uint64_t disc_offset, uint64_
  * a word at a time in assembler; this walk is a bit at a time in C, and
  * on the board it was a third of every open, read and close (17/11/2026).
  * Of an object in more fragments than are kept, the first ones are kept
- * and anything past them is walked for as before, from asked, the offset
- * as the caller gave it; offset is it counted from the start of the
- * object, past a shared object's earlier sectors. */
+ * and anything past them is found in a window (h.adfs, adfs_runs_t), one
+ * walk of the map for each ADFS_RUN_FRAGS fragments read in order; asked
+ * is the offset as the caller gave it, offset it counted from the start
+ * of the object, past a shared object's earlier sectors. */
 static _kernel_oserror *object_at_kept(const adfs_disc_t *dc, uint32_t address,
                                        uint64_t asked, uint64_t offset, uint32_t start_zone,
                                        uint64_t *disc_offset, uint64_t *run, bool *past)
@@ -315,10 +440,11 @@ static _kernel_oserror *object_at_kept(const adfs_disc_t *dc, uint32_t address,
   adfs_runs_t  r;
   bool         known = false, walked = false;
 
+  (void)asked;
   __atomic_add_fetch(&adfs_cache_stats.run_finds, 1, __ATOMIC_RELAXED);
   runs_lock(d);
   for (unsigned i = 0; i < ADFS_RUNS; i++)
-    if (d->runs[i].id == id && d->runs[i].gen == gen) {
+    if (d->runs[i].id == id && d->runs[i].gen == gen && !d->runs[i].window) {
       d->runs[i].used = ++d->runs_clock;
       r = d->runs[i];
       known = true;
@@ -348,11 +474,38 @@ static _kernel_oserror *object_at_kept(const adfs_disc_t *dc, uint32_t address,
     if (found)
       break;
     if (r.capped) {
-      /* Past the fragments kept: walked for, as before. */
-      _kernel_oserror *e = object_at_walk(d, address, asked, disc_offset, run, past);
+      /* Past the first fragments: a window kept, or one walked for and
+       * kept.  (Until 14/12/2026 the map was walked for every access.) */
+      adfs_runs_t      w;
+      _kernel_oserror *e;
+      bool             hit;
 
-      if (e != NULL || !walked)
+      *past = false;
+      runs_lock(d);
+      hit = window_find(d, id, gen, offset, disc_offset, run, past);
+      runs_unlock(d);
+      if (hit) {
+        __atomic_add_fetch(&adfs_cache_stats.run_hits, 1, __ATOMIC_RELAXED);
+        break;
+      }
+      memset(&w, 0, sizeof w);
+      w.id = id;
+      w.gen = gen;
+      if ((e = window_walk(d, start_zone, offset, &w)) != NULL)
         return e;
+      runs_lock(d);
+      if (__atomic_load_n(&d->map_gen, __ATOMIC_ACQUIRE) == w.gen)
+        runs_keep(d, &w);
+      runs_unlock(d);
+      if (w.count == 0) {
+        *past = true;
+        *disc_offset = 0;
+        *run = 0;
+      } else {
+        /* offset is in its first fragment, by the walk's making. */
+        *disc_offset = w.disc[0] + (offset - w.base);
+        *run = w.bytes[0] - (offset - w.base);
+      }
       break;
     }
     if (r.whole) {
@@ -385,25 +538,9 @@ static _kernel_oserror *object_at_kept(const adfs_disc_t *dc, uint32_t address,
   }
 
   if (walked) {
-    adfs_runs_t *slot = NULL;
-
     runs_lock(d);
-    if (__atomic_load_n(&d->map_gen, __ATOMIC_ACQUIRE) == r.gen) {
-      for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
-        if (d->runs[i].id == id)
-          slot = &d->runs[i];
-      for (unsigned i = 0; i < ADFS_RUNS && slot == NULL; i++)
-        if (d->runs[i].id == 0 || d->runs[i].gen != r.gen)
-          slot = &d->runs[i];
-      if (slot == NULL) {
-        slot = &d->runs[0];
-        for (unsigned i = 1; i < ADFS_RUNS; i++)
-          if (d->runs[i].used < slot->used)
-            slot = &d->runs[i];
-      }
-      r.used = ++d->runs_clock;
-      *slot = r;
-    }
+    if (__atomic_load_n(&d->map_gen, __ATOMIC_ACQUIRE) == r.gen)
+      runs_keep(d, &r);
     runs_unlock(d);
   }
   return NULL;
