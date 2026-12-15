@@ -51,6 +51,7 @@
 #include "swis.h"
 #include "ext.h"
 
+static struct wl_resource *last_res;
 static unsigned checks, failures;
 
 static void check(bool ok, const char *fmt, ...)
@@ -262,6 +263,7 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
     s->attached = false;
   }
   memset(&last, 0, sizeof last);
+  last_res = r;
   last.buf_w = s->buf_w;
   last.buf_h = s->buf_h;
   if (!ext_commit(r, s->buf_w, s->buf_h, last.vp, &last.vp_set, &last.present))
@@ -502,6 +504,31 @@ int main(int argc, char *argv[])
         last.vp[5] == 360 * scale / 120 && last.shown_w == 480 * scale / 120,
         "set_destination 480x360: the Wimp's viewport src %d dst %dx%d, shown %dx%d",
         (int)last.vp[2], (int)last.vp[4], (int)last.vp[5], (int)last.shown_w, (int)last.shown_h);
+
+  /* GTK 4 (15/12/2026): a destination, the surface's logical size, and a
+   * window geometry inside it, its shadow margin outside: the geometry
+   * shown, the buffer's part of it the Wimp's source.  As big as the
+   * buffer, then twice it (a buffer at half the size). */
+  wp_viewport_set_destination(v, 160, 120);
+  ext_geometry(last_res, 20, 15, 120, 90);
+  wl_surface_commit(s);
+  wl_display_roundtrip(d);
+  check(last.vp_set && last.vp[0] == 20 * 256 && last.vp[1] == 15 * 256 && last.vp[2] == 120 * 256 &&
+        last.vp[3] == 90 * 256 && last.vp[4] == 120 * scale / 120 && last.shown_w == 120 * scale / 120 &&
+        last.shown_h == 90 * scale / 120,
+        "destination 160x120, geometry 20,15 120x90: src %d,%d %dx%d (24.8), dst %dx%d, shown %dx%d",
+        (int)last.vp[0], (int)last.vp[1], (int)last.vp[2], (int)last.vp[3], (int)last.vp[4],
+        (int)last.vp[5], (int)last.shown_w, (int)last.shown_h);
+  wp_viewport_set_destination(v, 320, 240);
+  ext_geometry(last_res, 40, 30, 240, 180);
+  wl_surface_commit(s);
+  wl_display_roundtrip(d);
+  check(last.vp_set && last.vp[0] == 20 * 256 && last.vp[2] == 120 * 256 &&
+        last.vp[4] == 240 * scale / 120 && last.shown_w == 240 * scale / 120,
+        "destination 320x240, geometry 40,30 240x180: src %d,%d %dx%d (24.8), dst %dx%d",
+        (int)last.vp[0], (int)last.vp[1], (int)last.vp[2], (int)last.vp[3], (int)last.vp[4],
+        (int)last.vp[5]);
+  ext_geometry(last_res, 0, 0, 0, 0);
 
   /* A crop with no destination: its size. */
   wp_viewport_set_destination(v, -1, -1);
