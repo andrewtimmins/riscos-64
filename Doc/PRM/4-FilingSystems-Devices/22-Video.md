@@ -74,7 +74,7 @@ programs' ioctls arrive through the DRM SWI at offset +&E.
 
 | Module | GPU | Chunk | SWIs |
 |---|---|---|---|
-| V3D | Pi VideoCore IV V3D | &81C80 | GetParam, CreateBO, MapBO, FreeBO, CreateShaderBO, SubmitCL, WaitSeqno, WaitBO, GetHangState, SelfTest (0-9), ExportBO, OpenBO, CloseBO (10-12), Engine (13), DRM (14) |
+| V3D | Pi VideoCore IV V3D, Pi 5 V3D 7.1 | &81C80 | GetParam, CreateBO, MapBO, FreeBO, CreateShaderBO, SubmitCL, WaitSeqno, WaitBO, GetHangState, SelfTest (0-9), ExportBO, OpenBO, CloseBO (10-12), Engine (13), DRM (14), Usage (15, V3D 7.1 only) |
 | Panfrost | RK3399 Mali-T860 | &82080 | GetParam (0), SelfTest (9), ExportBO, OpenBO, CloseBO (10-12), Usage (13), DRM (14), Engine (15); others reserved |
 | RGA | RK3399 2D engine | &82040 | Engine (0) |
 | VideoCore | Pi | &81C40 | Usage (0) |
@@ -84,6 +84,51 @@ programs' ioctls arrive through the DRM SWI at offset +&E.
 - `*_Engine` gives a 2D engine with a common block, used by the Wimp's
   effects.
 - Errors are each chunk plus Linux's errno.
+
+### The Usage block (New)
+
+VideoCore_Usage (&81C40), Panfrost_Usage (&8208D) and V3D_Usage
+(&81C8F) fill in one block for the task manager's Usage window
+(`Sources/Desktop/Switcher/c/usage`). R0 = 0, R1 = the block, R2 = its
+size; on exit R0 = the bytes written (56 for the whole block). R0 = 1
+(start counting) and R0 = 2 (stop; each 1 matched by a 2) are needed
+only by VideoCore_Usage, which powers the VideoCore IV's 3D block and
+sets its performance counters going; Panfrost_Usage and V3D_Usage accept
+them and do nothing, as their time is always counted.
+
+| Offset | Contents |
+|---|---|
+| +0 | Flags. Bit 0: +8 and +16 are counted. Bit 1: the HVS shows a list (+24, +28). Bit 2: the firmware gave its memory split (+36, +40). Bit 3: the GPU's memory pool is given (+40, +48, +52). Bit 4: +8 and +16 are the time a job was and was not running, ns, not QPU cycles (V3D_Usage) |
+| +4 | QPUs (VideoCore IV IDENT1, V3D 7.1 CORE0_IDENT1: slices x QPUs per slice) or, from Panfrost_Usage, shader cores |
+| +8 | Idle: QPU cycles idle (VideoCore_Usage), or ns with no job running (Panfrost_Usage, V3D_Usage), 64 bits |
+| +16 | Busy: QPU cycles executing or stalled, or ns with a job running, 64 bits |
+| +24 | Planes in the HVS's display list |
+| +28 | Words of that list |
+| +32 | Words of display list memory |
+| +36 | VideoCore memory base (VideoCore_Usage) |
+| +40 | VideoCore memory size, or the GPU pool's size (bit 3) |
+| +44 | The framestore, bytes (VideoCore_Usage) |
+| +48 | VideoCore memory allocated by driver modules, or the pool's bytes allocated (bit 3) |
+| +52 | In how many allocations, or buffer objects (bit 3) |
+
+What each module gives:
+
+- **VideoCore_Usage** (Pi 3 and Pi 5): the HVS and memory lines; the 3D
+  block's cycles on the Pi 3 only (the VideoCore IV's performance
+  counters). On the Pi 5 bit 0 is clear.
+- **Panfrost_Usage** (Pinebook Pro): bits 0 and 3, the time the Mali had
+  a job running, shader cores and its pool; +24 to +36 are 0.
+- **V3D_Usage** (Pi 5 only; on the Pi 3 it is an unknown SWI): bits 0, 3
+  and 4: the time the V3D 7.1 had a job running (from a job's start at
+  the head of the driver's one queue to its end, the 2D engine's jobs and
+  Mesa's alike), since the block first started, a running job counted up
+  to now; the QPUs; the pool. +24 to +36 and +44 are 0: the scaler and
+  the VideoCore's memory are VideoCore_Usage's.
+
+The Usage window reads VideoCore_Usage, or Panfrost_Usage where that is
+the one there; if the block it gets has bit 0 clear, it reads V3D_Usage
+and shows its share and pool beside the first block's scaler and memory
+lines. A line nobody measures is left out.
 
 Register detail is in each module's source (`Sources/Video/HWSupport/V3D/`,
 `Panfrost/`, `RGA/`, `VideoCore/`). This chapter only lists the SWIs.
