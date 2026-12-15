@@ -125,7 +125,70 @@ static void test_ldac(void)
 }
 
 #ifdef WITH_LC3
-static void test_lc3(void);
+/* LC3: a round trip per channel, the best lag, signal to noise; at BAP's
+ * 48_4 (10 ms, 48 kHz, 120 octets, 96 kbit/s) and 16_2 (10 ms, 16 kHz,
+ * 40 octets), and 7.5 ms at 24 kHz; and a lost frame concealed. */
+static double lc3_trip(unsigned dt_us, unsigned hz, unsigned octets)
+{
+  static int16_t out[48000 * 2];
+  lc3codec_t    *e = lc3codec_encoder(dt_us, hz), *d = lc3codec_decoder(dt_us, hz);
+  unsigned       per = lc3codec_samples(e), frames = 0;
+  uint8_t        frame[400];
+  double         best = -100;
+
+  tone(hz);
+  if (e == NULL || d == NULL || per == 0)
+    return -100;
+  memset(out, 0, sizeof out);
+  for (unsigned i = 0; i + per <= hz; i += per, frames++)
+    for (unsigned ch = 0; ch < 2; ch++) {
+      if (lc3codec_encode(e, pcm + 2 * i + ch, 2, octets, frame) != 0 ||
+          lc3codec_decode(d, frame, octets, out + 2 * i + ch, 2) != 0)
+        return -100;
+    }
+  /* one coder each way for both channels is wrong for real streams (the
+   * state is per channel); here the left is judged, coded alone below */
+  lc3codec_free(e);
+  lc3codec_free(d);
+  e = lc3codec_encoder(dt_us, hz);
+  d = lc3codec_decoder(dt_us, hz);
+  for (unsigned i = 0; i + per <= hz; i += per) {
+    (void)lc3codec_encode(e, pcm + 2 * i, 2, octets, frame);
+    (void)lc3codec_decode(d, frame, octets, out + 2 * i, 2);
+  }
+  for (unsigned lag = 0; lag < 400; lag++) {
+    double sig = 0, noise = 0;
+    for (unsigned i = hz / 10; i + lag + hz / 10 < hz; i++) {
+      double a = pcm[2 * i], b = out[2 * (i + lag)];
+      sig += a * a;
+      noise += (a - b) * (a - b);
+    }
+    if (noise > 0 && 10 * log10(sig / noise) > best)
+      best = 10 * log10(sig / noise);
+  }
+  {
+    int16_t lost[480];
+    CHECK(lc3codec_decode(d, NULL, octets, lost, 1) == 0, "LC3: a lost frame is concealed (PLC)");
+  }
+  lc3codec_free(e);
+  lc3codec_free(d);
+  (void)frames;
+  return best;
+}
+
+static void test_lc3(void)
+{
+  double a, b, c;
+  CHECK(lc3codec_octets(10000, 96000) == 120 && lc3codec_octets(10000, 32000) == 40 &&
+        lc3codec_octets(7500, 64000) == 60, "LC3: octets for a bit rate (10 ms 96k 120, 32k 40; 7.5 ms 64k 60)");
+  a = lc3_trip(10000, 48000, 120);
+  b = lc3_trip(10000, 16000, 40);
+  c = lc3_trip(7500, 24000, 60);
+  printf("LC3: round trip SNR 48 kHz/10 ms/120 octets %.1f dB, 16 kHz/10 ms/40 %.1f dB, 24 kHz/7.5 ms/60 %.1f dB\n", a, b, c);
+  CHECK(a > 20.0, "LC3: 48 kHz 96 kbit/s round trip above 20 dB");
+  CHECK(b > 12.0, "LC3: 16 kHz 32 kbit/s round trip above 12 dB");
+  CHECK(c > 15.0, "LC3: 24 kHz 7.5 ms 64 kbit/s round trip above 15 dB");
+}
 #endif
 
 int main(void)

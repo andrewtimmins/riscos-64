@@ -18,7 +18,7 @@
  * BluetoothFull 3), which are built with SIMD_CFLAGS and called only
  * inside an OS_SIMD claim (KernelLib h.simd).  KernelLib has no libm:
  * every function they use is one AArch64 instruction (fsqrt, fabs,
- * fmaxnm, fminnm, frintm, frinta), or log10f of a constant, which the
+ * fmaxnm, fminnm, frintm, frinta, frintz), or log10f of a constant, which the
  * compiler folds.  Built with -fno-math-errno so sqrt needs no call. */
 
 #ifndef bt_codec_math_h
@@ -32,6 +32,7 @@
 #define fminf(x, y) __builtin_fminf(x, y)
 #define floorf(x)  __builtin_floorf(x)
 #define roundf(x)  __builtin_roundf(x)
+#define truncf(x)  __builtin_truncf(x)
 #define log10f(x)  __builtin_log10f(x)
 
 #endif
