@@ -1290,6 +1290,56 @@ static void test_sbc(void)
     if (ref_finish != NULL)
       ref_finish(&r);
   }
+  /* SBC XQ: dual channel at bitpool 47, 200-byte frames; each channel
+   * judged on its own (a dual-channel frame codes them apart, so the
+   * 1 kHz left must not leak into the 440 Hz right) */
+  {
+    int     (*ref_init)(ref_sbc_t *, unsigned long) = (int (*)(ref_sbc_t *, unsigned long))dlsym(lib, "sbc_init");
+    ssize_t (*ref_decode)(ref_sbc_t *, const void *, size_t, void *, size_t, size_t *) =
+      (ssize_t (*)(ref_sbc_t *, const void *, size_t, void *, size_t, size_t *))dlsym(lib, "sbc_decode");
+    void    (*ref_finish)(ref_sbc_t *) = (void (*)(ref_sbc_t *))dlsym(lib, "sbc_finish");
+    static uint8_t xq[300 * 200];
+    static int16_t out[44100 * 2];
+    ref_sbc_t      r;
+    sbc_enc_t      x;
+    size_t         got = 0, total = 0;
+    unsigned       nx = 0, bad = 0;
+    sbc_enc_init(&x, SBC_FREQ_44100, 16, 8, SBC_MODE_DUAL, SBC_ALLOC_LOUDNESS, 47);
+    CHECK(sbc_frame_length(&x) == 200, "SBC XQ: dual channel bitpool 47 = 4 + 8 + 188 = 200 bytes (12.9)");
+    for (unsigned i = 0; i + 128 <= 44100 && nx < 300; i += 128, nx++)
+      if (sbc_encode_frame(&x, pcm + 2 * i, xq + nx * 200) != 200)
+        bad++;
+    CHECK(bad == 0 && (xq[1] & 0x0C) == (1 << 2), "SBC XQ: every frame 200 bytes, header says dual channel");
+    memset(&r, 0, sizeof r);
+    (void)ref_init(&r, 0);
+    for (unsigned f = 0; f < nx; f++) {
+      if (ref_decode(&r, xq + f * 200, 200, (uint8_t *)out + total, sizeof out - total, &got) != 200) {
+        bad++;
+        break;
+      }
+      total += got;
+    }
+    CHECK(bad == 0 && r.mode == 1 && r.bitpool == 47, "SBC XQ: the reference decoder takes every frame as dual channel, bitpool 47");
+    {
+      unsigned frames_out = (unsigned)(total / 4);
+      double   best[2] = { -100, -100 };
+      for (unsigned c = 0; c < 2; c++)
+        for (unsigned lag = 0; lag < 200; lag++) {
+          double sig = 0, noise = 0;
+          for (unsigned i = 2000; i + lag + 2000 < frames_out; i++) {
+            double a = pcm[2 * i + c], b = out[2 * (i + lag) + c];
+            sig += a * a;
+            noise += (a - b) * (a - b);
+          }
+          if (noise > 0 && 10 * log10(sig / noise) > best[c])
+            best[c] = 10 * log10(sig / noise);
+        }
+      printf("SBC XQ: round trip through libsbc: %u frames, SNR left %.1f dB, right %.1f dB\n", nx, best[0], best[1]);
+      CHECK(best[0] > 25.0 && best[1] > 25.0, "SBC XQ: each channel's round trip SNR above 25 dB");
+    }
+    if (ref_finish != NULL)
+      ref_finish(&r);
+  }
   dlclose(lib);
 }
 
@@ -1335,6 +1385,9 @@ static const uint8_t *last_sig(uint16_t their_cid, size_t *n)
   return NULL;
 }
 
+static unsigned pref_sbc(const bdaddr_t *a)  { (void)a; return AVDTP_PREF_SBC; }
+static unsigned pref_auto(const bdaddr_t *a) { (void)a; return AVDTP_PREF_AUTO; }
+
 static void test_avdtp_initiator(void)
 {
   uint16_t       sig, media;
@@ -1345,6 +1398,7 @@ static void test_avdtp_initiator(void)
 
   l2cap_reset();
   avdtp_start();
+  avdtp_set_preference(pref_sbc);
   avdtp_nstates = 0;
   sent_count = 0;
   CHECK(avdtp_connect(&the_conn), "AVDTP: connect starts the signalling channel");
@@ -1429,6 +1483,110 @@ static void test_avdtp_initiator(void)
   (void)media;
   avdtp_disconnected(&the_conn);
   l2cap_reset();
+}
+
+/* SBC XQ (Doc.Plans.BluetoothFull 5.1): every free sink SEP asked, the
+ * SBC one chosen whatever order, dual channel at bitpool 47; a sink that
+ * cannot take it keeps the joint-stereo choice. */
+static void test_avdtp_xq(void)
+{
+  uint16_t       sig;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[32], label;
+
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  CHECK(avdtp_connect(&the_conn), "XQ: connect");
+  sig = outgoing_done(0, 0x0081, 672);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  /* SEP 4 a sink with an MPEG-1,2 codec (type 1), SEP 5 an SBC sink */
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+  d[2] = 4 << 2; d[3] = 0 << 4 | 1 << 3;
+  d[4] = 5 << 2; d[5] = 0 << 4 | 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 4 << 2, "XQ: Get Capabilities of SEP 4 first");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x01; d[8] = 0x3F; d[9] = 0x07; d[10] = 0xFF; d[11] = 0xFF;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 5 << 2, "XQ: then SEP 5 (every SEP is asked)");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[7] == 6 && o[9] == 0 &&
+        o[10] == 0x24 && o[11] == 0x15 && o[12] == 2 && o[13] == 47,
+        "XQ: Set Configuration on SEP 5: 44.1 kHz dual channel, 16 blocks, 8 subbands, loudness, bitpool 2..47");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+  data_in(sig, d, 2);
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    char t[120];
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_SBC && c->mode == SBC_MODE_DUAL && c->bitpool == 47 &&
+          c->rate_hz == 44100, "XQ: the configuration kept");
+    if (c != NULL) {
+      CHECK(avdtp_sbc_kbps(c) == 551, "XQ: 200-byte frames every 128 samples at 44.1 kHz = 551 kbit/s (A2DP 12.9)");
+      avdtp_config_text(c, t, sizeof t);
+      CHECK(strncmp(t, "SBC XQ 44100 Hz, dual channel", 29) == 0, "XQ: named SBC XQ");
+    }
+  }
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+
+  /* a sink with no dual channel, or a low maximum bitpool: joint stereo */
+  {
+    static const uint8_t caps[][4] = { { 0x3B, 0xFF, 2, 53 }, { 0x3F, 0xFF, 2, 35 } };
+    for (unsigned k = 0; k < 2; k++) {
+      l2cap_reset();
+      avdtp_start();
+      sent_count = 0;
+      (void)avdtp_connect(&the_conn);
+      sig = outgoing_done(0, 0x0081, 672);
+      o = last_sig(0x0081, &n);
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 4 << 2; d[3] = 1 << 3;
+      data_in(sig, d, 4);
+      o = last_sig(0x0081, &n);
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+      d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00;
+      memcpy(d + 8, caps[k], 4);
+      data_in(sig, d, 12);
+      o = last_sig(0x0081, &n);
+      CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[10] == 0x21 && o[13] == (k == 0 ? 53 : 35),
+            k == 0 ? "XQ: no dual channel: joint stereo at 53" : "XQ: maximum bitpool 35: joint stereo at 35");
+      avdtp_disconnected(&the_conn);
+    }
+  }
+  /* SBC chosen in Configure: joint stereo even where XQ fits */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_sbc);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 672);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 4 << 2; d[3] = 1 << 3;
+  data_in(sig, d, 4);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 250;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && o[10] == 0x21 && o[13] == 53, "XQ: Configure's SBC keeps joint stereo at 53");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_preference(NULL);
 }
 
 static void test_avdtp_acceptor(void)
@@ -2234,6 +2392,7 @@ int main(void)
   test_avrcp();
   test_avrcp_outgoing();
   test_avdtp_initiator();
+  test_avdtp_xq();
   test_avdtp_acceptor();
   test_sdp_a2dp_record();
   test_h4();
