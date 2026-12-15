@@ -147,10 +147,11 @@ static void show_voice(void)
   } else {
     static const char *const tokens[] = { "OHead:Headset (hands-free)", "OHsp:Headset", "OPhone:Phone",
                                           "OHspAg:Phone (headset profile)", "OSerial:Serial port",
-                                          "OSink:Audio sink", "OSource:Audio source" };
+                                          "OSink:Audio sink", "OSource:Audio source", "",
+                                          "OMidi:MIDI instrument" };
     size_t u = 0;
-    for (unsigned b = 0; b < 7; b++)
-      if (offers & (1L << b))
+    for (unsigned b = 0; b < 8; b++)
+      if ((offers & (1L << b)) && tokens[b][0] != '\0')
         u += (size_t)snprintf(line + u, sizeof line - u, "%s%s", u ? ", " : "", text(tokens[b], w, sizeof w));
     if (u == 0)
       text("ONothing:Nothing for voice or serial yet", line, sizeof line);

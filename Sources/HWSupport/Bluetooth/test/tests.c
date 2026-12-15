@@ -44,6 +44,8 @@
 #include "avdtp.h"
 #include "avrcp.h"
 #include "rfcomm.h"
+#include "blemidi.h"
+#include "midiport.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -2504,6 +2506,160 @@ static void test_store_places(void)
         "store: forgetting rewrites the file (or both files) the device was in");
 }
 
+/* --- MIDI over Bluetooth Low Energy (Doc.Plans.BluetoothFull 5.4) ---------- */
+
+static midimsg_t midi_got[32];
+static int       midi_ports[32];
+static unsigned  midi_n;
+static int       midi_attached = -1;
+
+int midiport_attach(const bdaddr_t *identity, leconn_t *c) { (void)identity; (void)c; midi_attached = 2; return 2; }
+void midiport_detach(leconn_t *c) { (void)c; midi_attached = -1; }
+void midiport_rx(int port, const midimsg_t *m) { if (midi_n < 32) { midi_ports[midi_n] = port; midi_got[midi_n++] = *m; } }
+
+static void midi_emit(void *ctx, const midimsg_t *m) { (void)ctx; midiport_rx(0, m); }
+
+static bool got(unsigned i, unsigned n, uint8_t a, uint8_t b, uint8_t c)
+{
+  return i < midi_n && midi_got[i].n == n && midi_got[i].b[0] == a && (n < 2 || midi_got[i].b[1] == b) &&
+         (n < 3 || midi_got[i].b[2] == c);
+}
+
+static void test_blemidi(void)
+{
+  midiparse_t p;
+  uint8_t     out[64];
+  size_t      used, n;
+
+  /* BLE-MIDI 3.1, 3.2: a note on, header &80 &80 (time 0) */
+  memset(&p, 0, sizeof p);
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x81, 0x90, 0x3C, 0x64 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && got(0, 3, 0x90, 0x3C, 0x64) && midi_n == 1 &&
+          midi_got[0].ms == 1, "MIDI: a note on with its timestamp (1 ms)");
+  }
+  /* running status: two more notes, the second with no timestamp, then a
+   * timestamp and data alone */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x81, 0x82, 0x90, 0x40, 0x7F, 0x41, 0x7F, 0x83, 0x42, 0x00 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 3 && got(0, 3, 0x90, 0x40, 0x7F) &&
+          got(1, 3, 0x90, 0x41, 0x7F) && got(2, 3, 0x90, 0x42, 0x00) && midi_got[0].ms == (1 << 7 | 2) &&
+          midi_got[2].ms == (1 << 7 | 3), "MIDI: running status, with and without timestamps; the high bits from the header");
+  }
+  /* running status carries into the next packet */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x84, 0x43, 0x10 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 1 && got(0, 3, 0x90, 0x43, 0x10),
+          "MIDI: running status kept from the packet before");
+  }
+  /* a program change (one data byte), a real-time clock in between */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x80, 0xC1, 0x05, 0x80, 0xF8, 0x81, 0xB0, 0x07, 0x64 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 3 && got(0, 2, 0xC1, 0x05, 0) &&
+          got(1, 1, 0xF8, 0, 0) && got(2, 3, 0xB0, 0x07, 0x64), "MIDI: program change, a clock, a controller");
+  }
+  /* System Exclusive over two packets, a real-time byte inside it (3.2.3) */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x80, 0xF0, 0x7E, 0x7F, 0x06, 0x01 };
+    static const uint8_t b[] = { 0x80, 0x02, 0x03, 0x81, 0xF8, 0x04, 0x82, 0xF7 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && blemidi_parse(&p, b, sizeof b, midi_emit, NULL),
+          "MIDI: System Exclusive packets parsed");
+    {
+      uint8_t  all[16];
+      unsigned k = 0, clocks = 0;
+      for (unsigned i = 0; i < midi_n; i++) {
+        if (midi_got[i].n == 1 && midi_got[i].b[0] == 0xF8) { clocks++; continue; }
+        for (unsigned j = 0; j < midi_got[i].n && k < sizeof all; j++)
+          all[k++] = midi_got[i].b[j];
+      }
+      CHECK(clocks == 1 && k == 9 && all[0] == 0xF0 && all[1] == 0x7E && all[4] == 0x01 && all[5] == 0x02 &&
+            all[7] == 0x04 && all[8] == 0xF7, "MIDI: F0 7E 7F 06 01 02 03 04 F7 whole, the clock taken out apart");
+    }
+  }
+  /* not a BLE-MIDI packet */
+  {
+    static const uint8_t a[] = { 0x40, 0x90 };
+    CHECK(!blemidi_parse(&p, a, sizeof a, midi_emit, NULL), "MIDI: no header byte: refused");
+  }
+  /* packets out */
+  {
+    static const uint8_t m[] = { 0x90, 0x3C, 0x64, 0x80, 0x3C, 0x00, 0xC0 };
+    n = blemidi_build(m, sizeof m, &used, 0x0123, out, sizeof out);
+    CHECK(n == 1 + 4 + 4 && used == 6 && out[0] == (0x80 | 0x02) && out[1] == (0x80 | 0x23) && out[2] == 0x90 &&
+          out[5] == (0x80 | 0x23) && out[6] == 0x80, "MIDI: two messages out, each after a timestamp; the incomplete one left");
+    n = blemidi_build(m, sizeof m, &used, 0, out, 7);
+    CHECK(n == 5 && used == 3, "MIDI: only what fits the packet");
+  }
+  {
+    static const uint8_t sx[] = { 0xF0, 0x01, 0x02, 0xF7, 0xF8 };
+    n = blemidi_build(sx, sizeof sx, &used, 5, out, sizeof out);
+    CHECK(n == 1 + 1 + 3 + 1 + 1 + 1 + 1 && used == 5 && out[1] == 0x85 && out[2] == 0xF0 && out[5] == 0x85 &&
+          out[6] == 0xF7 && out[8] == 0xF8, "MIDI: System Exclusive out: timestamp before F0 and before F7");
+  }
+  /* the device: the MIDI service handed over, its characteristic and CCCD
+   * found, notifications on, a note through to a port */
+  {
+    leaddr_t       a = { { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 } }, 1 };
+    leconn_t      *c;
+    const uint8_t *o;
+    uint8_t        r[64];
+    le_setup();
+    sent_count = 0;
+    c = le_connection_complete(0x0050, &a);
+    CHECK(c != NULL, "MIDI: an LE link");
+    if (c == NULL)
+      return;
+    att_link_down(c);                        /* what c.hog asked on connecting is let go: it hands over after its own */
+    c->state = LE_UP;                        /* an unknown device's link is being closed by c.hog: kept up here */
+    sent_count = 0;
+    blemidi_found(c, 0x0010, 0x0014);
+    CHECK(blemidi_owns(c), "MIDI: the link is the MIDI module's");
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 7 && o[0] == 0x08 && get16(o + 1) == 0x0010 && get16(o + 3) == 0x0014 &&
+          get16(o + 5) == 0x2803, "MIDI: Read By Type of &2803 over the service");
+    r[0] = 0x09; r[1] = 21; put16(r + 2, 0x0011); r[4] = 0x16; put16(r + 5, 0x0012);
+    memcpy(r + 7, blemidi_io_uuid, 16);
+    sent_count = 0;
+    le_in(c, 4, r, 23);
+    o = le_out(4, &n);
+    CHECK(o != NULL && o[0] == 0x08 && get16(o + 1) == 0x0012, "MIDI: and on from &0012");
+    r[0] = 0x01; r[1] = 0x08; put16(r + 2, 0x0012); r[4] = 0x0A;
+    sent_count = 0;
+    le_in(c, 4, r, 5);
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 5 && o[0] == 0x04 && get16(o + 1) == 0x0013 && get16(o + 3) == 0x0014,
+          "MIDI: Find Information after the MIDI Data I/O value");
+    r[0] = 0x05; r[1] = 1; put16(r + 2, 0x0013); put16(r + 4, 0x2902);
+    sent_count = 0;
+    le_in(c, 4, r, 6);
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 5 && o[0] == 0x12 && get16(o + 1) == 0x0013 && get16(o + 3) == 0x0001,
+          "MIDI: its CCCD written &0001");
+    r[0] = 0x13;
+    le_in(c, 4, r, 1);
+    CHECK(midi_attached == 2, "MIDI: a port once notifications are on");
+    midi_n = 0;
+    r[0] = 0x1B; put16(r + 1, 0x0012); r[3] = 0x80; r[4] = 0x80; r[5] = 0x90; r[6] = 0x3C; r[7] = 0x64;
+    le_in(c, 4, r, 8);
+    CHECK(midi_n == 1 && midi_ports[0] == 2 && got(0, 3, 0x90, 0x3C, 0x64), "MIDI: a notification is a note on port 2");
+    {
+      static const uint8_t m[] = { 0x80, 0x3C, 0x00 };
+      sent_count = 0;
+      CHECK(blemidi_send(c, m, sizeof m), "MIDI: a note off sent");
+      o = le_out(4, &n);
+      CHECK(o != NULL && n == 3 + 5 && o[0] == 0x52 && get16(o + 1) == 0x0012 && (o[3] & 0xC0) == 0x80 &&
+            (o[4] & 0x80) && o[5] == 0x80 && o[6] == 0x3C, "MIDI: by Write Command to &0012, header and timestamp first");
+    }
+    blemidi_link_down(c);
+    CHECK(!blemidi_owns(c) && midi_attached == -1, "MIDI: the link down: the port let go");
+  }
+}
+
 int main(void)
 {
   test_crypto();
@@ -2536,6 +2692,7 @@ int main(void)
   test_hog_report_mode();
   test_store_places();
   test_rfcomm();
+  test_blemidi();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
