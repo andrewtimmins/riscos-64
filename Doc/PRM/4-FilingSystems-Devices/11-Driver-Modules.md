@@ -142,7 +142,7 @@ firmware tries its start-up discs in, its own way (the Pi 5's bootloader EEPROM
 BOOT_ORDER by its self-update, for example). `*StartOrder [<source>[,<source>...]
 [-Apply]]` shows the order; with a list of sources (HAL_BootDevices' numbers) it says
 what changing would do, and with `-Apply` makes the change (administrators only).
-Configure's Discs page uses it. **New**.
+Configure's Board page ("Start-up order...") uses it, through OS_BootOrder. **New**.
 
 ### Encrypted discs (Crypt)
 

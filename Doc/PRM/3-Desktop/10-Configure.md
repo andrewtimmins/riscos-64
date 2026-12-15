@@ -50,7 +50,7 @@ and later sends Message_PlugInQuitContinue (&50D81). With the disc locked
 RISC OS 5.30's protocol.
 
 **New presentation:** entries are grouped by category and sorted by name:
-Network and sharing, Appearance, Devices, System, Accounts and security,
+Network and sharing, Appearance and desktop, Devices, System, Accounts and security,
 Unix and programs, and Other. The category and extra search words of the
 system's own pages come from a table in `h/pagewords`; **a third-party
 plug-in is put in Other** (`CAT_OTHER`) and is found by its `_ConfigText`,
@@ -58,7 +58,7 @@ plug-in is put in Other** (`CAT_OTHER`) and is found by its `_ConfigText`,
 
 **Hiding per theme:** there is no token for it. Configure hides
 `!ArchSetup` always (merged into the Filer page) and shows the native
-`!SndSetup` in Modern and RISC OS 5.30's `!SoundSetup` in Classic, by name
+`!SoundSetup` in Modern and RISC OS 5.30's `!SndSetup` in Classic, by name
 in code (`scan`). A third-party page is listed in both styles.
 
 ### Command-line options (new)
