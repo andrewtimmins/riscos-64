@@ -125,7 +125,7 @@ At `Service_PreReset`:
 |---|---|
 | `*ADFS` | **5.30**: selects ADFS. Works with no disc present: ADFS is selected and later operations say "disc not found". |
 | `*ADFSMount` | **New**: looks for ADFS discs on every device and mounts them |
-| `*ADFSStats [0]` | **New**: file reads since boot by fragment size |
+| `*ADFSStats [0]` | **New**: file reads since boot by fragment size, and the objects given back to the map with the zones walked for them (about 2 a file: only zones whose range of ids holds the object's are walked) |
 | `*CheckMap [<disc spec.>] [-Repair [-AtBoot]]` | **Changed**: as above |
 
 `*Compact`, `*Defect`, `*Verify`, `*Format` (use the Discs page or
