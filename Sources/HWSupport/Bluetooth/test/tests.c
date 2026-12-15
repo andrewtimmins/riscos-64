@@ -46,6 +46,7 @@
 #include "rfcomm.h"
 #include "blemidi.h"
 #include "midiport.h"
+#include "obex.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -2660,6 +2661,122 @@ static void test_blemidi(void)
   }
 }
 
+/* --- OBEX (Doc.Plans.BluetoothFull 5.5) ---------------------------------------- */
+
+static char     ob_leaf[64];
+static uint8_t  ob_data[20000];
+static size_t   ob_n;
+static int      ob_ended = -1;
+static bool     ob_refuse;
+static uint8_t  ob_out[16][16];
+static unsigned ob_outs;
+
+static bool ob_begin(void *ctx, const char *leaf, const char *type, uint32_t length, bool has_length)
+{
+  (void)ctx; (void)type; (void)length; (void)has_length;
+  snprintf(ob_leaf, sizeof ob_leaf, "%s", leaf);
+  ob_n = 0;
+  return !ob_refuse;
+}
+static bool ob_take(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ob_n + n > sizeof ob_data)
+    return false;
+  memcpy(ob_data + ob_n, p, n);
+  ob_n += n;
+  return true;
+}
+static void ob_end(void *ctx, bool whole) { (void)ctx; ob_ended = whole; }
+static void ob_send(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ob_outs < 16)
+    memcpy(ob_out[ob_outs++], p, n < 16 ? n : 16);
+}
+static const obexsink_t ob_sink = { ob_begin, ob_take, ob_end, ob_send };
+
+static void test_obex(void)
+{
+  static obexsrv_t s;
+  uint8_t          pk[OBEX_OUR_MAX];
+  size_t           n, o;
+  obexhdrs_t       h;
+  char             leaf[32];
+
+  /* headers both ways */
+  n = obex_put_name(pk, sizeof pk, "photo.jpg");
+  CHECK(n == 3 + 20 && pk[0] == 0x01 && pk[1] == 0 && pk[2] == 23 && pk[3] == 0 && pk[4] == 'p' && pk[21] == 0 &&
+        pk[22] == 0, "OBEX: Name in UTF-16BE ending in a 0 character, its length counting the header");
+  n += obex_put_u32(pk + n, sizeof pk - n, OBEX_H_LENGTH, 70000);
+  n += obex_put_bytes(pk + n, sizeof pk - n, OBEX_H_END_BODY, "abc", 3);
+  CHECK(obex_headers(pk, n, &h) && h.has_name && h.name_n == 20 && h.has_length && h.length == 70000 && h.has_body &&
+        h.end_of_body && h.body_n == 3 && h.body[0] == 'a', "OBEX: Name, Length and End of Body read back");
+  CHECK(!obex_headers(pk, n - 1, &h), "OBEX: a header running past the end refused");
+  n = obex_put_name(pk, sizeof pk, "caf\xC3\xA9 menu.v2.txt");
+  obex_leaf(pk + 3, n - 3, leaf, sizeof leaf);
+  CHECK(strcmp(leaf, "caf\xE9_menu/v2/txt") == 0, "OBEX: a name as a RISC OS leaf (Latin-1, '.' as '/', space as '_')");
+  n = obex_connect(pk, sizeof pk, NULL, 0);
+  CHECK(n == 7 && pk[0] == 0x80 && pk[2] == 7 && pk[3] == 0x10 && (pk[5] << 8 | pk[6]) == OBEX_OUR_MAX,
+        "OBEX: Connect: version 1.0, our maximum packet");
+
+  /* the server: Connect, a Put over two packets fed a few bytes at a time, Disconnect */
+  memset(&s, 0, sizeof s);
+  ob_outs = 0;
+  ob_ended = -1;
+  n = obex_connect(pk, sizeof pk, NULL, 0);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  CHECK(ob_outs == 1 && ob_out[0][0] == 0xA0 && ob_out[0][2] == 7 && ob_out[0][3] == 0x10 && s.connected,
+        "OBEX server: Connect answered Success with its fields");
+  o = 3;
+  o += obex_put_name(pk + o, sizeof pk - o, "notes.txt");
+  o += obex_put_u32(pk + o, sizeof pk - o, OBEX_H_LENGTH, 5000);
+  {
+    uint8_t body[5000];
+    for (unsigned i = 0; i < sizeof body; i++)
+      body[i] = (uint8_t)(i * 7);
+    o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_BODY, body, 3000);
+    n = obex_frame(pk, OBEX_PUT, o - 3);
+    for (size_t i = 0; i < n; i += 100)
+      obexsrv_rx(&s, &ob_sink, NULL, pk + i, n - i < 100 ? n - i : 100);
+    CHECK(ob_outs == 2 && ob_out[1][0] == 0x90 && strcmp(ob_leaf, "notes/txt") == 0 && ob_n == 3000,
+          "OBEX server: the first Put, in pieces, answered Continue; the object begun as notes/txt");
+    o = 3 + obex_put_bytes(pk + 3, sizeof pk - 3, OBEX_H_END_BODY, body + 3000, 2000);
+    n = obex_frame(pk, OBEX_PUT_FINAL, o - 3);
+    obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+    CHECK(ob_outs == 3 && ob_out[2][0] == 0xA0 && ob_ended == 1 && ob_n == 5000 && memcmp(ob_data, body, 5000) == 0 &&
+          s.objects == 1, "OBEX server: the final Put answered Success, all 5000 bytes whole");
+  }
+  /* a Put cut off by Abort, then the link going */
+  ob_ended = -1;
+  o = 3 + obex_put_name(pk + 3, sizeof pk - 3, "big.bin");
+  o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_BODY, "xyz", 3);
+  n = obex_frame(pk, OBEX_PUT, o - 3);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  pk[0] = OBEX_ABORT; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_ended == 0 && ob_out[ob_outs - 1][0] == 0xA0, "OBEX server: Abort ends the object not whole, answered Success");
+  /* refused by the sink */
+  ob_refuse = true;
+  o = 3 + obex_put_name(pk + 3, sizeof pk - 3, "no.txt");
+  o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_END_BODY, "n", 1);
+  n = obex_frame(pk, OBEX_PUT_FINAL, o - 3);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  ob_refuse = false;
+  CHECK(ob_out[ob_outs - 1][0] == 0xC3, "OBEX server: a refused object answered Forbidden");
+  /* a Get: not done by an Object Push server here */
+  pk[0] = OBEX_GET_FINAL; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xD1, "OBEX server: Get answered Not Implemented");
+  /* a packet bigger than we take */
+  pk[0] = OBEX_PUT; pk[1] = 0xFF; pk[2] = 0xFF;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xCD, "OBEX server: a packet over our maximum answered Entity Too Large");
+  pk[0] = OBEX_DISCONNECT; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xA0 && !s.connected, "OBEX server: Disconnect answered Success");
+}
+
 int main(void)
 {
   test_crypto();
@@ -2693,6 +2810,7 @@ int main(void)
   test_store_places();
   test_rfcomm();
   test_blemidi();
+  test_obex();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

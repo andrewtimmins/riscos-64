@@ -63,6 +63,7 @@
 #define Bluetooth_Confirm  0x81DC5
 #define Bluetooth_Pending  0x81DC6
 #define Bluetooth_Watch    0x81DC9
+#define Bluetooth_OBEX     0x81DD0
 
 #define PollWord_NonZero     13
 #define POLLWORD_ENABLE      (1L << 22)   /* Wimp_Poll's mask: R3 is a poll word */
@@ -76,6 +77,8 @@
 #define User_Message         17
 #define User_Message_Recorded 18
 #define Message_Quit         0x000u
+#define Message_DataLoad     0x003u
+#define Message_DataLoadAck  0x004u
 /* 5.30's Configure plug-in message (ConfigLib h.misc, ConfigureChunk + 3):
  * Configure's Bluetooth entry (!Boot.RO800Hook.Res.Configure.!BTSetup)
  * sends it to this task, and it does what Select on the icon bar does. */
@@ -700,6 +703,38 @@ static void menu_selection(void)
 
 /* --- clicks --------------------------------------------------------------- */
 
+/* A file dropped on a device (its row, or the window with one chosen):
+ * sent to it by Object Push (Bluetooth_OBEX 2, in the module's worker:
+ * this task goes on at once). */
+static void data_load(void)
+{
+  int32_t          window = block[5], icon = block[6];
+  int              row = -1;
+  const char      *path = (const char *)&block[11];
+  _kernel_oserror *e;
+
+  if (window != list_window && window != devices_window)
+    return;
+  for (int i = 0; i < ROWS && window == list_window; i++)
+    for (int k = 0; k < 4; k++)
+      if (row_icons[i][k] == icon && rows[i].used)
+        row = i;
+  if (row < 0)
+    row = selected;
+  if (block[10] == 0x1000 || block[10] == 0x2000)
+    return;                                 /* a directory or application: not sent */
+  block[3] = block[2];                      /* acknowledged: the file is read, not taken away */
+  block[4] = (int32_t)Message_DataLoadAck;
+  (void)_swix(Wimp_SendMessage, _INR(0, 2), (long)User_Message, block, (long)block[1]);
+  if (row < 0 || !rows[row].used) {
+    static _kernel_oserror none = { 0, "Drop the file on the device to send it to." };
+    (void)_swix(Wimp_ReportError, _INR(0, 2), &none, 1L, "Bluetooth");
+    return;
+  }
+  if ((e = _swix(Bluetooth_OBEX, _INR(0, 2), 2L, rows[row].addr, path)) != NULL)
+    (void)_swix(Wimp_ReportError, _INR(0, 2), e, 1L, "Bluetooth");
+}
+
 static void mouse_click(void)
 {
   int32_t x = block[0], buttons = block[2], window = block[3], icon = block[4];
@@ -856,7 +891,7 @@ int main(void)
   _kernel_oserror *e;
   long             watched = 0;           /* Bluetooth_Watch's word */
   long             version = 0, handle = 0;
-  static const int32_t wanted[] = { Message_HelpRequest, (int32_t)Message_OpenConfigWindow,
+  static const int32_t wanted[] = { Message_HelpRequest, (int32_t)Message_OpenConfigWindow, Message_DataLoad,
                                     Message_Quit };
   char             name[32];
 
@@ -930,6 +965,8 @@ int main(void)
         going = false;
       else if ((uint32_t)block[4] == Message_HelpRequest)
         help_request();
+      else if ((uint32_t)block[4] == Message_DataLoad)
+        data_load();
       else if ((uint32_t)block[4] == Message_OpenConfigWindow) {
         open_front(devices_window);
         devices_open = true;

@@ -48,6 +48,7 @@
 #define Bluetooth_Voice   0x81DCC
 #define Bluetooth_Roles   0x81DCD
 #define Bluetooth_Audio   0x81DCE
+#define Bluetooth_OBEX    0x81DD0
 
 #define Open_Window_Request  2
 #define Close_Window_Request 3
@@ -62,7 +63,7 @@ enum { I_ON = 0, I_HEAD, I_ROW0, I_FORGET = 8, I_DEFAULT, I_CANCEL, I_SET, I_ON_
        I_VOICE_GROUP, I_OFFERS, I_HEADSET, I_PHONE, I_PORT_LABEL, I_PORT, I_PORT_DOWN, I_PORT_UP,
        I_WIDE, I_SOP_LABEL, I_SOP, I_SOP_DOWN, I_SOP_UP, I_OFFERS_LABEL,
        I_AUDIO_GROUP, I_CODEC_LABEL, I_CODEC, I_CODEC_DOWN, I_CODEC_UP, I_LDAC_LABEL, I_LDAC, I_LDAC_DOWN,
-       I_LDAC_UP };
+       I_LDAC_UP, I_FILES_GROUP, I_OBEX };
 #define PORTS 4
 #define ROWS  6
 #define ENTRY 64
@@ -277,6 +278,27 @@ static void read_audio(bool defaults)
   show_audio();
 }
 
+/* Files: receiving by Object Push (Bluetooth_OBEX). */
+static bool obex_on, was_obex_on;
+
+static void read_files(bool defaults)
+{
+  long f = 1;
+
+  if (_swix(Bluetooth_OBEX, _IN(0) | _OUT(0), 0L, &f) != NULL)
+    f = 1;
+  was_obex_on = (f & 1) != 0;
+  obex_on = defaults ? true : was_obex_on;
+  set_state(I_OBEX, obex_on ? 1u << 21 : 0, 1u << 21);
+}
+
+static void apply_files(void)
+{
+  obex_on = selected(I_OBEX);
+  if (obex_on != was_obex_on)
+    (void)_swix(Bluetooth_OBEX, _INR(0, 1), 1L, obex_on ? 1L : 0L);
+}
+
 static void apply_audio(void)
 {
   if (codec != was_codec || quality != was_quality)
@@ -334,6 +356,7 @@ static void read_settings(bool defaults)
   set_state(I_FORGET, 1u << 22, 1u << 22);
   read_voice(defaults);
   read_audio(defaults);
+  read_files(defaults);
 }
 
 static void apply(void)
@@ -344,6 +367,7 @@ static void apply(void)
       (void)_swix(Bluetooth_Forget, _IN(0), addrs[i]);
   apply_voice();
   apply_audio();
+  apply_files();
 }
 
 static void click(void)
@@ -421,6 +445,7 @@ static void help_request(void)
           icon == I_PHONE ? "HPhone:When this is ticked, the chosen phone's calls can be answered and heard on this computer.|M\\Stick or untick it." :
           icon >= I_PORT_LABEL && icon <= I_PORT_UP ? "HPort:The serial port (BTSerial1: to BTSerial4:) the chosen device's serial port appears as.|M\\Schoose it with the arrows." :
           icon == I_WIDE ? "HWide:When this is ticked, calls use wideband speech (mSBC) where both ends can.|M\\Stick or untick it." :
+          icon == I_OBEX ? "HObex:When this is ticked, a file a paired phone or computer sends to this one is saved in your Downloads folder.|M\\Stick or untick it." :
           icon >= I_CODEC_LABEL && icon <= I_CODEC_UP ? "HCodec:The codec used for Bluetooth headphones and speakers: Automatic is LDAC where both ends have it, else SBC high quality (XQ) where the device takes it, else SBC. It takes effect when the device next connects.|M\\Schoose it with the arrows." :
           icon >= I_LDAC_LABEL && icon <= I_LDAC_UP ? "HLdac:LDAC's quality: Adaptive follows the radio, or a fixed rate (990 kbit/s is best and needs a good signal).|M\\Schoose it with the arrows." :
           icon >= I_SOP_LABEL && icon <= I_SOP_UP ? "HSop:The Bluetooth serial port OS_SerialOp uses, or none.|M\\Schoose it with the arrows." :
