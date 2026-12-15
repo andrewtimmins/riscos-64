@@ -98,6 +98,8 @@ int           igmp_drop(struct socket *so, uint32_t g, uint32_t i) { (void)so; (
 void          igmp_drop_all(struct socket *so) { (void)so; }
 struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return tunif; }
 uint16_t      ip_next_id(void) { static uint16_t id; return id++; }
+unsigned      pkt_free_count(void) { return 1000; }
+bool          if_tx_room(unsigned n) { (void)n; return true; }
 void          if_loop_output(pkt_t *p) { pkt_free(p); }
 bool          inet_aton_(const char *s, uint32_t *a, const char **end)
 { (void)s; (void)a; (void)end; return false; }

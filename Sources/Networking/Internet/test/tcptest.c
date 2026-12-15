@@ -77,6 +77,8 @@ void          igmp_drop_all(struct socket *so) { (void)so; }
 struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return loif; }
 void          icmp_error(pkt_t *p, unsigned t, unsigned c) { (void)t; (void)c; pkt_free(p); }
 uint16_t      ip_next_id(void) { return 1; }
+unsigned      pkt_free_count(void) { return 1000; }
+bool          if_tx_room(unsigned n) { (void)n; return true; }
 void          if_loop_output(pkt_t *p) { pkt_free(p); }
 bool          inet_aton_(const char *s, uint32_t *a, const char **end)
 { (void)s; (void)a; (void)end; return false; }
@@ -415,6 +417,7 @@ static void test_options(void)
   CHECK(syn.ws && syn.wsv == 7, "SYN's window scale %d %u", syn.ws, syn.wsv);
   CHECK(syn.ts && syn.tsval != 0 && syn.tsecr == 0, "SYN's timestamps %d %u %u", syn.ts, syn.tsval, syn.tsecr);
   CHECK(syn.win == 65535, "SYN's window %u (unscaled, at most 65535)", syn.win);
+  CHECK(syn.sackperm && synack.sackperm, "SACK permitted: SYN %d SYN-ACK %d", syn.sackperm, synack.sackperm);
   CHECK(synack.ws && synack.wsv == 7 && synack.ts && synack.tsecr == syn.tsval,
         "SYN-ACK: ws %d/%u ts %d echo %u (SYN's %u)", synack.ws, synack.wsv, synack.ts, synack.tsecr, syn.tsval);
   data_segs = data_with_ts = 0;
@@ -598,6 +601,143 @@ static void test_old_peer(void)
 }
 
 
+/* --- step 2: SACK, RFC 6675, NewReno, limited transmit --------------------------- */
+
+/* Data segments dropped by their order among the first transmissions. */
+static uint32_t drop_seqs[8];
+static unsigned ndrop_seqs, dropped;
+static bool drop_listed(const seg_t *s)
+{
+  if (s->dir != 0 || s->len == 0)
+    return false;
+  for (unsigned i = 0; i < ndrop_seqs; i++)
+    if (drop_seqs[i] == s->seq) {
+      drop_seqs[i] = 0x5A5A5A5Au;          /* once: the resend goes through */
+      dropped++;
+      return true;
+    }
+  return false;
+}
+
+/* Three segments lost from one window of a long transfer, on a 100 ms path. */
+static void lose_three(bool sack, uint32_t *ms_out, unsigned *rexmits, unsigned *rtos)
+{
+  int      c, s;
+  tcpcb_t *tp;
+  unsigned r0, t0;
+  uint32_t ms;
+
+  tcp_do_sack = sack;
+  path(50, 0, 0);
+  CHECK(connect_pair(&c, &s, 200), "connect");
+  tp = socktab[c]->tcb;
+  CHECK(((tp->t_flags & TF_SACK_PERMIT) != 0) == sack, "SACK permitted %d, wanted %d",
+        (tp->t_flags & TF_SACK_PERMIT) != 0, sack);
+  /* The 50th, 53rd and 56th segments, counted from the first. */
+  ndrop_seqs = 3;
+  dropped = 0;
+  drop_seqs[0] = tp->snd_una + 49u * 1448u;
+  drop_seqs[1] = tp->snd_una + 52u * 1448u;
+  drop_seqs[2] = tp->snd_una + 55u * 1448u;
+  drop_hook = drop_listed;
+  r0 = inetstat.tcps_sndrexmitpack;
+  t0 = inetstat.tcps_rexmttimeo;
+  ms = bulk(c, s, 400000, 30000);
+  drop_hook = NULL;
+  CHECK(dropped == 3, "%u of the 3 dropped", dropped);
+  *ms_out = ms;
+  *rexmits = inetstat.tcps_sndrexmitpack - r0;
+  *rtos = inetstat.tcps_rexmttimeo - t0;
+  close_pair(c, s);
+  tcp_do_sack = true;
+}
+
+static void test_sack_recovery(void)
+{
+  uint32_t ms_sack, ms_reno;
+  unsigned rx_sack, rx_reno, rto_sack, rto_reno;
+
+  lose_three(true, &ms_sack, &rx_sack, &rto_sack);
+  lose_three(false, &ms_reno, &rx_reno, &rto_reno);
+  printf("three losses in a window, 400 KB over 100 ms: SACK %u ms, %u resent, %u timeouts; "
+         "NewReno %u ms, %u resent, %u timeouts\n", ms_sack, rx_sack, rto_sack, ms_reno, rx_reno, rto_reno);
+  CHECK(ms_sack != 0 && rto_sack == 0 && rx_sack == 3, "SACK: %u resent, %u timeouts", rx_sack, rto_sack);
+  CHECK(ms_reno != 0 && rto_reno == 0 && rx_reno == 3, "NewReno: %u resent, %u timeouts", rx_reno, rto_reno);
+  /* NewReno repairs a hole a round trip; SACK all three in one. */
+  CHECK(ms_reno >= ms_sack + 150, "NewReno (%u ms) should take two round trips more than SACK (%u ms)",
+        ms_reno, ms_sack);
+}
+
+/* The receiver's SACK blocks: newest first, at most 3 beside timestamps. */
+static seg_t last_ack_seen;
+static void watch_acks(const seg_t *s)
+{
+  if (s->dir == 1 && s->len == 0 && s->nsack >= last_ack_seen.nsack)
+    last_ack_seen = *s;
+}
+static void test_sack_blocks(void)
+{
+  int      c, s, e;
+  tcpcb_t *tp;
+  uint32_t base;
+  static uint8_t buf[100000];
+
+  path(5, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  tp = socktab[c]->tcb;
+  base = tp->snd_una;
+  /* Segments 2, 4, 6 and 8 lost: the receiver holds 3, 5, 7 and 9 apart. */
+  ndrop_seqs = 4;
+  dropped = 0;
+  for (unsigned i = 0; i < 4; i++)
+    drop_seqs[i] = base + (1u + 2u * i) * 1448u;
+  drop_hook = drop_listed;
+  seen_hook = watch_acks;
+  memset(&last_ack_seen, 0, sizeof last_ack_seen);
+  sw(Socket_Write, c, (long)pattern, 9 * 1448, 0, 0, &e);
+  pump(6);                                 /* the ACKs for 3..9 are on their way back */
+  drop_hook = NULL;
+  {
+    tcpcb_t *rp = socktab[s]->tcb;
+    CHECK(rp->rcv_numsacks == 4, "the receiver keeps %u blocks", rp->rcv_numsacks);
+    CHECK(rp->rcv_sack[0][0] == base + 8u * 1448u && rp->rcv_sack[0][1] == base + 9u * 1448u,
+          "the newest block first");
+  }
+  pump(10);
+  CHECK(last_ack_seen.nsack == 3 && last_ack_seen.ts, "the most blocks an ACK carried was %u (3 fit beside timestamps)",
+        last_ack_seen.nsack);
+  seen_hook = NULL;
+  pump(1000);
+  CHECK(sw(Socket_Read, s, (long)buf, sizeof buf, 0, 0, &e) == 9 * 1448 && memcmp(buf, pattern, 9 * 1448) == 0,
+        "all nine segments arrive in order");
+  CHECK(socktab[s]->tcb->rcv_numsacks == 0, "no blocks once the holes are filled");
+  close_pair(c, s);
+}
+
+/* Limited transmit: a window of three with the first lost gives only two
+ * duplicates; the two new segments they send bring the third. */
+static void test_limited_transmit(void)
+{
+  int      c, s;
+  tcpcb_t *tp;
+  unsigned t0;
+
+  path(20, 0, 0);
+  CHECK(connect_pair(&c, &s, 100), "connect");
+  tp = socktab[c]->tcb;
+  tp->snd_cwnd = tp->snd_ssthresh = 3u * tcp_smss(tp);
+  ndrop_seqs = 1;
+  dropped = 0;
+  drop_seqs[0] = tp->snd_una;
+  drop_hook = drop_listed;
+  t0 = inetstat.tcps_rexmttimeo;
+  CHECK(bulk(c, s, 20 * 1448, 5000) != 0, "20 segments");
+  drop_hook = NULL;
+  CHECK(inetstat.tcps_rexmttimeo == t0, "a window of three, one lost: %u timeouts (limited transmit should "
+        "have brought a third duplicate ACK)", inetstat.tcps_rexmttimeo - t0);
+  close_pair(c, s);
+}
+
 int main(void)
 {
   int e;
@@ -619,6 +759,9 @@ int main(void)
   test_rcvbuf();
   test_paws();
   test_old_peer();
+  test_sack_blocks();
+  test_sack_recovery();
+  test_limited_transmit();
 
   sw(Socket_Close, listener, 0, 0, 0, 0, &e);
   pump(70000);
