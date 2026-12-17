@@ -275,7 +275,12 @@ static void run_job(engine &e, long id, aij_t *job)
 
   double t0 = now_s();
   size_t fresh = 0;
-  if (!prepare(e, toks, sys_len, aij_num(job, "cache", 0) >= 2, &fresh)) { e.have.clear(); fail(id, "the model could not take the prompt"); return; }
+  /* Saving the routing prompt's state to disc is off unless AIEngine$SaveState
+   * is set: on 17/12/2026 both boards hung about 20 s after the engine
+   * wrote one (69 and 66 MB), and a plain write of the same size and pattern
+   * did not (Tools: aiwrite), so it waits until that is understood. */
+  static const bool save_state = getenv("AIEngine$SaveState") != nullptr;
+  if (!prepare(e, toks, sys_len, save_state && aij_num(job, "cache", 0) >= 2, &fresh)) { e.have.clear(); fail(id, "the model could not take the prompt"); return; }
 
   llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
   /* A grammar (the routing step's names, a tool's arguments): the reply
