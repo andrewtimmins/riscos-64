@@ -86,7 +86,13 @@ $(WORK)/AI: $(WORK)/AI.elf | tools
 
 # --- the programs ---------------------------------------------------------------
 
-engine: $(WORK)/AIEngine $(WORK)/AIEngine82 $(WORK)/AIRun $(WORK)/aibench $(WORK)/aiask
+engine: $(WORK)/AIEngine $(WORK)/AIEngine82 $(WORK)/AIRun $(WORK)/AIFetch $(WORK)/AIServe $(WORK)/aibench $(WORK)/aiask
+
+$(WORK)/AIFetch: Engine/aifetch.c | headers
+	$(SDKCC) $(UCFLAGS) -Wno-unused-result -o $@ $< -lcurl -lssl -lcrypto -lz
+
+$(WORK)/AIServe: Engine/aiserve.c $(WORK)/u/aijson.o h/aiswi | headers
+	$(SDKCC) $(UCFLAGS) -D_GNU_SOURCE -Wno-format-truncation -o $@ $< $(WORK)/u/aijson.o
 
 $(WORK)/aiask: test/aiask.c h/aiswi | headers
 	$(SDKCC) $(UCFLAGS) -Wno-unused-result -o $@ $<

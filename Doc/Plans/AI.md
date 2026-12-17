@@ -1,8 +1,23 @@
 # AI in RISC OS 8, and Oak
 
-State at 17/12/2026: branch `tai`. Steps 0 to 6 are being built in order;
-each section below says what is built and what was measured, and section 9
-holds the numbers.
+State at 17/12/2026 (evening): branch `tai`.  Built and running on the Pi 5
+from disc (module loaded by !Boot.Resources.!AI, not yet in its ROM): the
+engine, the module, 21 tools, !Oak, Configure's AI page, AIFetch, AIServe,
+the Filer's "Ask Oak about this file".  The module is in Images/Common.mk
+for every board's ROM.  Section 9 holds the numbers.
+
+Andy, 17/12/2026, later rulings: the Pi 3 is not supported (1 GB): the
+module is in its ROM for the API's sake and says "AI is not supported on
+this machine: it needs at least 2 GB of memory and this one has N MB"
+(decided by memory, never by board name); it never starts AIEngine.  No
+Parity.exceptions line is possible or needed: nothing is left out of the
+Pi 3's ROM or card (the Pi 5 boots the Pi 3's card), so a line would fail
+the parity check.  Models: fetched from Hugging Face (the makers' own GGUF
+repositories where they publish the file, else a well-known conversion,
+recorded), SHA-256 checked, part file renamed when whole; a local .gguf can
+be dragged onto the page.  Several permissive models offered (catalogue,
+section 6); none under Llama or Gemma terms.  Stop the remaining model
+comparisons and build (recorded as measured, the rest "not measured").
 
 Andy, 17/12/2026 (naming, final): the assistant a person sees is **Oak**
 ("wise, mighty oak and a nod to Acorn"), the way Siri is the face of Apple
@@ -358,11 +373,13 @@ second engine program speaking the same link, chosen in Configure.
 
 ### 5.2 Settings
 
-`Choices:AI.Settings` (the system's Choices: the Configure page runs as
-root), one `key value` a line:
+`<AI$Dir>.Settings` (!Boot.Resources.!AI.Settings: the machine's, written by
+an administrator; Configure runs as root; not Choices:, which is each
+person's own), one `key value` a line:
 
   enabled           yes | no                              (yes)
-  model             the file in !AI.Models                 (qwen3-0.6b...)
+  model             the file in !AI.Models                 (by memory: 9.6)
+  priority          the engine's level, 0 or 1             (1)
   threads           0 (automatic) or 1 to the CPUs         (0)
   quality           fast | balanced | best                 (balanced)
   context           tokens                                 (4096)
@@ -467,7 +484,71 @@ swi-chunk-base-number in this tree and in every worktree's branch (highest
 
 ## 9. Speed test and the model (step 1)
 
-See 9.1 to 9.6 (filled in as measured).
+### 9.1 How it was measured
+
+`aibench` (Sources.Desktop.AI Engine.aibench.cxx), the same llama.cpp
+build as AIEngine, run on the board as a task: load, a 128-token prompt
+(prompt processing), 64 tokens generated (generation), RSS from OS_Process
+16, the 30-question tool set (test.toolset: question, expected tool and
+arguments) with all 12 first tools' schemas in the system prompt (1032
+tokens, cached after its first use), greedy decoding.  "Strict" counts
+only calls in `<tool_call>` form; "pass" also takes a reply that is a
+tool's bare name.  Context 2048, flash attention, KV cache in Q8_0.
+
+### 9.2 Pi 5 (Cortex-A76 x4, 2.4 GHz, 8 GB), 17/12/2026
+
+  Model (licence)                         file    RSS     prompt  generate  tools
+  Qwen3-0.6B Q4_K_M (Apache-2.0)          373 MB  671 MB  106 t/s 17.5 t/s  24/30 (20 strict)
+  Qwen2.5-0.5B-Instruct Q4_K_M (Apache-2.0) 463 MB 532 MB 70 t/s  18.0 t/s  21/30
+  SmolLM2-360M-Instruct Q8_0 (Apache-2.0) 367 MB  486 MB  218 t/s 19.0 t/s  11/30
+  Granite-3.1-1B-A400M Q4_K_M (Apache-2.0) 782 MB 861 MB  91 t/s  26.7 t/s  not measured (run stopped)
+  Qwen3-1.7B, Qwen2.5-1.5B                not measured in this harness (Andy: stop)
+
+  Build and threads (Qwen3-0.6B): ARMv8.0 build 55 t/s prompt, 15.4 t/s
+  generation; ARMv8.2 + dot product 131 / 15.1 (4 threads), 111 / 17.6 (3
+  threads).  The engine runs the v8.2 build where the CPU has the dot
+  product (AIEngine82) and 3 threads on 4 CPUs.
+
+### 9.3 Pinebook Pro (A72 x2 + A53 x4, 4 GB), 17/12/2026
+
+  Qwen3-0.6B Q4_K_M, ARMv8.0 build: 2 threads 13.1 / 7.1 t/s, 4 threads
+  18.1 / 7.8, 6 threads 22.9 / 7.5 (prompt / generation); RSS 552 MB;
+  tools 23/30 (19 strict); the 1032-token tool prompt 52 s cold (saved to
+  disc, loaded in under a second after); a question's first token 2.1 s.
+  Its card has about 900 MB free, so 1 GB models were not tried there.
+
+### 9.4 Pi 3
+
+  Not measured: Andy ruled it unsupported (1 GB) before it came back.
+
+### 9.5 Tool use end to end, and the change that made it work
+
+Through the module and Oak's own path (test.aiask, every confirmation
+denied, nothing changed on the machine), the 30 questions (test.toolset4:
+the theme question asks for the dark look, as the theme tool names them):
+
+  One prompt with every schema, free-form `<tool_call>`:   about 17/30
+  Routing step + argument step, grammar-held (4.4):        27/30, 5.7 s a question
+  The same with Qwen3-1.7B Q4_K_M (Pi 5):                  30/30, 13.2 s a question
+
+The routing step lists the tools a line each with examples (Prompts.Route)
+and the model's reply can only be a tool's name or "none" (a GBNF grammar
+made from the registry); the argument step's reply can only be a JSON
+object of that tool's schema (a grammar made from its inputSchema); both at
+temperature 0, Qwen3 without thinking.  The routing prompt is kept in a
+second KV sequence, so a question costs only its own tokens.
+
+### 9.6 The model chosen
+
+By memory, as Andy's rule ("one small model ... the same usable experience
+everywhere", then "use Qwen3-0.6B; a bigger default on the Pi 5 if tool use
+is still poor"): Qwen3-1.7B Q4_K_M (Apache-2.0, 1.1 GB) where there are 6 GB
+or more (the Pi 5: 30/30, about 7 tokens a second), Qwen3-0.6B Q4_K_M
+(Apache-2.0, 397 MB) below that (the Pinebook Pro: 27/30 on the Pi 5, three
+times as quick).  Both are a setting (model), so a better one is a change
+in Configure, not in code.  Licences checked from each model's own
+repository (its LICENSE file or model card) on 17/12/2026 and recorded in
+the catalogue; the texts are in !AI.Models.Licences.
 
 
 ## 10. PRM chapter outline (Doc/PRM/3-Desktop/13-AI.md)
@@ -487,3 +568,47 @@ See 9.1 to 9.6 (filled in as measured).
 10. * commands
 11. Errors
 12. Settings (Choices:AI.Settings)
+
+
+## 11. As built (17/12/2026), where it differs from the plan above
+
+- Errors: &8354E AI_Unsupported added; AI_Status +0 bit 4 "unsupported".
+- AI_Engine reason 6, Config: the engine's settings (model file, threads,
+  context, idle, quality, priority), asked for at its start.
+- The tool loop is phased (4.4 is replaced by 9.5): ROUTE, ARGS, the tool,
+  ANSWER; one tool for each question.  A tool the person does not allow
+  ends the answer there ("OK: I have not done it ...").
+- Manifests: `riscos.always_confirm` (true for power): asked about whatever
+  the settings say.  `riscos.summary` fills "Oak wants to ...".
+- AIRun runs every tool as the asking user; AITool's actions (find, read,
+  info, volume, theme, network, help, start, recent, openrecent,
+  screenshot, wallpaper, wifi, bluetooth, battery, power, configure) are
+  compiled into it, because a program run by OS_CLI takes its caller's
+  place and AIRun would never see its output.
+- Tools (21): files_find, files_read, files_open, files_recent,
+  files_open_recent, system_info, tasks_list, apps_start, settings_get,
+  settings_set, display_theme, display_wallpaper, sound_volume,
+  network_status, wifi, bluetooth_status, battery_status, power,
+  screenshot, configure_open, help_search.  No timer or alarm exists in
+  the OS, so there is no tool for one.
+- History: <Choices$Write>.AI.History.S<login session>, JSON lines, written
+  on the asker's own thread (so the file is theirs).
+- The engine stops 30 seconds after the last session closes, else after
+  the idle time.
+- Settings and tools are read by the module's worker, as the system, the
+  first time they are wanted; <AI$Dir> is read in the caller's context and
+  kept (a desktop session's variables and the machine's may differ).
+- "Start Oak when I log in" (Configure, AI, General): the person's own
+  Choices:Boot.Tasks.Oak, chown'd to them (the page runs as root); off
+  unless ticked.
+- AIServe (7.5): a program, not the module: started by !AI's !Boot and by
+  the page's Set when "http" goes on; ends within 5 s of it going off.
+- The Filer's File menu has "Ask Oak about this file" while Oak is running
+  and one file is selected: Message_AIAskOak, flags file and window,
+  action summarise, broadcast.
+- Packaging: !AI is Sources.SystemRes.DesktopBoot.AI.!AI (not inside
+  HardDisc4, which is 5.30's, checked byte for byte); Tools.mkboot copies
+  it with AIEngine, AIEngine82, AIRun, AIFetch, AIServe and the module;
+  Tools.mkdiscapps puts !Oak in Apps.  Theme drawings: Themes.mkpaper
+  "oak" (!ai, !oak, co_ai) and "dict" (!dictionarie).
+- The Configure page is under System, beside Spelling and the Bin.

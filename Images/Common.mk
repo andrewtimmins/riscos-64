@@ -106,7 +106,7 @@ COMMON_DESKTOP := \
   FileSys/FileIndex:FileIndex Desktop/FilerAct:FilerAct Desktop/Bin:Bin FileSys/ResFiler:ResFiler \
   Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker \
-  Desktop/Notify:Notify Desktop/Desktop:Desktop Desktop/Demo:WimpDemo \
+  Desktop/Notify:Notify Desktop/AI:AI Desktop/Desktop:Desktop Desktop/Demo:WimpDemo \
   Desktop/WaylandServer:WaylandServer Programmer/Debugger:Debugger \
   Programmer/RemoteDebug:RemoteDebug HWSupport/USB:USB Video/HWSupport/DisplayLink:DisplayLink \
   HWSupport/Camera:Camera
@@ -236,6 +236,8 @@ boot: components
 	@$(MAKE) -s -C $(S)/Lib/CLib sdk cxx
 	@$(MAKE) -s -C $(DESKBOOT)/Natives
 	@$(MAKE) -s -C $(DESKBOOT)/Configure
+	@# AI's programs for !Boot.Resources.!AI (Doc.Plans.AI 3; Tools.mkboot)
+	@$(MAKE) -s -C $(S)/Desktop/AI engine
 	@rm -rf '$(WORK)/disc'
 	@python3 -I $(ROOT)/Tools/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
 	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip \
