@@ -167,6 +167,39 @@ recognise.
 The sector cache writes back one second after the last write.
 `*ShutDown` and `OS_Reset` call `OS_VFS 43` (BlockFlush).
 
+### Partition attributes
+
+Each entry of `vfs_partition_table_t` (`OS_VFS 56` and `57`) carries
+`attributes`, GPT's 64 bits as the disc holds them (UEFI 2.10, 5.3.3),
+and `flags`, whose `VFS_PART_BOOTABLE` (1) is MBR's active flag (&80).
+`OS_VFS 57` writes both back unchanged, with its usual checks. The bits
+with names:
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | Required | Required by the platform: a partitioning tool must not delete it |
+| 1 | NoBlockIO | Firmware should not offer the partition as a block device |
+| 2 | Bootable | Legacy BIOS bootable (the kernel treats it as MBR's &80, `Kernel/c/bootpart`) |
+| 48-63 | | The type's own. On Microsoft basic data (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7) only: 60 ReadOnly, 62 Hidden, 63 NoDriveLetter |
+
+`*DriveAttributes <partition> [[+|-]<attribute> ...] [-Confirm <drive>]`
+shows a partition's attributes or sets (`+`, or no sign) and clears (`-`)
+them by name or as `Bit<n>` (GPT, 0 to 63); on MBR only `Bootable`.
+Changing them is an administrator's, with nothing on the drive mounted;
+the drive the computer started from needs `-Confirm` and that drive's
+name, as `VFS_FORMAT_BOOT_OK`. It reads the table back after writing and
+shows what the disc now holds:
+
+```
+*DriveAttributes Loop0/1 +Bootable +Hidden
+Loop0/1: GPT attributes &4000000000000004
+  Bootable (bit 2)
+  Hidden (bit 62)
+```
+
+The Discs page's Partitions window does the same (Edit..., or a double
+click on a partition), and lists the attributes in its State column.
+
 ### Mount points and boot partitions
 
 - A disc may be mounted at a directory of another disc
