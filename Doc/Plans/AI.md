@@ -19,7 +19,8 @@ usable experience everywhere, chosen by measurement (section 9); local
 only, with an API a cloud backend can be added to later (off); tool
 manifests MCP-compatible (JSON Schema parameters); models downloaded from
 the Configure page with checksums, never in the image. Hot key: Andy asked
-for Ctrl+Space if it is free; it is not (section 7.3), so Super+O is used.
+for Ctrl+Space if it is free; it is not (section 7.3), so Super+O is used
+(Andy, 17/12/2026: "Super+O for Oak is fine. Keep it.").
 
 Rules that apply (memory): native-apps-self-contained (static ELF, nothing
 from !Unix), native-apps-use-native-threads (OS_Thread and OS_Futex, never

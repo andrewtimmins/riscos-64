@@ -1,0 +1,10 @@
+# CMake toolchain for RISC OS 8 native programs (static ELF on CLib).
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER /opt/aarch64-elf/bin/aarch64-elf-gcc)
+set(CMAKE_CXX_COMPILER /opt/aarch64-elf/bin/aarch64-elf-g++)
+set(CMAKE_C_FLAGS_INIT "-specs=riscos64.specs -D_GNU_SOURCE -D__riscos64__")
+set(CMAKE_CXX_FLAGS_INIT "-specs=riscos64.specs -D_GNU_SOURCE -D__riscos64__")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-specs=riscos64.specs")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
