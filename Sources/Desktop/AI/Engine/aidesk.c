@@ -163,7 +163,8 @@ static void said_out(void)
 {
   char out[256], posix[400];
   FILE *f = NULL;
-  if (_kernel_getenv("AIRun$Out", out, sizeof out) == NULL && out[0]) {
+  if ((_kernel_getenv("AIRun$Out", out, sizeof out) == NULL && out[0]) ||
+      (_kernel_getenv("AIDesk$Out", out, sizeof out) == NULL && out[0])) {
     if (filename_to_posix(out, posix, sizeof posix) >= 0) f = fopen(posix, "w");
     if (f == NULL) f = fopen(out, "w");
   }
@@ -409,6 +410,9 @@ static int find_window(const char *want)
 {
   int best = -1, score = 0;
   for (int i = 0; i < nwins; i++) {
+    /* a window with no title bar and no caret is furniture (a program's
+     * hot key window, off the screen), never what a person means */
+    if ((wins[i].flags & 3) == 0) continue;
     int s = match(wins[i].title, want) * 2, t = match(wins[i].taskname, want) * 2 - 1;
     if (t > s) s = t;
     if ((wins[i].flags & 4) != 0) s -= 1;          /* a pane: its parent first */
