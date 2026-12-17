@@ -93,6 +93,7 @@ static struct {
   unsigned cmd6_switches[8], nswitch;
   unsigned tunings;
   bool     sm_stuck;                       /* a failed tuning block left the data state machine busy */
+  bool     need_update;                    /* a controller reset wants a clock update command */
 } m;
 
 /* The UHS-I model: the HAL answers, the card says S18A, and CMD6/CMD19
@@ -461,6 +462,8 @@ static void run_command(uint32_t cmd)
     case 6: case 19: {
       if (!uhs_model)
         goto unknown;
+      if (m.sm_stuck && (cmd & DW_CMD_WAIT_PRVDATA) != 0)
+        return;                            /* waits for the stuck data path */
       m.src = NULL;
       if (index == 6) {
         uint16_t sup = m.card_v18 ? (card_offers_sdr104 ? 0x801Fu : 0x8017u) : 0x8003u;
@@ -569,8 +572,11 @@ void dw_test_write(unsigned at, uint32_t v)
       return;
     case DW_CTRL:
       m.reg[at / 4] = v & ~DW_CTRL_RESETS;   /* resets are done at once */
-      if (v & DW_CTRL_RESET)
+      if (v & DW_CTRL_RESET) {
         m.sm_stuck = false;
+        if (uhs_model)
+          m.need_update = true;
+      }
       if (v & DW_CTRL_FIFO_RESET)
         m.fifo_n = m.fifo_head = 0;
       return;
@@ -593,6 +599,10 @@ void dw_test_write(unsigned at, uint32_t v)
       return;
     case DW_CMD:
       m.reg[at / 4] = v & ~DW_CMD_START;     /* taken at once */
+      if ((v & DW_CMD_START) && (v & DW_CMD_UPDATE_CLOCK))
+        m.need_update = false;
+      if ((v & DW_CMD_START) && !(v & DW_CMD_UPDATE_CLOCK) && m.need_update)
+        return;                            /* not taken until the clock is updated */
       if ((v & DW_CMD_START) && !(v & DW_CMD_UPDATE_CLOCK)) {
         if (!uhs_model)
           check((v & DW_CMD_USE_HOLD_REG) != 0, "every command uses the hold register");
