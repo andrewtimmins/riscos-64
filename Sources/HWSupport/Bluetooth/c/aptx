@@ -1,0 +1,447 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The aptX and aptX HD encoders (h.aptx; Doc.Plans.BluetoothFull 8.8, 9).
+ *
+ * Clean-room record: written by an agent that did not read any aptX
+ * implementation, from Doc/Plans/aptX-Spec.md at commit a943841c7 and
+ * its tables (Doc/Plans/aptX-Tables.txt, as c.aptxtables) alone.  "Spec
+ * n" below names that document's sections; the host tests
+ * (test.aptxtest) reproduce every vector of its section 14.
+ *
+ * A coder is two channels of state (spec 4), each a QMF tree (three
+ * half-band splits) and four ADPCM bands.  Integer only: the wide
+ * products are int64_t, the state int32_t. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "stdlib.h"
+#include "string.h"
+
+#include "aptx.h"
+#include "aptxtables.h"
+
+#define S24_MAX ((1 << 23) - 1)
+#define S24_MIN (-(1 << 23))
+
+/* ---- Arithmetic (spec 2) ---- */
+
+/* W: the 32-bit wrap, done on the unsigned form. */
+static inline int32_t wrap32(int64_t x)
+{
+  return (int32_t)(uint32_t)(uint64_t)x;
+}
+
+static inline int32_t clampi(int64_t x, int64_t lo, int64_t hi)
+{
+  return (int32_t)(x < lo ? lo : x > hi ? hi : x);
+}
+
+/* Sat: wrap to 32 bits, then limit to 24. */
+static inline int32_t sat24(int64_t x)
+{
+  return clampi(wrap32(x), S24_MIN, S24_MAX);
+}
+
+/* R_s: x / 2^s to the nearest, a tie to the even one.  Adding half less
+ * one, plus the floor's own low bit, then flooring gives exactly that
+ * (|x| stays below 2^62 everywhere here).  The shifts of a negative value
+ * are arithmetic (floor), which GCC guarantees. */
+static inline int64_t rshift_even(int64_t x, unsigned s)
+{
+  return (x + ((INT64_C(1) << (s - 1)) - 1) + ((x >> s) & 1)) >> s;
+}
+
+static inline int sgn(int64_t x)
+{
+  return (x > 0) - (x < 0);
+}
+
+static inline int sgn_pos(int64_t x)
+{
+  return x < 0 ? -1 : 1;
+}
+
+/* ---- State (spec 4) ---- */
+
+/* A split's two histories (spec 5.1), each held twice over in a ring so
+ * that the 16 newest are always contiguous: a[pos .. pos + 15], oldest
+ * first. */
+typedef struct {
+  int32_t  a[32], b[32];                    /* histories of the later, earlier input */
+  unsigned pos;
+} split_t;
+
+typedef struct {
+  /* Kept between periods. */
+  int32_t step;                             /* Q */
+  int32_t factor;                           /* F */
+  int32_t pred;                             /* P */
+  int32_t zpred;                            /* Z */
+  int32_t prev_y;                           /* y' */
+  int     sign1, sign2;                     /* s1, s2 */
+  int32_t a1, a2;                           /* pole weights */
+  int32_t zw[APTX_ORDER_MAX];               /* b_0 .. b_(M-1) */
+  /* h_0 .. h_M, newest first, held twice over in a ring as the splits'
+   * are: h_i is hist[hpos + i]. */
+  int32_t  hist[2 * (APTX_ORDER_MAX + 1)];
+  unsigned hpos;
+  /* This period's. */
+  int32_t u, dither, code, alt, err, diff;
+} band_t;
+
+typedef struct {
+  split_t  outer, inner_lo, inner_hi;
+  uint32_t v;                               /* the code history word */
+  int32_t  delta;                           /* this period's dither source */
+  unsigned parity;                          /* pi */
+  band_t   band[4];
+} channel_t;
+
+struct aptx_coder {
+  bool       hd;
+  unsigned   sync;                          /* k */
+  channel_t  ch[2];
+  unsigned   held;                          /* frames kept for the next call */
+  int32_t    hold[6];
+};
+
+/* ---- QMF (spec 5) ---- */
+
+/* C0 and C1 (C0 reversed) for each stage, made once. */
+static int32_t coef[2][2][16];              /* [outer, inner][C0, C1] */
+
+static void make_coefficients(void)
+{
+  if (coef[0][0][7] != 0)
+    return;
+  for (unsigned i = 0; i < 16; i++) {
+    coef[0][0][i] = aptx_qmf_outer[i];
+    coef[0][1][i] = aptx_qmf_outer[15 - i];
+    coef[1][0][i] = aptx_qmf_inner[i];
+    coef[1][1][i] = aptx_qmf_inner[15 - i];
+  }
+}
+
+static inline int32_t fir16(const int32_t *c, const int32_t *h)
+{
+  int64_t sum = 0;
+
+  for (unsigned i = 0; i < 16; i++)
+    sum += (int64_t)c[i] * h[i];
+  return sat24(rshift_even(sum, 23));
+}
+
+static void split(split_t *s, const int32_t (*c)[16], int32_t early, int32_t late, int32_t *lo, int32_t *hi)
+{
+  unsigned p = s->pos = (s->pos + 1) & 15;  /* the oldest leaves, the newest is at p + 15 */
+
+  s->a[p + 15] = s->a[(p + 31) & 31] = late;
+  s->b[p + 15] = s->b[(p + 31) & 31] = early;
+
+  int32_t alpha = fir16(c[0], s->a + p);
+  int32_t beta  = fir16(c[1], s->b + p);
+
+  *lo = sat24((int64_t)alpha + beta);
+  *hi = sat24((int64_t)alpha - beta);
+}
+
+static void analyse(channel_t *ch, const int32_t x[4])
+{
+  int32_t l0, u0, l1, u1;
+
+  split(&ch->outer, coef[0], x[0], x[1], &l0, &u0);
+  split(&ch->outer, coef[0], x[2], x[3], &l1, &u1);
+  split(&ch->inner_lo, coef[1], l0, l1, &ch->band[0].u, &ch->band[1].u);
+  split(&ch->inner_hi, coef[1], u0, u1, &ch->band[2].u, &ch->band[3].u);
+}
+
+/* ---- Dither (spec 6) ---- */
+
+static void dither(channel_t *ch)
+{
+  uint32_t v = (uint32_t)(ch->band[0].code & 3) | (uint32_t)((ch->band[1].code >> 1) & 1) << 2 |
+               (uint32_t)(ch->band[2].code & 1) << 3;
+
+  ch->v = (v << 8) + (ch->v << 4);
+  int64_t m = (int64_t)APTX_DITHER_MUL * ((int32_t)ch->v >> 7);
+  ch->delta = wrap32(4 * m + (m >> 22));
+  for (unsigned b = 0; b < 4; b++)
+    ch->band[b].dither = wrap32((int64_t)((uint64_t)(uint32_t)ch->delta << (23 - 5 * b)));
+  ch->parity = ((uint32_t)ch->delta >> 25) & 1;
+}
+
+/* ---- Quantiser (spec 7) ---- */
+
+static void quantise(band_t *bd, const aptx_band_table_t *t)
+{
+  int32_t  e    = sat24((int64_t)bd->u - bd->pred);
+  bool     neg  = e < 0;
+  int64_t  mag  = neg ? -(int64_t)e : e;
+  if (mag > S24_MAX)
+    mag = S24_MAX;
+
+  /* The largest row whose threshold, scaled by Q, is within the
+   * magnitude: a binary search over rows 0 to N - 2 (row 0 always does). */
+  int64_t  lim  = (int64_t)(mag >> 4) << 24;
+  unsigned lo   = 0, hi = t->rows - 2;
+  while (lo < hi) {
+    unsigned mid = (lo + hi + 1) / 2;
+    if ((int64_t)bd->step * t->thr[mid] <= lim)
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  unsigned k = lo;
+
+  int64_t  d  = bd->dither;
+  int32_t  g  = sat24(rshift_even((d * d) >> 32, 7)) - (1 << 23);
+  int64_t  tt = rshift_even((int64_t)g * t->qdw[k], 23);
+  int32_t  mu = (t->thr[k] + t->thr[k + 1]) / 2;
+  int64_t  w  = t->thr[k + 1] - t->thr[k];
+  if (neg)
+    w = -w;
+  int32_t  r  = sat24(rshift_even(d * w + ((int64_t)sat24(mu + tt) << 32), 32));
+  int64_t  er = ((int64_t)mag << 20) - (int64_t)r * bd->step;
+  int64_t  rr = rshift_even(er, 23);
+
+  bd->err = (int32_t)(rr < 0 ? -rr : rr);
+
+  int32_t chosen = er < 0 ? (int32_t)k - 1 : (int32_t)k;
+  int32_t other  = er < 0 ? (int32_t)k : (int32_t)k - 1;
+  bd->code = neg ? ~chosen : chosen;
+  bd->alt  = neg ? ~other : other;
+}
+
+/* ---- Inverse quantiser, step size and predictor (spec 8, 9) ---- */
+
+static void reconstruct(band_t *bd, const aptx_band_table_t *t)
+{
+  /* Spec 8. */
+  int32_t j  = (bd->code >= 0 ? bd->code : ~bd->code) + 1;
+  int64_t q0 = t->thr[j] >> 1;
+  if (bd->code < 0)
+    q0 = -q0;
+  int32_t q  = sat24(rshift_even((q0 << 32) + (int64_t)bd->dither * t->inv[j], 32));
+  int32_t d  = wrap32(((int64_t)bd->step * q) >> 19);
+
+  bd->diff   = d;
+  bd->factor = clampi(rshift_even((int64_t)APTX_FACTOR_LEAK * bd->factor + ((int64_t)t->inc[j] << 15), 15),
+                      0, t->factor_max);
+  bd->step   = (int32_t)((2048 * aptx_step_mantissa[(bd->factor & 255) >> 3]) >>
+                         ((t->factor_max - bd->factor) >> 8));
+
+  /* Spec 9.1: pole weights. */
+  int sigma = sgn((int64_t)d + bd->zpred);
+  int p1    = sigma * bd->sign1;
+  int p2    = sigma * bd->sign2;
+  bd->sign2 = bd->sign1;
+  bd->sign1 = sgn_pos(sigma);
+
+  int32_t cross0 = clampi(rshift_even(-(int64_t)p1 * bd->a1, 1), -APTX_CROSS_LIMIT, APTX_CROSS_LIMIT);
+  int64_t cross  = (int64_t)256 * (cross0 >> 4);
+  bd->a2 = clampi(rshift_even((int64_t)APTX_POLE2_LEAK * bd->a2 + (int64_t)APTX_POLE2_STEP * p2 + cross, 8),
+                  -APTX_POLE2_LIMIT, APTX_POLE2_LIMIT);
+  int32_t lambda = APTX_POLE_SUM_LIMIT - bd->a2;
+  bd->a1 = clampi(rshift_even((int64_t)APTX_POLE1_LEAK * bd->a1 + (int64_t)APTX_POLE1_STEP * p1, 8),
+                  -lambda, lambda);
+
+  /* Spec 9.2: pole part. */
+  int32_t y   = sat24((int64_t)d + bd->pred);
+  int32_t phi = sat24(((int64_t)bd->a2 * bd->prev_y + (int64_t)bd->a1 * y) >> 22);
+  bd->prev_y  = y;
+
+  /* Spec 9.3: zero part. */
+  unsigned m = t->order, ring = m + 1;
+  unsigned hp = bd->hpos = bd->hpos == 0 ? m : bd->hpos - 1;
+  bd->hist[hp] = bd->hist[hp + ring] = d;
+
+  const int32_t *h    = bd->hist + hp;
+  int64_t        zeta = (int64_t)APTX_ZERO_STEP * sgn(d);
+  int64_t        sum  = 0;
+  for (unsigned i = 0; i < m; i++) {
+    int64_t z = h[i + 1] < 0 ? -zeta : zeta;
+    bd->zw[i] = (int32_t)(bd->zw[i] - rshift_even(bd->zw[i] - z, 8));
+    sum += (int64_t)bd->zw[i] * h[i];
+  }
+  bd->zpred = sat24(sum >> 22);
+  bd->pred  = sat24((int64_t)phi + bd->zpred);
+}
+
+/* ---- Parity (spec 10) ---- */
+
+static unsigned channel_parity(const channel_t *ch)
+{
+  return (ch->parity ^ (unsigned)ch->band[0].code ^ (unsigned)ch->band[1].code ^ (unsigned)ch->band[2].code ^
+          (unsigned)ch->band[3].code) & 1u;
+}
+
+static void synchronise(aptx_coder_t *c)
+{
+  unsigned target = c->sync == 7;
+
+  c->sync = (c->sync + 1) & 7;
+  if ((channel_parity(&c->ch[0]) ^ channel_parity(&c->ch[1])) == target)
+    return;
+
+  /* The band with the smallest error, right channel first, bands in the
+   * order 1, 2, 0, 3; the first of equals. */
+  static const uint8_t order[4] = { 1, 2, 0, 3 };
+  band_t *best = NULL;
+  for (int ch = 1; ch >= 0; ch--)
+    for (unsigned i = 0; i < 4; i++) {
+      band_t *bd = &c->ch[ch].band[order[i]];
+      if (best == NULL || bd->err < best->err)
+        best = bd;
+    }
+  best->code = best->alt;
+}
+
+/* ---- Output (spec 12) ---- */
+
+static void emit(const aptx_coder_t *c, const channel_t *ch, uint8_t *out)
+{
+  const band_t *b = ch->band;
+  uint32_t      rho = channel_parity(ch);
+
+  if (!c->hd) {
+    uint32_t w = ((uint32_t)(b[3].code >> 1) & 3u) << 14 | rho << 13 | ((uint32_t)b[2].code & 3u) << 11 |
+                 ((uint32_t)b[1].code & 15u) << 7 | ((uint32_t)b[0].code & 127u);
+    out[0] = (uint8_t)(w >> 8);
+    out[1] = (uint8_t)w;
+  } else {
+    uint32_t w = ((uint32_t)(b[3].code >> 1) & 15u) << 20 | rho << 19 | ((uint32_t)b[2].code & 15u) << 15 |
+                 ((uint32_t)b[1].code & 63u) << 9 | ((uint32_t)b[0].code & 511u);
+    out[0] = (uint8_t)(w >> 16);
+    out[1] = (uint8_t)(w >> 8);
+    out[2] = (uint8_t)w;
+  }
+}
+
+/* ---- One period (spec 11) ---- */
+
+void aptx_encode_period(aptx_coder_t *c, const int32_t x[8], uint8_t *out)
+{
+  const aptx_band_table_t *tab = aptx_bands[c->hd];
+
+  for (unsigned ch = 0; ch < 2; ch++) {
+    channel_t *chan = &c->ch[ch];
+    int32_t    s[4] = { x[ch], x[2 + ch], x[4 + ch], x[6 + ch] };
+
+    analyse(chan, s);
+    dither(chan);
+    for (unsigned b = 0; b < 4; b++)
+      quantise(&chan->band[b], &tab[b]);
+  }
+  synchronise(c);
+  for (unsigned ch = 0; ch < 2; ch++) {
+    channel_t *chan = &c->ch[ch];
+    for (unsigned b = 0; b < 4; b++)
+      reconstruct(&chan->band[b], &tab[b]);
+    emit(c, chan, out + ch * (c->hd ? 3 : 2));
+  }
+}
+
+/* ---- Life and streaming ---- */
+
+void aptx_reset(aptx_coder_t *c)
+{
+  bool hd = c->hd;
+
+  memset(c, 0, sizeof *c);
+  c->hd = hd;
+  for (unsigned ch = 0; ch < 2; ch++)
+    for (unsigned b = 0; b < 4; b++)
+      c->ch[ch].band[b].sign1 = c->ch[ch].band[b].sign2 = 1;
+}
+
+aptx_coder_t *aptx_new(bool hd)
+{
+  make_coefficients();
+  aptx_coder_t *c = malloc(sizeof *c);
+
+  if (c != NULL) {
+    c->hd = hd;
+    aptx_reset(c);
+  }
+  return c;
+}
+
+void aptx_free(aptx_coder_t *c)
+{
+  free(c);
+}
+
+unsigned aptx_period_bytes(const aptx_coder_t *c)
+{
+  return c->hd ? 6u : 4u;
+}
+
+size_t aptx_encode16(aptx_coder_t *c, const int16_t *pcm, size_t frames, uint8_t *out, size_t room,
+                     size_t *used)
+{
+  unsigned pb    = aptx_period_bytes(c);
+  size_t   n     = 0, taken = 0;
+  int32_t  x[8];
+
+  while (room - n >= pb) {
+    unsigned have = c->held;
+    if (have + (frames - taken) < 4)
+      break;
+    memcpy(x, c->hold, have * 2 * sizeof x[0]);
+    for (; have < 4; have++, taken++) {
+      x[2 * have]     = (int32_t)pcm[2 * taken] * 256;
+      x[2 * have + 1] = (int32_t)pcm[2 * taken + 1] * 256;
+    }
+    c->held = 0;
+    aptx_encode_period(c, x, out + n);
+    n += pb;
+  }
+  /* Keep the frames of an incomplete period (not when out filled). */
+  if (c->held + (frames - taken) < 4)
+    while (taken < frames) {
+      c->hold[2 * c->held]     = (int32_t)pcm[2 * taken] * 256;
+      c->hold[2 * c->held + 1] = (int32_t)pcm[2 * taken + 1] * 256;
+      c->held++;
+      taken++;
+    }
+  if (used != NULL)
+    *used = taken;
+  return n;
+}
+
+#ifdef APTX_TRACE
+void aptx_trace(const aptx_coder_t *c, unsigned ch, unsigned band, aptx_band_trace_t *t, uint32_t *v,
+                unsigned *parity)
+{
+  const band_t *b = &c->ch[ch].band[band];
+
+  t->u = b->u;
+  t->dither = b->dither;
+  t->code = b->code;
+  t->err = b->err;
+  t->diff = b->diff;
+  t->step = b->step;
+  t->factor = b->factor;
+  t->pred = b->pred;
+  t->zpred = b->zpred;
+  t->a1 = b->a1;
+  t->a2 = b->a2;
+  *v = c->ch[ch].v;
+  *parity = c->ch[ch].parity;
+}
+#endif

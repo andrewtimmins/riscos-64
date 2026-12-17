@@ -31,9 +31,21 @@ KERNELLIB     := ../../Lib/KernelLib
 USB      := ../USB
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap
+SOURCES  := module os uart uartdw h4 hci bcm conn inquiry pair store storeline storeset l2cap sdp hid hidparse keyboard mouse selftest diag crypto le smp gatt hog sbc avdtp a2dp avrcp watch rfcomm at msbc sco hfp voice spp sppmap audiopref ldacenc lc3codec blemidi midiport obex opp bnep pan usbhci usbhciasm usbfw a2dpcodec aptx aptxtables aptxa2dp
 OBJECTS  := $(OBJ)/BluetoothHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
             $(OBJ)/keymap.o $(OBJ)/resources.s.o
+
+# The vendored codecs (Doc.Plans.BluetoothFull 3), floating point, built
+# with SIMD_CFLAGS and called only inside OS_SIMD claims (c.ldacenc): Sony's
+# libldac from AOSP (its three files that include the rest), Apache 2.0.
+LDAC     := ../../Lib/libldac/upstream
+LC3      := ../../Lib/liblc3/upstream
+LC3_SOURCES := attdet bits bwdet energy lc3 ltpf mdct plc sns spec tables tns
+CODEC_OBJECTS := $(OBJ)/ldac/ldaclib.o $(OBJ)/ldac/ldacBT.o $(OBJ)/ldac/ldacBT_abr.o \
+                 $(addprefix $(OBJ)/lc3/,$(addsuffix .o,$(LC3_SOURCES)))
+CODEC_CFLAGS  := $(filter-out -Werror -Wshadow -Wstrict-prototypes -Wextra,$(SIMD_CFLAGS)) -fno-math-errno -w \
+                 -Icodecinc -I$(KERNELLIB)/$(WORK)/inc
+OBJECTS  += $(CODEC_OBJECTS)
 
 SOUND    := ../Sound/Common
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc -I$(WORK)/usbinc -I$(WORK)/soundinc -I$(WORK)/dciinc
@@ -70,6 +82,23 @@ $(OBJ)/BluetoothHdr.o: $(OBJ)/BluetoothHdr.s
 
 $(OBJ)/%.o: c/% $(OBJ)/BluetoothHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/ldac/%.o: $(LDAC)/src/%.c | libraries headers
+	@mkdir -p $(OBJ)/ldac
+	$(CC) $(CODEC_CFLAGS) -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc -c -o $@ $<
+
+$(OBJ)/ldac/ldacBT_abr.o: $(LDAC)/abr/src/ldacBT_abr.c | libraries headers
+	@mkdir -p $(OBJ)/ldac
+	$(CC) $(CODEC_CFLAGS) -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc -c -o $@ $<
+
+$(OBJ)/ldacenc.o: CFLAGS += -I$(LDAC)/inc -I$(LDAC)/abr/inc
+
+# Google's liblc3, Apache 2.0, every file of src/.
+$(OBJ)/lc3/%.o: $(LC3)/src/%.c | libraries headers
+	@mkdir -p $(OBJ)/lc3
+	$(CC) $(CODEC_CFLAGS) -I$(LC3)/include -I$(LC3)/src -c -o $@ $<
+
+$(OBJ)/lc3codec.o: CFLAGS += -I$(LC3)/include
 
 $(OBJ)/keymap.o: $(USB)/c/keymap $(OBJ)/BluetoothHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<

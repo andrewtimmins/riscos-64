@@ -6,13 +6,23 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
-SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm
-all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest
+SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm ldacenc blemidi obex bnep usbhciasm usbfw a2dpcodec aptx aptxtables aptxa2dp
+# The vendored codecs (Doc.Plans.BluetoothFull 3), built for the host.
+LDAC    := ../../../Lib/libldac/upstream
+LDACINC := -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc
+LDACOBJ := work/ldac/ldaclib.o work/ldac/ldacBT.o work/ldac/ldacBT_abr.o
+LC3     := ../../../Lib/liblc3/upstream
+LC3OBJ  := $(addprefix work/lc3/,$(addsuffix .o,attdet bits bwdet energy lc3 ltpf mdct plc sns spec tables tns))
+all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/codectest work/aptxtest
+	@if [ -f /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst ] && command -v zstd >/dev/null; then zstd -dqf /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst -o work/rtl8761bu_fw.bin; fi
 	./work/bttest
+	./work/codectest
+	./work/aptxtest
 	./work/voicetest
 	./work/hcitest
 	./work/kbdtest
 	./work/uartdwtest
+.PHONY: work/inc
 work/inc:
 	@mkdir -p work/inc
 	@for h in ../h/*; do ln -sf "$$(cd .. && pwd)/h/$$(basename $$h)" work/inc/$$(basename $$h).h; done
@@ -20,8 +30,24 @@ work/inc:
 work/kinc/machname.h:
 	@mkdir -p work/kinc
 	@ln -s "$$(cd ../../../Lib/KernelLib && pwd)/h/machname" $@
-work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) | work/inc work/kinc/machname.h
-	$(CC) $(CFLAGS) -Iwork/kinc -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none -ldl -lm
+work/ldac/%.o: $(LDAC)/src/%.c
+	@mkdir -p work/ldac
+	$(CC) -O2 -w $(LDACINC) -c -o $@ $<
+work/ldac/ldacBT_abr.o: $(LDAC)/abr/src/ldacBT_abr.c
+	@mkdir -p work/ldac
+	$(CC) -O2 -w $(LDACINC) -c -o $@ $<
+work/lc3/%.o: $(LC3)/src/%.c
+	@mkdir -p work/lc3
+	$(CC) -O2 -w -I$(LC3)/include -I$(LC3)/src -c -o $@ $<
+# The aptX and aptX HD encoders (c.aptx) against every vector of
+# Doc/Plans/aptX-Spec.md 14, optimised as the module is.
+APTX    := aptx aptxtables aptxa2dp a2dpcodec
+work/aptxtest: aptxtest.c aptxvectors.h $(addprefix ../c/,$(APTX)) | work/inc work/kinc/machname.h
+	$(CC) $(CFLAGS) -O2 -DAPTX_TRACE -Iwork/kinc -o $@ aptxtest.c $(foreach s,$(APTX),-x c ../c/$(s)) -x none -lm
+work/codectest: codectest.c ../c/ldacenc ../c/lc3codec $(LDACOBJ) $(LC3OBJ) | work/inc
+	$(CC) $(CFLAGS) -DWITH_LC3 -Isimdinc $(LDACINC) -I$(LC3)/include -o $@ codectest.c -x c ../c/ldacenc -x c ../c/lc3codec -x none $(LDACOBJ) $(LC3OBJ) -lm
+work/bttest: tests.c stubs.c $(addprefix ../c/,$(SRC)) $(LDACOBJ) | work/inc work/kinc/machname.h
+	$(CC) $(CFLAGS) -Iwork/kinc -Isimdinc $(LDACINC) -o $@ tests.c stubs.c $(foreach s,$(SRC),-x c ../c/$(s)) -x none $(LDACOBJ) -ldl -lm
 # c.keyboard with the OS's calls recorded (kbdtest.c, kbdinc) and the USB
 # driver's key map it shares: every key along KeyV.
 VOICE   := at sbc msbc sco hfp sppmap

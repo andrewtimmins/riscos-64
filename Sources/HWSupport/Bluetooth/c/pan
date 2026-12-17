@@ -1,0 +1,716 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The PAN User and "bt0" (h.pan), from PAN 1.0 and BNEP 1.0 (c.bnep):
+ *   - the device: one paired device chosen (!Bluetooth's Setup, *BTPAN,
+ *     Bluetooth_PAN), kept in Choices:Bluetooth.PAN; while Bluetooth is
+ *     ready the worker keeps a BNEP channel to it (link, L2CAP PSM &0F
+ *     with an MTU of 1691, Setup Connection Request NAP from PANU), and
+ *     tries again a minute after it fails or goes;
+ *   - bt0: a DCI 4 driver made as WiFi's c.dci (the same dib, filters and
+ *     receive path), its address this controller's, Ethernet framed; its
+ *     link is up while the BNEP connection is set up.  DHCP and the
+ *     Internet module take it from there;
+ *   - sharing (Network Access Point, PAN 1.0 9.1; decision 8.5 as the
+ *     coordinator settled it, 17/12/2026): while it is on, our NAP record
+ *     is offered and one paired PANU's BNEP channel is taken; bt0 is then
+ *     the inside interface of the Internet module's NAT as the Wi-Fi
+ *     hotspot's wl0 is (WiFi c.module hotspot_on: *IfConfig, *DHCPServe,
+ *     *InetNAT), 192.168.44.1 with addresses 10 to 99 served.  The NAT
+ *     has one inside interface: sharing and the hotspot are one or the
+ *     other.  Using a device's connection waits while sharing is on. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "bcm.h"
+#include "bnep.h"
+#include "bt.h"
+#include "conn.h"
+#include "dci.h"
+#include "hid.h"
+#include "kernel.h"
+#include "l2cap.h"
+#include "pan.h"
+#include "stdio.h"
+#include "store.h"
+#include "string.h"
+#include "swis.h"
+
+#define SPECIFIC_FILTERS 8u
+#define ETHER_HDR_LEN    14u
+#define ETHER_MTU        1500u
+#define RETRY_US         60000000ull
+#define TIMEOUT_US       20000000ull
+
+typedef struct {
+  bool           used;
+  unsigned       type;
+  dci_handler_t *handler;
+  void          *pw;
+} filter_t;
+
+static struct {
+  dib_t    dib;
+  bool     started, link_up;
+  uint8_t  mac[6], remote_mac[6];
+  unsigned mtu;
+  filter_t specific[SPECIFIC_FILTERS], sink, monitor, ieee;
+  unsigned tx_frames, tx_bytes, tx_errors, rx_frames, rx_bytes, unwanted;
+} unit;
+
+static volatile int held;
+static void lock(void)   { while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0) ; }
+static void unlock(void) { __atomic_store_n(&held, 0, __ATOMIC_RELEASE); }
+
+enum { N_IDLE, N_LINK, N_L2CAP, N_SETUP, N_UP, N_NAP_WAIT };
+
+#define SHARE_ADDR  "192.168.44.1"
+#define SHARE_FIRST "192.168.44.10"
+#define SHARE_LAST  "192.168.44.99"
+#define DHCP_Execute 0x52E81L
+
+static bool     sharing;
+static bdaddr_t peer;                       /* the device on the channel now */
+
+static struct {
+  bool     chosen;                          /* a device is chosen */
+  bdaddr_t addr;
+  int      state;
+  uint16_t cid;
+  uint64_t until, retry_at;
+  char     why[80];
+  unsigned connects;
+} nap;
+
+static _kernel_oserror bad_unit = { DCI4ERRORBLOCK + 0x13, "No such Bluetooth network unit" };
+static _kernel_oserror in_use   = { DCI4ERRORBLOCK + 0x30, "That frame type is claimed already" };
+static _kernel_oserror too_big  = { DCI4ERRORBLOCK + 0x28, "Bluetooth network: the frame is too big" };
+static _kernel_oserror down     = { DCI4ERRORBLOCK + 0x32, "Bluetooth network: not connected" };
+static _kernel_oserror no_room  = { DCI4ERRORBLOCK + 0x37, "Bluetooth network: no room to send the frame" };
+static _kernel_oserror bad_swi  = { 0x1E6, "Unknown Bluetooth network operation" };
+
+static void mac_of(const bdaddr_t *a, uint8_t mac[6])
+{
+  for (unsigned i = 0; i < 6; i++)
+    mac[i] = a->b[5 - i];
+}
+
+static void driver_status(long status)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 3), &unit.dib, (long)Service_DCIDriverStatus, status, (long)DCIVERSION);
+}
+
+void pan_start(void)
+{
+  if (unit.started)
+    return;
+  memset(&unit, 0, sizeof unit);
+  mac_of(&bcm.addr, unit.mac);
+  unit.mtu = ETHER_MTU;
+  unit.dib.dib_swibase = 0x81DC0u + PAN_DCI_OFFSET;
+  unit.dib.dib_name = (unsigned char *)"bt";
+  unit.dib.dib_unit = 0;
+  unit.dib.dib_address = unit.mac;
+  unit.dib.dib_module = (unsigned char *)"Bluetooth";
+  unit.dib.dib_location = (unsigned char *)"Bluetooth PAN (tethering)";
+  unit.dib.dib_inquire = INQ_MULTICAST | INQ_HWADDRVALID | INQ_HASSTATS;
+  unit.started = true;
+  bt_log("PAN: bt0 is Bluetooth tethering, address %02X:%02X:%02X:%02X:%02X:%02X", unit.mac[0], unit.mac[1],
+         unit.mac[2], unit.mac[3], unit.mac[4], unit.mac[5]);
+  driver_status(DCIDRIVER_STARTING);
+}
+
+static void link(bool up)
+{
+  if (up != unit.link_up)
+    bt_log("PAN: bt0 link %s", up ? "up" : "down");
+  unit.link_up = up;
+}
+
+void pan_stop(void)
+{
+  if (nap.cid != 0)
+    l2cap_close(nap.cid);
+  nap.cid = 0;
+  nap.state = N_IDLE;
+  link(false);
+  if (!unit.started)
+    return;
+  driver_status(DCIDRIVER_DYING);
+  lock();
+  unit.started = false;
+  unlock();
+}
+
+/* A frame from the NAP to the Internet module (WiFi's unit_receive). */
+static void receive(const bnepmsg_t *m)
+{
+  filter_t  f = { 0 };
+  RxHdr     rx;
+  dci_buf_t first, second;
+
+  if (!unit.started)
+    return;
+  lock();
+  unit.rx_frames++;
+  unit.rx_bytes += (unsigned)(m->n + ETHER_HDR_LEN);
+  if (m->proto > 1500) {
+    if (unit.monitor.used)
+      f = unit.monitor;
+    else {
+      for (unsigned i = 0; i < SPECIFIC_FILTERS; i++)
+        if (unit.specific[i].used && unit.specific[i].type == m->proto) {
+          f = unit.specific[i];
+          break;
+        }
+      if (!f.used && unit.sink.used)
+        f = unit.sink;
+    }
+  } else if (unit.ieee.used)
+    f = unit.ieee;
+  if (!f.used)
+    unit.unwanted++;
+  unlock();
+  if (!f.used)
+    return;
+  memset(&rx, 0, sizeof rx);
+  memcpy(rx.rx_dst_addr, m->dst, 6);
+  memcpy(rx.rx_src_addr, m->src, 6);
+  rx.rx_frame_type = m->proto;
+  first.next = &second;
+  first.data = &rx;
+  first.length = sizeof rx;
+  second.next = NULL;
+  second.data = (void *)(uintptr_t)m->payload;
+  second.length = m->n;
+  f.handler(&unit.dib, &first, f.pw);
+}
+
+/* --- the BNEP channel --------------------------------------------------- */
+
+static void fail(const char *why)
+{
+  snprintf(nap.why, sizeof nap.why, "%s", why);
+  bt_log("PAN: %s", why);
+  if (nap.cid != 0)
+    l2cap_close(nap.cid);
+  nap.cid = 0;
+  nap.state = N_IDLE;
+  nap.retry_at = bt_now_us() + RETRY_US;
+  link(false);
+}
+
+static void b_opened(uint16_t cid, conn_t *c, uint16_t psm)
+{
+  uint8_t r[8];
+
+  (void)psm;
+  if (sharing && nap.cid == 0 && nap.state == N_IDLE && c != NULL) {
+    /* a PANU's channel to our NAP: its Setup Connection Request next */
+    nap.cid = cid;
+    peer = c->addr;
+    mac_of(&peer, unit.remote_mac);
+    nap.state = N_NAP_WAIT;
+    nap.until = bt_now_us() + TIMEOUT_US;
+    return;
+  }
+  if (cid != nap.cid)
+    return;
+  if (l2cap_remote_mtu(cid) < BNEP_MTU)
+    bt_log("PAN: the device's L2CAP MTU is %u, below BNEP's 1691", l2cap_remote_mtu(cid));
+  nap.state = N_SETUP;
+  nap.until = bt_now_us() + TIMEOUT_US;
+  (void)l2cap_send(cid, r, bnep_setup_req(r, BNEP_UUID_NAP, BNEP_UUID_PANU));
+}
+
+static void b_closed(uint16_t cid, conn_t *c, uint16_t psm, bool failed)
+{
+  (void)c;
+  (void)psm;
+  if (cid != nap.cid)
+    return;
+  nap.cid = 0;
+  if (sharing) {
+    nap.state = N_IDLE;
+    link(false);
+    bt_log("PAN: the device using this connection has gone");
+    return;
+  }
+  fail(failed ? "the device would not open a BNEP channel (is its Bluetooth tethering on?)" : "the device closed the connection");
+}
+
+static void b_data(uint16_t cid, conn_t *c, uint16_t psm, const uint8_t *p, size_t n)
+{
+  bnepmsg_t m;
+  uint8_t   reply[8];
+  size_t    reply_n = 0;
+  int       kind;
+
+  (void)c;
+  (void)psm;
+  if (cid != nap.cid)
+    return;
+  kind = bnep_decode(p, n, unit.mac, unit.remote_mac, sharing, &m, reply, &reply_n);
+  if (reply_n != 0)
+    (void)l2cap_send(cid, reply, reply_n);
+  if (kind == BNEP_SETUP_IN && nap.state == N_NAP_WAIT) {
+    char t[BDADDR_TEXT];
+    bt_addr_text(&peer, t);
+    bt_log("PAN: %s is using this computer's connection", t);
+    nap.state = N_UP;
+    nap.connects++;
+    link(true);
+    return;
+  }
+  if (kind == BNEP_SETUP_DONE && nap.state == N_SETUP) {
+    if (m.code != 0) {
+      char why[64];
+      snprintf(why, sizeof why, "the device refused the connection (BNEP &%04X)", m.code);
+      fail(why);
+      return;
+    }
+    nap.state = N_UP;
+    nap.connects++;
+    nap.why[0] = '\0';
+    link(true);
+    return;
+  }
+  if (kind == BNEP_FRAME && nap.state == N_UP)
+    receive(&m);
+}
+
+static bool b_accept(conn_t *c, uint16_t psm)
+{
+  (void)psm;
+  return sharing && nap.cid == 0 && store_find(&c->addr) != NULL;   /* paired devices, one at a time */
+}
+
+static const l2cap_owner_t owner = { b_opened, b_closed, b_data, b_accept };
+
+static _kernel_oserror *share(bool on);
+static bool share_wanted;
+
+void pan_after_pump(void)
+{
+  conn_t  *c;
+  uint64_t now = bt_now_us();
+
+  if (bcm.state != BT_READY) {
+    if (unit.started)
+      pan_stop();
+    return;
+  }
+  if (!unit.started) {
+    l2cap_register(PSM_BNEP, &owner);
+    pan_start();
+  }
+  if (share_wanted && unit.started) {
+    share_wanted = false;
+    (void)share(true);
+  }
+  if (sharing) {
+    if (nap.state == N_NAP_WAIT && now > nap.until) {
+      bt_log("PAN: no Setup Connection Request came");
+      l2cap_close(nap.cid);
+      nap.cid = 0;
+      nap.state = N_IDLE;
+    }
+    return;
+  }
+  if (!nap.chosen)
+    return;
+  switch (nap.state) {
+  case N_IDLE:
+    if (now < nap.retry_at)
+      return;
+    peer = nap.addr;
+    mac_of(&nap.addr, unit.remote_mac);
+    nap.until = now + TIMEOUT_US;
+    if ((c = conn_by_addr(&nap.addr)) == NULL && !conn_connect(&nap.addr)) {
+      fail("no room for another connection");
+      return;
+    }
+    nap.state = N_LINK;
+    return;
+  case N_LINK:
+    if ((c = conn_by_addr(&nap.addr)) != NULL && c->state == CONN_UP) {
+      if ((nap.cid = l2cap_connect(c, PSM_BNEP)) == 0) {
+        fail("no L2CAP channel");
+        return;
+      }
+      nap.state = N_L2CAP;
+    }
+    break;
+  case N_UP:
+    if ((c = conn_by_addr(&peer)) == NULL || c->state != CONN_UP)
+      fail("the link went");
+    return;
+  default:
+    break;
+  }
+  if (nap.state != N_UP && nap.state != N_IDLE && now > nap.until)
+    fail("the device did not answer in time");
+}
+
+/* --- DCI ---------------------------------------------------------------- */
+
+static _kernel_oserror *filter(_kernel_swi_regs *r)
+{
+  unsigned         flags = (unsigned)r->r[0];
+  unsigned         level = GET_FRAMELEVEL(r->r[2]), type = GET_FRAMETYPE(r->r[2]);
+  filter_t        *slot = NULL;
+  _kernel_oserror *e = NULL;
+
+  lock();
+  switch (level) {
+  case FRMLVL_E2SINK:    slot = &unit.sink; break;
+  case FRMLVL_E2MONITOR: slot = &unit.monitor; break;
+  case FRMLVL_IEEE:      slot = &unit.ieee; break;
+  case FRMLVL_E2SPECIFIC:
+    for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+      if (unit.specific[i].used && unit.specific[i].type == type)
+        slot = &unit.specific[i];
+    if (slot == NULL && (flags & FILTER_RELEASE) == 0)
+      for (unsigned i = 0; i < SPECIFIC_FILTERS && slot == NULL; i++)
+        if (!unit.specific[i].used)
+          slot = &unit.specific[i];
+    break;
+  default:
+    break;
+  }
+  if (slot == NULL)
+    e = (flags & FILTER_RELEASE) != 0 ? NULL : &in_use;
+  else if ((flags & FILTER_RELEASE) != 0) {
+    if (slot->used && slot->pw == (void *)r->r[5])
+      slot->used = false;
+  } else if (slot->used)
+    e = &in_use;
+  else {
+    slot->used = true;
+    slot->type = type;
+    slot->pw = (void *)r->r[5];
+    slot->handler = (dci_handler_t *)r->r[6];
+  }
+  unlock();
+  return e;
+}
+
+static _kernel_oserror *transmit(_kernel_swi_regs *r)
+{
+  static uint8_t   frame[ETHER_MTU + 4], packet[BNEP_MTU];
+  static bt_lock_t tx_lock;
+  const uint8_t   *src = ((unsigned)r->r[0] & TX_FAKESOURCE) != 0 ? (const uint8_t *)r->r[5] : unit.mac;
+  size_t           length = 0, n;
+  bool             ok;
+
+  if (!unit.link_up || nap.cid == 0)
+    return &down;
+  bt_lock(&tx_lock);
+  for (const dci_buf_t *b = (const dci_buf_t *)r->r[3]; b != NULL; b = b->next) {
+    if (length + b->length > ETHER_MTU) {
+      bt_unlock(&tx_lock);
+      unit.tx_errors++;
+      return &too_big;
+    }
+    memcpy(frame + length, b->data, b->length);
+    length += b->length;
+  }
+  n = bnep_encode(packet, sizeof packet, (const uint8_t *)r->r[4], src, (uint16_t)r->r[2], frame, length, unit.mac,
+                  unit.remote_mac);
+  ok = n != 0 && l2cap_send(nap.cid, packet, n);
+  bt_unlock(&tx_lock);
+  if (!ok) {
+    unit.tx_errors++;
+    return &no_room;
+  }
+  unit.tx_frames++;
+  unit.tx_bytes += (unsigned)(length + ETHER_HDR_LEN);
+  return NULL;
+}
+
+_kernel_oserror *pan_dci_swi(int offset, _kernel_swi_regs *r)
+{
+  if (offset == DCI4Version) {
+    r->r[1] = DCIVERSION;
+    return NULL;
+  }
+  if (offset > DCI4MulticastRequest)
+    return &bad_swi;
+  if (r->r[1] != 0 || !unit.started)
+    return &bad_unit;
+  switch (offset) {
+  case DCI4Inquire:
+    r->r[2] = unit.dib.dib_inquire;
+    return NULL;
+  case DCI4GetNetworkMTU:
+    r->r[2] = unit.mtu;
+    return NULL;
+  case DCI4SetNetworkMTU:
+    if (r->r[2] < 576 || r->r[2] > (long)ETHER_MTU)
+      return &too_big;
+    unit.mtu = (unsigned)r->r[2];
+    return NULL;
+  case DCI4Transmit:
+    return transmit(r);
+  case DCI4Filter:
+    return filter(r);
+  case DCI4Stats:
+    if ((r->r[0] & 1) == 0)
+      memset((void *)r->r[2], 0xFF, sizeof(dci_stats_t));
+    else {
+      dci_stats_t *s = (dci_stats_t *)r->r[2];
+      memset(s, 0, sizeof *s);
+      s->st_interface_type = ST_TYPE_80211_2G4;   /* wireless, so DHCP ranks it after a wired one */
+      s->st_link_status = unit.link_up ? 3u : 0u;
+      s->st_tx_frames = unit.tx_frames;
+      s->st_tx_bytes = unit.tx_bytes;
+      s->st_tx_general_errors = unit.tx_errors;
+      s->st_rx_frames = unit.rx_frames;
+      s->st_rx_bytes = unit.rx_bytes;
+      s->st_unwanted_frames = unit.unwanted;
+    }
+    return NULL;
+  case DCI4MulticastRequest:
+    return NULL;                            /* the NAP sends every group; we set no filter */
+  default:
+    return &bad_swi;
+  }
+}
+
+void pan_service(int service, _kernel_swi_regs *r)
+{
+  chaindib_t *c = NULL;
+
+  if (service != Service_EnumerateNetworkDrivers || !unit.started)
+    return;
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)sizeof *c, &c) != NULL || c == NULL)
+    return;
+  c->chd_next = (chaindib_t *)r->r[0];
+  c->chd_dib = &unit.dib;
+  r->r[0] = (long)c;
+}
+
+/* --- the choice --------------------------------------------------------- */
+
+static void save_choices(void)
+{
+  char dir[200], file[220], line[48];
+  long length = 0, h = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Choices$Write", dir, (long)sizeof dir - 12, 0L, 3L, &length) !=
+          NULL || length <= 0)
+    return;
+  dir[length] = '\0';
+  strcat(dir, ".Bluetooth");
+  snprintf(file, sizeof file, "%s.PAN", dir);
+  if (_swix(OS_File, _INR(0, 1) | _IN(4), 8L, dir, 0L) != NULL ||
+      _swix(OS_Find, _INR(0, 1) | _OUT(0), 0x8FL, file, &h) != NULL || h == 0)
+    return;
+  if (nap.chosen) {
+    char t[BDADDR_TEXT];
+    bt_addr_text(&nap.addr, t);
+    snprintf(line, sizeof line, "nap %s\nshare %s\n", t, sharing ? "on" : "off");
+  } else {
+    snprintf(line, sizeof line, "nap none\nshare %s\n", sharing ? "on" : "off");
+  }
+  (void)_swix(OS_GBPB, _INR(0, 3), 2L, h, line, (long)strlen(line));
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+}
+
+static void choose(const bdaddr_t *a)
+{
+  if (nap.cid != 0)
+    l2cap_close(nap.cid);
+  nap.cid = 0;
+  nap.state = N_IDLE;
+  nap.retry_at = 0;
+  nap.why[0] = '\0';
+  link(false);
+  nap.chosen = a != NULL;
+  if (a != NULL)
+    nap.addr = *a;
+  bt_wake();
+}
+
+static _kernel_oserror *cli(const char *line)
+{
+  _kernel_oserror *e = _swix(OS_CLI, _IN(0), line);
+  if (e != NULL)
+    bt_log("PAN: *%s: %s", line, e->errmess);
+  return e;
+}
+
+/* Sharing on or off: the NAP record, then bt0 as the NAT's inside
+ * interface as the hotspot does it (WiFi c.module hotspot_on). */
+static _kernel_oserror *share(bool on)
+{
+  _kernel_oserror *e = NULL;
+
+  if (on == sharing)
+    return NULL;
+  if (on && !unit.started) {
+    static _kernel_oserror not_ready = { 0x81DD1, "Bluetooth is not ready" };
+    return &not_ready;
+  }
+  if (nap.cid != 0)
+    l2cap_close(nap.cid);
+  nap.cid = 0;
+  nap.state = N_IDLE;
+  link(false);
+  sharing = on;
+  sdp_offer_nap(on);
+  if (on) {
+    (void)_swix(DHCP_Execute, _INR(0, 1), 0x100L, "bt0");   /* away from the DHCP client */
+    if ((e = cli("IfConfig bt0 " SHARE_ADDR " netmask 255.255.255.0")) != NULL ||
+        (e = cli("DHCPServe bt0 " SHARE_FIRST " " SHARE_LAST)) != NULL || (e = cli("InetNAT bt0")) != NULL) {
+      (void)share(false);
+      return e;
+    }
+    bt_log("PAN: sharing this computer's connection: bt0 is %s, addresses %s to %s", SHARE_ADDR, SHARE_FIRST,
+           SHARE_LAST);
+  } else {
+    (void)cli("InetNAT Off");
+    (void)cli("DHCPServe Off");
+    (void)_swix(DHCP_Execute, _INR(0, 1), 0L, "bt0");
+    nap.retry_at = 0;
+    bt_wake();
+  }
+  return NULL;
+}
+
+void pan_load_choices(void)
+{
+  long     h = 0, unread = 0;
+  char     buf[64], *p;
+  bdaddr_t a;
+
+  if (_swix(OS_Find, _INR(0, 1) | _OUT(0), 0x4FL, "Choices:Bluetooth.PAN", &h) != NULL || h == 0)
+    return;
+  (void)_swix(OS_GBPB, _INR(0, 3) | _OUT(3), 4L, h, buf, (long)sizeof buf - 1, &unread);
+  (void)_swix(OS_Find, _INR(0, 1), 0L, h);
+  buf[sizeof buf - 1 - unread] = '\0';
+  if ((p = strstr(buf, "nap ")) != NULL) {
+    char t[24];
+    size_t i = 0;
+    p += 4;
+    while (*p > ' ' && i + 1 < sizeof t)
+      t[i++] = *p++;
+    t[i] = '\0';
+    if (bt_addr_parse(t, &a))
+      choose(&a);
+  }
+  if (strstr(buf, "share on") != NULL)
+    share_wanted = true;
+}
+
+static _kernel_oserror e_syntax = { 0x81DD1, "Syntax: *BTPAN [<address>|off|share on|share off]" };
+static _kernel_oserror e_unpaired = { 0x81DD1, "Pair the device first (!Bluetooth)" };
+
+/* Bluetooth_PAN (&81DD1; Doc.Interface.Bluetooth):
+ *   R0 0: -> R0 0 none chosen, 1 connecting, 2 connected; R1 the chosen
+ *         device's address (6 bytes) or 0; R2 why it is not connected, or 0;
+ *   R0 1: R1 a paired device's address (6 bytes) to use, or 0 for none
+ *         (kept in Choices:Bluetooth.PAN; R2 bit 0 set: not kept);
+ *   R0 2: R1 0 or 1: sharing this computer's connection off or on (kept;
+ *         +&100 not kept); R0 0 gives it in R3 bit 0, bit 1 a device using it. */
+_kernel_oserror *pan_swi(_kernel_swi_regs *r)
+{
+  switch (r->r[0]) {
+  case 0:
+    r->r[0] = !nap.chosen ? 0 : nap.state == N_UP ? 2 : 1;
+    r->r[1] = nap.chosen ? (long)(uintptr_t)nap.addr.b : 0;
+    r->r[2] = nap.why[0] != '\0' ? (long)(uintptr_t)nap.why : 0;
+    r->r[3] = (sharing ? 1 : 0) | (sharing && nap.state == N_UP ? 2 : 0);
+    return NULL;
+  case 2: {
+    _kernel_oserror *e = share((r->r[1] & 1) != 0);
+    if (e == NULL && !(r->r[1] & 0x100))
+      save_choices();
+    return e;
+  }
+  case 1:
+    if (r->r[1] != 0) {
+      bdaddr_t a;
+      memcpy(a.b, (const void *)(uintptr_t)r->r[1], 6);
+      if (store_find(&a) == NULL)
+        return &e_unpaired;
+      choose(&a);
+    } else {
+      choose(NULL);
+    }
+    if (!(r->r[2] & 1))
+      save_choices();
+    return NULL;
+  default:
+    return &e_syntax;
+  }
+}
+
+/* *BTPAN: the state; *BTPAN <address>: use that device; *BTPAN off. */
+_kernel_oserror *pan_command(const char *tail)
+{
+  bdaddr_t a;
+  char     t[BDADDR_TEXT];
+
+  while (*tail == ' ')
+    tail++;
+  if (*tail >= ' ') {
+    char   word[24];
+    size_t i = 0;
+    while (*tail > ' ' && i + 1 < sizeof word)
+      word[i++] = *tail++;
+    word[i] = '\0';
+    if ((word[0] == 's' || word[0] == 'S') && (word[1] == 'h' || word[1] == 'H')) {
+      _kernel_oserror *e;
+      while (*tail == ' ')
+        tail++;
+      if ((e = share((tail[0] == 'o' || tail[0] == 'O') && (tail[1] == 'n' || tail[1] == 'N'))) != NULL)
+        return e;
+    } else if ((word[0] == 'o' || word[0] == 'O') && (word[1] == 'f' || word[1] == 'F'))
+      choose(NULL);
+    else if (!bt_addr_parse(word, &a))
+      return &e_syntax;
+    else if (store_find(&a) == NULL)
+      return &e_unpaired;
+    else
+      choose(&a);
+    save_choices();
+  }
+  if (sharing)
+    printf("Sharing this computer's connection: on (bt0 %s)%s\n", SHARE_ADDR,
+           nap.state == N_UP ? ", a device is using it" : "");
+  if (!nap.chosen) {
+    printf("Bluetooth tethering: no device chosen (*BTPAN <address>)\n");
+  } else {
+    bt_addr_text(&nap.addr, t);
+    printf("Bluetooth tethering through %s: %s%s%s\n", t,
+           nap.state == N_UP ? "connected" : nap.state == N_IDLE ? "waiting to try again" : "connecting",
+           nap.why[0] ? "; " : "", nap.why);
+  }
+  printf("bt0: link %s; sent %u frames (%u bytes, %u errors), received %u (%u bytes, %u unwanted)\n",
+         unit.link_up ? "up" : "down", unit.tx_frames, unit.tx_bytes, unit.tx_errors, unit.rx_frames, unit.rx_bytes,
+         unit.unwanted);
+  return NULL;
+}
+
+void pan_info(void (*out)(const char *format, ...))
+{
+  out("  PAN            bt0 %s; %s; %u frames out, %u in", unit.started ? "present" : "absent",
+      !nap.chosen ? "no device chosen" : nap.state == N_UP ? "connected" : "not connected", unit.tx_frames,
+      unit.rx_frames);
+}

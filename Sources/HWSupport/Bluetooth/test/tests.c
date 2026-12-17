@@ -38,12 +38,20 @@
 #include "le.h"
 #include "smp.h"
 #include "gatt.h"
+#include "a2dpcodec.h"
+#include "aptx.h"
 #include "hog.h"
 #include "pair.h"
 #include "sbc.h"
 #include "avdtp.h"
 #include "avrcp.h"
 #include "rfcomm.h"
+#include "blemidi.h"
+#include "midiport.h"
+#include "obex.h"
+#include "bnep.h"
+#include "usbhci.h"
+#include "usbfw.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -1290,6 +1298,56 @@ static void test_sbc(void)
     if (ref_finish != NULL)
       ref_finish(&r);
   }
+  /* SBC XQ: dual channel at bitpool 47, 200-byte frames; each channel
+   * judged on its own (a dual-channel frame codes them apart, so the
+   * 1 kHz left must not leak into the 440 Hz right) */
+  {
+    int     (*ref_init)(ref_sbc_t *, unsigned long) = (int (*)(ref_sbc_t *, unsigned long))dlsym(lib, "sbc_init");
+    ssize_t (*ref_decode)(ref_sbc_t *, const void *, size_t, void *, size_t, size_t *) =
+      (ssize_t (*)(ref_sbc_t *, const void *, size_t, void *, size_t, size_t *))dlsym(lib, "sbc_decode");
+    void    (*ref_finish)(ref_sbc_t *) = (void (*)(ref_sbc_t *))dlsym(lib, "sbc_finish");
+    static uint8_t xq[300 * 200];
+    static int16_t out[44100 * 2];
+    ref_sbc_t      r;
+    sbc_enc_t      x;
+    size_t         got = 0, total = 0;
+    unsigned       nx = 0, bad = 0;
+    sbc_enc_init(&x, SBC_FREQ_44100, 16, 8, SBC_MODE_DUAL, SBC_ALLOC_LOUDNESS, 47);
+    CHECK(sbc_frame_length(&x) == 200, "SBC XQ: dual channel bitpool 47 = 4 + 8 + 188 = 200 bytes (12.9)");
+    for (unsigned i = 0; i + 128 <= 44100 && nx < 300; i += 128, nx++)
+      if (sbc_encode_frame(&x, pcm + 2 * i, xq + nx * 200) != 200)
+        bad++;
+    CHECK(bad == 0 && (xq[1] & 0x0C) == (1 << 2), "SBC XQ: every frame 200 bytes, header says dual channel");
+    memset(&r, 0, sizeof r);
+    (void)ref_init(&r, 0);
+    for (unsigned f = 0; f < nx; f++) {
+      if (ref_decode(&r, xq + f * 200, 200, (uint8_t *)out + total, sizeof out - total, &got) != 200) {
+        bad++;
+        break;
+      }
+      total += got;
+    }
+    CHECK(bad == 0 && r.mode == 1 && r.bitpool == 47, "SBC XQ: the reference decoder takes every frame as dual channel, bitpool 47");
+    {
+      unsigned frames_out = (unsigned)(total / 4);
+      double   best[2] = { -100, -100 };
+      for (unsigned c = 0; c < 2; c++)
+        for (unsigned lag = 0; lag < 200; lag++) {
+          double sig = 0, noise = 0;
+          for (unsigned i = 2000; i + lag + 2000 < frames_out; i++) {
+            double a = pcm[2 * i + c], b = out[2 * (i + lag) + c];
+            sig += a * a;
+            noise += (a - b) * (a - b);
+          }
+          if (noise > 0 && 10 * log10(sig / noise) > best[c])
+            best[c] = 10 * log10(sig / noise);
+        }
+      printf("SBC XQ: round trip through libsbc: %u frames, SNR left %.1f dB, right %.1f dB\n", nx, best[0], best[1]);
+      CHECK(best[0] > 25.0 && best[1] > 25.0, "SBC XQ: each channel's round trip SNR above 25 dB");
+    }
+    if (ref_finish != NULL)
+      ref_finish(&r);
+  }
   dlclose(lib);
 }
 
@@ -1335,6 +1393,11 @@ static const uint8_t *last_sig(uint16_t their_cid, size_t *n)
   return NULL;
 }
 
+static unsigned pref_sbc(const bdaddr_t *a)  { (void)a; return AVDTP_PREF_SBC; }
+static unsigned pref_auto(const bdaddr_t *a) { (void)a; return AVDTP_PREF_AUTO; }
+static unsigned pref_xq(const bdaddr_t *a)   { (void)a; return AVDTP_PREF_SBC_XQ; }
+static unsigned pref_aptx(const bdaddr_t *a) { (void)a; return AVDTP_PREF_APTX; }
+
 static void test_avdtp_initiator(void)
 {
   uint16_t       sig, media;
@@ -1345,6 +1408,7 @@ static void test_avdtp_initiator(void)
 
   l2cap_reset();
   avdtp_start();
+  avdtp_set_preference(pref_sbc);
   avdtp_nstates = 0;
   sent_count = 0;
   CHECK(avdtp_connect(&the_conn), "AVDTP: connect starts the signalling channel");
@@ -1431,6 +1495,229 @@ static void test_avdtp_initiator(void)
   l2cap_reset();
 }
 
+/* SBC XQ (Doc.Plans.BluetoothFull 5.1): every free sink SEP asked, the
+ * SBC one chosen whatever order, dual channel at bitpool 47; a sink that
+ * cannot take it keeps the joint-stereo choice. */
+static void test_avdtp_xq(void)
+{
+  uint16_t       sig;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[32], label;
+
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  CHECK(avdtp_connect(&the_conn), "XQ: connect");
+  sig = outgoing_done(0, 0x0081, 672);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  /* SEP 4 a sink with an MPEG-1,2 codec (type 1), SEP 5 an SBC sink */
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+  d[2] = 4 << 2; d[3] = 0 << 4 | 1 << 3;
+  d[4] = 5 << 2; d[5] = 0 << 4 | 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 4 << 2, "XQ: Get Capabilities of SEP 4 first");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x01; d[8] = 0x3F; d[9] = 0x07; d[10] = 0xFF; d[11] = 0xFF;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 5 << 2, "XQ: then SEP 5 (every SEP is asked)");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[7] == 6 && o[9] == 0 &&
+        o[10] == 0x24 && o[11] == 0x15 && o[12] == 2 && o[13] == 47,
+        "XQ: Set Configuration on SEP 5: 44.1 kHz dual channel, 16 blocks, 8 subbands, loudness, bitpool 2..47");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+  data_in(sig, d, 2);
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    char t[120];
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_SBC && c->mode == SBC_MODE_DUAL && c->bitpool == 47 &&
+          c->rate_hz == 44100, "XQ: the configuration kept");
+    if (c != NULL) {
+      CHECK(avdtp_sbc_kbps(c) == 551, "XQ: 200-byte frames every 128 samples at 44.1 kHz = 551 kbit/s (A2DP 12.9)");
+      avdtp_config_text(c, t, sizeof t);
+      CHECK(strncmp(t, "SBC XQ 44100 Hz, dual channel", 29) == 0, "XQ: named SBC XQ");
+    }
+  }
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+
+  /* a sink with no dual channel, or a low maximum bitpool: joint stereo */
+  {
+    static const uint8_t caps[][4] = { { 0x3B, 0xFF, 2, 53 }, { 0x3F, 0xFF, 2, 35 } };
+    for (unsigned k = 0; k < 2; k++) {
+      l2cap_reset();
+      avdtp_start();
+      sent_count = 0;
+      (void)avdtp_connect(&the_conn);
+      sig = outgoing_done(0, 0x0081, 672);
+      o = last_sig(0x0081, &n);
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 4 << 2; d[3] = 1 << 3;
+      data_in(sig, d, 4);
+      o = last_sig(0x0081, &n);
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+      d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00;
+      memcpy(d + 8, caps[k], 4);
+      data_in(sig, d, 12);
+      o = last_sig(0x0081, &n);
+      CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[10] == 0x21 && o[13] == (k == 0 ? 53 : 35),
+            k == 0 ? "XQ: no dual channel: joint stereo at 53" : "XQ: maximum bitpool 35: joint stereo at 35");
+      avdtp_disconnected(&the_conn);
+    }
+  }
+  /* SBC chosen in Configure: joint stereo even where XQ fits */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_sbc);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 672);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 4 << 2; d[3] = 1 << 3;
+  data_in(sig, d, 4);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 250;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && o[10] == 0x21 && o[13] == 53, "XQ: Configure's SBC keeps joint stereo at 53");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_preference(NULL);
+}
+
+/* LDAC (Doc.Plans.BluetoothFull 5.2): a second SEP of ours (SEID 2) with
+ * the vendor codec; chosen before SBC where the sink has it, and taken
+ * when the sink configures it. */
+static void test_avdtp_ldac(void)
+{
+  uint16_t       sig;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[40], label;
+  static const uint8_t ldac_cap[] = { 0x07, 10, 0x00, 0xFF, 0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x3C, 0x07 };
+
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_ldac(true);
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 1005);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+  d[2] = 4 << 2; d[3] = 1 << 3;
+  d[4] = 5 << 2; d[5] = 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == 5 << 2, "LDAC: SEP 5 asked too");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0;
+  memcpy(d + 4, ldac_cap, sizeof ldac_cap);
+  data_in(sig, d, 4 + sizeof ldac_cap);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 18 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[3] == 2 << 2 &&
+        o[6] == 0x07 && o[7] == 10 && o[8] == 0x00 && o[9] == 0xFF && o[10] == 0x2D && o[11] == 0x01 &&
+        o[12] == 0 && o[13] == 0 && o[14] == 0xAA && o[15] == 0 && o[16] == 0x20 && o[17] == 0x01,
+        "LDAC: Set Configuration of their SEP 5 from our SEP 2: vendor &0000012D codec &00AA, 44.1 kHz, stereo");
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+  data_in(sig, d, 2);
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_LDAC && c->rate_hz == 44100 && c->ldac_mode == 0x01,
+          "LDAC: the configuration kept: LDAC 44.1 kHz stereo");
+  }
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && (o[1] & 0x3F) == 0x06 && o[2] == 5 << 2, "LDAC: Open of their SEP 5");
+  avdtp_disconnected(&the_conn);
+
+  /* Configure says SBC XQ: the LDAC SEP is passed over */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_xq);
+  sent_count = 0;
+  (void)avdtp_connect(&the_conn);
+  sig = outgoing_done(0, 0x0081, 1005);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01; d[2] = 5 << 2; d[3] = 1 << 3; d[4] = 4 << 2; d[5] = 1 << 3;
+  data_in(sig, d, 6);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02; d[2] = 0x01; d[3] = 0;
+  memcpy(d + 4, ldac_cap, sizeof ldac_cap);
+  data_in(sig, d, 4 + sizeof ldac_cap);
+  o = last_sig(0x0081, &n);
+  label = o[0] >> 4;
+  d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02;
+  d[2] = 0x01; d[3] = 0; d[4] = 0x07; d[5] = 6; d[6] = 0x00; d[7] = 0x00; d[8] = 0x3F; d[9] = 0xFF; d[10] = 2; d[11] = 53;
+  data_in(sig, d, 12);
+  o = last_sig(0x0081, &n);
+  CHECK(o != NULL && n == 14 && (o[1] & 0x3F) == 0x03 && o[2] == 4 << 2 && o[3] == 1 << 2 && o[10] == 0x24 && o[13] == 47,
+        "LDAC: Configure's SBC XQ: their SBC SEP 4 at XQ from our SEP 1");
+  avdtp_disconnected(&the_conn);
+
+  /* the sink configures our LDAC SEP itself */
+  l2cap_reset();
+  avdtp_start();
+  sent_count = 0;
+  sig = incoming(0x0019, 0x0090);
+  d[0] = 0x50; d[1] = 0x01;
+  data_in(sig, d, 2);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 6 && o[2] == (1 << 2) && o[4] == (2 << 2) && o[5] == 0,
+        "LDAC: Discover answered with SEP 1 (SBC) and SEP 2 (LDAC), both sources");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 2 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 16 && o[4] == 0x07 && o[5] == 10 && o[7] == 0xFF && o[8] == 0x2D && o[12] == 0xAA &&
+        o[14] == 0x30 && o[15] == 0x07, "LDAC: SEP 2's capabilities: LDAC at 44.1 and 48 kHz, every channel mode");
+  d[0] = 0x70; d[1] = 0x03; d[2] = 2 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, ldac_cap, sizeof ldac_cap);
+  d[6 + 10] = 0x10; d[6 + 11] = 0x02;          /* 48 kHz, dual channel */
+  data_in(sig, d, 6 + sizeof ldac_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 2 && o[0] == 0x72, "LDAC: the sink's Set Configuration of SEP 2 accepted");
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->codec == AVDTP_CODEC_LDAC && c->rate_hz == 48000 && c->ldac_mode == 0x02,
+          "LDAC: taken as given: 48 kHz dual channel");
+  }
+  d[0] = 0x80; d[1] = 0x04; d[2] = 2 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 16 && o[0] == 0x82 && o[14] == 0x10 && o[15] == 0x02, "LDAC: Get Configuration says it back");
+  d[0] = 0x90; d[1] = 0x06; d[2] = 1 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && o[0] == 0x93, "LDAC: Open of SEP 1 when SEP 2 is the one configured is rejected");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_ldac(false);
+  avdtp_set_preference(NULL);
+}
+
 static void test_avdtp_acceptor(void)
 {
   uint16_t       sig, media;
@@ -1498,6 +1785,142 @@ static void test_avdtp_acceptor(void)
   CHECK(o != NULL && n == 2 && o[0] == 0xE1, "AVDTP: an unsupported command gets a general reject");
   avdtp_disconnected(&the_conn);
   l2cap_reset();
+}
+
+/* aptX and aptX HD as registered vendor codecs (h.a2dpcodec, c.aptxa2dp;
+ * Doc/Plans/aptX-Spec.md 13): offered by Automatic before SBC, the one
+ * Configure asks for taken alone, listed and taken as acceptor, and their
+ * packets framed (aptX HD behind the RTP header, aptX bare). */
+static void test_avdtp_aptx(void)
+{
+  uint16_t       sig, media;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[48], label;
+  static const uint8_t hd_cap[]   = { 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0, 0x32, 0, 0, 0, 0 };
+  static const uint8_t aptx_cap[] = { 0x07, 9, 0x00, 0xFF, 0x4F, 0, 0, 0, 0x01, 0, 0xF3 };
+  static const uint8_t sbc_cap[]  = { 0x07, 6, 0x00, 0x00, 0x3F, 0xFF, 2, 53 };
+
+  CHECK(a2dp_vendor_register(&aptx_hd_vendor) && a2dp_vendor_register(&aptx_vendor), "aptX: both registered");
+  for (unsigned pass = 0; pass < 2; pass++) {
+    l2cap_reset();
+    avdtp_start();
+    avdtp_set_preference(pass == 0 ? pref_auto : pref_aptx);
+    sent_count = 0;
+    (void)avdtp_connect(&the_conn);
+    sig = outgoing_done(0, 0x0081, 1005);
+    o = last_sig(0x0081, &n);
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+    d[2] = 4 << 2; d[3] = 1 << 3; d[4] = 5 << 2; d[5] = 1 << 3; d[6] = 6 << 2; d[7] = 1 << 3;
+    data_in(sig, d, 8);
+    for (unsigned sep = 4; sep <= 6; sep++) {
+      const uint8_t *cap = sep == 4 ? sbc_cap : sep == 5 ? hd_cap : aptx_cap;
+      size_t         cn = sep == 4 ? sizeof sbc_cap : sep == 5 ? sizeof hd_cap : sizeof aptx_cap;
+      o = last_sig(0x0081, &n);
+      CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == sep << 2, "aptX: each sink SEP asked in turn");
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02; d[2] = 0x01; d[3] = 0;
+      memcpy(d + 4, cap, cn);
+      data_in(sig, d, 4 + cn);
+    }
+    o = last_sig(0x0081, &n);
+    if (pass == 0)
+      CHECK(o != NULL && n == 21 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[3] == 4 << 2 && o[6] == 0x07 &&
+            o[7] == 13 && o[9] == 0xFF && o[10] == 0xD7 && o[11] == 0 && o[14] == 0x24 && o[15] == 0 &&
+            o[16] == 0x22 && o[17] == 0 && o[20] == 0,
+            "aptX: Automatic: Set Configuration of their SEP 5 from our SEP 4: aptX HD &000000D7/&0024, 44.1 kHz stereo");
+    else
+      CHECK(o != NULL && n == 17 && (o[1] & 0x3F) == 0x03 && o[2] == 6 << 2 && o[3] == 3 << 2 && o[7] == 9 &&
+            o[10] == 0x4F && o[14] == 0x01 && o[16] == 0x22,
+            "aptX: Configure's aptX: their SEP 6 from our SEP 3: aptX &0000004F/&0001, 44.1 kHz stereo");
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+    data_in(sig, d, 2);
+    {
+      const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+      char               t[80];
+      CHECK(c != NULL && c->vendor == (pass == 0 ? &aptx_hd_vendor : &aptx_vendor) && c->rate_hz == 44100 &&
+            c->codec == (pass == 0 ? AVDTP_CODEC_APTX_HD : AVDTP_CODEC_APTX), "aptX: the configuration kept");
+      avdtp_config_text(c, t, sizeof t);
+      CHECK(strcmp(t, pass == 0 ? "aptX HD 44100 Hz, stereo, 529 kbit/s" : "aptX 44100 Hz, stereo, 353 kbit/s") == 0,
+            "aptX: said as 'aptX HD 44100 Hz, stereo, 529 kbit/s' and 'aptX 44100 Hz, stereo, 353 kbit/s'");
+    }
+    o = last_sig(0x0081, &n);
+    label = o[0] >> 4;
+    sent_count = 0;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x06;              /* Open accepted */
+    data_in(sig, d, 2);
+    media = outgoing_done(0, 0x0082, 895);
+    CHECK(media != 0 && avdtp_state(&the_conn.addr) == AVDTP_OPEN, "aptX: the transport open");
+    CHECK(avdtp_stream_start(&the_conn.addr), "aptX: Start asked for");
+    fake_now += 600000ull;                                    /* past the hold after the transport opens */
+    avdtp_after_pump();
+    o = last_sig(0x0081, &n);
+    CHECK(o != NULL && (o[1] & 0x3F) == 0x07, "aptX: Start sent");
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x07;
+    data_in(sig, d, 2);
+    {
+      uint8_t pkt[24];
+      memset(pkt, 0x5A, sizeof pkt);
+      sent_count = 0;
+      CHECK(avdtp_send_framed(&the_conn.addr, (pass == 0 ? &aptx_hd_vendor : &aptx_vendor)->media, pkt, sizeof pkt, 0, 96),
+            "aptX: a media packet sent");
+      o = last_sig(0x0082, &n);
+      if (pass == 0)
+        CHECK(o != NULL && n == 12 + 24 && o[0] == 0x80 && o[1] == 96 && o[7] == 96 && o[11] == 1 && o[12] == 0x5A,
+              "aptX HD: the RTP header, then the periods (no payload header)");
+      else
+        CHECK(o != NULL && n == 24 && o[0] == 0x5A, "aptX: the periods alone");
+    }
+    avdtp_disconnected(&the_conn);
+  }
+
+  /* the sink configures our aptX HD SEP itself */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  sig = incoming(0x0019, 0x0090);
+  d[0] = 0x50; d[1] = 0x01;
+  data_in(sig, d, 2);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 8 && o[2] == (1 << 2) && o[4] == (4 << 2) && o[6] == (3 << 2) && o[7] == 0,
+        "aptX: Discover answered with SEP 1 (SBC), SEP 4 (aptX HD), SEP 3 (aptX), all sources");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 3 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 15 && o[4] == 0x07 && o[5] == 9 && o[7] == 0xFF && o[8] == 0x4F && o[12] == 0x01 &&
+        o[14] == 0x32, "aptX: SEP 3's capabilities: aptX at 44.1 and 48 kHz, stereo (&32)");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 4 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 19 && o[5] == 13 && o[8] == 0xD7 && o[12] == 0x24 && o[14] == 0x32 && o[18] == 0,
+        "aptX HD: SEP 4's capabilities: &32 and four reserved octets");
+  d[0] = 0x70; d[1] = 0x03; d[2] = 4 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, hd_cap, sizeof hd_cap);                     /* both rates: not a configuration */
+  data_in(sig, d, 6 + sizeof hd_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 4 && o[0] == 0x73 && o[2] == 0x07 && o[3] == 0x29, "aptX HD: two rates at once refused (&29)");
+  d[0] = 0x80; d[1] = 0x03; d[2] = 4 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, hd_cap, sizeof hd_cap);
+  d[6 + 10] = 0x12;                                         /* 48 kHz, stereo */
+  data_in(sig, d, 6 + sizeof hd_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 2 && o[0] == 0x82, "aptX HD: the sink's Set Configuration of SEP 4 accepted");
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->vendor == &aptx_hd_vendor && c->rate_hz == 48000 && avdtp_vendor_kbps(c) == 576,
+          "aptX HD: taken as given: 48 kHz, 576 kbit/s");
+  }
+  d[0] = 0x90; d[1] = 0x04; d[2] = 4 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 19 && o[0] == 0x92 && o[8] == 0xD7 && o[14] == 0x12, "aptX HD: Get Configuration says it back");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_preference(NULL);
 }
 
 static void test_sdp_a2dp_record(void)
@@ -2226,6 +2649,487 @@ static void test_store_places(void)
         "store: forgetting rewrites the file (or both files) the device was in");
 }
 
+/* --- MIDI over Bluetooth Low Energy (Doc.Plans.BluetoothFull 5.4) ---------- */
+
+static midimsg_t midi_got[32];
+static int       midi_ports[32];
+static unsigned  midi_n;
+static int       midi_attached = -1;
+
+int midiport_attach(const bdaddr_t *identity, leconn_t *c) { (void)identity; (void)c; midi_attached = 2; return 2; }
+void midiport_detach(leconn_t *c) { (void)c; midi_attached = -1; }
+void midiport_rx(int port, const midimsg_t *m) { if (midi_n < 32) { midi_ports[midi_n] = port; midi_got[midi_n++] = *m; } }
+
+static void midi_emit(void *ctx, const midimsg_t *m) { (void)ctx; midiport_rx(0, m); }
+
+static bool got(unsigned i, unsigned n, uint8_t a, uint8_t b, uint8_t c)
+{
+  return i < midi_n && midi_got[i].n == n && midi_got[i].b[0] == a && (n < 2 || midi_got[i].b[1] == b) &&
+         (n < 3 || midi_got[i].b[2] == c);
+}
+
+static void test_blemidi(void)
+{
+  midiparse_t p;
+  uint8_t     out[64];
+  size_t      used, n;
+
+  /* BLE-MIDI 3.1, 3.2: a note on, header &80 &80 (time 0) */
+  memset(&p, 0, sizeof p);
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x81, 0x90, 0x3C, 0x64 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && got(0, 3, 0x90, 0x3C, 0x64) && midi_n == 1 &&
+          midi_got[0].ms == 1, "MIDI: a note on with its timestamp (1 ms)");
+  }
+  /* running status: two more notes, the second with no timestamp, then a
+   * timestamp and data alone */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x81, 0x82, 0x90, 0x40, 0x7F, 0x41, 0x7F, 0x83, 0x42, 0x00 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 3 && got(0, 3, 0x90, 0x40, 0x7F) &&
+          got(1, 3, 0x90, 0x41, 0x7F) && got(2, 3, 0x90, 0x42, 0x00) && midi_got[0].ms == (1 << 7 | 2) &&
+          midi_got[2].ms == (1 << 7 | 3), "MIDI: running status, with and without timestamps; the high bits from the header");
+  }
+  /* running status carries into the next packet */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x84, 0x43, 0x10 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 1 && got(0, 3, 0x90, 0x43, 0x10),
+          "MIDI: running status kept from the packet before");
+  }
+  /* a program change (one data byte), a real-time clock in between */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x80, 0xC1, 0x05, 0x80, 0xF8, 0x81, 0xB0, 0x07, 0x64 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && midi_n == 3 && got(0, 2, 0xC1, 0x05, 0) &&
+          got(1, 1, 0xF8, 0, 0) && got(2, 3, 0xB0, 0x07, 0x64), "MIDI: program change, a clock, a controller");
+  }
+  /* System Exclusive over two packets, a real-time byte inside it (3.2.3) */
+  midi_n = 0;
+  {
+    static const uint8_t a[] = { 0x80, 0x80, 0xF0, 0x7E, 0x7F, 0x06, 0x01 };
+    static const uint8_t b[] = { 0x80, 0x02, 0x03, 0x81, 0xF8, 0x04, 0x82, 0xF7 };
+    CHECK(blemidi_parse(&p, a, sizeof a, midi_emit, NULL) && blemidi_parse(&p, b, sizeof b, midi_emit, NULL),
+          "MIDI: System Exclusive packets parsed");
+    {
+      uint8_t  all[16];
+      unsigned k = 0, clocks = 0;
+      for (unsigned i = 0; i < midi_n; i++) {
+        if (midi_got[i].n == 1 && midi_got[i].b[0] == 0xF8) { clocks++; continue; }
+        for (unsigned j = 0; j < midi_got[i].n && k < sizeof all; j++)
+          all[k++] = midi_got[i].b[j];
+      }
+      CHECK(clocks == 1 && k == 9 && all[0] == 0xF0 && all[1] == 0x7E && all[4] == 0x01 && all[5] == 0x02 &&
+            all[7] == 0x04 && all[8] == 0xF7, "MIDI: F0 7E 7F 06 01 02 03 04 F7 whole, the clock taken out apart");
+    }
+  }
+  /* not a BLE-MIDI packet */
+  {
+    static const uint8_t a[] = { 0x40, 0x90 };
+    CHECK(!blemidi_parse(&p, a, sizeof a, midi_emit, NULL), "MIDI: no header byte: refused");
+  }
+  /* packets out */
+  {
+    static const uint8_t m[] = { 0x90, 0x3C, 0x64, 0x80, 0x3C, 0x00, 0xC0 };
+    n = blemidi_build(m, sizeof m, &used, 0x0123, out, sizeof out);
+    CHECK(n == 1 + 4 + 4 && used == 6 && out[0] == (0x80 | 0x02) && out[1] == (0x80 | 0x23) && out[2] == 0x90 &&
+          out[5] == (0x80 | 0x23) && out[6] == 0x80, "MIDI: two messages out, each after a timestamp; the incomplete one left");
+    n = blemidi_build(m, sizeof m, &used, 0, out, 7);
+    CHECK(n == 5 && used == 3, "MIDI: only what fits the packet");
+  }
+  {
+    static const uint8_t sx[] = { 0xF0, 0x01, 0x02, 0xF7, 0xF8 };
+    n = blemidi_build(sx, sizeof sx, &used, 5, out, sizeof out);
+    CHECK(n == 1 + 1 + 3 + 1 + 1 + 1 + 1 && used == 5 && out[1] == 0x85 && out[2] == 0xF0 && out[5] == 0x85 &&
+          out[6] == 0xF7 && out[8] == 0xF8, "MIDI: System Exclusive out: timestamp before F0 and before F7");
+  }
+  /* the device: the MIDI service handed over, its characteristic and CCCD
+   * found, notifications on, a note through to a port */
+  {
+    leaddr_t       a = { { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 } }, 1 };
+    leconn_t      *c;
+    const uint8_t *o;
+    uint8_t        r[64];
+    le_setup();
+    sent_count = 0;
+    c = le_connection_complete(0x0050, &a);
+    CHECK(c != NULL, "MIDI: an LE link");
+    if (c == NULL)
+      return;
+    att_link_down(c);                        /* what c.hog asked on connecting is let go: it hands over after its own */
+    c->state = LE_UP;                        /* an unknown device's link is being closed by c.hog: kept up here */
+    sent_count = 0;
+    blemidi_found(c, 0x0010, 0x0014);
+    CHECK(blemidi_owns(c), "MIDI: the link is the MIDI module's");
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 7 && o[0] == 0x08 && get16(o + 1) == 0x0010 && get16(o + 3) == 0x0014 &&
+          get16(o + 5) == 0x2803, "MIDI: Read By Type of &2803 over the service");
+    r[0] = 0x09; r[1] = 21; put16(r + 2, 0x0011); r[4] = 0x16; put16(r + 5, 0x0012);
+    memcpy(r + 7, blemidi_io_uuid, 16);
+    sent_count = 0;
+    le_in(c, 4, r, 23);
+    o = le_out(4, &n);
+    CHECK(o != NULL && o[0] == 0x08 && get16(o + 1) == 0x0012, "MIDI: and on from &0012");
+    r[0] = 0x01; r[1] = 0x08; put16(r + 2, 0x0012); r[4] = 0x0A;
+    sent_count = 0;
+    le_in(c, 4, r, 5);
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 5 && o[0] == 0x04 && get16(o + 1) == 0x0013 && get16(o + 3) == 0x0014,
+          "MIDI: Find Information after the MIDI Data I/O value");
+    r[0] = 0x05; r[1] = 1; put16(r + 2, 0x0013); put16(r + 4, 0x2902);
+    sent_count = 0;
+    le_in(c, 4, r, 6);
+    o = le_out(4, &n);
+    CHECK(o != NULL && n == 5 && o[0] == 0x12 && get16(o + 1) == 0x0013 && get16(o + 3) == 0x0001,
+          "MIDI: its CCCD written &0001");
+    r[0] = 0x13;
+    le_in(c, 4, r, 1);
+    CHECK(midi_attached == 2, "MIDI: a port once notifications are on");
+    midi_n = 0;
+    r[0] = 0x1B; put16(r + 1, 0x0012); r[3] = 0x80; r[4] = 0x80; r[5] = 0x90; r[6] = 0x3C; r[7] = 0x64;
+    le_in(c, 4, r, 8);
+    CHECK(midi_n == 1 && midi_ports[0] == 2 && got(0, 3, 0x90, 0x3C, 0x64), "MIDI: a notification is a note on port 2");
+    {
+      static const uint8_t m[] = { 0x80, 0x3C, 0x00 };
+      sent_count = 0;
+      CHECK(blemidi_send(c, m, sizeof m), "MIDI: a note off sent");
+      o = le_out(4, &n);
+      CHECK(o != NULL && n == 3 + 5 && o[0] == 0x52 && get16(o + 1) == 0x0012 && (o[3] & 0xC0) == 0x80 &&
+            (o[4] & 0x80) && o[5] == 0x80 && o[6] == 0x3C, "MIDI: by Write Command to &0012, header and timestamp first");
+    }
+    blemidi_link_down(c);
+    CHECK(!blemidi_owns(c) && midi_attached == -1, "MIDI: the link down: the port let go");
+  }
+}
+
+/* --- OBEX (Doc.Plans.BluetoothFull 5.5) ---------------------------------------- */
+
+static char     ob_leaf[64];
+static uint8_t  ob_data[20000];
+static size_t   ob_n;
+static int      ob_ended = -1;
+static bool     ob_refuse;
+static uint8_t  ob_out[16][16];
+static unsigned ob_outs;
+
+static bool ob_begin(void *ctx, const char *leaf, const char *type, uint32_t length, bool has_length)
+{
+  (void)ctx; (void)type; (void)length; (void)has_length;
+  snprintf(ob_leaf, sizeof ob_leaf, "%s", leaf);
+  ob_n = 0;
+  return !ob_refuse;
+}
+static bool ob_take(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ob_n + n > sizeof ob_data)
+    return false;
+  memcpy(ob_data + ob_n, p, n);
+  ob_n += n;
+  return true;
+}
+static void ob_end(void *ctx, bool whole) { (void)ctx; ob_ended = whole; }
+static void ob_send(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ob_outs < 16)
+    memcpy(ob_out[ob_outs++], p, n < 16 ? n : 16);
+}
+static const obexsink_t ob_sink = { ob_begin, ob_take, ob_end, ob_send };
+
+static void test_obex(void)
+{
+  static obexsrv_t s;
+  uint8_t          pk[OBEX_OUR_MAX];
+  size_t           n, o;
+  obexhdrs_t       h;
+  char             leaf[32];
+
+  /* headers both ways */
+  n = obex_put_name(pk, sizeof pk, "photo.jpg");
+  CHECK(n == 3 + 20 && pk[0] == 0x01 && pk[1] == 0 && pk[2] == 23 && pk[3] == 0 && pk[4] == 'p' && pk[21] == 0 &&
+        pk[22] == 0, "OBEX: Name in UTF-16BE ending in a 0 character, its length counting the header");
+  n += obex_put_u32(pk + n, sizeof pk - n, OBEX_H_LENGTH, 70000);
+  n += obex_put_bytes(pk + n, sizeof pk - n, OBEX_H_END_BODY, "abc", 3);
+  CHECK(obex_headers(pk, n, &h) && h.has_name && h.name_n == 20 && h.has_length && h.length == 70000 && h.has_body &&
+        h.end_of_body && h.body_n == 3 && h.body[0] == 'a', "OBEX: Name, Length and End of Body read back");
+  CHECK(!obex_headers(pk, n - 1, &h), "OBEX: a header running past the end refused");
+  n = obex_put_name(pk, sizeof pk, "caf\xC3\xA9 menu.v2.txt");
+  obex_leaf(pk + 3, n - 3, leaf, sizeof leaf);
+  CHECK(strcmp(leaf, "caf\xE9_menu/v2/txt") == 0, "OBEX: a name as a RISC OS leaf (Latin-1, '.' as '/', space as '_')");
+  n = obex_connect(pk, sizeof pk, NULL, 0);
+  CHECK(n == 7 && pk[0] == 0x80 && pk[2] == 7 && pk[3] == 0x10 && (pk[5] << 8 | pk[6]) == OBEX_OUR_MAX,
+        "OBEX: Connect: version 1.0, our maximum packet");
+
+  /* the server: Connect, a Put over two packets fed a few bytes at a time, Disconnect */
+  memset(&s, 0, sizeof s);
+  ob_outs = 0;
+  ob_ended = -1;
+  n = obex_connect(pk, sizeof pk, NULL, 0);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  CHECK(ob_outs == 1 && ob_out[0][0] == 0xA0 && ob_out[0][2] == 7 && ob_out[0][3] == 0x10 && s.connected,
+        "OBEX server: Connect answered Success with its fields");
+  o = 3;
+  o += obex_put_name(pk + o, sizeof pk - o, "notes.txt");
+  o += obex_put_u32(pk + o, sizeof pk - o, OBEX_H_LENGTH, 5000);
+  {
+    uint8_t body[5000];
+    for (unsigned i = 0; i < sizeof body; i++)
+      body[i] = (uint8_t)(i * 7);
+    o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_BODY, body, 3000);
+    n = obex_frame(pk, OBEX_PUT, o - 3);
+    for (size_t i = 0; i < n; i += 100)
+      obexsrv_rx(&s, &ob_sink, NULL, pk + i, n - i < 100 ? n - i : 100);
+    CHECK(ob_outs == 2 && ob_out[1][0] == 0x90 && strcmp(ob_leaf, "notes/txt") == 0 && ob_n == 3000,
+          "OBEX server: the first Put, in pieces, answered Continue; the object begun as notes/txt");
+    o = 3 + obex_put_bytes(pk + 3, sizeof pk - 3, OBEX_H_END_BODY, body + 3000, 2000);
+    n = obex_frame(pk, OBEX_PUT_FINAL, o - 3);
+    obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+    CHECK(ob_outs == 3 && ob_out[2][0] == 0xA0 && ob_ended == 1 && ob_n == 5000 && memcmp(ob_data, body, 5000) == 0 &&
+          s.objects == 1, "OBEX server: the final Put answered Success, all 5000 bytes whole");
+  }
+  /* a Put cut off by Abort, then the link going */
+  ob_ended = -1;
+  o = 3 + obex_put_name(pk + 3, sizeof pk - 3, "big.bin");
+  o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_BODY, "xyz", 3);
+  n = obex_frame(pk, OBEX_PUT, o - 3);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  pk[0] = OBEX_ABORT; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_ended == 0 && ob_out[ob_outs - 1][0] == 0xA0, "OBEX server: Abort ends the object not whole, answered Success");
+  /* refused by the sink */
+  ob_refuse = true;
+  o = 3 + obex_put_name(pk + 3, sizeof pk - 3, "no.txt");
+  o += obex_put_bytes(pk + o, sizeof pk - o, OBEX_H_END_BODY, "n", 1);
+  n = obex_frame(pk, OBEX_PUT_FINAL, o - 3);
+  obexsrv_rx(&s, &ob_sink, NULL, pk, n);
+  ob_refuse = false;
+  CHECK(ob_out[ob_outs - 1][0] == 0xC3, "OBEX server: a refused object answered Forbidden");
+  /* a Get: not done by an Object Push server here */
+  pk[0] = OBEX_GET_FINAL; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xD1, "OBEX server: Get answered Not Implemented");
+  /* a packet bigger than we take */
+  pk[0] = OBEX_PUT; pk[1] = 0xFF; pk[2] = 0xFF;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xCD, "OBEX server: a packet over our maximum answered Entity Too Large");
+  pk[0] = OBEX_DISCONNECT; pk[1] = 0; pk[2] = 3;
+  obexsrv_rx(&s, &ob_sink, NULL, pk, 3);
+  CHECK(ob_out[ob_outs - 1][0] == 0xA0 && !s.connected, "OBEX server: Disconnect answered Success");
+}
+
+/* --- BNEP (Doc.Plans.BluetoothFull 5.6) --------------------------------------- */
+
+static void test_bnep(void)
+{
+  static const uint8_t us[6] = { 0xB8, 0x27, 0xEB, 1, 2, 3 }, them[6] = { 0x58, 0xCB, 0x52, 9, 8, 7 };
+  static const uint8_t other[6] = { 0x02, 0, 0, 0, 0, 5 }, bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+  uint8_t   p[1800], reply[8], payload[1500];
+  size_t    n, rn;
+  bnepmsg_t m;
+
+  n = bnep_setup_req(p, BNEP_UUID_NAP, BNEP_UUID_PANU);
+  CHECK(n == 7 && p[0] == 0x01 && p[1] == 0x01 && p[2] == 2 && p[3] == 0x11 && p[4] == 0x16 && p[5] == 0x11 &&
+        p[6] == 0x15, "BNEP: Setup Connection Request, NAP from PANU, 16-bit UUIDs");
+  for (unsigned i = 0; i < sizeof payload; i++)
+    payload[i] = (uint8_t)i;
+  n = bnep_encode(p, sizeof p, them, us, 0x0800, payload, 1500, us, them);
+  CHECK(n == 1 + 2 + 1500 && p[0] == BNEP_COMPRESSED && p[1] == 0x08 && p[2] == 0x00,
+        "BNEP: from us to the NAP: Compressed Ethernet, a 1500-byte frame in 1503");
+  n = bnep_encode(p, sizeof p, bcast, us, 0x0806, payload, 28, us, them);
+  CHECK(n == 1 + 6 + 2 + 28 && p[0] == BNEP_DST_ONLY && p[1] == 0xFF && p[7] == 0x08 && p[8] == 0x06,
+        "BNEP: a broadcast from us: Destination Only");
+  n = bnep_encode(p, sizeof p, other, them, 0x86DD, payload, 40, us, them);
+  CHECK(n == 1 + 12 + 2 + 40 && p[0] == BNEP_GENERAL, "BNEP: neither end ours: General Ethernet");
+  CHECK(bnep_encode(p, 100, them, us, 0x0800, payload, 1500, us, them) == 0, "BNEP: no room: nothing");
+
+  /* frames in, each kind */
+  p[0] = BNEP_COMPRESSED; p[1] = 0x08; p[2] = 0x00; memcpy(p + 3, payload, 60);
+  CHECK(bnep_decode(p, 63, us, them, false, &m, reply, &rn) == BNEP_FRAME && memcmp(m.dst, us, 6) == 0 &&
+        memcmp(m.src, them, 6) == 0 && m.proto == 0x0800 && m.n == 60 && m.payload == p + 3 && rn == 0,
+        "BNEP: Compressed in: to us from the NAP");
+  p[0] = BNEP_SRC_ONLY; memcpy(p + 1, other, 6); p[7] = 0x08; p[8] = 0x06;
+  CHECK(bnep_decode(p, 9 + 28, us, them, false, &m, reply, &rn) == BNEP_FRAME && memcmp(m.src, other, 6) == 0 &&
+        memcmp(m.dst, us, 6) == 0 && m.proto == 0x0806 && m.n == 28, "BNEP: Source Only in");
+  p[0] = BNEP_GENERAL | 0x80; memcpy(p + 1, bcast, 6); memcpy(p + 7, other, 6); p[13] = 0x08; p[14] = 0x00;
+  p[15] = 0x80; p[16] = 1; p[17] = 0xAA;   /* an extension, another after it */
+  p[18] = 0x00; p[19] = 2; p[20] = 0xBB; p[21] = 0xCC;
+  memcpy(p + 22, payload, 20);
+  CHECK(bnep_decode(p, 42, us, them, false, &m, reply, &rn) == BNEP_FRAME && m.payload == p + 22 && m.n == 20 &&
+        memcmp(m.dst, bcast, 6) == 0, "BNEP: General in with two extension headers skipped");
+  p[0] = BNEP_GENERAL | 0x80; p[15] = 0x00; p[16] = 50;
+  CHECK(bnep_decode(p, 20, us, them, false, &m, reply, &rn) == BNEP_BAD, "BNEP: an extension running off the end: bad");
+
+  /* control */
+  p[0] = 0x01; p[1] = BNEP_SETUP_RSP; p[2] = 0; p[3] = 0;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_SETUP_DONE && m.code == 0 && rn == 0,
+        "BNEP: Setup Connection Response, success");
+  p[3] = 4;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_SETUP_DONE && m.code == 4,
+        "BNEP: Setup Connection Response, Not Allowed");
+  p[0] = 0x01; p[1] = BNEP_FILTER_NET_SET; p[2] = 0; p[3] = 4; p[4] = 0x08; p[5] = 0x00; p[6] = 0x08; p[7] = 0x06;
+  CHECK(bnep_decode(p, 8, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[0] == 0x01 &&
+        reply[1] == BNEP_FILTER_NET_RSP && reply[2] == 0 && reply[3] == 0, "BNEP: Filter Net Type Set answered Success");
+  p[1] = BNEP_FILTER_MULTI_SET; p[3] = 0;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[1] == BNEP_FILTER_MULTI_RSP,
+        "BNEP: Filter Multicast Address Set answered Success");
+  p[1] = BNEP_SETUP_REQ; p[2] = 2; p[3] = 0x11; p[4] = 0x15; p[5] = 0x11; p[6] = 0x16;
+  CHECK(bnep_decode(p, 7, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[1] == BNEP_SETUP_RSP &&
+        reply[3] == 4, "BNEP: a Setup Connection Request to us (a PANU) answered Not Allowed");
+  p[4] = 0x16; p[6] = 0x15;                 /* the NAP, from a PANU */
+  CHECK(bnep_decode(p, 7, us, them, true, &m, reply, &rn) == BNEP_SETUP_IN && rn == 4 && reply[3] == 0,
+        "BNEP: as a NAP, a PANU's request for the NAP answered Success");
+  p[6] = 0x17;
+  CHECK(bnep_decode(p, 7, us, them, true, &m, reply, &rn) == BNEP_NONE && reply[3] == 2,
+        "BNEP: as a NAP, a request from a GN answered Invalid Source UUID");
+  {
+    static const uint8_t r128[] = { 0x01, 0x01, 16,
+      0x00, 0x00, 0x11, 0x16, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB,
+      0x00, 0x00, 0x11, 0x15, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB };
+    CHECK(bnep_decode(r128, sizeof r128, us, them, true, &m, reply, &rn) == BNEP_SETUP_IN && reply[3] == 0,
+          "BNEP: as a NAP, 128-bit UUIDs on the base UUID taken");
+  }
+  p[1] = 0x42;
+  CHECK(bnep_decode(p, 2, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 3 && reply[1] == BNEP_NOT_UNDERSTOOD &&
+        reply[2] == 0x42, "BNEP: an unknown control type answered Command Not Understood");
+  p[0] = 0x05;
+  CHECK(bnep_decode(p, 3, us, them, false, &m, reply, &rn) == BNEP_BAD, "BNEP: an unknown packet type: bad");
+}
+
+/* --- HCI over USB: packets from a pipe's pieces (Doc.Plans.BluetoothFull 5.7) -- */
+
+static uint8_t  ua_got[8][300];
+static size_t   ua_len[8];
+static unsigned ua_n;
+
+static void ua_emit(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ua_n < 8 && n <= sizeof ua_got[0]) {
+    memcpy(ua_got[ua_n], p, n);
+    ua_len[ua_n++] = n;
+  }
+}
+
+static void test_usbhci(void)
+{
+  static usbhci_asm_t ev = { .type = 4 }, acl = { .type = 2 };
+  uint8_t e[2 + 12], a[2 * (4 + 27)];
+
+  /* Command Complete for Read BD_ADDR, in pieces of 16 and less (an
+   * interrupt endpoint's packets) */
+  e[0] = 0x0E; e[1] = 12; e[2] = 1; e[3] = 0x09; e[4] = 0x10; e[5] = 0;
+  for (unsigned i = 0; i < 6; i++) e[6 + i] = (uint8_t)(0x10 + i);
+  e[12] = 0; e[13] = 0;
+  ua_n = 0;
+  usbhci_asm_feed(&ev, e, 5, ua_emit, NULL);
+  CHECK(ua_n == 0, "USB HCI: part of an event: nothing yet");
+  usbhci_asm_feed(&ev, e + 5, 9, ua_emit, NULL);
+  CHECK(ua_n == 1 && ua_len[0] == 15 && ua_got[0][0] == 4 && ua_got[0][1] == 0x0E && ua_got[0][7] == 0x10,
+        "USB HCI: an event whole, with H4's type byte 4 in front");
+  /* an event with no parameters */
+  {
+    static const uint8_t z[2] = { 0x1A, 0 };
+    ua_n = 0;
+    usbhci_asm_feed(&ev, z, 2, ua_emit, NULL);
+    CHECK(ua_n == 1 && ua_len[0] == 3, "USB HCI: an event with no parameters");
+  }
+  /* two ACL packets in one bulk transfer, then one split over two */
+  for (unsigned k = 0; k < 2; k++) {
+    uint8_t *p = a + k * 31;
+    p[0] = 0x40; p[1] = 0x20; p[2] = 27; p[3] = 0;
+    memset(p + 4, (int)(0xA0 + k), 27);
+  }
+  ua_n = 0;
+  usbhci_asm_feed(&acl, a, sizeof a, ua_emit, NULL);
+  CHECK(ua_n == 2 && ua_len[0] == 32 && ua_got[0][0] == 2 && ua_got[1][5] == 0xA1,
+        "USB HCI: two ACL packets in one transfer, each with type byte 2");
+  ua_n = 0;
+  usbhci_asm_feed(&acl, a, 3, ua_emit, NULL);
+  usbhci_asm_feed(&acl, a + 3, 28, ua_emit, NULL);
+  CHECK(ua_n == 1 && ua_len[0] == 32, "USB HCI: an ACL packet split inside its header put together");
+  /* SCO: a 60-byte mSBC packet (3-byte header) in 17-byte isochronous packets */
+  {
+    static usbhci_asm_t sco = { .type = 3 };
+    uint8_t s[63];
+    s[0] = 0x06; s[1] = 0x00; s[2] = 60;
+    for (unsigned i = 0; i < 60; i++) s[3 + i] = (uint8_t)i;
+    ua_n = 0;
+    for (unsigned i = 0; i < sizeof s; i += 17)
+      usbhci_asm_feed(&sco, s + i, sizeof s - i < 17 ? sizeof s - i : 17, ua_emit, NULL);
+    CHECK(ua_n == 1 && ua_len[0] == 64 && ua_got[0][0] == 3 && ua_got[0][3] == 60 && ua_got[0][63] == 59,
+          "USB HCI: an SCO packet from 17-byte isochronous packets, type byte 3");
+  }
+  CHECK(usbhci_sco_alternate(false) == 2 && usbhci_sco_alternate(true) == 1,
+        "USB HCI: voice alternate settings: 2 for 16-bit CVSD, 1 for transparent (Vol 4 Part B 2.1.1)");
+}
+
+/* --- USB adapters' firmware (Doc.Plans.BluetoothFull 8.8, 8.4) --------------- */
+
+static void test_usbfw(void)
+{
+  /* a small epatch: two patches, chip ids 1 and 2 */
+  uint8_t     f[14 + 4 + 4 + 8 + 8 + 12 + 4], out[64], param[1 + RTL_CHUNK];
+  const char *why;
+  size_t      n;
+  static const uint8_t cfg[3] = { 0x55, 0xAB, 0x23 };
+
+  memset(f, 0, sizeof f);
+  memcpy(f, "Realtech", 8);
+  f[8] = 0x11; f[9] = 0x22; f[10] = 0x33; f[11] = 0x44;     /* firmware version */
+  f[12] = 2;                                                   /* two patches */
+  f[14] = 1; f[16] = 2;                                        /* chip ids */
+  f[18] = 8; f[20] = 12;                                       /* lengths */
+  f[22] = 30; f[26] = 38;                                      /* offsets */
+  for (unsigned i = 0; i < 8; i++) f[30 + i] = (uint8_t)(0xA0 + i);
+  for (unsigned i = 0; i < 12; i++) f[38 + i] = (uint8_t)(0xB0 + i);
+  f[50] = 0x51; f[51] = 0x04; f[52] = 0xFD; f[53] = 0x77;
+  n = rtl_patch(f, sizeof f, cfg, sizeof cfg, 1, out, sizeof out, &why);
+  CHECK(n == 12 + 3 && out[0] == 0xB0 && out[7] == 0xB7 && out[8] == 0x11 && out[11] == 0x44 && out[12] == 0x55,
+        "Realtek: ROM version 1 takes chip id 2's patch, its last word the firmware version, the config after");
+  n = rtl_patch(f, sizeof f, NULL, 0, 0, out, sizeof out, &why);
+  CHECK(n == 8 && out[4] == 0x11, "Realtek: ROM version 0 takes chip id 1's");
+  CHECK(rtl_patch(f, sizeof f, NULL, 0, 5, out, sizeof out, &why) == 0 && why != NULL,
+        "Realtek: no patch for ROM version 5: refused, saying why");
+  f[53] = 0;
+  CHECK(rtl_patch(f, sizeof f, NULL, 0, 1, out, sizeof out, &why) == 0, "Realtek: no extension signature: refused");
+  {
+    static uint8_t big[300 * RTL_CHUNK];
+    CHECK(rtl_piece(big, 3 * RTL_CHUNK - 10, 0, param) == 1 + RTL_CHUNK && param[0] == 0,
+          "Realtek: piece 0, index 0, 252 bytes");
+    CHECK(rtl_piece(big, 3 * RTL_CHUNK - 10, 2, param) == 1 + RTL_CHUNK - 10 && param[0] == 0x82,
+          "Realtek: the last piece, index 2 with &80 set");
+    CHECK(rtl_piece(big, sizeof big, 0x80, param) == 1 + RTL_CHUNK && param[0] == 1 &&
+          rtl_piece(big, sizeof big, 0x81, param) && param[0] == 2,
+          "Realtek: index 128 starts again at 1");
+    CHECK(rtl_piece(big, 10, 1, param) == 0, "Realtek: past the end, nothing");
+  }
+  CHECK(rtl_chip(0x8761, 0x000B) != NULL && rtl_chip(0x1234, 0x000B) == NULL, "Realtek: the RTL8761BU known");
+  /* the real file, if this host has linux-firmware (the test does not need it) */
+  {
+    FILE *h = fopen("work/rtl8761bu_fw.bin", "rb");
+    if (h != NULL) {
+      static uint8_t fw[100000], o[100000];
+      size_t         fn = fread(fw, 1, sizeof fw, h);
+      fclose(h);
+      n = rtl_patch(fw, fn, NULL, 0, 1, o, sizeof o, &why);
+      CHECK(n == 30204 && memcmp(o + n - 4, fw + 8, 4) == 0,
+            "Realtek: linux-firmware's rtl8761bu_fw.bin: ROM version 1's patch, 30204 bytes");
+    }
+  }
+  /* Intel: a TLV version answer, an AX210's tops */
+  {
+    static const uint8_t tlv[] = { 0x10, 4, 0x10, 0x04, 0x00, 0x00, 0x11, 4, 0x10, 0x04, 0x00, 0x00,
+                                   0x1C, 1, 0x01, 0x99, 2, 0xAA, 0xBB };
+    intel_version_t v;
+    char            name[32];
+    CHECK(intel_version(tlv, sizeof tlv, &v) && v.image_type == 1, "Intel: the TLV version read, bootloader");
+    intel_fw_name(&v, name, sizeof name);
+    CHECK(strcmp(name, "ibt-0041-0041/sfi") == 0, "Intel: an AX210's file ibt-0041-0041");
+  }
+}
+
 int main(void)
 {
   test_crypto();
@@ -2234,7 +3138,10 @@ int main(void)
   test_avrcp();
   test_avrcp_outgoing();
   test_avdtp_initiator();
+  test_avdtp_xq();
+  test_avdtp_ldac();
   test_avdtp_acceptor();
+  test_avdtp_aptx();
   test_sdp_a2dp_record();
   test_h4();
   test_hidparse();
@@ -2256,6 +3163,11 @@ int main(void)
   test_hog_report_mode();
   test_store_places();
   test_rfcomm();
+  test_blemidi();
+  test_obex();
+  test_bnep();
+  test_usbhci();
+  test_usbfw();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

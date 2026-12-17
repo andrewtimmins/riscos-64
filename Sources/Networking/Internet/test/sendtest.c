@@ -25,7 +25,7 @@
  *     takes 5 ms a frame;
  *   - frames reach the driver in the order they were given, through a
  *     driver that says it has no room (ENOBUFS) now and then;
- *   - fifty wait at most, the rest refused (ENOBUFS) and counted;
+ *   - IFQ_MAXLEN wait at most, the rest refused (ENOBUFS) and counted;
  *   - a sender stopped while it is in the driver's Transmit comes back
  *     once that call has, and what was queued is dropped and counted;
  *   - every packet goes back to the pool;
@@ -373,18 +373,18 @@ int main(void)
         "in order, and never with the lock held");
   check(wait_until(&pool_out, 0, 200), "every packet went back to the pool");
 
-  /* 3: fifty wait, the rest are refused and counted. */
+  /* 3: IFQ_MAXLEN wait, the rest are refused and counted. */
   reset_driver();
   ifp->oerrors = 0;
   atomic_store(&block_forever, 1);
   (void)send_one(ifp);                     /* the sender takes it into the blocked Transmit */
   wait_until(&in_transmit, 1, 500);
   refused = 0;
-  for (int i = 0; i < 60; i++)
+  for (int i = 0; i < (int)IFQ_MAXLEN + 10; i++)
     if (send_one(ifp) == ENOBUFS)
       refused++;
-  snprintf(what, sizeof what, "with the driver stuck, 60 more given: %d refused (ENOBUFS), "
-           "%u counted as errors", refused, ifp->oerrors);
+  snprintf(what, sizeof what, "with the driver stuck, IFQ_MAXLEN + 10 more given: %d refused "
+           "(ENOBUFS), %u counted as errors", refused, ifp->oerrors);
   check(refused == 11 && ifp->oerrors == 11, what);
 
   /* 4: stopped while the sender is in the driver's Transmit. */
