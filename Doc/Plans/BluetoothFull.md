@@ -446,3 +446,65 @@ Order is by what a person gets per hour and by dependency.
 8.7 LE Audio hardware: buy an nRF52840 Dongle and an
     LE Audio headset (Samsung Galaxy Buds2 Pro/3, Sony WF-1000XM5 after
     its LE Audio update, Pixel Buds Pro 2) to build phase 2 against.
+
+8.8 Andy's answers (17/12/2026, through the coordinator)
+
+  8.1  Ship as "Bluetooth-compatible": no SIG qualification and no
+       Bluetooth logo or word mark claims in the UI or documents.
+  8.2  AAC: not now.
+  8.3  aptX and aptX HD: build and enable; Andy talks to Qualcomm.  The
+       licence rule stands: libfreeaptx and ffmpeg (LGPL) are neither
+       copied nor translated.  Our own encoder from public sources only,
+       with the documents used recorded here (9 below).
+       LDAC: on by default (it already was: Automatic prefers it when the
+       sink offers it); Andy talks to Sony.
+  8.4  Intel and Realtek redistributable firmware in !Boot with their
+       licence files: vendor firmware loading and SCO over USB to be
+       added.
+  8.5  Settled: NAP uses the Internet module's existing NAT (built so).
+  8.6  The MIDI module's chunk &404C0 and numbering.  The original MIDI
+       module's source is not in the reference tree (only its clients:
+       MIDIPlay, Maestro, Player, MakeIns).  Its numbering is taken from
+       OSLib's MIDI.swi (Sources/Lib/OSLib-upstream, an interface
+       description already in the tree), and the multi-port convention
+       from the clients: MakeIns (MakeInsSrc line 1738) sends
+       MIDI_TxCommand with the port in bits 28-29 of R0, as
+       Bluetooth_MIDI already packs it.
+  8.7  Andy buys an nRF52840 Dongle and an LE Audio headset later: phase
+       2 (6.2, 6.3) stays planned so it can be tested when they come.
+
+9. aptX: what public sources allow
+
+  What is needed for a sink to play our stream is the exact bitstream:
+  the QMF filter coefficients of the two-stage four-band split, each
+  band's ADPCM quantiser tables (the step and inverse-quantisation
+  tables), the predictor's adaptation constants, the dither and the
+  parity/sync scheme that aptX hides in the code words.  A sink decodes
+  only that exact bitstream; an "aptX-like" coder is useless.
+
+  Searched for public, non-LGPL sources of those constants:
+    - The A2DP vendor codec element (vendor ID &004F, codec ID &0001 for
+      aptX; &00D7/&0024 for aptX HD) and its capability byte (sampling
+      frequencies, channel mode): public in the A2DP specification's
+      vendor-specific codec format and in AOSP's Bluetooth stack (Apache
+      2.0), which carries only the A2DP framing, not an encoder (AOSP
+      loads Qualcomm's proprietary libaptX).
+    - The original apt-X100 patents (Audio Processing Technology, filed
+      around 1988-1990) describe sub-band ADPCM in outline; they do not
+      publish the coefficient and quantiser tables a compatible stream
+      needs, and their claims cannot be matched to the Bluetooth aptX
+      bitstream without those tables.
+    - Published papers (Smyth, Wilson et al., AES) describe the scheme
+      (4-band QMF, backward-adaptive ADPCM, 4:1) but not the tables.
+  The only places the tables are published are libfreeaptx and ffmpeg's
+  aptx.c, both LGPL, which the licence rule excludes (8.3).
+
+  So a compatible aptX encoder cannot be written from public, permitted
+  sources: there is a concrete blocker, not a lack of effort.  The ways
+  forward: Qualcomm licenses the codec (its encoder library or its
+  specification with the tables) as part of the talk Andy is having, or
+  the tables are obtained under a licence that allows Apache 2.0 use.
+  Until then aptX is not built; the A2DP side (a vendor SEP, the
+  capability exchange, a codec slot in Configure) is small and is added
+  the day an encoder exists.  No real aptX sink is available to test
+  with either (Andy has none).
