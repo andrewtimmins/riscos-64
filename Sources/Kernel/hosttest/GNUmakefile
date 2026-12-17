@@ -32,6 +32,8 @@
 #   irqtest     c.irq: the silent-interrupt check, owners, OS_Interrupts
 #   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
 #               against a module's own lock, every interleaving of the 14/12 hang
+#   blockstreamtest h.blockstream: the block cache's sequential readers of a device,
+#               one as before, eight interleaved each with its own read-ahead
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -39,7 +41,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest blockstreamtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -127,3 +129,7 @@ work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
 work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
 	$(CC) $(CFLAGS) -o $@ tickerlocktest.c
+
+work/blockstreamtest: blockstreamtest.c ../h/blockstream | work/inc
+	@ln -sf $(KH)/blockstream work/inc/blockstream.h
+	$(CC) $(CFLAGS) -o $@ blockstreamtest.c
