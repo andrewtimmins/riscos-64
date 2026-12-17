@@ -140,6 +140,16 @@ static void chat(int fd, const char *body, size_t len)
     if (_swix(AI_Read, _INR(0, 4) | _OUTR(0, 1), (long)AI_READ_WAIT, req, buf, (long)sizeof buf, 100L, &state, &n) != NULL)
       break;
     if (n > 0) {
+      /* the steps' lines (h.aiswi AI_MARK) are Oak's, not words */
+      static bool in_mark;
+      long k = 0;
+      for (long i = 0; i < n; i++) {
+        if (buf[i] == 0x1E) in_mark = true;
+        if (!in_mark) buf[k++] = buf[i];
+        else if (buf[i] == '\n') in_mark = false;
+      }
+      n = k;
+      if (n == 0) continue;
       if (stream) {
         char q[1300];
         quote(q, sizeof q, buf, (size_t)n);
