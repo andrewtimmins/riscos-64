@@ -76,6 +76,8 @@ static const char *const state_names[] = {
 #define TH_RST  0x04u
 #define TH_PUSH 0x08u
 #define TH_ACK  0x10u
+#define TH_ECE  0x40u                  /* RFC 3168 */
+#define TH_CWR  0x80u
 #define TCP_MAXWIN 65535u
 #define TCP_MSS    536u                /* tcp_mssdflt (the __riscos value) */
 #define TCP_MAX_WINSHIFT 14u           /* RFC 7323 2.3 */
@@ -151,6 +153,18 @@ static bool tcp_do_sack = true;        /* RFC 2018 */
 enum { CC_NEWRENO, CC_CUBIC };
 static const char *const cc_names[] = { "newreno", "cubic" };
 static unsigned tcp_cc_default = CC_CUBIC;
+static int tcp_ecn = 1;                 /* tcp_ecn_mode */
+/* What *InetTCP shows (inetstat's layout is the 32-bit module's). */
+static struct { unsigned mturesent, pmtublackhole, ecn_ce, ecn_cut; } tcp_x;
+
+/* Path MTU (RFC 1191 for IPv4; IPv6's is a host route, c.ip6
+ * ip6_path_mtu): what ICMP said, for ten minutes. */
+#define PMTU4_N       16
+#define PMTU_EXPIRE   (10u * 60u * 1000u)
+#define TCP_MINMTU4   552u               /* Linux's floor: no smaller on an ICMP's say */
+#define TCP_BH_MSS4   1200u              /* the black hole fallback, as FreeBSD's */
+#define TCP_BH_MSS6   1220u              /* IPv6's minimum MTU less 60 */
+static struct { uint32_t dst, until; unsigned mtu; } pmtu4[PMTU4_N];
 #define TCP_IW_BYTES 14600u             /* RFC 6928: min(10 SMSS, max(2 SMSS, 14600)) */
 
 /* tcp_var.h */
@@ -165,6 +179,10 @@ static unsigned tcp_cc_default = CC_CUBIC;
 #define TF_SACK_PERMIT 0x0200u         /* both ends do SACK (RFC 2018) */
 #define TF_RECOVERY    0x0400u         /* in fast recovery, to snd_recover */
 #define TF_SYNRXT      0x0800u         /* a SYN of ours was resent */
+#define TF_ECN_PERMIT  0x1000u         /* ECN agreed (RFC 3168 6.1.1) */
+#define TF_ECN_SND_ECE 0x2000u         /* CE seen: ECE on our ACKs until a CWR */
+#define TF_ECN_SND_CWR 0x4000u         /* the window was cut: CWR on the next new data */
+#define TF_PMTU_BH     0x8000u         /* the black hole fallback is in use */
 
 #define TCP_RTT_SHIFT    3             /* srtt is kept in ms scaled by 8 (alpha 1/8) */
 #define TCP_RTTVAR_SHIFT 2             /* rttvar by 4 (beta 1/4) */
@@ -223,6 +241,8 @@ struct tcpcb {
   uint8_t       cc_algo;
   uint32_t      cc_acc;                /* bytes acknowledged towards the next increase */
   uint32_t      cub_wmax, cub_epoch, cub_k, cub_origin, cub_west;   /* CUBIC: bytes, ms */
+  uint32_t      ecn_recover;           /* no second cut for ECE below this */
+  unsigned      t_maxseg_bh;           /* the size before the black hole fallback */
   uint32_t      sack_rxt, snd_recover;
   uint32_t      t_rxtseq;
   unsigned      t_rxtlen;
@@ -420,22 +440,7 @@ static uint32_t new_iss(void)
   return (uint32_t)inet_now() * 2500u + iss_counter;
 }
 
-/* in_localaddr: is the address on one of our networks?  The original
- * compares with each interface's classful network (subnetsarelocal 0). */
-static bool in_localaddr(uint32_t a)
-{
-  for (unsigned i = 0; i < IFNETS; i++) {
-    const ifnet_t *ifp = &ifnets[i];
-    uint32_t       mask;
-    if (!ifp->used || ifp->gone || ifp->addr == 0)
-      continue;
-    mask = (ifp->addr >> 31) == 0 ? 0xFF000000u
-         : (ifp->addr >> 30) == 2 ? 0xFFFF0000u : 0xFFFFFF00u;
-    if ((a & mask) == (ifp->addr & mask))
-      return true;
-  }
-  return false;
-}
+static unsigned pmtu4_mtu(uint32_t dst, unsigned ifmtu);
 
 /* tcp_mssopt: what this end offers in its SYN, from the interface's MTU. */
 static unsigned tcp_mssopt(const socket_t *so)
@@ -480,9 +485,10 @@ static void tcp_mss(socket_t *so, unsigned offer)
     return;
   }
   offer = offer == 0 ? TCP_MSS : (offer < 32 ? 32 : offer);
-  mss = rt->ifp->mtu - 40;
-  if (!in_localaddr(so->faddr) && mss > TCP_MSS)
-    mss = TCP_MSS;
+  /* The interface's MTU, or less if ICMP has said so; every datagram
+   * goes with DF, so a smaller path is found (RFC 1191) and the
+   * original's 536 for a peer off the local network is not needed. */
+  mss = pmtu4_mtu(so->faddr, rt->ifp->mtu) - 40;
   if (mss > offer)
     mss = offer;
   if (mss < 32)
@@ -605,6 +611,168 @@ static void cc_ack(tcpcb_t *tp, uint32_t acked)
   }
 }
 
+/* --- path MTU (RFC 1191, RFC 8201, RFC 4821's fallback) ----------------------- */
+
+/* The MTU to dst: ifmtu, or what ICMP said if less and not yet expired. */
+static unsigned pmtu4_mtu(uint32_t dst, unsigned ifmtu)
+{
+  uint32_t now = inet_ms();
+
+  for (unsigned i = 0; i < PMTU4_N; i++)
+    if (pmtu4[i].mtu != 0 && pmtu4[i].dst == dst) {
+      if ((int32_t)(pmtu4[i].until - now) <= 0) {
+        pmtu4[i].mtu = 0;
+        break;
+      }
+      return pmtu4[i].mtu < ifmtu ? pmtu4[i].mtu : ifmtu;
+    }
+  return ifmtu;
+}
+
+static void pmtu4_note(uint32_t dst, unsigned mtu)
+{
+  unsigned k = 0;
+  uint32_t now = inet_ms();
+
+  for (unsigned i = 0; i < PMTU4_N; i++) {
+    if (pmtu4[i].mtu != 0 && pmtu4[i].dst == dst) {
+      k = i;
+      break;
+    }
+    if (pmtu4[i].mtu == 0 || (int32_t)(pmtu4[i].until - pmtu4[k].until) < 0)
+      k = i;                               /* a free entry, or the oldest */
+  }
+  pmtu4[k].dst = dst;
+  pmtu4[k].mtu = mtu;
+  pmtu4[k].until = now + PMTU_EXPIRE;
+}
+
+/* The largest segment the path now takes, options apart. */
+static unsigned tcp_path_mss(const socket_t *so)
+{
+  route_t *rt;
+
+  if (so->wire6)
+    return tcp_mssopt(so);                 /* the host route ip6_path_mtu made */
+  rt = rtalloc(so->faddr);
+  return rt == NULL ? TCP_MSS : pmtu4_mtu(so->faddr, rt->ifp->mtu) - 40;
+}
+
+/* A smaller segment size: what was sent and not acknowledged goes again
+ * in the new size (as FreeBSD's tcp_mtudisc).  Not a congestion signal. */
+static void tcp_mtu_apply(socket_t *so, unsigned mss)
+{
+  tcpcb_t *tp = so->tcb;
+
+  if (mss >= tp->t_maxseg || !TCPS_HAVERCVDSYN(tp->t_state))
+    return;
+  tp->t_maxseg = mss;
+  tcp_x.mturesent++;
+  if (tp->snd_cwnd > tp->snd_ssthresh && tp->snd_cwnd < tcp_smss(tp))
+    tp->snd_cwnd = tcp_smss(tp);
+  tp->snd_nxt = tp->snd_una;
+  tp->t_rtttime = 0;
+  tcp_output(so);
+}
+
+static socket_t *lookup(const naddr_t *src, uint16_t sport, const naddr_t *dst, uint16_t dport,
+                        socket_t **listener);
+
+/* The connection a quoted segment came from, if its sequence number is
+ * one in flight (RFC 5927 4.1); NULL otherwise. */
+static socket_t *quoted_conn(const naddr_t *us, const naddr_t *peer, const uint8_t *th)
+{
+  socket_t *so, *l;
+  uint32_t  seq = get32(th + 4);
+
+  so = lookup(peer, get16(th + 2), us, get16(th), &l);
+  if (so == NULL || so->tcb == NULL)
+    return NULL;
+  if (SEQ_LT(seq, so->tcb->snd_una) || SEQ_GEQ(seq, so->tcb->snd_max))
+    return NULL;
+  return so;
+}
+
+void tcp_mtu_notify(const uint8_t *ip, size_t len, unsigned mtu)
+{
+  static const uint16_t plateau[] = { 32000, 17914, 8166, 4352, 2002, 1492, 1006, 508, 296, 68 };
+  size_t    hlen = (size_t)(ip[0] & 15u) * 4u;
+  unsigned  tot = get16(ip + 2);
+  naddr_t   us = { false, get32(ip + 12), { { 0 } }, 0 }, peer = { false, get32(ip + 16), { { 0 } }, 0 };
+  socket_t *so;
+
+  if ((ip[0] >> 4) != 4 || ip[9] != IPPROTO_TCP || hlen < 20 || len < hlen + 8)
+    return;
+  so = quoted_conn(&us, &peer, ip + hlen);
+  if (so == NULL)
+    return;
+  if (mtu == 0 || mtu >= tot) {
+    /* An old router that does not say (RFC 1191 7): the plateau below. */
+    unsigned i = 0;
+    while (i < sizeof plateau / sizeof plateau[0] - 1 && plateau[i] >= tot)
+      i++;
+    mtu = plateau[i];
+  }
+  if (mtu < TCP_MINMTU4)
+    mtu = TCP_MINMTU4;
+  if (mtu >= tot)
+    return;
+  pmtu4_note(peer.v4, mtu);
+  tcp_mtu_apply(so, mtu - 40);
+}
+
+void tcp6_mtu_notify(const uint8_t *ip6, size_t len, unsigned mtu)
+{
+  naddr_t   us = { true, 0, { { 0 } }, 0 }, peer = { true, 0, { { 0 } }, 0 };
+  socket_t *so;
+
+  if (len < 40 + 8 || (ip6[0] >> 4) != 6 || ip6[6] != IPPROTO_TCP)
+    return;
+  memcpy(us.a6.b, ip6 + 8, 16);
+  memcpy(peer.a6.b, ip6 + 24, 16);
+  so = quoted_conn(&us, &peer, ip6 + 40);
+  if (so == NULL)
+    return;
+  if (mtu < 1280)
+    mtu = 1280;
+  tcp_mtu_apply(so, mtu - 60);
+}
+
+/* The second timeout at a big segment size may be a path that drops big
+ * datagrams and sends no ICMP (RFC 4821's black hole): try a size every
+ * path takes, and go back if the timeouts go on regardless. */
+static void tcp_blackhole(tcpcb_t *tp, bool v6)
+{
+  unsigned bh = v6 ? TCP_BH_MSS6 : TCP_BH_MSS4;
+
+  if (tp->t_state < TCPS_ESTABLISHED)
+    return;
+  if ((tp->t_flags & TF_PMTU_BH) == 0 && tp->t_rxtshift == 2 && tp->t_maxseg > bh) {
+    tp->t_flags |= TF_PMTU_BH;
+    tp->t_maxseg_bh = tp->t_maxseg;
+    tp->t_maxseg = bh;
+    tcp_x.pmtublackhole++;
+  } else if ((tp->t_flags & TF_PMTU_BH) != 0 && tp->t_rxtshift == 6 && tp->t_maxseg_bh != 0) {
+    tp->t_maxseg = tp->t_maxseg_bh;
+    tp->t_maxseg_bh = 0;
+  }
+}
+
+void tcp_extra_stats(unsigned out[4])
+{
+  out[0] = tcp_x.mturesent;
+  out[1] = tcp_x.pmtublackhole;
+  out[2] = tcp_x.ecn_ce;
+  out[3] = tcp_x.ecn_cut;
+}
+
+int tcp_ecn_mode(int set)
+{
+  if (set >= 0 && set <= 2)
+    tcp_ecn = set;
+  return tcp_ecn;
+}
+
 /* --- tcp_output ------------------------------------------------------------- */
 
 /* tcp_setpersist: the persist timer, backed off as the retransmission
@@ -709,7 +877,7 @@ static void tcp_output(socket_t *so)
   long     len, win;
   int      off;
   unsigned flags, hl, cc, optlen, smss, rs;
-  bool     idle, sendalot, rxt;
+  bool     idle, sendalot, rxt, ect, shrunk = false;
   pkt_t   *p;
   uint8_t *th, opt[40];
   int      error;
@@ -882,6 +1050,27 @@ send:
     put32(th + 4, tp->snd_max);
   put32(th + 8, tp->rcv_nxt);
   th[12] = (uint8_t)((hl / 4) << 4);
+  /* ECN (RFC 3168 6.1): asked for on our SYN, agreed on our SYN-ACK; then
+   * ECT(0) on new data (not resends, not bare ACKs), ECE on every segment
+   * while a CE is unanswered, CWR on the first new data after a cut. */
+  ect = false;
+  if ((flags & TH_SYN) != 0) {
+    if ((flags & TH_ACK) == 0) {
+      if (tcp_ecn == 2 && (tp->t_flags & TF_SYNRXT) == 0)
+        flags |= TH_ECE | TH_CWR;
+    } else if ((tp->t_flags & TF_ECN_PERMIT) != 0)
+      flags |= TH_ECE;
+  } else if ((tp->t_flags & TF_ECN_PERMIT) != 0) {
+    if ((tp->t_flags & TF_ECN_SND_ECE) != 0)
+      flags |= TH_ECE;
+    if (len > 0 && !rxt && SEQ_GEQ(tp->snd_nxt, tp->snd_max)) {
+      ect = true;
+      if ((tp->t_flags & TF_ECN_SND_CWR) != 0) {
+        flags |= TH_CWR;
+        tp->t_flags &= ~TF_ECN_SND_CWR;
+      }
+    }
+  }
   th[13] = (uint8_t)flags;
   /* Receiver silly window avoidance: no small window, and never shrink
    * one already offered.  Past the SYN the window is said in units of
@@ -942,10 +1131,27 @@ send:
   } else if (SEQ_GT(tp->snd_nxt + (uint32_t)len, tp->snd_max))
     tp->snd_max = tp->snd_nxt + (uint32_t)len;
 
+  ip_next_tos = ect ? 2u : 0u;            /* ECT(0) */
   error = na_output(p, &l, &f, IPPROTO_TCP, so->wire6 ? so->hops6 : so->ttl);
+  ip_next_tos = 0;
   if (error != 0) {
     if (error == ENOBUFS) {
       tcp_quench(tp);
+      return;
+    }
+    if (error == EMSGSIZE) {
+      /* Bigger than the path now takes (a Packet Too Big has lowered the
+       * host route's MTU): smaller segments from snd_una, once; it was
+       * a hard error that ended the connection. */
+      unsigned mss = tcp_path_mss(so);
+      if (!shrunk && mss < tp->t_maxseg) {
+        shrunk = true;
+        tp->t_maxseg = mss;
+        if (!rxt) {
+          tp->snd_nxt = tp->snd_una;
+          goto again;
+        }
+      }
       return;
     }
     if ((error == EHOSTUNREACH || error == ENETDOWN || error == ENETUNREACH) &&
@@ -1233,7 +1439,7 @@ int tcp_connect(socket_t *so)
   timer_set(tp, TCPT_KEEP, TCPTV_KEEP_INIT);
   tp->iss = new_iss();
   tp->snd_una = tp->snd_nxt = tp->snd_max = tp->iss;    /* tcp_sendseqinit */
-  tp->snd_recover = tp->sack_rxt = tp->iss;
+  tp->snd_recover = tp->sack_rxt = tp->ecn_recover = tp->iss;
   tcp_output(so);
   return 0;
 }
@@ -1507,6 +1713,7 @@ static bool tcp_timers(socket_t *so, int timer)
       tp->t_flags |= TF_SYNRXT;
     else if (tp->t_rxtshift == 1)
       cc_cong_event(tp);
+    tcp_blackhole(tp, so->wire6);
     tp->snd_cwnd = tcp_smss(tp);
     tp->t_dupacks = 0;
     tcp_output(so);
@@ -1974,6 +2181,7 @@ static void tcp_input_na(pkt_t *p, const naddr_t *src, const naddr_t *dst, size_
   int32_t   todrop;
   bool      needoutput = false, ourfinisacked = false;
   tcpopt_t  to;
+  unsigned  ipecn = 0;
 
   inetstat.tcps_rcvtotal++;
   if (len < 20 || in_cksum(th, len, na_pseudo(src, dst, IPPROTO_TCP, len)) != 0) {
@@ -1993,6 +2201,11 @@ static void tcp_input_na(pkt_t *p, const naddr_t *src, const naddr_t *dst, size_
   ack = get32(th + 8);
   tiflags = th[13];
   tiwin = get16(th + 14);
+  /* The IP header's ECN field, where the caller left it in front. */
+  if (!src->v6 && hlen >= 20 && (p->data[0] >> 4) == 4)
+    ipecn = p->data[1] & 3u;
+  else if (src->v6 && hlen >= 40 && (p->data[0] >> 4) == 6)
+    ipecn = (get32(p->data) >> 20) & 3u;
   tcp_dooptions(&to, th, off, tiflags);
   data = th + off;
   tlen = (unsigned)(len - off);
@@ -2027,11 +2240,13 @@ findpcb:
     if (listener->tcb != NULL)
       tp->t_flags |= listener->tcb->t_flags & TF_NODELAY;   /* as FreeBSD's syncache */
     syn_options(so, tp, &to);
+    if ((tiflags & (TH_ECE | TH_CWR)) == (TH_ECE | TH_CWR) && tcp_ecn != 0)
+      tp->t_flags |= TF_ECN_PERMIT;       /* the peer asks for ECN (RFC 3168 6.1.1) */
     tp->t_rcvtime = inet_ms();
     tp->iss = iss != 0 ? iss : new_iss();
     tp->irs = seq;
     tp->snd_una = tp->snd_nxt = tp->snd_max = tp->iss;    /* tcp_sendseqinit */
-    tp->snd_recover = tp->sack_rxt = tp->iss;
+    tp->snd_recover = tp->sack_rxt = tp->ecn_recover = tp->iss;
     tp->rcv_adv = tp->rcv_nxt = tp->irs + 1;               /* tcp_rcvseqinit */
     tp->rcv_wnd = ring_space(&so->rcv);
     tp->snd_wnd = tiwin;
@@ -2070,6 +2285,9 @@ findpcb:
     if ((tiflags & TH_SYN) == 0)
       goto drop;
     syn_options(so, tp, &to);
+    if ((tiflags & (TH_ECE | TH_CWR)) == TH_ECE && (tiflags & TH_ACK) != 0 &&
+        tcp_ecn == 2 && (tp->t_flags & TF_SYNRXT) == 0)
+      tp->t_flags |= TF_ECN_PERMIT;       /* our ask agreed to */
     tp->snd_wnd = tiwin;
     tp->irs = seq;
     tp->rcv_adv = tp->rcv_nxt = tp->irs + 1;               /* tcp_rcvseqinit */
@@ -2211,6 +2429,16 @@ checkseq:
     tcpdrop(so, ECONNRESET);
     goto dropwithreset_nopcb;
   }
+  if ((tp->t_flags & TF_ECN_PERMIT) != 0) {
+    /* RFC 3168 6.1.3: a CWR ends our ECEs; a CE starts them, and is
+     * acknowledged at once so the sender hears soon. */
+    if ((tiflags & TH_CWR) != 0)
+      tp->t_flags &= ~TF_ECN_SND_ECE;
+    if (ipecn == 3) {
+      tp->t_flags |= TF_ECN_SND_ECE | TF_ACKNOW;
+      tcp_x.ecn_ce++;
+    }
+  }
   if ((tiflags & TH_ACK) == 0) {
     if (tp->t_state == TCPS_SYN_RECEIVED)
       goto step6;
@@ -2233,6 +2461,17 @@ checkseq:
   if ((tp->t_flags & TF_SACK_PERMIT) != 0 && ((to.flags & TOF_SACK) != 0 || tp->scb_n != 0) &&
       SEQ_GEQ(ack, tp->snd_una) && SEQ_LEQ(ack, tp->snd_max))
     sack_update(tp, &to, ack);
+  if ((tp->t_flags & TF_ECN_PERMIT) != 0 && (tiflags & TH_ECE) != 0 &&
+      SEQ_GT(ack, tp->ecn_recover) && SEQ_LEQ(ack, tp->snd_max) &&
+      (tp->t_flags & TF_RECOVERY) == 0) {
+    /* ECE: congestion without a loss (RFC 3168 6.1.2): the window cut as
+     * for a loss, once a round trip, and CWR to say so. */
+    cc_cong_event(tp);
+    tp->snd_cwnd = tp->snd_ssthresh;
+    tp->ecn_recover = tp->snd_max;
+    tp->t_flags |= TF_ECN_SND_CWR;
+    tcp_x.ecn_cut++;
+  }
   if (SEQ_LEQ(ack, tp->snd_una)) {
     /* A duplicate ACK (RFC 5681 2; with SACK, a window that changed is
      * no matter, RFC 6675 2): the receiver has something past a hole. */

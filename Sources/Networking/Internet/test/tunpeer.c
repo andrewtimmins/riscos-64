@@ -154,8 +154,9 @@ void pkt_free_list(pkt_t *p)
 }
 
 /* IP over the TUN: c.ip's header (DF set, as c.ip sets it on everything
- * not fragmented), the TOS from ip_output_tos. */
-static unsigned out_tos, tun_write_errors;
+ * not fragmented), the TOS from ip_next_tos (TCP's ECT). */
+uint8_t ip_next_tos;
+static unsigned tun_write_errors;
 int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl, bool bc)
 {
   uint8_t *ip;
@@ -170,7 +171,8 @@ int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl
   p->len += 20;
   ip = p->data;
   ip[0] = 0x45;
-  ip[1] = (uint8_t)out_tos;
+  ip[1] = ip_next_tos;
+  ip_next_tos = 0;
   put16(ip + 2, (unsigned)p->len);
   put16(ip + 4, ip_next_id());
   put16(ip + 6, 0x4000);
@@ -184,15 +186,6 @@ int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl
     tun_write_errors++;
   pkt_free(p);
   return 0;
-}
-
-int ip_output_tos(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl, unsigned tos)
-{
-  int r;
-  out_tos = tos;
-  r = ip_output(p, src, dst, proto, ttl, false);
-  out_tos = 0;
-  return r;
 }
 
 static void tun_input(void)
@@ -273,6 +266,11 @@ static void report(const char *what, uint64_t bytes, uint64_t t0)
   (void)tp;
   printf("tunpeer: %s %llu bytes in %.3f s = %.2f MB/s\n", what, (unsigned long long)bytes, s,
          bytes / s / 1e6);
+  {
+    unsigned x[4];
+    tcp_extra_stats(x);
+    printf("tunpeer: %u MTU resends, %u black hole fallbacks, %u CEs seen, %u ECE cuts\n", x[0], x[1], x[2], x[3]);
+  }
   printf("tunpeer: retransmitted %u segments (%u timeouts, %u fast), %u segments sent, %u dup ACKs in, "
          "%u out-of-order in\n", inetstat.tcps_sndrexmitpack, inetstat.tcps_rexmttimeo,
          inetstat.tcps_fastrexmt, inetstat.tcps_sndtotal, inetstat.tcps_rcvdupack,
@@ -303,6 +301,10 @@ int main(int argc, char **argv)
   tunif->mtu = 1500;
   strcpy(tunif->name, "tun0");
   tun_route = (route_t){ true, PEER_NET, 0xFFFFFF00u, 0, RTF_UP, tunif, 0 };
+  if (getenv("TUNPEER_ECN") != NULL)           /* 0 off, 1 passive (the default), 2 on */
+    tcp_ecn_mode(atoi(getenv("TUNPEER_ECN")));
+  if (getenv("TUNPEER_CC") != NULL)
+    tcp_cc_set_default(getenv("TUNPEER_CC"));
   for (unsigned i = 0; i < sizeof buf; i++)
     buf[i] = (uint8_t)(i * 7u + (i >> 8));
 

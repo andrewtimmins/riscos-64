@@ -77,6 +77,7 @@ void          igmp_drop_all(struct socket *so) { (void)so; }
 struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return loif; }
 void          icmp_error(pkt_t *p, unsigned t, unsigned c) { (void)t; (void)c; pkt_free(p); }
 uint16_t      ip_next_id(void) { return 1; }
+uint8_t       ip_next_tos;
 unsigned      pkt_free_count(void) { return 1000; }
 bool          if_tx_room(unsigned n) { (void)n; return true; }
 void          if_loop_output(pkt_t *p) { pkt_free(p); }
@@ -161,7 +162,16 @@ static unsigned tail_drops;
 
 /* Each direction a FIFO: its segments arrive in the order they went. */
 #define QSIZE 65536u
-static struct q { pkt_t *p; uint32_t src, dst, at_us; } q[2][QSIZE];
+static struct q { pkt_t *p; uint32_t src, dst, at_us; uint8_t tos; } q[2][QSIZE];
+
+/* A router on the way out (step 5): datagrams over router_mtu dropped, an
+ * ICMP fragmentation needed for each (if router_icmp) given to TCP a pump
+ * later; ce_hook marks a segment Congestion Experienced. */
+static unsigned router_mtu, router_icmp_mtu, icmp_sent;
+static bool     router_icmp, icmp_pending;
+static uint8_t  icmp_quote[28];
+static bool   (*ce_hook)(const seg_t *s);
+static uint8_t  seg_tos[2];              /* the TOS of the last data segment each way */
 static unsigned qh[2], qt[2], qn;
 
 static void parse(const uint8_t *th, size_t len, seg_t *s)
@@ -214,6 +224,30 @@ int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl
     pkt_free(p);
     return 0;
   }
+  if (router_mtu != 0 && s.dir == 0 && p->len + 20 > router_mtu) {
+    if (router_icmp && !icmp_pending) {
+      uint8_t *ip = icmp_quote;
+      memset(ip, 0, 20);
+      ip[0] = 0x45;
+      put16(ip + 2, (unsigned)p->len + 20);
+      ip[9] = IPPROTO_TCP;
+      put32(ip + 12, src);
+      put32(ip + 16, dst);
+      memcpy(ip + 20, p->data, 8);
+      icmp_pending = true;
+      icmp_sent++;
+    }
+    pkt_free(p);
+    return 0;
+  }
+  {
+    uint8_t tos = ip_next_tos;
+    if (s.len != 0)
+      seg_tos[s.dir] = tos;
+    if (ce_hook != NULL && (tos & 3u) != 0 && ce_hook(&s))
+      tos |= 3u;
+    ip_next_tos = tos;                   /* for the queue entry below */
+  }
   d = &dirs[s.dir];
   size = (uint32_t)p->len + 40u;
   start = (int32_t)(d->busy_until_us - now_us) > 0 ? d->busy_until_us : now_us;
@@ -226,7 +260,8 @@ int ip_output(pkt_t *p, uint32_t src, uint32_t dst, unsigned proto, unsigned ttl
     d->busy_until_us = start + size * 1000u / d->rate;
     start = d->busy_until_us;
   }
-  q[s.dir][qt[s.dir]++ % QSIZE] = (struct q){ p, src, dst, start + d->delay_ms * 1000u };
+  q[s.dir][qt[s.dir]++ % QSIZE] = (struct q){ p, src, dst, start + d->delay_ms * 1000u, ip_next_tos };
+  ip_next_tos = 0;
   qn++;
   return 0;
 }
@@ -247,13 +282,23 @@ static void deliver_due(void)
       return;
     struct q s = q[d][qh[d]++ % QSIZE];
     qn--;
-    tcp_input(s.p, s.src, s.dst, 0);
+    /* An IP header in front, as c.ip leaves it, for the ECN field. */
+    s.p->data -= 20;
+    s.p->len += 20;
+    memset(s.p->data, 0, 20);
+    s.p->data[0] = 0x45;
+    s.p->data[1] = s.tos;
+    tcp_input(s.p, s.src, s.dst, 20);
   }
 }
 
 static void pump(uint32_t ms)
 {
   for (uint32_t t = 0; t <= ms; t++) {
+    if (icmp_pending) {
+      icmp_pending = false;
+      tcp_mtu_notify(icmp_quote, sizeof icmp_quote, router_icmp_mtu);
+    }
     deliver_due();
     if (t < ms) {
       now_ms++;
@@ -916,6 +961,141 @@ static void test_delack(void)
   close_pair(c, s);
 }
 
+/* --- step 5: path MTU, black holes, ECN -------------------------------------------- */
+
+static unsigned max_data_seen;
+static void watch_size(const seg_t *s)
+{
+  if (s->dir == 0 && s->len > max_data_seen)
+    max_data_seen = s->len;
+}
+
+static void test_pmtu(void)
+{
+  int      c, s, c2, s2;
+  tcpcb_t *tp;
+  unsigned rto0 = inetstat.tcps_rexmttimeo, bh0;
+  unsigned x[4];
+
+  /* A 1000-byte hop that says so: the sender drops to 960 and resends,
+   * with no timeout. */
+  path(10, 0, 0);
+  CHECK(connect_pair(&c, &s, 50), "connect");
+  tp = socktab[c]->tcb;
+  CHECK(tp->t_maxseg == 1460, "MSS %u at the start", tp->t_maxseg);
+  router_mtu = router_icmp_mtu = 1000;
+  router_icmp = true;
+  icmp_sent = 0;
+  max_data_seen = 0;
+  CHECK(bulk(c, s, 2000000, 10000) != 0, "2 MB through a 1000-byte hop");
+  CHECK(tp->t_maxseg == 960 && icmp_sent >= 1, "MSS %u after %u ICMPs (960 wanted)", tp->t_maxseg, icmp_sent);
+  CHECK(inetstat.tcps_rexmttimeo == rto0, "%u timeouts (none wanted)", inetstat.tcps_rexmttimeo - rto0);
+  /* An ICMP quoting a sequence number not in flight is ignored (RFC 5927). */
+  put32(icmp_quote + 24, tp->snd_una - 100000u);
+  tcp_mtu_notify(icmp_quote, sizeof icmp_quote, 600);
+  CHECK(tp->t_maxseg == 960, "MSS %u after a forged ICMP", tp->t_maxseg);
+  /* The next connection to that address starts at the path's size. */
+  CHECK(connect_pair(&c2, &s2, 50), "a second connection");
+  CHECK(socktab[c2]->tcb->t_maxseg == 960, "its MSS %u (960 remembered)", socktab[c2]->tcb->t_maxseg);
+  close_pair(c2, s2);
+  close_pair(c, s);
+  /* A router that does not say the MTU: the plateau below 1500. */
+  memset(pmtu4, 0, sizeof pmtu4);
+  CHECK(connect_pair(&c, &s, 50), "connect");
+  tp = socktab[c]->tcb;
+  router_mtu = 1400;
+  router_icmp_mtu = 0;
+  CHECK(bulk(c, s, 500000, 10000) != 0, "500 KB through a 1400-byte hop that gives no MTU");
+  CHECK(tp->t_maxseg == 1006 - 40, "MSS %u (RFC 1191's plateau 1006 less 40 wanted)", tp->t_maxseg);
+  close_pair(c, s);
+  memset(pmtu4, 0, sizeof pmtu4);
+
+  /* A black hole: big datagrams vanish, no ICMP.  After the second
+   * timeout the sender tries 1200 and the transfer finishes. */
+  router_mtu = 1300;
+  router_icmp = false;
+  tcp_extra_stats(x);
+  bh0 = x[1];
+  CHECK(connect_pair(&c, &s, 50), "connect");
+  tp = socktab[c]->tcb;
+  CHECK(bulk(c, s, 300000, 20000) != 0, "300 KB through a black hole");
+  tcp_extra_stats(x);
+  CHECK(tp->t_maxseg == 1200 && x[1] == bh0 + 1, "MSS %u after the black hole (1200 wanted), %u fallbacks",
+        tp->t_maxseg, x[1] - bh0);
+  close_pair(c, s);
+  router_mtu = 0;
+}
+
+static seg_t ecn_syn, ecn_synack;
+static unsigned ece_acks, cwr_segs;
+static void watch_ecn(const seg_t *s)
+{
+  if ((s->flags & TH_SYN) != 0)
+    *(s->dir == 0 ? &ecn_syn : &ecn_synack) = *s;
+  else if (s->dir == 1 && (s->flags & TH_ECE) != 0)
+    ece_acks++;
+  else if (s->dir == 0 && (s->flags & TH_CWR) != 0)
+    cwr_segs++;
+}
+static unsigned ce_marked;
+static bool mark_once(const seg_t *s)
+{
+  if (s->dir == 0 && s->len != 0 && ce_marked == 0 && true) {
+    ce_marked++;
+    return true;
+  }
+  return false;
+}
+
+static void test_ecn(void)
+{
+  int      c, s;
+  tcpcb_t *tp;
+  unsigned x[4], rx0;
+
+  /* By default ECN is answered, not asked for. */
+  path(20, 0, 0);
+  seen_hook = watch_ecn;
+  CHECK(connect_pair(&c, &s, 100), "connect");
+  CHECK((ecn_syn.flags & (TH_ECE | TH_CWR)) == 0, "the SYN asked for ECN by default");
+  CHECK((socktab[c]->tcb->t_flags & TF_ECN_PERMIT) == 0, "ECN on by default");
+  CHECK(bulk(c, s, 100000, 5000) != 0 && seg_tos[0] == 0, "no ECT on data without ECN (TOS %u)", seg_tos[0]);
+  close_pair(c, s);
+
+  /* Asked for: the handshake, ECT(0) on data, and one CE: one cut, CWR
+   * once, ECE until it, no resend. */
+  tcp_ecn_mode(2);
+  CHECK(connect_pair(&c, &s, 100), "connect");
+  tcp_ecn_mode(1);
+  tp = socktab[c]->tcb;
+  CHECK((ecn_syn.flags & (TH_ECE | TH_CWR)) == (TH_ECE | TH_CWR), "SYN flags %#x (ECE|CWR wanted)",
+        ecn_syn.flags);
+  CHECK((ecn_synack.flags & (TH_ECE | TH_CWR)) == TH_ECE, "SYN-ACK flags %#x (ECE wanted)", ecn_synack.flags);
+  CHECK((tp->t_flags & TF_ECN_PERMIT) != 0 && (socktab[s]->tcb->t_flags & TF_ECN_PERMIT) != 0,
+        "ECN agreed at both ends");
+  CHECK(bulk(c, s, 200000, 5000) != 0 && seg_tos[0] == 2, "data TOS %u (ECT(0), 2, wanted)", seg_tos[0]);
+  CHECK(seg_tos[1] == 0, "a bare ACK's TOS %u (not ECT)", seg_tos[1]);
+  tcp_extra_stats(x);
+  rx0 = inetstat.tcps_sndrexmitpack;
+  ece_acks = cwr_segs = 0;
+  ce_marked = 0;
+  ce_hook = mark_once;
+  {
+    unsigned cuts0 = x[3], ce0 = x[2];
+    CHECK(bulk(c, s, 2000000, 10000) != 0, "2 MB with one CE");
+    tcp_extra_stats(x);
+    CHECK(ce_marked == 1 && x[2] == ce0 + 1 && x[3] == cuts0 + 1, "%u marked, %u CEs seen, %u cuts",
+          ce_marked, x[2] - ce0, x[3] - cuts0);
+  }
+  ce_hook = NULL;
+  CHECK(cwr_segs == 1 && ece_acks >= 1, "%u CWR segments (1 wanted), %u ECE ACKs (until the CWR, a round trip of them)",
+        cwr_segs, ece_acks);
+  CHECK(inetstat.tcps_sndrexmitpack == rx0, "%u resent", inetstat.tcps_sndrexmitpack - rx0);
+  CHECK((socktab[s]->tcb->t_flags & TF_ECN_SND_ECE) == 0, "the receiver still sending ECE");
+  seen_hook = NULL;
+  close_pair(c, s);
+}
+
 int main(void)
 {
   int e;
@@ -944,6 +1124,8 @@ int main(void)
   test_cc_option();
   test_cubic();
   test_delack();
+  test_pmtu();
+  test_ecn();
 
   sw(Socket_Close, listener, 0, 0, 0, 0, &e);
   pump(70000);

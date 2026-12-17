@@ -66,10 +66,13 @@ server 8 ms away comes at 7.3 MB/s where this host gets 42 (64 KB a round trip).
    destination (quoted sequence number checked, RFC 5927) and are remembered
    for ten minutes; the 536-byte clamp for non-local peers goes.  Black hole
    detection (RFC 4821's fallback, as FreeBSD's): after two timeouts at a big
-   segment size, retry at 1240 (v6) or 1200 (v4); back up once data flows.
+   segment size, retry with 1200-byte segments (v4) or 1220 (v6, IPv6's
+   minimum MTU less 60); back to the old size if the timeouts go on to the
+   sixth regardless (not a black hole).
    ECN: answered when a peer's SYN asks for it (ECT(0) on our data, CWR/ECE
    handled, the window cut once a round trip on ECE); asking for it ourselves
-   is off unless turned on (*InetTCP ecn on).
+   is off unless turned on (*InetTCP ecn on; "passive" is the default and
+   "off" refuses it too).
    Tests: a too-big message lowering t_maxseg and resending, black hole
    fallback, the ECN handshake and reaction.
 
