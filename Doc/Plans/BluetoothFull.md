@@ -452,10 +452,23 @@ Order is by what a person gets per hour and by dependency.
   8.1  Ship as "Bluetooth-compatible": no SIG qualification and no
        Bluetooth logo or word mark claims in the UI or documents.
   8.2  AAC: not now.
-  8.3  aptX and aptX HD: build and enable; Andy talks to Qualcomm.  The
-       licence rule stands: libfreeaptx and ffmpeg (LGPL) are neither
-       copied nor translated.  Our own encoder from public sources only,
-       with the documents used recorded here (9 below).
+  8.3  aptX and aptX HD: build, both enabled by default; Andy is asking
+       Qualcomm for permission.  Andy's later rulings (17/12/2026):
+         - only the numeric tables (QMF coefficients, quantiser and
+           dither tables) are taken, from FFmpeg 6.1.6's libavcodec
+           (ports-cache src/ffmpeg-6.1.6), numbers only: no code,
+           structure, names, comments or algorithms; the tables' file
+           records where each came from, and Doc/Licences notes it;
+         - the method by a two-party clean room: one agent read the LGPL
+           code and wrote a behavioural specification (Doc/Plans/aptX-Spec
+           and aptX-Tables, branch taptx-spec, a943841c7); a separate
+           agent that has never read that code implements the encoder from
+           the specification alone (branch taptx, from tbtfull).  The
+           tbtfull agent, having seen where that code is, writes no aptX
+           code; it left the registration point h.a2dpcodec;
+         - validation: our output decoded on the host by a reference
+           decoder used as a test tool only (never vendored), compared
+           with the source audio by SNR; no aptX sink is available yet.
        LDAC: on by default (it already was: Automatic prefers it when the
        sink offers it); Andy talks to Sony.
   8.4  Intel and Realtek redistributable firmware in !Boot with their
@@ -501,6 +514,10 @@ Order is by what a person gets per hour and by dependency.
   The only places the tables are published are libfreeaptx and ffmpeg's
   aptx.c, both LGPL, which the licence rule excludes (8.3).
 
+  (Settled 17/12/2026 by Andy's rulings in 8.8, 8.3: the tables as
+  numbers from FFmpeg 6.1.6 and the method through a two-party clean
+  room; the paragraphs below record the position before those rulings.)
+
   So a compatible aptX encoder cannot be written from public, permitted
   sources: there is a concrete blocker, not a lack of effort.  The ways
   forward: Qualcomm licenses the codec (its encoder library or its
@@ -536,7 +553,8 @@ Order is by what a person gets per hour and by dependency.
        with their licence files.  Each needs its adapter on the desk:
        none is here, so these are written when one is (the behaviour is
        read from Linux's btrtl/btintel, which may be read but not copied).
-    d. aptX (9): blocked on the tables.
+    d. aptX (8.8, 8.3): being written on branch taptx by the clean room's
+       implementer, plugging into h.a2dpcodec.
 
 11. Status at the end of tbtfull's first run (17/12/2026)
 
@@ -553,6 +571,7 @@ Order is by what a person gets per hour and by dependency.
   USB adapter).
   Not built: Intel's firmware download (secure boot; reading the version
   and naming the file are built), Realtek's second file format
-  ('RTBTCore', the RTL8852 family), aptX and aptX HD (the clean room's
-  implementer plugs into h.a2dpcodec), LE Audio and the rest of phase 2.
+  ('RTBTCore', the RTL8852 family), aptX and aptX HD (on branch taptx, by
+  the clean room's implementer, through h.a2dpcodec; tbtfull leaves
+  c.a2dp and h.a2dpcodec as they are so that merge stays simple), LE Audio and the rest of phase 2.
   The Bluetooth rune artwork stays (Andy, 17/12/2026).
