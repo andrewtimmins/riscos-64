@@ -118,7 +118,7 @@ $(WORK)/aibench: Engine/aibench.cxx $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v82/libl
 
 test: | headers
 	@mkdir -p $(WORK)/host
-	cc -O1 -g -Wall -Wextra -I$(WORK)/inc -o $(WORK)/host/t_json test/t_json.c c/aijson -x c
+	cc -O1 -g -Wall -Wextra -I$(WORK)/inc -o $(WORK)/host/t_json test/t_json.c -x c c/aijson
 	$(WORK)/host/t_json
 
 -include $(wildcard $(OBJ)/*.d)

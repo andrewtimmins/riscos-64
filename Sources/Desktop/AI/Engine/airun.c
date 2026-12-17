@@ -107,6 +107,31 @@ collect:
     text[j] = 0;
     n = j;
   }
+  /* to the model as UTF-8: output that is not (file names, Latin 1 from
+   * the desktop's alphabet) is taken as Latin 1 */
+  {
+    bool ok = true;
+    for (size_t i = 0; i < n && ok; ) {
+      unsigned char c = (unsigned char)text[i];
+      int k = c < 0x80 ? 0 : (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+      if (k < 0 || i + (size_t)k >= n + (k ? 0 : 1)) { ok = k == 0; break; }
+      for (int j = 1; j <= k; j++) if (((unsigned char)text[i + j] & 0xC0) != 0x80) ok = false;
+      i += (size_t)k + 1;
+    }
+    if (!ok) {
+      static char u[16400];
+      size_t o = 0;
+      for (size_t i = 0; i < n && o < sizeof u - 3; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80) u[o++] = (char)c;
+        else { u[o++] = (char)(0xC0 | (c >> 6)); u[o++] = (char)(0x80 | (c & 0x3F)); }
+      }
+      if (o > sizeof text - 200) o = sizeof text - 200;
+      memcpy(text, u, o);
+      n = o;
+      text[n] = 0;
+    }
+  }
   if (e != NULL) {
     snprintf(text + n, sizeof text - n, "%s%s", n ? "\n" : "", e->errmess);
   } else if (n == 0) {
