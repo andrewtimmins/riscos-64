@@ -2076,6 +2076,7 @@ static void timedate(void)
   snprintf(m.example[1], 32, "17/12/2026");
   snprintf(m.example[2], 32, "2026-12-17");
   snprintf(m.example[3], 32, "12/17/2026");
+  snprintf(m.example12, sizeof m.example12, "2:05 pm");
   m.now_by_net = m.by_net = false;
   CHECK(!td_changed(&m));
   shot("time-date", TD_WIDTH, td_toolbar_v, td_layout_v, &m);
