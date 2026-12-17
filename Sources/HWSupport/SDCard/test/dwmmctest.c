@@ -79,7 +79,118 @@ static struct {
   unsigned fifo_accesses;                  /* data port reads and writes */
   unsigned cleans, invalidates;
   unsigned max_descriptors;
+  /* UHS-I (uhs_model): the card's signalling and bus mode, the HAL's
+   * rail, clock and phases, and faults by clock */
+  bool     card_v18, dat0_low;
+  unsigned hal_mv;
+  uint32_t clk_sdmmc;
+  uint32_t sample, drive;
+  unsigned bus_fn;
+  uint8_t  status64[64];
+  const uint8_t *src;                      /* a short data block's source, not the card */
+  uint32_t crc_above_hz;                   /* data reads fail (DCRC) above this card clock */
+  unsigned crc_next;                       /* the next n data reads fail */
+  unsigned cmd6_switches[8], nswitch;
+  unsigned tunings;
 } m;
+
+/* The UHS-I model: the HAL answers, the card says S18A, and CMD6/CMD19
+ * are answered. */
+static bool uhs_model;
+static bool card_offers_sdr104 = true;
+/* Which sample phases read the tuning block, by card clock and drive
+ * phase (deg: the sample point in degrees of the card's clock). */
+static bool (*window)(uint32_t hz, unsigned drive, unsigned deg);
+static char said[8192];                    /* sd_say_later's lines */
+
+void sd_say_later(const char *line)
+{
+  size_t n = strlen(said);
+  if (n + strlen(line) + 2 < sizeof said) {
+    strcpy(said + n, line);
+    strcat(said, "\n");
+  }
+}
+
+static uint32_t model_card_hz(void)
+{
+  uint32_t ciu = m.clk_sdmmc / 2u, div = m.reg[DW_CLKDIV / 4] & 0xFFu;
+  return div == 0 ? ciu : ciu / (2u * div);
+}
+
+static unsigned sample_degrees(void)
+{
+  uint32_t hz = model_card_hz();
+  uint64_t period_ps = hz != 0 ? 1000000000000ull / hz : 1;
+  unsigned delay = (m.sample >> 2) & 0xFFu;
+  return ((m.sample & 3u) * 90u + (unsigned)((uint64_t)delay * 60u * 360u / period_ps)) % 360u;
+}
+
+static const uint8_t tuning_block[64] = {
+  0xFF, 0x0F, 0xFF, 0x00, 0xFF, 0xCC, 0xC3, 0xCC, 0xC3, 0x3C, 0xCC, 0xFF, 0xFE, 0xFF, 0xFE, 0xEF,
+  0xFF, 0xDF, 0xFF, 0xDD, 0xFF, 0xFB, 0xFF, 0xFB, 0xBF, 0xFF, 0x7F, 0xFF, 0x77, 0xF7, 0xBD, 0xEF,
+  0xFF, 0xF0, 0xFF, 0xF0, 0x0F, 0xFC, 0xCC, 0x3C, 0xCC, 0x33, 0xCC, 0xCF, 0xFF, 0xEF, 0xFF, 0xEE,
+  0xFF, 0xFD, 0xFF, 0xFD, 0xDF, 0xFF, 0xBF, 0xFF, 0xBB, 0xFF, 0xF7, 0xFF, 0xF7, 0x7F, 0x7B, 0xDE,
+};
+static const uint8_t junk_block[64] = { 0x12, 0x34 };
+
+/* The model HAL (c.dwmmc's hal_sdctl): the RK3399's PLLs as the Pinebook
+ * Pro might have them (GPLL 594, CPLL 800, NPLL 1000 MHz). */
+long dw_test_hal(uint32_t reason, uintptr_t arg, uint32_t *out)
+{
+  if (!uhs_model)
+    return 0;
+  switch (reason) {
+    case 0: return 15;
+    case 1:
+      if (out != NULL) {
+        memset(out, 0, 10 * sizeof *out);
+        out[0] = m.hal_mv == 1800u ? 1800u : 3000u;
+        out[6] = m.clk_sdmmc;
+      }
+      return 1;
+    case 2: m.hal_mv = (unsigned)arg; return 1;
+    case 3:                                /* power: the card back to 3.3 V, deselected */
+      m.hal_mv = 3300u;
+      m.card_v18 = false;
+      m.dat0_low = false;
+      m.selected = false;
+      m.bus_fn = 0;
+      return 1;
+    case 4: {
+      static const uint32_t plls[3] = { 594000000u, 800000000u, 1000000000u };
+      uint32_t best = 0;
+      for (unsigned i = 0; i < 3u; i++) {
+        uint32_t div = (uint32_t)((plls[i] + arg - 1u) / arg);
+        if (div >= 1u && div <= 128u && plls[i] / div > best)
+          best = plls[i] / div;
+      }
+      m.clk_sdmmc = best;
+      return (long)best;
+    }
+    case 5:
+      if ((arg & (1u << 16)) != 0)
+        m.drive = (uint32_t)arg & 3u;
+      else
+        m.sample = (uint32_t)arg & 0xFFFFu;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* A data fault due now: a read at a clock above crc_above_hz, or one of
+ * the next crc_next. */
+static bool uhs_read_fails(void)
+{
+  if (!uhs_model)
+    return false;
+  if (m.crc_next > 0) {
+    m.crc_next--;
+    return true;
+  }
+  return m.crc_above_hz != 0 && model_card_hz() > m.crc_above_hz;
+}
 
 /* The memory the driver is given for the IDMAC, and its "physical"
  * addresses: the descriptors' page at DESC_PHYS, the buffer's pages
@@ -179,7 +290,7 @@ static void fill_fifo(void)
       m.reading = false;
       return;
     }
-    memcpy(&w, m.mem + m.at, 4);
+    memcpy(&w, m.src != NULL ? m.src + m.at : m.mem + m.at, 4);
     m.fifo[(m.fifo_head + m.fifo_n) % 8192u] = w;
     m.fifo_n++;
     m.at += 4;
@@ -288,7 +399,8 @@ static void run_command(uint32_t cmd)
           m.op_cond_busy--;
           respond(0x00FF8000u);
         } else {
-          respond(0x80FF8000u | (m.sdhc && (arg & (1u << 30)) ? (1u << 30) : 0u));
+          respond(0x80FF8000u | (m.sdhc && (arg & (1u << 30)) ? (1u << 30) : 0u) |
+                  (uhs_model && !m.card_v18 && (arg & (1u << 24)) != 0 ? (1u << 24) : 0u));
         }
         break;
       case 6:
@@ -339,8 +451,55 @@ static void run_command(uint32_t cmd)
       respond(sd_r1());
       m.reading = m.writing = false;
       break;
+    case 11:
+      if (!uhs_model)
+        goto unknown;
+      respond(sd_r1());
+      m.dat0_low = true;
+      break;
+    case 6: case 19: {
+      if (!uhs_model)
+        goto unknown;
+      m.src = NULL;
+      if (index == 6) {
+        uint16_t sup = m.card_v18 ? (card_offers_sdr104 ? 0x801Fu : 0x8017u) : 0x8003u;
+        unsigned fn = arg & 0xFu;
+        bool     ok = fn != 0xFu && (sup & (1u << fn)) != 0;
+        memset(m.status64, 0, sizeof m.status64);
+        m.status64[12] = (uint8_t)(sup >> 8);
+        m.status64[13] = (uint8_t)sup;
+        m.status64[16] = (uint8_t)(ok ? fn : (arg & 0x80000000u) ? 0xFu : m.bus_fn);
+        if ((arg & 0x80000000u) != 0 && ok) {
+          m.bus_fn = fn;
+          if (m.nswitch < 8)
+            m.cmd6_switches[m.nswitch++] = fn;
+        }
+        m.src = m.status64;
+      } else {
+        bool pass;
+        m.tunings++;
+        pass = m.card_v18 && m.bus_fn >= 2u && window != NULL &&
+               window(model_card_hz(), m.drive, sample_degrees());
+        m.src = pass ? tuning_block : junk_block;
+      }
+      m.at = 0;
+      m.left = 64;
+      m.multi = false;
+      m.fifo_n = m.fifo_head = 0;
+      m.crc_on = false;
+      respond(sd_r1());
+      set_int(DW_INT_CMD_DONE);
+      m.reading = true;
+      fill_fifo();
+      return;
+    }
     case 17: case 18: case 24: case 25: {
       uint64_t byte = m.sdhc ? (uint64_t)arg * 512u : arg;
+      m.src = NULL;
+      if (uhs_model) {
+        m.crc_on = index < 24 && uhs_read_fails();
+        m.crc_sector = byte / 512u;
+      }
       check(m.selected, "a transfer only to a selected card");
       check((cmd & DW_CMD_DATA_EXPECTED) != 0, "a transfer expects data");
       check(((cmd & DW_CMD_WRITE) != 0) == (index >= 24), "the write bit matches");
@@ -367,6 +526,7 @@ static void run_command(uint32_t cmd)
       return;
     }
     default:
+    unknown:
       set_int(DW_INT_RTO);
   }
   set_int(DW_INT_CMD_DONE);
@@ -377,7 +537,8 @@ uint32_t dw_test_read(unsigned at)
   switch (at) {
     case DW_STATUS:
       fill_fifo();
-      return (m.fifo_n << 17) | (m.fifo_n == 0 ? DW_STATUS_FIFO_EMPTY : 0u);
+      return (m.fifo_n << 17) | (m.fifo_n == 0 ? DW_STATUS_FIFO_EMPTY : 0u) |
+             (m.dat0_low ? DW_STATUS_CARD_BUSY : 0u);
     case DW_DATA_240A:
       m.fifo_accesses++;
       if (m.fifo_n == 0)
@@ -412,6 +573,14 @@ void dw_test_write(unsigned at, uint32_t v)
         m.clkdiv_sets[m.nclk++] = v;
       m.reg[at / 4] = v;
       return;
+    case DW_CLKENA:
+      m.reg[at / 4] = v;
+      if ((v & DW_CLKENA_ENABLE) != 0 && m.dat0_low && m.hal_mv == 1800u &&
+          (m.reg[DW_UHS_REG / 4] & DW_UHS_VOLT_18) != 0) {
+        m.dat0_low = false;
+        m.card_v18 = true;
+      }
+      return;
     case DW_CTYPE:
       m.ctype = v;
       m.reg[at / 4] = v;
@@ -419,7 +588,8 @@ void dw_test_write(unsigned at, uint32_t v)
     case DW_CMD:
       m.reg[at / 4] = v & ~DW_CMD_START;     /* taken at once */
       if ((v & DW_CMD_START) && !(v & DW_CMD_UPDATE_CLOCK)) {
-        check((v & DW_CMD_USE_HOLD_REG) != 0, "every command uses the hold register");
+        if (!uhs_model)
+          check((v & DW_CMD_USE_HOLD_REG) != 0, "every command uses the hold register");
         run_command(v);
       }
       return;
@@ -457,6 +627,8 @@ static void model_reset(bool card, bool sdhc)
   m.card = card;
   m.sdhc = sdhc;
   m.op_cond_busy = 3;
+  m.hal_mv = 3300u;
+  m.clk_sdmmc = 99000000u;
   m.reg[DW_VERID / 4] = 0x5342270Au;       /* 2.70a, as the RK3399's reads */
   m.reg[DW_FIFOTH / 4] = (DEPTH - 1u) << 16;
   m.reg[DW_HCON / 4] = (model_dma ? 0u : 3u << 16) | model_hcon_extra;
@@ -660,6 +832,202 @@ static void test_dma(void)
   check(!dwmmc_dma(), "stopped: DMA off");
 }
 
+/* --- UHS-I: the ladder, re-tuning and stepping down (17/12/2026) --------- */
+
+static bool in(unsigned deg, unsigned lo, unsigned hi)
+{
+  return deg >= lo && deg <= hi;
+}
+
+/* SDR104 fine up to 150 MHz at drive 180; SDR50 fine at 74.25 MHz. */
+static bool window_good(uint32_t hz, unsigned drive, unsigned deg)
+{
+  if (hz <= 75000000u)
+    return in(deg, 60, 300);
+  return hz <= 150000000u && drive == 2u && in(deg, 120, 260);
+}
+
+/* Nothing above 140 MHz: SDR104 at the HAL's next rate down. */
+static bool window_not_top(uint32_t hz, unsigned drive, unsigned deg)
+{
+  return hz <= 140000000u && window_good(hz, drive, deg);
+}
+
+/* Only drive 90 works at SDR104. */
+static bool window_drive90(uint32_t hz, unsigned drive, unsigned deg)
+{
+  if (hz <= 75000000u)
+    return in(deg, 60, 300);
+  return drive == 1u && in(deg, 100, 250);
+}
+
+/* SDR104 never tunes; SDR50 does. */
+static bool window_sdr50_only(uint32_t hz, unsigned drive, unsigned deg)
+{
+  (void)drive;
+  return hz <= 75000000u && in(deg, 60, 300);
+}
+
+static bool window_none(uint32_t hz, unsigned drive, unsigned deg)
+{
+  (void)hz; (void)drive; (void)deg;
+  return false;
+}
+
+static char report[4096];
+
+static const char *uhs_report(void)
+{
+  dwmmc_uhs_report(report, sizeof report);
+  return report;
+}
+
+static bool uhs_start(bool (*w)(uint32_t, unsigned, unsigned), int want)
+{
+  model_reset(true, true);
+  window = w;
+  dwmmc_uhs_want = want;
+  said[0] = 0;
+  return dwmmc_start(0, 99000000u) == NULL;
+}
+
+static bool reads_right(uint64_t sector, uint32_t count)
+{
+  static uint8_t buf[256 * 512];
+  return dwmmc_read(sector, count, buf) == NULL && memcmp(buf, m.mem + sector * 512u, count * 512u) == 0;
+}
+
+static void test_uhs(void)
+{
+  const sdcard_t *c;
+
+  uhs_model = true;
+
+  /* SDR104 at the top rate. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104), "SDR104: the card comes up");
+  c = dwmmc_card();
+  check(c->v18 && m.card_v18 && m.hal_mv == 1800u, "SDR104: the card at 1.8 V");
+  check(c->bus_mode == 3u && m.bus_fn == 3u, "SDR104: CMD6 group 1 function 3");
+  check(c->clock == 148500000u && m.clk_sdmmc == 297000000u,
+        "SDR104: 148.5 MHz, clk_sdmmc GPLL / 2");
+  check(m.drive == 2u, "SDR104: drive phase 180 degrees");
+  check(window_good(model_card_hz(), m.drive, sample_degrees()) &&
+        in(sample_degrees(), 150, 230), "SDR104: the sample point in the middle of the window");
+  check(m.reg[DW_CDTHRCTL / 4] == (DW_CDTHR_SIZE(512u) | DW_CDTHR_READ),
+        "SDR104: the card read threshold on, 512 bytes");
+  check(strstr(dwmmc_uhs_state(), "SDR104") != NULL, "SDR104: *SDSpeed says so");
+  check(strstr(uhs_report(), "SDR104 at 148500 kHz proved") != NULL, "SDR104: the ladder in *SDSpeed");
+  check(reads_right(1000, 200), "SDR104: reads by DMA");
+
+  /* A CRC error once: re-tuned, done again, still SDR104. */
+  m.crc_next = 1;
+  said[0] = 0;
+  check(reads_right(3000, 16), "re-tune: the failed read done again and right");
+  check(dwmmc_card()->bus_mode == 3u, "re-tune: still SDR104");
+  check(strstr(uhs_report(), "1 re-tunes") != NULL && strstr(uhs_report(), "0 steps down") != NULL,
+        "re-tune: counted for *SDSpeed");
+  check(strstr(said, "a transfer failed") != NULL && strstr(said, "tuning at 148500 kHz") != NULL,
+        "re-tune: said later, not printed under the lock");
+
+  /* A CRC error that a re-tune does not cure: down to SDR50. */
+  m.crc_above_hz = 100000000u;
+  check(reads_right(4000, 64), "step down: the read still comes back right");
+  c = dwmmc_card();
+  check(c->bus_mode == 2u && m.bus_fn == 2u && c->clock == 74250000u,
+        "step down: SDR50 at 74.25 MHz");
+  check(m.reg[DW_CDTHRCTL / 4] == 0, "step down: the read threshold off below SDR104");
+  check(strstr(uhs_report(), "1 steps down") != NULL, "step down: counted");
+  check(strstr(dwmmc_uhs_state(), "stepped down from SDR104") != NULL, "step down: *SDSpeed says so");
+  check(reads_right(0, 128), "step down: reads go on at SDR50");
+
+  /* Three failures within a minute at SDR104: down a step. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104) && dwmmc_card()->bus_mode == 3u,
+        "burst: SDR104 again");
+  for (unsigned i = 0; i < 3u; i++) {
+    m.crc_next = 1;
+    check(reads_right(100 + i * 8u, 8), "burst: each read right");
+  }
+  check(dwmmc_card()->bus_mode == 2u, "burst: the third within a minute steps down to SDR50");
+
+  /* A re-tune that finds no window: down a step. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104), "no window: up");
+  window = window_sdr50_only;
+  m.crc_next = 1;
+  check(reads_right(500, 8), "no window: the read right after stepping down");
+  check(dwmmc_card()->bus_mode == 2u, "no window: SDR50");
+  /* and from SDR50 a further failure that does not cure: SDR25 at 1.8 V */
+  window = window_none;
+  m.crc_next = 1;
+  check(reads_right(600, 8), "SDR50 to SDR25: the read right");
+  c = dwmmc_card();
+  check(c->bus_mode == 1u && c->v18 && c->clock <= 50000000u, "SDR50 to SDR25 at 1.8 V, 49.5 MHz");
+  m.crc_next = 1;
+  check(dwmmc_read(700, 8, report) != NULL, "SDR25: no re-tuning, an error is an error");
+
+  /* The top rate does not tune: the HAL's next rate down (CPLL / 3). */
+  check(uhs_start(window_not_top, DWMMC_UHS_SDR104), "next rate: up");
+  c = dwmmc_card();
+  check(c->bus_mode == 3u && c->clock == 133333333u, "next rate: SDR104 at 133.3 MHz from CPLL");
+
+  /* Drive 180 does not tune, drive 90 does. */
+  check(uhs_start(window_drive90, DWMMC_UHS_SDR104), "drive 90: up");
+  check(dwmmc_card()->bus_mode == 3u && m.drive == 1u && dwmmc_card()->clock == 148500000u,
+        "drive 90: SDR104 at 148.5 MHz, drive 90 degrees");
+
+  /* Tunes at every rate but the data is bad above 100 MHz: the proof
+   * fails and the ladder goes down rate by rate. */
+  model_reset(true, true);
+  window = window_good;
+  m.crc_above_hz = 100000000u;
+  dwmmc_uhs_want = DWMMC_UHS_SDR104;
+  check(dwmmc_start(0, 99000000u) == NULL, "proof: up");
+  c = dwmmc_card();
+  check(c->bus_mode == 3u && c->clock == 100000000u, "proof: SDR104 at 100 MHz, the first rate that proved");
+  check(strstr(uhs_report(), "SDR104 148500 kHz: the 1 MB read") != NULL, "proof: each failure in the ladder");
+
+  /* SDR104 never tunes: SDR50. */
+  check(uhs_start(window_sdr50_only, DWMMC_UHS_SDR104), "SDR104 to SDR50: up");
+  c = dwmmc_card();
+  check(c->bus_mode == 2u && c->v18 && c->clock == 74250000u && m.bus_fn == 2u,
+        "SDR104 to SDR50: SDR50 at 74.25 MHz");
+  check(strstr(uhs_report(), "SDR50 at 74250 kHz proved") != NULL, "SDR104 to SDR50: in the ladder");
+  check(reads_right(10, 100), "SDR104 to SDR50: reads");
+
+  /* Nothing tunes: the full fallback, high speed at 3.3 V. */
+  check(uhs_start(window_none, DWMMC_UHS_SDR104), "fallback: the card still comes up");
+  c = dwmmc_card();
+  check(!c->v18 && m.hal_mv == 3300u && c->bus_mode == 1u && c->clock == 49500000u,
+        "fallback: high speed at 3.3 V, 49.5 MHz");
+  check(m.clk_sdmmc == 99000000u, "fallback: clk_sdmmc as found");
+  check(strstr(dwmmc_uhs_state(), "fell back to high speed") != NULL, "fallback: said");
+  check(reads_right(10, 100), "fallback: reads");
+
+  /* Capped at SDR50 (*Configure SDSpeed SDR50, sduhs=sdr50): no CMD6 to SDR104. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR50), "cap: up");
+  check(dwmmc_card()->bus_mode == 2u, "cap: SDR50");
+  {
+    bool any104 = false;
+    for (unsigned i = 0; i < m.nswitch; i++)
+      any104 |= m.cmd6_switches[i] == 3u;
+    check(!any104, "cap: SDR104 never asked");
+  }
+
+  /* A card without SDR104: SDR50, said. */
+  card_offers_sdr104 = false;
+  check(uhs_start(window_good, DWMMC_UHS_SDR104), "no SDR104 card: up");
+  check(dwmmc_card()->bus_mode == 2u && strstr(uhs_report(), "does not offer it") != NULL,
+        "no SDR104 card: SDR50, and why");
+  card_offers_sdr104 = true;
+
+  /* Off: never asked for 1.8 V. */
+  check(uhs_start(window_good, DWMMC_UHS_OFF), "off: up");
+  check(!dwmmc_card()->v18 && m.hal_mv == 3300u, "off: 3.3 V");
+
+  uhs_model = false;
+  dwmmc_uhs_want = DWMMC_UHS_OFF;
+  window = NULL;
+}
+
 int main(void)
 {
   m.mem = calloc(SECTORS, 512);
@@ -674,6 +1042,7 @@ int main(void)
   test_bring_up();
   test_transfers();
   test_dma();
+  test_uhs();
   printf("dwmmctest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }
