@@ -176,12 +176,13 @@ static int    nicons;
 static item_t items[MAX_MENU];
 static int    nitems;
 
+/* A task's name: this TaskManager copies it into R1, R2 (Desktop.Switcher
+ * c.module), not 5.30's pointer. */
 static void task_name(int32_t task, char *out, size_t size)
 {
-  const char *n = NULL;
   out[0] = 0;
-  if (task != 0 && _swix(TaskManager_TaskNameFromHandle, _IN(0) | _OUT(0), (long)task, &n) == NULL && n)
-    snprintf(out, size, "%s", n);
+  if (task == 0 || _swix(TaskManager_TaskNameFromHandle, _INR(0, 2), (long)task, out, (long)size) != NULL)
+    out[0] = 0;
 }
 
 /* Without Wimp_Extend 73 (a ROM from before it): the window switcher's
