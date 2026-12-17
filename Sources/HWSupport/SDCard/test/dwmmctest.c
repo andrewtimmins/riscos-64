@@ -92,6 +92,7 @@ static struct {
   unsigned crc_next;                       /* the next n data reads fail */
   unsigned cmd6_switches[8], nswitch;
   unsigned tunings;
+  bool     sm_stuck;                       /* a failed tuning block left the data state machine busy */
 } m;
 
 /* The UHS-I model: the HAL answers, the card says S18A, and CMD6/CMD19
@@ -481,6 +482,7 @@ static void run_command(uint32_t cmd)
         pass = m.card_v18 && m.bus_fn >= 2u && window != NULL &&
                window(model_card_hz(), m.drive, sample_degrees());
         m.src = pass ? tuning_block : junk_block;
+        m.sm_stuck = !pass;                /* until CTRL's controller reset */
       }
       m.at = 0;
       m.left = 64;
@@ -496,6 +498,8 @@ static void run_command(uint32_t cmd)
     case 17: case 18: case 24: case 25: {
       uint64_t byte = m.sdhc ? (uint64_t)arg * 512u : arg;
       m.src = NULL;
+      if (m.sm_stuck && (cmd & DW_CMD_WAIT_PRVDATA) != 0)
+        return;                            /* waits for the stuck data path: no command done */
       if (uhs_model) {
         m.crc_on = index < 24 && uhs_read_fails();
         m.crc_sector = byte / 512u;
@@ -565,6 +569,8 @@ void dw_test_write(unsigned at, uint32_t v)
       return;
     case DW_CTRL:
       m.reg[at / 4] = v & ~DW_CTRL_RESETS;   /* resets are done at once */
+      if (v & DW_CTRL_RESET)
+        m.sm_stuck = false;
       if (v & DW_CTRL_FIFO_RESET)
         m.fifo_n = m.fifo_head = 0;
       return;
@@ -1011,6 +1017,20 @@ static void test_uhs(void)
       any104 |= m.cmd6_switches[i] == 3u;
     check(!any104, "cap: SDR104 never asked");
   }
+
+  /* *SDSpeed SDR104 on a card brought up at SDR50: the ladder again. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR50) && dwmmc_card()->bus_mode == 2u, "again: SDR50 first");
+  said[0] = 0;
+  check(dwmmc_uhs_again(DWMMC_UHS_SDR104) == NULL, "again: SDR104 tried");
+  check(dwmmc_card()->bus_mode == 3u && dwmmc_card()->clock == 148500000u, "again: now SDR104");
+  check(strstr(said, "asked for SDR104 again") != NULL, "again: said later");
+  check(reads_right(77, 100), "again: reads at SDR104");
+  window = window_sdr50_only;
+  check(dwmmc_uhs_again(DWMMC_UHS_SDR104) == NULL && dwmmc_card()->bus_mode == 2u &&
+        dwmmc_card()->clock == 74250000u, "again: SDR104 does not tune now: back to SDR50");
+  check(reads_right(77, 100), "again: reads at SDR50");
+  check(uhs_start(window_good, DWMMC_UHS_OFF) && dwmmc_uhs_again(DWMMC_UHS_SDR104) != NULL,
+        "again: refused on a card at 3.3 V");
 
   /* A card without SDR104: SDR50, said. */
   card_offers_sdr104 = false;
