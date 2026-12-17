@@ -165,6 +165,9 @@ typedef struct {
   uint8_t extra;
 } item_t;
 
+static long  btask;                      /* this program as a Wimp task (the banner's) */
+static void  task_start(void);
+
 static win_t  wins[MAX_WINS];
 static int    nwins;
 static icon_t icons[MAX_ICONS];
@@ -180,12 +183,42 @@ static void task_name(int32_t task, char *out, size_t size)
     snprintf(out, size, "%s", n);
 }
 
+/* Without Wimp_Extend 73 (a ROM from before it): the window switcher's
+ * list (Wimp_Extend 68: titled top-level windows, front first, and their
+ * titles) and each one's state. */
+static bool read_windows_68(void)
+{
+  static int32_t list[MAX_WINS * 3];
+  int32_t caret[6];
+  long n = 0;
+  if (_swix(Wimp_Extend, _INR(0, 3) | _OUT(0), 68L, 1L, list, (long)MAX_WINS, &n) != NULL)
+    return false;
+  (void)_swix(Wimp_GetCaretPosition, _IN(1), caret);
+  nwins = 0;
+  for (long i = 0; i < n && i < MAX_WINS; i++) {
+    win_t *w = &wins[nwins];
+    int32_t st[9];
+    memset(w, 0, sizeof *w);
+    w->handle = list[i * 3];
+    w->task = list[i * 3 + 1];
+    st[0] = w->handle;
+    if (_swix(Wimp_GetWindowState, _IN(1), st) != NULL) continue;
+    w->x0 = st[1]; w->y0 = st[2]; w->x1 = st[3]; w->y1 = st[4];
+    w->flags = 2 | (caret[0] == w->handle ? 1 : 0);
+    w->parent = -1;
+    (void)_swix(Wimp_Extend, _INR(0, 4), 68L, 2L, (long)w->handle, w->title, (long)sizeof w->title);
+    task_name(w->task, w->taskname, sizeof w->taskname);
+    nwins++;
+  }
+  return true;
+}
+
 static bool read_windows(void)
 {
   static uint8_t buf[MAX_WINS * REC_WIN];
   long n = 0;
   if (_swix(Wimp_Extend, _INR(0, 3) | _OUT(0), (long)WIMP_EXTEND_ASSIST, 0L, buf, (long)sizeof buf, &n) != NULL)
-    return false;
+    return read_windows_68();
   nwins = n > MAX_WINS ? MAX_WINS : (int)n;
   for (int i = 0; i < nwins; i++) {
     memcpy(&wins[i], buf + i * REC_WIN, 32);
@@ -196,13 +229,81 @@ static bool read_windows(void)
   return true;
 }
 
+/* Without Wimp_Extend 73: Wimp_GetWindowInfo's icons, an indirected
+ * icon's text and validation fetched from its task with
+ * Wimp_TransferBlock (this program a task for the time it runs). */
+static void fetch(int32_t from_task, uint32_t at, uint32_t room, char *to, size_t size)
+{
+  to[0] = 0;
+  if (at == 0 || at == 0xFFFFFFFFu || from_task == 0 || btask == 0) return;
+  if (room == 0 || room > size - 1) room = (uint32_t)size - 1;
+  if (_swix(Wimp_TransferBlock, _INR(0, 4), (long)from_task, (long)at, btask, to, (long)room) != NULL) {
+    /* a buffer near the end of its page: what is left of the page */
+    uint32_t left = 4096 - (at & 4095);
+    if (left >= room || _swix(Wimp_TransferBlock, _INR(0, 4), (long)from_task, (long)at, btask, to, (long)left) != NULL) {
+      to[0] = 0;
+      return;
+    }
+    room = left;
+  }
+  to[room] = 0;
+  for (uint32_t i = 0; i < room; i++) if ((unsigned char)to[i] < ' ') { to[i] = 0; break; }
+}
+
+static bool read_icons_info(int32_t window)
+{
+  static int32_t blk[(92 + MAX_ICONS * 32) / 4 + 8];
+  int32_t st[9], owner = 0;
+  if (window == -2) return false;                /* the icon bar's need Wimp_Extend 73 */
+  task_start();
+  st[0] = window;
+  if (_swix(Wimp_GetWindowState, _IN(1), st) != NULL) return false;
+  blk[0] = window;
+  if (_swix(Wimp_GetWindowInfo, _IN(1), blk) != NULL) return false;
+  for (int i = 0; i < nwins; i++) if (wins[i].handle == window) owner = wins[i].task;
+  if (owner == 0) {
+    long task = 0;
+    int32_t ptr[5];
+    (void)ptr;
+    (void)_swix(Wimp_Extend, _INR(0, 4), 68L, 2L, (long)window, NULL, 0L);
+    (void)task;
+  }
+  uint32_t count = (uint32_t)blk[1 + 84 / 4];
+  int ox = st[1] - st[5], oy = st[4] - st[6];
+  nicons = 0;
+  for (uint32_t i = 0; i < count && nicons < MAX_ICONS; i++) {
+    const int32_t *ic = blk + 92 / 4 + i * 8;
+    icon_t *o = &icons[nicons];
+    uint32_t fl = (uint32_t)ic[4];
+    if (fl & IF_DELETED) continue;
+    memset(o, 0, sizeof *o);
+    o->icon = (int32_t)i;
+    o->flags = fl;
+    o->x0 = ox + ic[0]; o->y0 = oy + ic[1]; o->x1 = ox + ic[2]; o->y1 = oy + ic[3];
+    o->task = owner;
+    o->inside = o->x0 >= st[1] && o->x1 <= st[3] && o->y0 >= st[2] && o->y1 <= st[4];
+    if (fl & IF_TEXT) {
+      if (fl & 0x100u) {
+        fetch(owner, (uint32_t)ic[5], (uint32_t)ic[7], o->text, sizeof o->text);
+        fetch(owner, (uint32_t)ic[6], 39, o->valid, sizeof o->valid);
+      } else {
+        memcpy(o->text, &ic[5], 12);
+        o->text[12] = 0;
+        for (int k = 0; k < 12; k++) if ((unsigned char)o->text[k] < ' ') { o->text[k] = 0; break; }
+      }
+    }
+    nicons++;
+  }
+  return true;
+}
+
 static bool read_icons(int32_t window)
 {
   static uint8_t buf[MAX_ICONS * REC_ICON];
   long n = 0;
   nicons = 0;
   if (_swix(Wimp_Extend, _INR(0, 4) | _OUT(0), (long)WIMP_EXTEND_ASSIST, 1L, (long)window, buf, (long)sizeof buf, &n) != NULL)
-    return false;
+    return read_icons_info(window);
   nicons = n > MAX_ICONS ? MAX_ICONS : (int)n;
   for (int i = 0; i < nicons; i++) {
     memcpy(&icons[i], buf + i * REC_ICON, 32);
@@ -299,7 +400,6 @@ static bool password_field(const char *valid)
 
 /* --- the banner and Escape ------------------------------------------------------ */
 
-static long  btask;
 static long  bwin = -1;
 static int   bx0, by0, bx1, by1;
 static bool  stopped;
@@ -327,9 +427,19 @@ static void banner_open(bool bottom)
   (void)_swix(Wimp_OpenWindow, _IN(1), b);
 }
 
-static void banner_start(void)
+static void task_start(void)
 {
   static const int32_t none[] = { 0 };
+  long ver = 0;
+  if (btask) return;
+  if (_swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, 0x4B534154L, "Oak", none, &ver, &btask) != NULL) {
+    btask = 0;
+    logf_("not a task: Wimp_Initialise refused");
+  }
+}
+
+static void banner_start(void)
+{
   struct {
     int32_t  vx0, vy0, vx1, vy1, sx, sy, behind;
     uint32_t flags;
@@ -343,12 +453,9 @@ static void banner_start(void)
     uint32_t iflags;
     uint32_t idata[3];
   } d;
-  long h = 0, ver = 0;
-  if (_swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, 0x4B534154L, "Oak", none, &ver, &btask) != NULL) {
-    btask = 0;
-    logf_("no banner: Wimp_Initialise refused");
-    return;
-  }
+  long h = 0;
+  task_start();
+  if (btask == 0 || bwin >= 0) return;
   memset(&d, 0, sizeof d);
   d.vx0 = 0; d.vy0 = 0; d.vx1 = 1120; d.vy1 = 80;
   d.behind = -1;
