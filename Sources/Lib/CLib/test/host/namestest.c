@@ -196,6 +196,47 @@ static unsigned long swi(unsigned long number, long r[10], long *err)
     o->type = (int)r[2];
     return 0;
   }
+  if (number == 0x27) {                                     /* OS_GSTrans */
+    /* <Choices$Write> and <Unset$Var> ("" when unset), nothing else. */
+    const char *in = (const char *)r[0];
+    size_t      size = (size_t)r[2] & 0x1FFFFFFF, n;
+
+    if (strncmp(in, "<Choices$Write>", 15) == 0)
+      snprintf(where, sizeof where, "ADFS::HardDisc.$.Home.andy.Choices%s", in + 15);
+    else if (strncmp(in, "<Unset$Var>", 11) == 0)
+      snprintf(where, sizeof where, "%s", in + 11);
+    else
+      snprintf(where, sizeof where, "%s", in);
+    n = strlen(where);
+    if (n < size)
+      memcpy((char *)r[1], where, n + 1);
+    r[2] = (long)(n < size ? n : size);
+    return 0;
+  }
+  if (number == 0x29 && r[0] == 37) {                       /* OS_FSControl 37 */
+    /* Canonicalise: Choices: and <Choices$Write> are the person's
+     * Choices directory; a full name is itself; anything else is not a
+     * filing system or path FileSwitch knows. */
+    const char *in = (const char *)r[1], *base, *rest;
+    size_t      n;
+
+    if (strncmp(in, "Choices:", 8) == 0)
+      base = "ADFS::HardDisc.$.Home.andy.Choices", rest = in + 8;
+    else if (strncmp(in, "ADFS::", 6) == 0 || strncmp(in, "Resources:", 10) == 0 ||
+             strncmp(in, "net#", 4) == 0)
+      base = "", rest = in;
+    else {
+      *err = -ENOENT;
+      return fail(r);
+    }
+    snprintf(where, sizeof where, "%s%s%s", base, *base != 0 && *rest != 0 && *rest != '.' ? "." : "",
+             rest);
+    n = strlen(where) + 1;
+    if ((long)n <= r[5])
+      memcpy((char *)r[2], where, n);
+    r[5] -= (long)n;
+    return 0;
+  }
   fprintf(stderr, "namestest: SWI &%lX reason %ld not expected\n", number, r[0]);
   exit(1);
 }
@@ -236,8 +277,12 @@ static char *t_getcwd(char *buffer, size_t size)
 #define RISCOS_TYPED_STEM 1024
 #undef OS_File
 #undef OS_Path
+#undef OS_FSControl
 #define OS_File 0x08ul
 #define OS_Path 0x88ul
+#define OS_FSControl 0x29ul
+#undef OS_GSTrans
+#define OS_GSTrans 0x27ul
 
 static void __riscos_regs(long r[10])
 {
@@ -369,6 +414,40 @@ int main(void)
   CHECK(__riscos_type_set(AT_FDCWD, "/home/andy/Dir", 0xFFF) == 0);
   CHECK(find("/ADFS/HardDisc/Home/andy/Dir")->type == 0);
   CHECK(__riscos_type_set(AT_FDCWD, "/home/andy/none", 0xFFF) == -ENOENT);
+
+  /* RISC OS names given where a POSIX one is taken (sys_names.c,
+   * __riscos_os_name, 17/12/2026): what counts as one, and its POSIX
+   * name through FileSwitch's canonical name. */
+  CHECK(__riscos_is_os_name("Choices:Alarm"));
+  CHECK(__riscos_is_os_name("<Choices$Write>.Alarm"));
+  CHECK(__riscos_is_os_name("ADFS::HardDisc.$.x"));
+  CHECK(!__riscos_is_os_name("/ADFS/HardDisc/a:b"));
+  CHECK(!__riscos_is_os_name("./x:y"));
+  CHECK(!__riscos_is_os_name("dir/x:y"));
+  CHECK(!__riscos_is_os_name("a.b:c"));
+  CHECK(!__riscos_is_os_name(":x"));
+  CHECK(!__riscos_is_os_name("<unclosed"));
+  CHECK(!__riscos_is_os_name("plain"));
+  CHECK(!__riscos_is_os_name(""));
+  CHECK(!__riscos_is_os_name(NULL));
+  CHECK(strcmp(__riscos_os_name("Choices:Alarm.Choices", out, sizeof out),
+               "/ADFS/HardDisc/Home/andy/Choices/Alarm/Choices") == 0);
+  printf("Choices:Alarm.Choices = %s\n", out);
+  CHECK(strcmp(__riscos_os_name("<Choices$Write>.Alarm.a/txt", out, sizeof out),
+               "/ADFS/HardDisc/Home/andy/Choices/Alarm/a.txt") == 0);
+  printf("<Choices$Write>.Alarm.a/txt = %s\n", out);
+  CHECK(strcmp(__riscos_os_name("Resources:$.Apps.!Example", out, sizeof out),
+               "/Resources/Apps/!Example") == 0);
+  CHECK(strcmp(__riscos_os_name("ADFS::HardDisc.$.x,ffb", out, sizeof out),
+               "/ADFS/HardDisc/x,ffb") == 0);
+  {
+    const char *keep[] = { "NoSuch:x", "a:b", "net#arf:$.x", "/ADFS/HardDisc/x", "x",
+                           "<Unset$Var>.a" };
+    for (size_t i = 0; i < sizeof keep / sizeof keep[0]; i++)
+      CHECK(__riscos_os_name(keep[i], out, sizeof out) == keep[i]);
+    CHECK(__riscos_os_name(keep[0] + 0, out, 8) == keep[0]);      /* no room: as it was */
+    CHECK(__riscos_os_name("Choices:a.long.name", out, 16) != out);
+  }
 
   if (failures != 0) {
     printf("namestest: %d failed\n", failures);

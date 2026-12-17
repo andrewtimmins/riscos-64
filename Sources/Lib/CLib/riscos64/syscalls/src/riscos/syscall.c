@@ -11,6 +11,7 @@
 #include "riscos.h"
 
 static long dispatch(long n, long a, long b, long c, long d, long e, long f);
+static long route(long n, long a, long b, long c, long d, long e, long f);
 
 /* RISCOS_STRACE=<fd> in the environment (2 if not a digit): every call,
  * its six arguments and its answer, one line each to that descriptor, as
@@ -171,7 +172,40 @@ hidden long __riscos_syscall(long n, long a, long b, long c, long d, long e, lon
 	return r;
 }
 
+/* A call naming a file by its RISC OS name (sys_names.c,
+ * __riscos_os_name), made again with the POSIX names.  Its own frame, so
+ * that the buffers are only there for such a call. */
+static __attribute__((noinline)) long os_named(long n, long a, long b, long c, long d, long e,
+                                               long f)
+{
+	char from[1024], to[1024];
+
+	b = (long)__riscos_os_name((const char *)b, from, sizeof from);
+	if (n == SYS_renameat || n == SYS_renameat2 || n == SYS_linkat)
+		d = (long)__riscos_os_name((const char *)d, to, sizeof to);
+	return route(n, a, b, c, d, e, f);
+}
+
 static long dispatch(long n, long a, long b, long c, long d, long e, long f)
+{
+	/* The calls that name a file: a RISC OS name is turned first, once
+	 * (os_named goes straight to route: a name FileSwitch cannot turn is
+	 * given as it was, as a POSIX name). */
+	switch (n) {
+	case SYS_openat: case SYS_newfstatat: case SYS_statx: case SYS_faccessat:
+	case SYS_faccessat2: case SYS_unlinkat: case SYS_mkdirat: case SYS_fchmodat:
+	case SYS_fchmodat2: case SYS_utimensat:
+		if (__riscos_is_os_name((const char *)b)) return os_named(n, a, b, c, d, e, f);
+		break;
+	case SYS_renameat: case SYS_renameat2: case SYS_linkat:
+		if (__riscos_is_os_name((const char *)b) || __riscos_is_os_name((const char *)d))
+			return os_named(n, a, b, c, d, e, f);
+		break;
+	}
+	return route(n, a, b, c, d, e, f);
+}
+
+static long route(long n, long a, long b, long c, long d, long e, long f)
 {
 	switch (n) {
 	case SYS_read: case SYS_write: case SYS_readv: case SYS_writev: case SYS_pread64:
