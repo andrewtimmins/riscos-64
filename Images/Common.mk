@@ -116,7 +116,7 @@ COMMON_DESKTOP := \
 # started); the discs and their formats; the kernel's test modules; and
 # GPIO, CPUPerf and Portable (which answers CPUPerf's Service_Portable Freeze).
 COMMON_LATE := \
-  Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth \
+  Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth Audio/MIDI:MIDI \
   Video/Render/DrawFile:DrawFile Printing/PDriver:PDriver Printing/PDumperSpt:PDumperSpt \
   Printing/PrintSpool:PrintSpool \
   Networking/Internet:Internet Networking/DHCP:DHCP Networking/Resolver:Resolver \
