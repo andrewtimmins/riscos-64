@@ -409,6 +409,7 @@ int main(int argc, char **argv)
   if (!strcmp(c, "battery")) return cli("BatteryInfo", NULL, NULL);
   if (!strcmp(c, "power")) return do_power(argc, argv);
   if (!strcmp(c, "configure")) return do_configure(argc, argv);
+  if (!strcmp(c, "desktop")) { extern int aidesk_main(int, char **); return aidesk_main(argc, argv); }
   printf("AITool: no tool called %s\n", c);
   return 1;
 }
