@@ -510,3 +510,30 @@ Order is by what a person gets per hour and by dependency.
   capability exchange, a codec slot in Configure) is small and is added
   the day an encoder exists.  No real aptX sink is available to test
   with either (Andy has none).
+
+10. After Andy's answers: what is built and what is next (17/12/2026)
+
+  Built: the MIDI module (8.6) on chunk &404C0; LDAC on by default (8.3,
+  already so); NAP on the existing NAT (8.5).
+  Not built yet, in this order:
+    a. Wording (8.1): the icon bar and devices artwork draw the Bluetooth
+       rune (Desktop/mkres rune()), which is the SIG's logo.  Replacing
+       it is a visible design change: a design for Andy first (memory:
+       design before display work), then the sprites.  Text says
+       "Bluetooth" only as the name of the technology, never "certified"
+       or "qualified" (checked: no such claim in Messages, CmdHelp or
+       Doc.Interface.Bluetooth).
+    b. SCO over USB (8.4): the adapter's second interface, alternate
+       setting by voice channels (Core Vol 4 Part B 2.1.1), isochronous
+       IN and OUT.  USB's client interface has isochronous IN only
+       (open_pipe_isoc, version 2); OUT needs a version 4 call added to
+       the USB module (usbd_setup_isoc_xfer exists inside it).  Then
+       c.sco's packets go to the adapter as they go to the UART now.
+    c. Vendor firmware (8.4): Realtek (the "Realtech" patch file and its
+       config file, sent with vendor command &FC20 in 252-byte pieces,
+       chosen by the ROM version &FC6D gives) and Intel (the TLV version
+       and the secure-boot download), files in !Boot.Resources.Bluetooth
+       with their licence files.  Each needs its adapter on the desk:
+       none is here, so these are written when one is (the behaviour is
+       read from Linux's btrtl/btintel, which may be read but not copied).
+    d. aptX (9): blocked on the tables.
