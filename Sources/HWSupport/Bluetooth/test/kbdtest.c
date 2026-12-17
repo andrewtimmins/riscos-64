@@ -35,6 +35,7 @@ void  bt_unlock(bt_lock_t *l) { (void)l; }
 
 static char log_[512];
 static int  checks, failures;
+static long alphabet = 101;                /* OS_Byte 71's answer: Latin1, or 111 UTF8 */
 
 static void put(const char *s) { strncat(log_, s, sizeof log_ - strlen(log_) - 1); }
 
@@ -51,7 +52,8 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
   for (int i = 0; i < 10; i++)
     if (mask & (1u << (31 - i))) {
       long *out = va_arg(ap, long *);
-      *out = swi == OS_Byte ? 0 : 1000;   /* OS_Byte variables 0 (no repeat); the clock */
+      *out = swi == OS_Byte ? (in[0] == 71 ? alphabet : 0) : 1000;   /* OS_Byte variables 0
+                                                                    * (no repeat); the clock */
     }
   va_end(ap);
   if (swi == OS_Byte && in[0] == 153) {
@@ -104,6 +106,31 @@ int main(void)
    * key's code: Shift-3 on a UK keyboard is the pound sign, &A3. */
   report(2, 0x20, 0, "c0 c163 D4C D13 ", "the pound sign is a NUL and &A3");
   report(0, 0, 0, "U4C U13 ", "and let go");
+  /* AltGr (right Alt, bit 6, low-level &60): the UK extended layer
+   * (USB c.keymap altgr[]).  e (usage 8, &29) is e acute, &E9 in Latin1;
+   * 4 (usage &21, &14) the euro sign, RISC OS Latin 1's &80. */
+  report(0x40, 8, 0, "c0 c233 D60 D29 ", "AltGr+e is e acute, &E9, in Latin1");
+  report(0, 0, 0, "U60 U29 ", "and let go");
+  report(0x40, 0x21, 0, "c0 c128 D60 D14 ", "AltGr+4 is the euro sign, &80, in Latin1");
+  report(0, 0, 0, "U60 U14 ", "and let go");
+  /* w acute is not in Latin 1: nothing is typed. */
+  report(0x40, 0x1A, 0, "D60 D28 ", "AltGr+w types nothing in Latin1");
+  report(0, 0, 0, "U60 U28 ", "and let go");
+  /* Ctrl with AltGr is the desktop's: the plain key's control code. */
+  report(0x41, 8, 0, "c5 D3B D60 D29 ", "Ctrl+AltGr+e is Ctrl-E");
+  report(0, 0, 0, "U3B U60 U29 ", "and let go");
+  /* Under UTF8 each byte of the character, a NUL before each: IntKey's
+   * "Shift-3 ... 00 C2 00 A3". */
+  alphabet = 111;
+  report(2, 0x20, 0, "c0 c194 c0 c163 D4C D13 ", "the pound sign is C2 A3 under UTF8");
+  report(0, 0, 0, "U4C U13 ", "and let go");
+  report(0x40, 8, 0, "c0 c195 c0 c169 D60 D29 ", "AltGr+e is C3 A9 under UTF8");
+  report(0, 0, 0, "U60 U29 ", "and let go");
+  report(0x40, 0x21, 0, "c0 c226 c0 c130 c0 c172 D60 D14 ", "AltGr+4 is E2 82 AC under UTF8");
+  report(0, 0, 0, "U60 U14 ", "and let go");
+  report(0, 4, 0, "c97 D3C ", "a is still a under UTF8");
+  report(0, 0, 0, "U3C ", "and let go");
+  alphabet = 101;
   /* The keyboard going: everything held is let go. */
   report(0, 0x3A, 0, "D1 ", "F1 again");
   log_[0] = '\0';
