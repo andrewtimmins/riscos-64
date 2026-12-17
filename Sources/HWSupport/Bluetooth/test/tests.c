@@ -49,6 +49,7 @@
 #include "obex.h"
 #include "bnep.h"
 #include "usbhci.h"
+#include "usbfw.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -2925,6 +2926,71 @@ static void test_usbhci(void)
         "USB HCI: voice alternate settings: 2 for 16-bit CVSD, 1 for transparent (Vol 4 Part B 2.1.1)");
 }
 
+/* --- USB adapters' firmware (Doc.Plans.BluetoothFull 8.8, 8.4) --------------- */
+
+static void test_usbfw(void)
+{
+  /* a small epatch: two patches, chip ids 1 and 2 */
+  uint8_t     f[14 + 4 + 4 + 8 + 8 + 12 + 4], out[64], param[1 + RTL_CHUNK];
+  const char *why;
+  size_t      n;
+  static const uint8_t cfg[3] = { 0x55, 0xAB, 0x23 };
+
+  memset(f, 0, sizeof f);
+  memcpy(f, "Realtech", 8);
+  f[8] = 0x11; f[9] = 0x22; f[10] = 0x33; f[11] = 0x44;     /* firmware version */
+  f[12] = 2;                                                   /* two patches */
+  f[14] = 1; f[16] = 2;                                        /* chip ids */
+  f[18] = 8; f[20] = 12;                                       /* lengths */
+  f[22] = 30; f[26] = 38;                                      /* offsets */
+  for (unsigned i = 0; i < 8; i++) f[30 + i] = (uint8_t)(0xA0 + i);
+  for (unsigned i = 0; i < 12; i++) f[38 + i] = (uint8_t)(0xB0 + i);
+  f[50] = 0x51; f[51] = 0x04; f[52] = 0xFD; f[53] = 0x77;
+  n = rtl_patch(f, sizeof f, cfg, sizeof cfg, 1, out, sizeof out, &why);
+  CHECK(n == 12 + 3 && out[0] == 0xB0 && out[7] == 0xB7 && out[8] == 0x11 && out[11] == 0x44 && out[12] == 0x55,
+        "Realtek: ROM version 1 takes chip id 2's patch, its last word the firmware version, the config after");
+  n = rtl_patch(f, sizeof f, NULL, 0, 0, out, sizeof out, &why);
+  CHECK(n == 8 && out[4] == 0x11, "Realtek: ROM version 0 takes chip id 1's");
+  CHECK(rtl_patch(f, sizeof f, NULL, 0, 5, out, sizeof out, &why) == 0 && why != NULL,
+        "Realtek: no patch for ROM version 5: refused, saying why");
+  f[53] = 0;
+  CHECK(rtl_patch(f, sizeof f, NULL, 0, 1, out, sizeof out, &why) == 0, "Realtek: no extension signature: refused");
+  {
+    static uint8_t big[300 * RTL_CHUNK];
+    CHECK(rtl_piece(big, 3 * RTL_CHUNK - 10, 0, param) == 1 + RTL_CHUNK && param[0] == 0,
+          "Realtek: piece 0, index 0, 252 bytes");
+    CHECK(rtl_piece(big, 3 * RTL_CHUNK - 10, 2, param) == 1 + RTL_CHUNK - 10 && param[0] == 0x82,
+          "Realtek: the last piece, index 2 with &80 set");
+    CHECK(rtl_piece(big, sizeof big, 0x80, param) == 1 + RTL_CHUNK && param[0] == 1 &&
+          rtl_piece(big, sizeof big, 0x81, param) && param[0] == 2,
+          "Realtek: index 128 starts again at 1");
+    CHECK(rtl_piece(big, 10, 1, param) == 0, "Realtek: past the end, nothing");
+  }
+  CHECK(rtl_chip(0x8761, 0x000B) != NULL && rtl_chip(0x1234, 0x000B) == NULL, "Realtek: the RTL8761BU known");
+  /* the real file, if this host has linux-firmware (the test does not need it) */
+  {
+    FILE *h = fopen("work/rtl8761bu_fw.bin", "rb");
+    if (h != NULL) {
+      static uint8_t fw[100000], o[100000];
+      size_t         fn = fread(fw, 1, sizeof fw, h);
+      fclose(h);
+      n = rtl_patch(fw, fn, NULL, 0, 1, o, sizeof o, &why);
+      CHECK(n == 30204 && memcmp(o + n - 4, fw + 8, 4) == 0,
+            "Realtek: linux-firmware's rtl8761bu_fw.bin: ROM version 1's patch, 30204 bytes");
+    }
+  }
+  /* Intel: a TLV version answer, an AX210's tops */
+  {
+    static const uint8_t tlv[] = { 0x10, 4, 0x10, 0x04, 0x00, 0x00, 0x11, 4, 0x10, 0x04, 0x00, 0x00,
+                                   0x1C, 1, 0x01, 0x99, 2, 0xAA, 0xBB };
+    intel_version_t v;
+    char            name[32];
+    CHECK(intel_version(tlv, sizeof tlv, &v) && v.image_type == 1, "Intel: the TLV version read, bootloader");
+    intel_fw_name(&v, name, sizeof name);
+    CHECK(strcmp(name, "ibt-0041-0041/sfi") == 0, "Intel: an AX210's file ibt-0041-0041");
+  }
+}
+
 int main(void)
 {
   test_crypto();
@@ -2961,6 +3027,7 @@ int main(void)
   test_obex();
   test_bnep();
   test_usbhci();
+  test_usbfw();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

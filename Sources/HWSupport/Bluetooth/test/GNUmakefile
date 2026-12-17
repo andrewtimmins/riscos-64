@@ -6,7 +6,7 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -Iwork/inc -D_DEFAULT_SOURCE
-SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm ldacenc blemidi obex bnep usbhciasm
+SRC     := h4 l2cap sdp inquiry hid hidparse crypto le smp gatt hog storeline storeset sbc avdtp avrcp rfcomm ldacenc blemidi obex bnep usbhciasm usbfw
 # The vendored codecs (Doc.Plans.BluetoothFull 3), built for the host.
 LDAC    := ../../../Lib/libldac/upstream
 LDACINC := -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc
@@ -14,6 +14,7 @@ LDACOBJ := work/ldac/ldaclib.o work/ldac/ldacBT.o work/ldac/ldacBT_abr.o
 LC3     := ../../../Lib/liblc3/upstream
 LC3OBJ  := $(addprefix work/lc3/,$(addsuffix .o,attdet bits bwdet energy lc3 ltpf mdct plc sns spec tables tns))
 all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/codectest
+	@if [ -f /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst ] && command -v zstd >/dev/null; then zstd -dqf /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst -o work/rtl8761bu_fw.bin; fi
 	./work/bttest
 	./work/codectest
 	./work/voicetest

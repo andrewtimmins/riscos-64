@@ -98,6 +98,9 @@ size_t uart_read(uint8_t *p, size_t n)
   in_at += k;
   return k;
 }
+/* c.hci sends and reads through c.usbhci's switch: the UART's here. */
+bool   xport_send(const uint8_t *p, size_t n, uint64_t timeout_us) { return uart_send(p, n, timeout_us); }
+size_t xport_read(uint8_t *p, size_t n) { return uart_read(p, n); }
 
 /* H4 as c.h4 frames it, enough for events: type, code, length, data. */
 void h4_reset(void) {}
