@@ -49,6 +49,7 @@
 #define Bluetooth_Roles   0x81DCD
 #define Bluetooth_Audio   0x81DCE
 #define Bluetooth_OBEX    0x81DD0
+#define Bluetooth_PAN     0x81DD1
 
 #define Open_Window_Request  2
 #define Close_Window_Request 3
@@ -63,7 +64,7 @@ enum { I_ON = 0, I_HEAD, I_ROW0, I_FORGET = 8, I_DEFAULT, I_CANCEL, I_SET, I_ON_
        I_VOICE_GROUP, I_OFFERS, I_HEADSET, I_PHONE, I_PORT_LABEL, I_PORT, I_PORT_DOWN, I_PORT_UP,
        I_WIDE, I_SOP_LABEL, I_SOP, I_SOP_DOWN, I_SOP_UP, I_OFFERS_LABEL,
        I_AUDIO_GROUP, I_CODEC_LABEL, I_CODEC, I_CODEC_DOWN, I_CODEC_UP, I_LDAC_LABEL, I_LDAC, I_LDAC_DOWN,
-       I_LDAC_UP, I_FILES_GROUP, I_OBEX };
+       I_LDAC_UP, I_FILES_GROUP, I_OBEX, I_TETHER, I_SHARE };
 #define PORTS 4
 #define ROWS  6
 #define ENTRY 64
@@ -77,6 +78,7 @@ static int        chosen = -1;
 /* Voice and serial, per device as this window has them (Set makes them):
  * the headset for calls, the phone for calls, the serial port (0 none). */
 static bool       headset[ROWS], phone[ROWS], was_headset[ROWS], was_phone[ROWS];
+static bool       tether[ROWS], was_tether[ROWS];   /* the device whose Internet is used (Bluetooth_PAN) */
 static int        port[ROWS], was_port[ROWS];
 static int        serialop, was_serialop;
 static bool       wide, was_wide;
@@ -160,6 +162,7 @@ static void show_voice(void)
   set_text(I_OFFERS, line);
   set_state(I_HEADSET, (chosen >= 0 && headset[chosen] ? 1u << 21 : 0) | grey, (1u << 21) | (1u << 22));
   set_state(I_PHONE, (chosen >= 0 && phone[chosen] ? 1u << 21 : 0) | grey, (1u << 21) | (1u << 22));
+  set_state(I_TETHER, (chosen >= 0 && tether[chosen] ? 1u << 21 : 0) | grey, (1u << 21) | (1u << 22));
   port_text(I_PORT, chosen >= 0 ? port[chosen] : 0);
   for (int i = I_PORT_LABEL; i <= I_PORT_UP; i++)
     set_state(i, grey, 1u << 22);
@@ -173,8 +176,10 @@ static void take_voice(void)
     return;
   headset[chosen] = selected(I_HEADSET);
   phone[chosen] = selected(I_PHONE);
+  tether[chosen] = selected(I_TETHER);
   for (int i = 0; i < ROWS; i++)
     if (i != chosen) {
+      if (tether[chosen]) tether[i] = false;
       if (headset[chosen]) headset[i] = false;
       if (phone[chosen]) phone[i] = false;
     }
@@ -279,7 +284,7 @@ static void read_audio(bool defaults)
 }
 
 /* Files: receiving by Object Push (Bluetooth_OBEX). */
-static bool obex_on, was_obex_on;
+static bool obex_on, was_obex_on, share_on, was_share_on;
 
 static void read_files(bool defaults)
 {
@@ -290,6 +295,18 @@ static void read_files(bool defaults)
   was_obex_on = (f & 1) != 0;
   obex_on = defaults ? true : was_obex_on;
   set_state(I_OBEX, obex_on ? 1u << 21 : 0, 1u << 21);
+  {
+    long st = 0, a = 0, why = 0, nap = 0;
+    memset(tether, 0, sizeof tether);
+    if (_swix(Bluetooth_PAN, _IN(0) | _OUTR(0, 3), 0L, &st, &a, &why, &nap) == NULL && a != 0)
+      for (int i = 0; i < ROWS; i++)
+        if (used[i] && memcmp((const void *)a, addrs[i], 6) == 0)
+          tether[i] = true;
+    memcpy(was_tether, tether, sizeof tether);
+    was_share_on = (nap & 1) != 0;
+    share_on = defaults ? false : was_share_on;
+    set_state(I_SHARE, share_on ? 1u << 21 : 0, 1u << 21);
+  }
 }
 
 static void apply_files(void)
@@ -297,6 +314,20 @@ static void apply_files(void)
   obex_on = selected(I_OBEX);
   if (obex_on != was_obex_on)
     (void)_swix(Bluetooth_OBEX, _INR(0, 1), 1L, obex_on ? 1L : 0L);
+  take_voice();
+  if (memcmp(tether, was_tether, sizeof tether) != 0) {
+    const uint8_t *a = NULL;
+    for (int i = 0; i < ROWS; i++)
+      if (tether[i] && used[i] && !forget[i])
+        a = addrs[i];
+    (void)_swix(Bluetooth_PAN, _INR(0, 2), 1L, a, 0L);
+  }
+  share_on = selected(I_SHARE);
+  if (share_on != was_share_on) {
+    _kernel_oserror *e = _swix(Bluetooth_PAN, _INR(0, 1), 2L, share_on ? 1L : 0L);
+    if (e != NULL)
+      (void)_swix(Wimp_ReportError, _INR(0, 2), e, 1L, "Bluetooth");
+  }
 }
 
 static void apply_audio(void)
@@ -386,7 +417,7 @@ static void click(void)
     set_state(icon, 1u << 21, 1u << 21);
     set_state(I_FORGET, 0, 1u << 22);
     show_voice();
-  } else if ((icon == I_HEADSET || icon == I_PHONE) && chosen >= 0) {
+  } else if ((icon == I_HEADSET || icon == I_PHONE || icon == I_TETHER) && chosen >= 0) {
     take_voice();                            /* the Wimp toggled it (option, type 11) */
   } else if ((icon == I_PORT_DOWN || icon == I_PORT_UP) && chosen >= 0) {
     /* Adjust goes the other way, as 5.30's adjuster arrows do */
@@ -445,6 +476,8 @@ static void help_request(void)
           icon == I_PHONE ? "HPhone:When this is ticked, the chosen phone's calls can be answered and heard on this computer.|M\\Stick or untick it." :
           icon >= I_PORT_LABEL && icon <= I_PORT_UP ? "HPort:The serial port (BTSerial1: to BTSerial4:) the chosen device's serial port appears as.|M\\Schoose it with the arrows." :
           icon == I_WIDE ? "HWide:When this is ticked, calls use wideband speech (mSBC) where both ends can.|M\\Stick or untick it." :
+          icon == I_TETHER ? "HTether:When this is ticked, this computer uses the chosen phone's or computer's Internet connection over Bluetooth (turn on Bluetooth tethering on it).|M\\Stick or untick it." :
+          icon == I_SHARE ? "HShare:When this is ticked, a paired phone, tablet or computer can use this computer's Internet connection over Bluetooth.|M\\Stick or untick it." :
           icon == I_OBEX ? "HObex:When this is ticked, a file a paired phone or computer sends to this one is saved in your Downloads folder.|M\\Stick or untick it." :
           icon >= I_CODEC_LABEL && icon <= I_CODEC_UP ? "HCodec:The codec used for Bluetooth headphones and speakers: Automatic is LDAC where both ends have it, else SBC high quality (XQ) where the device takes it, else SBC. It takes effect when the device next connects.|M\\Schoose it with the arrows." :
           icon >= I_LDAC_LABEL && icon <= I_LDAC_UP ? "HLdac:LDAC's quality: Adaptive follows the radio, or a fixed rate (990 kbit/s is best and needs a good signal).|M\\Schoose it with the arrows." :

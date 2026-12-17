@@ -47,6 +47,7 @@
 #include "blemidi.h"
 #include "midiport.h"
 #include "obex.h"
+#include "bnep.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -2777,6 +2778,84 @@ static void test_obex(void)
   CHECK(ob_out[ob_outs - 1][0] == 0xA0 && !s.connected, "OBEX server: Disconnect answered Success");
 }
 
+/* --- BNEP (Doc.Plans.BluetoothFull 5.6) --------------------------------------- */
+
+static void test_bnep(void)
+{
+  static const uint8_t us[6] = { 0xB8, 0x27, 0xEB, 1, 2, 3 }, them[6] = { 0x58, 0xCB, 0x52, 9, 8, 7 };
+  static const uint8_t other[6] = { 0x02, 0, 0, 0, 0, 5 }, bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+  uint8_t   p[1800], reply[8], payload[1500];
+  size_t    n, rn;
+  bnepmsg_t m;
+
+  n = bnep_setup_req(p, BNEP_UUID_NAP, BNEP_UUID_PANU);
+  CHECK(n == 7 && p[0] == 0x01 && p[1] == 0x01 && p[2] == 2 && p[3] == 0x11 && p[4] == 0x16 && p[5] == 0x11 &&
+        p[6] == 0x15, "BNEP: Setup Connection Request, NAP from PANU, 16-bit UUIDs");
+  for (unsigned i = 0; i < sizeof payload; i++)
+    payload[i] = (uint8_t)i;
+  n = bnep_encode(p, sizeof p, them, us, 0x0800, payload, 1500, us, them);
+  CHECK(n == 1 + 2 + 1500 && p[0] == BNEP_COMPRESSED && p[1] == 0x08 && p[2] == 0x00,
+        "BNEP: from us to the NAP: Compressed Ethernet, a 1500-byte frame in 1503");
+  n = bnep_encode(p, sizeof p, bcast, us, 0x0806, payload, 28, us, them);
+  CHECK(n == 1 + 6 + 2 + 28 && p[0] == BNEP_DST_ONLY && p[1] == 0xFF && p[7] == 0x08 && p[8] == 0x06,
+        "BNEP: a broadcast from us: Destination Only");
+  n = bnep_encode(p, sizeof p, other, them, 0x86DD, payload, 40, us, them);
+  CHECK(n == 1 + 12 + 2 + 40 && p[0] == BNEP_GENERAL, "BNEP: neither end ours: General Ethernet");
+  CHECK(bnep_encode(p, 100, them, us, 0x0800, payload, 1500, us, them) == 0, "BNEP: no room: nothing");
+
+  /* frames in, each kind */
+  p[0] = BNEP_COMPRESSED; p[1] = 0x08; p[2] = 0x00; memcpy(p + 3, payload, 60);
+  CHECK(bnep_decode(p, 63, us, them, false, &m, reply, &rn) == BNEP_FRAME && memcmp(m.dst, us, 6) == 0 &&
+        memcmp(m.src, them, 6) == 0 && m.proto == 0x0800 && m.n == 60 && m.payload == p + 3 && rn == 0,
+        "BNEP: Compressed in: to us from the NAP");
+  p[0] = BNEP_SRC_ONLY; memcpy(p + 1, other, 6); p[7] = 0x08; p[8] = 0x06;
+  CHECK(bnep_decode(p, 9 + 28, us, them, false, &m, reply, &rn) == BNEP_FRAME && memcmp(m.src, other, 6) == 0 &&
+        memcmp(m.dst, us, 6) == 0 && m.proto == 0x0806 && m.n == 28, "BNEP: Source Only in");
+  p[0] = BNEP_GENERAL | 0x80; memcpy(p + 1, bcast, 6); memcpy(p + 7, other, 6); p[13] = 0x08; p[14] = 0x00;
+  p[15] = 0x80; p[16] = 1; p[17] = 0xAA;   /* an extension, another after it */
+  p[18] = 0x00; p[19] = 2; p[20] = 0xBB; p[21] = 0xCC;
+  memcpy(p + 22, payload, 20);
+  CHECK(bnep_decode(p, 42, us, them, false, &m, reply, &rn) == BNEP_FRAME && m.payload == p + 22 && m.n == 20 &&
+        memcmp(m.dst, bcast, 6) == 0, "BNEP: General in with two extension headers skipped");
+  p[0] = BNEP_GENERAL | 0x80; p[15] = 0x00; p[16] = 50;
+  CHECK(bnep_decode(p, 20, us, them, false, &m, reply, &rn) == BNEP_BAD, "BNEP: an extension running off the end: bad");
+
+  /* control */
+  p[0] = 0x01; p[1] = BNEP_SETUP_RSP; p[2] = 0; p[3] = 0;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_SETUP_DONE && m.code == 0 && rn == 0,
+        "BNEP: Setup Connection Response, success");
+  p[3] = 4;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_SETUP_DONE && m.code == 4,
+        "BNEP: Setup Connection Response, Not Allowed");
+  p[0] = 0x01; p[1] = BNEP_FILTER_NET_SET; p[2] = 0; p[3] = 4; p[4] = 0x08; p[5] = 0x00; p[6] = 0x08; p[7] = 0x06;
+  CHECK(bnep_decode(p, 8, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[0] == 0x01 &&
+        reply[1] == BNEP_FILTER_NET_RSP && reply[2] == 0 && reply[3] == 0, "BNEP: Filter Net Type Set answered Success");
+  p[1] = BNEP_FILTER_MULTI_SET; p[3] = 0;
+  CHECK(bnep_decode(p, 4, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[1] == BNEP_FILTER_MULTI_RSP,
+        "BNEP: Filter Multicast Address Set answered Success");
+  p[1] = BNEP_SETUP_REQ; p[2] = 2; p[3] = 0x11; p[4] = 0x15; p[5] = 0x11; p[6] = 0x16;
+  CHECK(bnep_decode(p, 7, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 4 && reply[1] == BNEP_SETUP_RSP &&
+        reply[3] == 4, "BNEP: a Setup Connection Request to us (a PANU) answered Not Allowed");
+  p[4] = 0x16; p[6] = 0x15;                 /* the NAP, from a PANU */
+  CHECK(bnep_decode(p, 7, us, them, true, &m, reply, &rn) == BNEP_SETUP_IN && rn == 4 && reply[3] == 0,
+        "BNEP: as a NAP, a PANU's request for the NAP answered Success");
+  p[6] = 0x17;
+  CHECK(bnep_decode(p, 7, us, them, true, &m, reply, &rn) == BNEP_NONE && reply[3] == 2,
+        "BNEP: as a NAP, a request from a GN answered Invalid Source UUID");
+  {
+    static const uint8_t r128[] = { 0x01, 0x01, 16,
+      0x00, 0x00, 0x11, 0x16, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB,
+      0x00, 0x00, 0x11, 0x15, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB };
+    CHECK(bnep_decode(r128, sizeof r128, us, them, true, &m, reply, &rn) == BNEP_SETUP_IN && reply[3] == 0,
+          "BNEP: as a NAP, 128-bit UUIDs on the base UUID taken");
+  }
+  p[1] = 0x42;
+  CHECK(bnep_decode(p, 2, us, them, false, &m, reply, &rn) == BNEP_NONE && rn == 3 && reply[1] == BNEP_NOT_UNDERSTOOD &&
+        reply[2] == 0x42, "BNEP: an unknown control type answered Command Not Understood");
+  p[0] = 0x05;
+  CHECK(bnep_decode(p, 3, us, them, false, &m, reply, &rn) == BNEP_BAD, "BNEP: an unknown packet type: bad");
+}
+
 int main(void)
 {
   test_crypto();
@@ -2811,6 +2890,7 @@ int main(void)
   test_rfcomm();
   test_blemidi();
   test_obex();
+  test_bnep();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
