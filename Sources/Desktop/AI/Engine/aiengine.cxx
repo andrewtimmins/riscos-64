@@ -41,6 +41,7 @@
 #include <vector>
 #include <algorithm>
 #include <unistd.h>
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include "llama.h"
@@ -171,7 +172,28 @@ static unsigned long hash_tokens(const std::vector<llama_token> &t, size_t n)
  * whenever a prompt starts with it, so that the answers in between do
  * not cost it again; on a new start it is loaded from the state saved on
  * disc the first time, rather than computed (Doc.Plans.AI 3.1). */
-static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_len, size_t *fresh)
+/* The saved prompt states beside the model: at most four, the oldest
+ * removed (each is tens of MB: on 17/12/2026 a new one a minute filled the
+ * Pinebook's disc). */
+static void prune_states(const std::string &dir)
+{
+  DIR *d = opendir(dir.c_str());
+  std::vector<std::pair<time_t, std::string>> f;
+  if (d == nullptr) return;
+  for (struct dirent *x; (x = readdir(d)) != nullptr;) {
+    struct stat st;
+    std::string n = dir + "/" + x->d_name;
+    if (strncmp(x->d_name, "prefix-", 7) == 0 && stat(n.c_str(), &st) == 0) f.push_back({ st.st_mtime, n });
+  }
+  closedir(d);
+  std::sort(f.begin(), f.end());
+  for (size_t i = 0; i + 4 < f.size(); i++) {
+    unlink(f[i].second.c_str());
+    say("AIEngine: removed an old saved prompt state, %s", f[i].second.c_str());
+  }
+}
+
+static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_len, bool save, size_t *fresh)
 {
   size_t same = 0;
   llama_memory_t mem = llama_get_memory(e.ctx);
@@ -188,7 +210,7 @@ static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_
       size_t n = 0;
       k = e.slot[0].used <= e.slot[1].used ? 0 : 1;        /* the one used longest ago */
       snprintf(name, sizeof name, "%s/prefix-%016lx-%zu", e.cache_dir.c_str(), hash_tokens(toks, sys_len), sys_len);
-      if (!e.cache_dir.empty() && access(name, R_OK) == 0 &&
+      if (save && !e.cache_dir.empty() && access(name, R_OK) == 0 &&
           llama_state_seq_load_file(e.ctx, name, 0, got.data(), got.size(), &n) > 0 && n == sys_len &&
           memcmp(got.data(), toks.data(), n * sizeof(llama_token)) == 0) {
         say("AIEngine: a system prompt's %zu tokens loaded from its saved state", sys_len);
@@ -196,7 +218,8 @@ static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_
         llama_memory_seq_rm(mem, 0, -1, -1);
         double a = now_s();
         if (!decode(e, toks.data(), sys_len)) return false;
-        size_t saved = e.cache_dir.empty() ? 0 : llama_state_seq_save_file(e.ctx, name, 0, toks.data(), sys_len);
+        size_t saved = !save || e.cache_dir.empty() ? 0 : llama_state_seq_save_file(e.ctx, name, 0, toks.data(), sys_len);
+        if (saved) prune_states(e.cache_dir);
         say("AIEngine: a system prompt's %zu tokens took %.1f s; %s", sys_len, now_s() - a,
             saved ? "saved for the next start" : "not saved");
       }
@@ -241,7 +264,10 @@ static void run_job(engine &e, long id, aij_t *job)
   std::string sys = !strcmp(m[0].role, "system") ? apply(e, m1, false) : std::string();
   auto toks = tokenize(e, prompt, true);
   size_t sys_len = 0;
-  if (!sys.empty() && prompt.compare(0, sys.size(), sys) == 0) sys_len = tokenize(e, sys, true).size();
+  /* only the prompts the module marks as worth keeping (the routing
+   * step's and the answer's): a tool's arguments prompt is not */
+  if (!sys.empty() && aij_num(job, "cache", 0) != 0 && prompt.compare(0, sys.size(), sys) == 0)
+    sys_len = tokenize(e, sys, true).size();
   if ((int)toks.size() + max_tokens > e.n_ctx) {
     if ((int)toks.size() + 64 > e.n_ctx) { fail(id, "The question is too long for the model"); return; }
     max_tokens = e.n_ctx - (int)toks.size();
@@ -249,7 +275,7 @@ static void run_job(engine &e, long id, aij_t *job)
 
   double t0 = now_s();
   size_t fresh = 0;
-  if (!prepare(e, toks, sys_len, &fresh)) { e.have.clear(); fail(id, "the model could not take the prompt"); return; }
+  if (!prepare(e, toks, sys_len, aij_num(job, "cache", 0) >= 2, &fresh)) { e.have.clear(); fail(id, "the model could not take the prompt"); return; }
 
   llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
   /* A grammar (the routing step's names, a tool's arguments): the reply
@@ -333,7 +359,7 @@ int main(int argc, char **argv)
   (void)argc;
   (void)argv;
   llama_log_set([](ggml_log_level lvl, const char *text, void *) {
-    if (lvl >= GGML_LOG_LEVEL_ERROR) {
+    if (lvl == GGML_LOG_LEVEL_ERROR) {           /* not the loader's progress dots (CONT) */
       char b[300];
       snprintf(b, sizeof b, "AIEngine: llama: %s", text);
       size_t n = strlen(b);
