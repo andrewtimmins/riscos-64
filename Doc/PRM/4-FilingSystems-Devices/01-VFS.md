@@ -293,7 +293,7 @@ values in full).
 | 62 | GrowQuery | R1 a partition's device | R0 1 if the "grow to fill the card" marker means this partition: its driver grows the filing system before mounting it for writing |
 | 63 | GrowDone | R1 a partition's device | The marker is taken out |
 | 64 | GrowRequest | R1 a whole device's name | Marker set: the next start grows its last partition. Administrator only. **Program-callable.** |
-| 65 | DeviceDescribe | R1 device name, R2 `vfs_device_node_t*`, R3 size | R0 kernel's size, or 0 if no such device. **Program-callable.** |
+| 65 | DeviceDescribe | R1 device name, R2 `vfs_device_node_t*`, R3 size | R0 kernel's size, or 0 if no such device. The record is cut to R3. Version 2 (R3 at least `sizeof (vfs_device_node_t)`) adds a partition's `attributes` (GPT's 64 bits; for MBR bit 2 if active) and `part_name` (GPT's name, UTF-8); R3 of `VFS_DEVICE_NODE_V1_SIZE` gets version 1, the same bytes as before. `version` says which. **Program-callable.** |
 | 66 | DeviceControl | R1 device name, R2 operation (`BLOCK_OP_`), R3 block, R4 size | The drive's driver does it (health, self-test, eject, lock); &566 NoDriveOp if it cannot. **Program-callable**; self-tests are an administrator's, eject and lock as DismountDisc |
 | 67 | MediaChanged | R1 whole device, R2 its sectors now | For a driver: the medium was changed; announced removed and added again |
 | 68 | MountFacts | R1 disc index, R2 buffer for the driver's name, R3 size | R0 next or 0, R1 `VFS_DRIVER_` flags, R2 driver version |

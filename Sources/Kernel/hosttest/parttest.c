@@ -300,6 +300,46 @@ static void test_attributes(void)
   drive_free(&d);
 }
 
+/* --- VFS_DeviceDescribe's record, versions 1 and 2 --------------------------- */
+
+/* Version 1 as it was published (KernelLib h.vfs before 17/12/2026, and
+ * the copies in Configure's c.discmgr and c.boardsetup). */
+typedef struct {
+  uint32_t version;
+  int32_t  type;
+  char     name[16];
+  char     parent[48];
+  char     kind[12];
+  uint64_t sectors;
+  uint32_t sector_size;
+  uint32_t flags;
+  block_description_t desc;
+  uint32_t partition;
+  uint32_t scheme;
+  uint64_t start;
+  uint32_t mbr_type;
+  uint32_t reserved;
+  uint8_t  type_guid[16], unique_guid[16];
+  uint8_t  disk_guid[16];
+  uint32_t disk_signature;
+  uint32_t reserved2;
+} node_v1_t;
+
+static void test_node_versions(void)
+{
+  char line[160];
+
+  snprintf(line, sizeof line, "node: version 1 is the first %zu bytes of version 2 (%zu)",
+           sizeof (node_v1_t), (size_t)VFS_DEVICE_NODE_V1_SIZE);
+  check(sizeof (node_v1_t) == VFS_DEVICE_NODE_V1_SIZE, line);
+  check(offsetof(node_v1_t, disk_signature) == offsetof(vfs_device_node_t, disk_signature) &&
+        offsetof(node_v1_t, desc) == offsetof(vfs_device_node_t, desc) &&
+        offsetof(node_v1_t, start) == offsetof(vfs_device_node_t, start),
+        "node: version 1's fields are where they were");
+  check(sizeof (vfs_device_node_t) == VFS_DEVICE_NODE_V1_SIZE + 8 + 72,
+        "node: version 2 adds the attributes and the 72-byte name");
+}
+
 /* --- h.parttypes ------------------------------------------------------------ */
 
 static void test_types(void)
@@ -433,6 +473,7 @@ int main(void)
   test_table_survives(VFS_TABLE_GPT, "GPT");
   test_table_survives(VFS_TABLE_MBR, "MBR");
   test_attributes();
+  test_node_versions();
   test_types();
   test_after_format();
   printf("parttest: %d checks, %d failed\n", checks, failures);
