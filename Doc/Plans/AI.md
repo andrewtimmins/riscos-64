@@ -612,3 +612,45 @@ the catalogue; the texts are in !AI.Models.Licences.
   Tools.mkdiscapps puts !Oak in Apps.  Theme drawings: Themes.mkpaper
   "oak" (!ai, !oak, co_ai) and "dict" (!dictionarie).
 - The Configure page is under System, beside Spelling and the Bin.
+
+
+## 12. Desktop control (thelp, 17/12/2026)
+
+Oak can work the desktop for the person, at the Wimp's level: windows,
+icons and menu items are found by what they say, never by blind
+coordinates, and then pointed at and clicked as a person would.
+
+- Six tools in !AI.Tools.Desktop, risk `desktop`: Windows
+  (desktop_windows) and FindControl (desktop_find) only look
+  (readOnlyHint, not asked about); Click (desktop_click: opens the
+  window's program first if it is not open), Menu (desktop_menu: a
+  window's or an icon bar program's menu, items by name, "A > B"), Type
+  (desktop_type) and Key (desktop_key) act, and are asked about every
+  time ("Oak wants to control the desktop: open Configure and click
+  Display"), whatever the settings say; "Allow for this session" is not
+  kept for them.  Actions: AITool desktop ... (Engine.aidesk), run by
+  AIRun as the person.
+- Off by default, per person: their own Choices:AI.Desktop ("control on",
+  and "exclude <name>" lines), set by the Configure AI page's "Desktop
+  control" group (the tick, and "Never control"), chown'd to them.  The
+  module offers the desktop tools only to a request whose asker has it on
+  (read on the asker's thread at AI_Ask: request_t.desktop, ai_desktop_ok
+  while its prompts are built); the tool checks again.
+- While acting, AITool is a Wimp task "Oak" with a red banner at the top
+  of the screen (moved to the bottom if what it clicks is under it):
+  "Oak is controlling the desktop: press Escape to stop".  Escape
+  (INKEY -113, polled between and during every step) stops it at once.
+- Never types into a password field (validation string D), never into a
+  window of an excluded program, never acts on an excluded program's
+  windows or icon bar icon.
+- Every step is logged: the kernel's log ("AIDesk: ...") and the
+  person's own Choices:AI.DesktopLog.
+- What it reads: Wimp_Extend 73 (Desktop.Wimp c.assist, Allocations):
+  windows, a window's icons with the text the Wimp keeps copies of, and
+  the menu that is up.  How it acts: Programmer.RemoteDebug c.keypress,
+  the input the USB keyboard and mouse give (PointerV absolute moves,
+  KeyV transitions, the keyboard driver's buffer codes), which also gives
+  RemoteDebug *KeyPress and rd's "press": the combinations *Key could
+  not give (Ctrl+Space, Super with a letter) now can be.
+- The tool loop's time limit is 90 s for a desktop tool (a program may be
+  started and its window waited for).

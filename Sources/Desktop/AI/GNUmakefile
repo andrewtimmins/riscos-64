@@ -110,8 +110,19 @@ $(WORK)/AIEngine: Engine/aiengine.cxx $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v80/li
 $(WORK)/AIEngine82: Engine/aiengine.cxx $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v82/libllama.a h/aiswi | headers
 	$(SDKCXX) $(UCXXFLAGS) -o $@ $< $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v82/libllama.a
 
-$(WORK)/AIRun: Engine/airun.c Engine/aitool.c h/aiswi | headers
-	$(SDKCC) $(UCFLAGS) -Wno-format-truncation -DAITOOL_IN_AIRUN -o $@ Engine/airun.c Engine/aitool.c
+# The desktop tools (Engine.aidesk) press keys and click as the keyboard
+# and mouse do, with RemoteDebug's c.keypress (one copy of that, shared).
+KEYPRESS := ../../Programmer/RemoteDebug
+$(WORK)/inc/keypress.h: $(KEYPRESS)/h/keypress | headers
+	@cp -p $< $@
+
+# AITool on its own, its output on the screen: for trying a tool by hand
+# (the AI module runs tools through AIRun, which has the same code).
+$(WORK)/AITool: Engine/aitool.c Engine/aidesk.c $(KEYPRESS)/c/keypress $(WORK)/inc/keypress.h | headers
+	$(SDKCC) $(UCFLAGS) -Wno-format-truncation -o $@ Engine/aitool.c Engine/aidesk.c -x c $(KEYPRESS)/c/keypress
+
+$(WORK)/AIRun: Engine/airun.c Engine/aitool.c Engine/aidesk.c $(KEYPRESS)/c/keypress $(WORK)/inc/keypress.h h/aiswi | headers
+	$(SDKCC) $(UCFLAGS) -Wno-format-truncation -DAITOOL_IN_AIRUN -o $@ Engine/airun.c Engine/aitool.c Engine/aidesk.c -x c $(KEYPRESS)/c/keypress
 
 $(WORK)/aibench: Engine/aibench.cxx $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v82/libllama.a | headers
 	$(SDKCXX) $(UCXXFLAGS) -o $@ $< $(WORK)/u/aijson.o $(LLAMA)/$(WORK)/v82/libllama.a
