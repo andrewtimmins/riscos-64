@@ -218,6 +218,128 @@ static void test_table_survives(uint32_t scheme, const char *name)
   drive_free(&d);
 }
 
+/* --- attributes (*DriveAttributes, the Discs page's Edit partition) -------- */
+
+static void test_attributes(void)
+{
+  static vfs_partition_table_t t, back;
+  static uint8_t               scratch[PARTTABLE_SCRATCH];
+  static const uint8_t         basic[16] = PARTTYPE_GPT_BASIC_DATA;
+  drive_t                      d;
+  pt_io_t                      io;
+  uint64_t                     want;
+  const char                  *why;
+  char                         line[200];
+
+  /* GPT: the three UEFI bits and Microsoft's three on basic data, set
+   * by name, a type-specific bit by number, and one cleared again. */
+  drive_new(&d);
+  io = io_of(&d, true);
+  ext_table(&t, VFS_TABLE_GPT);
+  memcpy(t.part[0].type_guid, basic, 16);
+  t.count = 2;
+  t.part[1] = t.part[0];
+  t.part[1].start = 133120;
+  t.part[1].sectors = 2048;
+  memcpy(t.part[1].type_guid, (const uint8_t[16])PARTTYPE_GPT_LINUX_FS, 16);
+  check(parttable_attribute(&t.part[0], VFS_TABLE_GPT, "Bootable", 8) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+required", 9) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+NoBlockIO", 10) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+ReadOnly", 9) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+Hidden", 7) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+NoDriveLetter", 14) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "+Bit50", 6) == NULL &&
+        parttable_attribute(&t.part[0], VFS_TABLE_GPT, "-NoBlockIO", 10) == NULL,
+        "attributes: every name is taken on basic data");
+  want = 1ull << 0 | 1ull << 2 | 1ull << 50 | 1ull << 60 | 1ull << 62 | 1ull << 63;
+  snprintf(line, sizeof line, "attributes: they make &%016llX (got &%016llX)",
+           (unsigned long long)want, (unsigned long long)t.part[0].attributes);
+  check(t.part[0].attributes == want, line);
+  check(parttable_attribute(&t.part[1], VFS_TABLE_GPT, "+Hidden", 7) != NULL,
+        "attributes: Hidden is refused on a type that is not basic data");
+  check(parttable_attribute(&t.part[1], VFS_TABLE_GPT, "+Bit62", 6) == NULL &&
+        t.part[1].attributes == 1ull << 62,
+        "attributes: its bit 62 is still set by number");
+  check(parttable_attribute(&t.part[1], VFS_TABLE_GPT, "+Bit64", 6) != NULL &&
+        parttable_attribute(&t.part[1], VFS_TABLE_GPT, "+Nonsense", 9) != NULL,
+        "attributes: Bit64 and an unknown name are refused");
+  check(parttable_attribute_name(&t.part[0], 62) != NULL &&
+        parttable_attribute_name(&t.part[1], 62) == NULL,
+        "attributes: bit 62 is named on basic data only");
+  why = parttable_write(&io, &t, scratch);
+  check(why == NULL, "attributes: the GPT table is written");
+  power_cut(&d);
+  memset(&back, 0, sizeof back);
+  check(parttable_read(&io, &back, scratch) && back.scheme == VFS_TABLE_GPT && back.count == 2,
+        "attributes: the GPT table is read back");
+  snprintf(line, sizeof line, "attributes: GPT's 64 bits round trip (&%016llX, &%016llX)",
+           (unsigned long long)back.part[0].attributes,
+           (unsigned long long)back.part[1].attributes);
+  check(back.part[0].attributes == want && back.part[1].attributes == 1ull << 62, line);
+  check(memcmp(back.part[0].unique_guid, t.part[0].unique_guid, 16) == 0,
+        "attributes: the partition's own GUID is kept");
+  drive_free(&d);
+
+  /* MBR: Bootable is the active flag, and nothing else is taken. */
+  drive_new(&d);
+  io = io_of(&d, true);
+  ext_table(&t, VFS_TABLE_MBR);
+  check(parttable_attribute(&t.part[0], VFS_TABLE_MBR, "+Hidden", 7) != NULL,
+        "attributes: MBR refuses Hidden");
+  check(parttable_attribute(&t.part[0], VFS_TABLE_MBR, "+Bootable", 9) == NULL &&
+        (t.part[0].flags & VFS_PART_BOOTABLE) != 0,
+        "attributes: MBR Bootable sets the active flag");
+  check(parttable_write(&io, &t, scratch) == NULL, "attributes: the MBR table is written");
+  check(d.medium[446] == 0x80, "attributes: entry 1's status byte is &80 on the disc");
+  memset(&back, 0, sizeof back);
+  check(parttable_read(&io, &back, scratch) && (back.part[0].flags & VFS_PART_BOOTABLE) != 0,
+        "attributes: and it reads back bootable");
+  check(parttable_attribute(&back.part[0], VFS_TABLE_MBR, "-Bootable", 9) == NULL &&
+        parttable_write(&io, &back, scratch) == NULL && d.medium[446] == 0x00,
+        "attributes: -Bootable clears it on the disc");
+  drive_free(&d);
+}
+
+/* --- VFS_DeviceDescribe's record, versions 1 and 2 --------------------------- */
+
+/* Version 1 as it was published (KernelLib h.vfs before 17/12/2026, and
+ * the copies in Configure's c.discmgr and c.boardsetup). */
+typedef struct {
+  uint32_t version;
+  int32_t  type;
+  char     name[16];
+  char     parent[48];
+  char     kind[12];
+  uint64_t sectors;
+  uint32_t sector_size;
+  uint32_t flags;
+  block_description_t desc;
+  uint32_t partition;
+  uint32_t scheme;
+  uint64_t start;
+  uint32_t mbr_type;
+  uint32_t reserved;
+  uint8_t  type_guid[16], unique_guid[16];
+  uint8_t  disk_guid[16];
+  uint32_t disk_signature;
+  uint32_t reserved2;
+} node_v1_t;
+
+static void test_node_versions(void)
+{
+  char line[160];
+
+  snprintf(line, sizeof line, "node: version 1 is the first %zu bytes of version 2 (%zu)",
+           sizeof (node_v1_t), (size_t)VFS_DEVICE_NODE_V1_SIZE);
+  check(sizeof (node_v1_t) == VFS_DEVICE_NODE_V1_SIZE, line);
+  check(offsetof(node_v1_t, disk_signature) == offsetof(vfs_device_node_t, disk_signature) &&
+        offsetof(node_v1_t, desc) == offsetof(vfs_device_node_t, desc) &&
+        offsetof(node_v1_t, start) == offsetof(vfs_device_node_t, start),
+        "node: version 1's fields are where they were");
+  check(sizeof (vfs_device_node_t) == VFS_DEVICE_NODE_V1_SIZE + 8 + 72,
+        "node: version 2 adds the attributes and the 72-byte name");
+}
+
 /* --- h.parttypes ------------------------------------------------------------ */
 
 static void test_types(void)
@@ -350,6 +472,8 @@ int main(void)
 {
   test_table_survives(VFS_TABLE_GPT, "GPT");
   test_table_survives(VFS_TABLE_MBR, "MBR");
+  test_attributes();
+  test_node_versions();
   test_types();
   test_after_format();
   printf("parttest: %d checks, %d failed\n", checks, failures);
