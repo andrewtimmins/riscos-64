@@ -257,17 +257,23 @@ static void apply_voice(void)
     (void)_swix(Bluetooth_Serial, _INR(0, 1), 2L, (long)serialop);
 }
 
-/* Audio: the codec (Automatic, LDAC, SBC XQ, SBC) and LDAC's quality. */
+/* Audio: the codec (Bluetooth_Audio's numbers: 0 Automatic, 1 LDAC, 2 SBC
+ * XQ, 3 SBC, 4 aptX, 5 aptX HD), shown by the arrows in order of quality,
+ * and LDAC's quality. */
+#define CODECS 6
+static const int codec_order[CODECS] = { 0, 1, 5, 4, 2, 3 };
+
 static void show_audio(void)
 {
-  static const char *const codecs[] = { "CAuto:Automatic", "CLDAC:LDAC", "CXQ:SBC high quality (XQ)", "CSBC:SBC" };
+  static const char *const codecs[] = { "CAuto:Automatic", "CLDAC:LDAC", "CXQ:SBC high quality (XQ)", "CSBC:SBC",
+                                        "CAptX:aptX", "CAptXHD:aptX HD" };
   static const char *const qualities[] = { "QAdapt:Adaptive", "Q990:990 kbit/s", "Q660:660 kbit/s", "Q330:330 kbit/s" };
   char b[48];
 
   set_text(I_CODEC, text(codecs[codec], b, sizeof b));
   set_text(I_LDAC, text(qualities[quality], b, sizeof b));
   for (int i = I_LDAC_LABEL; i <= I_LDAC_UP; i++)
-    set_state(i, have_ldac && codec != 2 && codec != 3 ? 0 : 1u << 22, 1u << 22);
+    set_state(i, have_ldac && (codec == 0 || codec == 1) ? 0 : 1u << 22, 1u << 22);
 }
 
 static void read_audio(bool defaults)
@@ -276,7 +282,7 @@ static void read_audio(bool defaults)
 
   if (_swix(Bluetooth_Audio, _IN(0) | _OUTR(1, 3), 0L, &c, &q, &flags) != NULL)
     c = q = flags = 0;
-  was_codec = (int)c;
+  was_codec = c >= 0 && c < CODECS ? (int)c : 0;
   was_quality = (int)q;
   have_ldac = (flags & 1) != 0;
   codec = defaults ? 0 : was_codec;
@@ -439,9 +445,13 @@ static void click(void)
     step_port(&serialop, (icon == I_SOP_UP) == !(buttons & 1) ? 1 : -1, false);
     port_text(I_SOP, serialop);
   } else if (icon == I_CODEC_DOWN || icon == I_CODEC_UP) {
-    codec = (codec + ((icon == I_CODEC_UP) == !(buttons & 1) ? 1 : 3)) % 4;
-    if (codec == 1 && !have_ldac)            /* LDAC only where this build has it */
-      codec = (codec + ((icon == I_CODEC_UP) == !(buttons & 1) ? 1 : 3)) % 4;
+    int at = 0, step = (icon == I_CODEC_UP) == !(buttons & 1) ? 1 : CODECS - 1;
+    while (at < CODECS - 1 && codec_order[at] != codec)
+      at++;
+    do                                       /* LDAC only where this build has it */
+      at = (at + step) % CODECS;
+    while (codec_order[at] == 1 && !have_ldac);
+    codec = codec_order[at];
     show_audio();
   } else if ((icon == I_LDAC_DOWN || icon == I_LDAC_UP) && have_ldac) {
     quality = (quality + ((icon == I_LDAC_UP) == !(buttons & 1) ? 1 : 3)) % 4;
@@ -492,7 +502,7 @@ static void help_request(void)
           icon == I_USB ? "HUSB:When this is ticked, a USB Bluetooth adapter is used in place of this computer's own Bluetooth whenever one is plugged in.|M\\Stick or untick it." :
           icon == I_SHARE ? "HShare:When this is ticked, a paired phone, tablet or computer can use this computer's Internet connection over Bluetooth.|M\\Stick or untick it." :
           icon == I_OBEX ? "HObex:When this is ticked, a file a paired phone or computer sends to this one is saved in your Downloads folder.|M\\Stick or untick it." :
-          icon >= I_CODEC_LABEL && icon <= I_CODEC_UP ? "HCodec:The codec used for Bluetooth headphones and speakers: Automatic is LDAC where both ends have it, else SBC high quality (XQ) where the device takes it, else SBC. It takes effect when the device next connects.|M\\Schoose it with the arrows." :
+          icon >= I_CODEC_LABEL && icon <= I_CODEC_UP ? "HCodec:The codec used for Bluetooth headphones and speakers: Automatic is LDAC where both ends have it, else aptX HD, else aptX, else SBC high quality (XQ) where the device takes it, else SBC. It takes effect when the device next connects.|M\\Schoose it with the arrows." :
           icon >= I_LDAC_LABEL && icon <= I_LDAC_UP ? "HLdac:LDAC's quality: Adaptive follows the radio, or a fixed rate (990 kbit/s is best and needs a good signal).|M\\Schoose it with the arrows." :
           icon >= I_SOP_LABEL && icon <= I_SOP_UP ? "HSop:The Bluetooth serial port OS_SerialOp uses, or none.|M\\Schoose it with the arrows." :
           "HWindow:This window sets up Bluetooth.";

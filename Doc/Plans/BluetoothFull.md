@@ -575,3 +575,20 @@ Order is by what a person gets per hour and by dependency.
   the clean room's implementer, through h.a2dpcodec; tbtfull leaves
   c.a2dp and h.a2dpcodec as they are so that merge stays simple), LE Audio and the rest of phase 2.
   The Bluetooth rune artwork stays (Andy, 17/12/2026).
+
+12. aptX and aptX HD on branch taptx (17/12/2026)
+
+  The clean room's implementer (an agent that read no aptX
+  implementation) wrote c.aptx (the encoders), c.aptxtables (the numbers
+  of Doc/Plans/aptX-Tables.txt, with their provenance) and c.aptxa2dp
+  (the A2DP vendor codec entries) from Doc/Plans/aptX-Spec.md at
+  a943841c7 alone, and wired h.a2dpcodec into c.avdtp, c.a2dp,
+  c.audiopref (Bluetooth_Audio 4 and 5, *BTAudio aptX and aptXHD), *BTInfo
+  and Configure's Codec row.  test.aptxtest reproduces every vector of
+  the spec's section 14 bit for bit (the first 32 periods and both CRC-32s
+  of silence, sine and noise in both variants, and the state trace);
+  test.tests checks the capability exchange both ways and the framing.
+  Automatic is LDAC, then aptX HD, then aptX, then SBC XQ, then SBC (8.8:
+  Automatic keeps preferring LDAC).  Not proven with a sink: none is
+  here; the packet framing of spec 13.3 is to be confirmed on the first
+  real one.
