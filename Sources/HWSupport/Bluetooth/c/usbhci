@@ -21,8 +21,11 @@
  *     (class, host to device), bRequest 0, wIndex the interface;
  *   - events: an interrupt IN endpoint;
  *   - ACL data: a bulk IN and a bulk OUT endpoint;
- *   - SCO: the second interface's isochronous endpoints, not used here
- *     (calls over a USB adapter are phase 2: Doc.Plans.BluetoothFull).
+ *   - SCO: the second interface's isochronous endpoints, at the
+ *     alternate setting a voice link needs (2.1.1), only while one is up
+ *     (usbhci_sco, from c.sco): IN streamed (open_pipe_isoc), OUT as two
+ *     transfers of OUT_FRAMES packets kept queued, refilled from a FIFO
+ *     in their callback (USB client interface version 4).
  * It is reached through USB's client interface (HWSupport.USB
  * h.usbclient, as ADB's c.usbglue is).  What comes in is put together
  * per pipe (c.usbhciasm) and kept H4-framed in a ring, which c.hci reads
@@ -48,6 +51,8 @@
 #define RING        16384u
 #define BULK_SIZE   2048u
 #define OUT_SIZE    1100u
+#define OUT_FRAMES  8u
+#define SCO_FIFO    2048u
 
 static const usb_client_t *usb;
 static bool                registered, wanted, active, restart;
@@ -60,6 +65,13 @@ static struct {
   usbd_pipe_t      *intr, *bin, *bout;
   usbd_xfer_t      *xin, *xout;
   volatile bool     in_busy;
+  /* the voice interface (the device's interface 1) */
+  usbd_interface_t *sco_if;
+  usbd_pipe_t      *sin, *sout;
+  usbd_xfer_t      *sx[2];
+  usbd_isoc_frame_t sframes[2][OUT_FRAMES];
+  unsigned          sco_packet;             /* the OUT endpoint's packet size */
+  bool              sco_on;
   unsigned          ifnum;
   char              name[64];
 } ad;
@@ -67,7 +79,11 @@ static struct {
 static uint8_t       ring[RING];
 static unsigned      head, count;
 static bt_lock_t     ring_lock, out_lock;
-static usbhci_asm_t  ev_asm = { .type = 4 }, acl_asm = { .type = 2 };
+static usbhci_asm_t  ev_asm = { .type = 4 }, acl_asm = { .type = 2 }, sco_asm = { .type = 3 };
+static uint8_t       sco_fifo[SCO_FIFO];
+static unsigned      sco_head, sco_count;
+static bt_lock_t     sco_lock;
+static uint64_t      n_sco_in, n_sco_out, n_sco_short;
 static uint64_t      n_events, n_acl_in, n_acl_out, n_cmds, n_dropped;
 
 static void put_ring(void *ctx, const uint8_t *p, size_t n)
@@ -174,9 +190,130 @@ bool xport_send(const uint8_t *p, size_t n, uint64_t timeout_us)
     ok = ad.xout->done && (ad.xout->status == USBD_NORMAL_COMPLETION);
     n_acl_out++;
   }
-  /* SCO (3) is not carried over USB here */
+  else if (p[0] == 3) {                     /* SCO: into the FIFO the isochronous OUT transfers empty */
+    uint64_t daif = bt_lock_irq(&sco_lock);
+    if (ad.sco_on && sco_count + (n - 1) <= SCO_FIFO) {
+      for (size_t i = 1; i < n; i++)
+        sco_fifo[(sco_head + sco_count + i - 1) % SCO_FIFO] = p[i];
+      sco_count += (unsigned)(n - 1);
+      ok = true;
+      n_sco_out++;
+    }
+    bt_unlock_irq(&sco_lock, daif);
+  }
   bt_unlock(&out_lock);
   return ok;
+}
+
+/* --- voice: the isochronous interface ------------------------------------ */
+
+static void sco_in(void *priv, const uint8_t *packet, unsigned length, int status)
+{
+  (void)priv;
+  if (status != USBD_NORMAL_COMPLETION || length == 0)
+    return;
+  usbhci_asm_feed(&sco_asm, packet, length, put_ring, NULL);
+  n_sco_in++;
+}
+
+/* An OUT transfer's packets filled from the FIFO, each its endpoint's
+ * size or what there is (an empty packet when there is nothing). */
+static void sco_fill(usbd_xfer_t *x, usbd_isoc_frame_t *f)
+{
+  uint8_t *b = x->buffer;
+  size_t   o = 0;
+  uint64_t daif = bt_lock_irq(&sco_lock);
+
+  for (unsigned i = 0; i < OUT_FRAMES; i++) {
+    unsigned take = sco_count < ad.sco_packet ? sco_count : ad.sco_packet;
+    for (unsigned k = 0; k < take; k++)
+      b[o + k] = sco_fifo[(sco_head + k) % SCO_FIFO];
+    sco_head = (sco_head + take) % SCO_FIFO;
+    sco_count -= take;
+    if (take < ad.sco_packet)
+      n_sco_short++;
+    f[i].length = (uint16_t)take;
+    f[i].actual = 0;
+    f[i].status = 0;
+    o += take;
+  }
+  bt_unlock_irq(&sco_lock, daif);
+}
+
+static void sco_out_done(usbd_xfer_t *x, void *priv, int status)
+{
+  unsigned k = (unsigned)(uintptr_t)priv;
+
+  (void)status;
+  if (!ad.sco_on || !ad.attached)
+    return;
+  sco_fill(x, ad.sframes[k]);
+  usb->setup_isoc_xfer(x, ad.sout, priv, ad.sframes[k], OUT_FRAMES, 0, sco_out_done);
+  (void)usb->transfer(x);
+}
+
+static void sco_stop(void)
+{
+  ad.sco_on = false;
+  if (ad.sin != NULL) { usb->abort_pipe(ad.sin); usb->close_pipe(ad.sin); ad.sin = NULL; }
+  if (ad.sout != NULL) { usb->abort_pipe(ad.sout); usb->close_pipe(ad.sout); ad.sout = NULL; }
+  for (unsigned k = 0; k < 2; k++)
+    if (ad.sx[k] != NULL) {
+      usb->free_xfer(ad.sx[k]);
+      ad.sx[k] = NULL;
+    }
+  if (ad.sco_if != NULL)
+    (void)usb->set_interface(ad.sco_if, 0);   /* no bandwidth while no call */
+}
+
+void usbhci_sco(bool on, bool transparent)
+{
+  const usb_endpoint_descriptor_t *ei, *eo;
+  unsigned                         alt = usbhci_sco_alternate(transparent);
+
+  if (!active || !ad.attached || usb == NULL || usb->version < 4)
+    return;
+  sco_stop();
+  {
+    uint64_t daif = bt_lock_irq(&sco_lock);
+    sco_head = sco_count = 0;
+    bt_unlock_irq(&sco_lock, daif);
+  }
+  sco_asm.have = 0;
+  if (!on)
+    return;
+  if (ad.sco_if == NULL && ad.dev->interfaces > 1 && ad.dev->iface[1].idesc != NULL &&
+      ad.dev->iface[1].idesc->interface_class == 0xE0)
+    ad.sco_if = &ad.dev->iface[1];
+  if (ad.sco_if == NULL) {
+    bt_log("USB: the adapter has no voice interface: no sound in calls");
+    return;
+  }
+  if (usb->set_interface(ad.sco_if, alt) != USBD_NORMAL_COMPLETION ||
+      (ei = usb->find_endpoint(ad.sco_if, UE_ISOCHRONOUS, UE_DIR_IN)) == NULL ||
+      (eo = usb->find_endpoint(ad.sco_if, UE_ISOCHRONOUS, 0)) == NULL) {
+    bt_log("USB: the adapter's voice interface has no alternate setting %u with isochronous endpoints", alt);
+    return;
+  }
+  ad.sco_packet = eo->max_packet & 0x7FFu;
+  if (ad.sco_packet == 0)
+    ad.sco_packet = 17;
+  ad.sco_on = true;
+  if (usb->open_pipe_isoc(ad.sco_if, ei->address, NULL, sco_in, &ad.sin) != USBD_NORMAL_COMPLETION ||
+      usb->open_pipe(ad.sco_if, eo->address, &ad.sout) != USBD_NORMAL_COMPLETION ||
+      (ad.sx[0] = usb->alloc_xfer(ad.dev, OUT_FRAMES * ad.sco_packet)) == NULL ||
+      (ad.sx[1] = usb->alloc_xfer(ad.dev, OUT_FRAMES * ad.sco_packet)) == NULL) {
+    bt_log("USB: the adapter's voice pipes could not be made");
+    sco_stop();
+    return;
+  }
+  for (unsigned k = 0; k < 2; k++) {
+    sco_fill(ad.sx[k], ad.sframes[k]);
+    usb->setup_isoc_xfer(ad.sx[k], ad.sout, (void *)(uintptr_t)k, ad.sframes[k], OUT_FRAMES, 0, sco_out_done);
+    (void)usb->transfer(ad.sx[k]);
+  }
+  bt_log("USB: voice on the adapter: alternate setting %u (%s), packets of %u bytes", alt,
+         transparent ? "transparent, mSBC" : "16-bit CVSD", ad.sco_packet);
 }
 
 /* --- the adapter ---------------------------------------------------------- */
@@ -192,6 +329,8 @@ static bool hci_match(usbd_interface_t *iface)
 
 static void close_all(void)
 {
+  if (ad.sco_on || ad.sin != NULL || ad.sout != NULL)
+    sco_stop();
   if (ad.intr != NULL) { usb->abort_pipe(ad.intr); usb->close_pipe(ad.intr); }
   if (ad.bin != NULL)  { usb->abort_pipe(ad.bin);  usb->close_pipe(ad.bin); }
   if (ad.bout != NULL) { usb->abort_pipe(ad.bout); usb->close_pipe(ad.bout); }
@@ -292,7 +431,7 @@ void usbhci_activate(bool on)
   uint64_t daif = bt_lock_irq(&ring_lock);
   head = count = 0;
   bt_unlock_irq(&ring_lock, daif);
-  ev_asm.have = acl_asm.have = 0;
+  ev_asm.have = acl_asm.have = sco_asm.have = 0;
   active = on && ad.attached;
 }
 
@@ -361,6 +500,9 @@ _kernel_oserror *usbhci_command(const char *tail)
   printf("USB: %s; events %llu, ACL in %llu, out %llu, commands %llu, dropped %llu\n", usb_state,
          (unsigned long long)n_events, (unsigned long long)n_acl_in, (unsigned long long)n_acl_out,
          (unsigned long long)n_cmds, (unsigned long long)n_dropped);
+  printf("Voice: %s; SCO packets in %llu, out %llu, isochronous packets short %llu\n",
+         ad.sco_on ? "on" : "off", (unsigned long long)n_sco_in, (unsigned long long)n_sco_out,
+         (unsigned long long)n_sco_short);
   return NULL;
 }
 

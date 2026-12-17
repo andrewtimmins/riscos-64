@@ -2909,6 +2909,20 @@ static void test_usbhci(void)
   usbhci_asm_feed(&acl, a, 3, ua_emit, NULL);
   usbhci_asm_feed(&acl, a + 3, 28, ua_emit, NULL);
   CHECK(ua_n == 1 && ua_len[0] == 32, "USB HCI: an ACL packet split inside its header put together");
+  /* SCO: a 60-byte mSBC packet (3-byte header) in 17-byte isochronous packets */
+  {
+    static usbhci_asm_t sco = { .type = 3 };
+    uint8_t s[63];
+    s[0] = 0x06; s[1] = 0x00; s[2] = 60;
+    for (unsigned i = 0; i < 60; i++) s[3 + i] = (uint8_t)i;
+    ua_n = 0;
+    for (unsigned i = 0; i < sizeof s; i += 17)
+      usbhci_asm_feed(&sco, s + i, sizeof s - i < 17 ? sizeof s - i : 17, ua_emit, NULL);
+    CHECK(ua_n == 1 && ua_len[0] == 64 && ua_got[0][0] == 3 && ua_got[0][3] == 60 && ua_got[0][63] == 59,
+          "USB HCI: an SCO packet from 17-byte isochronous packets, type byte 3");
+  }
+  CHECK(usbhci_sco_alternate(false) == 2 && usbhci_sco_alternate(true) == 1,
+        "USB HCI: voice alternate settings: 2 for 16-bit CVSD, 1 for transparent (Vol 4 Part B 2.1.1)");
 }
 
 int main(void)
