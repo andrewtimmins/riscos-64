@@ -167,6 +167,7 @@ typedef struct {
 
 static long  btask;                      /* this program as a Wimp task (the banner's) */
 static void  task_start(void);
+static bool  wait_watching(unsigned cs);
 
 static win_t  wins[MAX_WINS];
 static int    nwins;
@@ -476,7 +477,9 @@ static void banner_start(void)
     return;
   }
   bwin = h;
+  logf_("banner up");
   banner_open(false);
+  (void)wait_watching(4);
 }
 
 static void banner_end(void)
@@ -507,6 +510,11 @@ static bool wait_watching(unsigned cs)
       long reason = 0;
       (void)_swix(OS_ReadMonotonicTime, _OUT(0), &now);
       if (_swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0x30L, b, now + 2, &reason) == NULL) {
+        if (reason == 1) {
+          long more = 0;
+          (void)_swix(Wimp_RedrawWindow, _IN(1) | _OUT(0), b, &more);
+          while (more) (void)_swix(Wimp_GetRectangle, _IN(1) | _OUT(0), b, &more);
+        }
         if (reason == 2 && b[0] == bwin) (void)_swix(Wimp_OpenWindow, _IN(1), b);
         if ((reason == 17 || reason == 18) && b[4] == 0) { stopped = true; return false; }
         if (reason == 8) (void)_swix(Wimp_ProcessKey, _IN(0), (long)b[6]);
@@ -564,7 +572,12 @@ static int window_or_start(const char *want)
     const char *a = want;
     while (*a == '!') a++;
     if (strcasecmp(a, "Configure") == 0) {
-      snprintf(name, sizeof name, "%s", "BootResources:^.!Configure");
+      /* Configure$Dir is set by its !Boot; the Resources copy otherwise */
+      char dir[200];
+      if (_kernel_getenv("Configure$Dir", dir, sizeof dir) == NULL && dir[0])
+        snprintf(name, sizeof name, "%s", dir);
+      else
+        snprintf(name, sizeof name, "%s", "BootResources:!Configure");
     } else {
       static const char *const where[] = { "ADFS::HardDisc.$.Apps.!%s", "Resources:$.Apps.!%s", "ADFS::HardDisc.$.!%s" };
       for (size_t k = 0; k < sizeof where / sizeof where[0] && !name[0]; k++) {
@@ -836,6 +849,15 @@ int aidesk_main(int argc, char **argv)
 {
   int rc;
   const char *what = argc > 2 ? argv[2] : "";
+  {
+    /* AIDesk$Out: for trying the tools by hand (AITool run from a
+     * command line), what they say goes to that file */
+    char out[256], posix[400];
+    if (_kernel_getenv("AIDesk$Out", out, sizeof out) == NULL && out[0]) {
+      if (filename_to_posix(out, posix, sizeof posix) < 0) snprintf(posix, sizeof posix, "%s", out);
+      (void)freopen(posix, "w", stdout);
+    }
+  }
   read_settings();
   if (!control_on) {
     printf("Desktop control is off: you can turn it on for yourself in Configure, AI.\n");
@@ -849,6 +871,13 @@ int aidesk_main(int argc, char **argv)
   else if (!strcmp(what, "type") && argc > 3) rc = do_type(argv[3]);
   else if (!strcmp(what, "key") && argc > 3) rc = do_key(argv[3]);
   else { printf("Syntax: AITool desktop windows | find <window> <text> | click <window> <control> | menu <window> <path> | type <text> | key <key>\n"); rc = 1; }
+  {
+    /* AIDesk$Hold: centiseconds the banner stays after the step, for
+     * screenshots of it when trying the tools by hand */
+    char hold[16];
+    if (bwin >= 0 && _kernel_getenv("AIDesk$Hold", hold, sizeof hold) == NULL && atoi(hold) > 0)
+      (void)wait_watching((unsigned)atoi(hold));
+  }
   banner_end();
   logf_("%s finished: %s", what, rc == 0 ? "done" : stopped ? "stopped by Escape" : "not done");
   return rc;
