@@ -39,6 +39,7 @@
 #include <ctime>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -113,7 +114,8 @@ struct engine {
   const llama_vocab *vocab = nullptr;
   std::string tmpl;
   bool qwen3 = false;
-  std::vector<llama_token> have;        /* what the KV cache holds, in order */
+  std::vector<llama_token> have;        /* what sequence 0 of the KV cache holds, in order */
+  std::vector<llama_token> pre;         /* what sequence 1 holds: the long system prompt */
   std::string cache_dir;                /* POSIX name of the directory for prefix caches */
   int n_ctx = 4096;
 };
@@ -159,39 +161,51 @@ static unsigned long hash_tokens(const std::vector<llama_token> &t, size_t n)
   return h;
 }
 
-/* Puts the prompt in the KV cache: what is the same as before stays; a
- * cold start loads the system prompt's saved state if there is one. */
+/* Puts the prompt in the KV cache.  What is the same as the last prompt
+ * stays.  The long system prompt (the routing step's, with its examples
+ * and the tools) is kept whole in sequence 1 and copied to sequence 0
+ * whenever a prompt starts with it, so that the answers in between do
+ * not cost it again; on a new start it is loaded from the state saved on
+ * disc the first time, rather than computed (Doc.Plans.AI 3.1). */
 static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_len, size_t *fresh)
 {
   size_t same = 0;
-  while (same < e.have.size() && same < toks.size() && e.have[same] == toks[same]) same++;
-  if (same == toks.size() && same > 0) same--;          /* at least one to decode, for the logits */
   llama_memory_t mem = llama_get_memory(e.ctx);
-  if (same == 0) {
-    llama_memory_clear(mem, true);
+  while (same < e.have.size() && same < toks.size() && e.have[same] == toks[same]) same++;
+  if (sys_len > 300 && sys_len < toks.size() && same < sys_len) {
+    bool kept = e.pre.size() == sys_len && std::equal(e.pre.begin(), e.pre.end(), toks.begin());
+    llama_memory_seq_rm(mem, 0, -1, -1);
     e.have.clear();
-    if (sys_len > 16 && sys_len < toks.size() && !e.cache_dir.empty()) {
+    if (!kept) {
       char name[600];
-      snprintf(name, sizeof name, "%s/prefix-%016lx-%zu", e.cache_dir.c_str(), hash_tokens(toks, sys_len), sys_len);
+      bool loaded = false;
       std::vector<llama_token> got(sys_len);
       size_t n = 0;
-      if (access(name, R_OK) == 0 && llama_state_seq_load_file(e.ctx, name, 0, got.data(), got.size(), &n) > 0 &&
-          n == sys_len && memcmp(got.data(), toks.data(), n * sizeof(llama_token)) == 0) {
-        e.have.assign(toks.begin(), toks.begin() + sys_len);
-        same = sys_len;
+      snprintf(name, sizeof name, "%s/prefix-%016lx-%zu", e.cache_dir.c_str(), hash_tokens(toks, sys_len), sys_len);
+      if (!e.cache_dir.empty() && access(name, R_OK) == 0 &&
+          llama_state_seq_load_file(e.ctx, name, 0, got.data(), got.size(), &n) > 0 && n == sys_len &&
+          memcmp(got.data(), toks.data(), n * sizeof(llama_token)) == 0) {
+        loaded = true;
         say("AIEngine: the system prompt's %zu tokens loaded from its saved state", sys_len);
       } else {
-        llama_memory_clear(mem, true);
+        llama_memory_seq_rm(mem, 0, -1, -1);
         double a = now_s();
         if (!decode(e, toks.data(), sys_len)) return false;
-        e.have.assign(toks.begin(), toks.begin() + sys_len);
-        same = sys_len;
-        size_t saved = llama_state_seq_save_file(e.ctx, name, 0, toks.data(), sys_len);
+        size_t saved = e.cache_dir.empty() ? 0 : llama_state_seq_save_file(e.ctx, name, 0, toks.data(), sys_len);
         say("AIEngine: the system prompt's %zu tokens took %.1f s; %s", sys_len, now_s() - a,
             saved ? "saved for the next start" : "not saved");
       }
+      (void)loaded;
+      llama_memory_seq_rm(mem, 1, -1, -1);
+      llama_memory_seq_cp(mem, 0, 1, 0, (llama_pos)sys_len);
+      e.pre.assign(toks.begin(), toks.begin() + sys_len);
+    } else {
+      llama_memory_seq_cp(mem, 1, 0, 0, (llama_pos)sys_len);
     }
+    e.have.assign(toks.begin(), toks.begin() + sys_len);
+    same = sys_len;
   } else {
+    if (same == toks.size() && same > 0) same--;          /* at least one to decode, for the logits */
     llama_memory_seq_rm(mem, 0, (llama_pos)same, -1);
     e.have.resize(same);
   }
@@ -233,6 +247,14 @@ static void run_job(engine &e, long id, aij_t *job)
   if (!prepare(e, toks, sys_len, &fresh)) { e.have.clear(); fail(id, "the model could not take the prompt"); return; }
 
   llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+  /* A grammar (the routing step's names, a tool's arguments): the reply
+   * can only be one of its sentences (Doc.Plans.AI 4.4). */
+  const char *gram = aij_str(job, "grammar", nullptr);
+  if (gram && *gram) {
+    llama_sampler *g = llama_sampler_init_grammar(e.vocab, gram, "root");
+    if (g == nullptr) { llama_sampler_free(smpl); fail(id, "the job's grammar could not be read"); return; }
+    llama_sampler_chain_add(smpl, g);
+  }
   if (temp <= 0.05) {
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
   } else {
@@ -342,6 +364,8 @@ int main(int argc, char **argv)
   cp.n_ubatch = 256;
   cp.n_threads = threads;
   cp.n_threads_batch = threads;
+  cp.n_seq_max = 2;
+  cp.kv_unified = true;
   cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
   cp.type_k = GGML_TYPE_Q8_0;
   cp.type_v = GGML_TYPE_Q8_0;

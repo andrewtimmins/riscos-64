@@ -31,6 +31,7 @@
  * Its output is the tool's result: AIRun runs it with the output going to
  * a file, as the person who asked. */
 
+#define _GNU_SOURCE
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -244,6 +245,115 @@ static int do_network(void)
   return 0;
 }
 
+
+static void home_dir(char *buf, size_t size)
+{
+  char c[300] = "";
+  if (_kernel_getenv("Choices$Write", c, sizeof c) == NULL && c[0]) {
+    char *dot = strrchr(c, '.');
+    if (dot) *dot = 0;
+    snprintf(buf, size, "%s", c);
+  } else {
+    snprintf(buf, size, "%s", "<Wimp$ScrapDir>");
+  }
+}
+
+/* The files opened lately (the search's list, Choices:Search.Recent). */
+static int read_recent(char names[][260], int most)
+{
+  FILE *f = ropen("Choices:Search.Recent", "r");
+  int n = 0;
+  char line[300];
+  if (f == NULL) return 0;
+  while (n < most && fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (line[0]) snprintf(names[n++], 260, "%s", line);
+  }
+  fclose(f);
+  return n;
+}
+
+static int do_recent(int argc, char **argv)
+{
+  static char names[20][260];
+  int n = read_recent(names, 20);
+  const char *want = argc > 2 ? argv[2] : "";
+  bool open = argc > 1 && !strcmp(argv[1], "openrecent");
+  if (n == 0) { printf("No files have been opened lately\n"); return 0; }
+  for (int i = 0; i < n; i++) {
+    const char *leaf = strrchr(names[i], '.');
+    leaf = leaf ? leaf + 1 : names[i];
+    if (want[0] && strcasestr(names[i], want) == NULL) continue;
+    if (open) {
+      if (cli("Filer_Run %s", names[i], NULL) == 0) printf("Opened %s\n", names[i]);
+      return 0;
+    }
+    printf("%s (%s)\n", leaf, names[i]);
+  }
+  if (open) { printf("No file opened lately matches %s\n", want); return 1; }
+  return 0;
+}
+
+static int do_screenshot(void)
+{
+  char home[300], name[400];
+  time_t t = time(NULL);
+  struct tm *tm = localtime(&t);
+  home_dir(home, sizeof home);
+  snprintf(name, sizeof name, "%s.Screenshot-%02d%02d%02d", home, tm ? tm->tm_hour : 0, tm ? tm->tm_min : 0,
+           tm ? tm->tm_sec : 0);
+  if (cli("ScreenShot %s", name, NULL) != 0) return 1;
+  printf("The screen is saved as %s (a sprite file)\n", name);
+  return 0;
+}
+
+static int do_wallpaper(int argc, char **argv)
+{
+  if (argc < 3) { printf("No picture given\n"); return 1; }
+  if (cli("BackDrop %s", argv[2], NULL) != 0) return 1;
+  printf("The desktop's background is now %s\n", argv[2]);
+  return 0;
+}
+
+static int do_wifi(int argc, char **argv)
+{
+  const char *what = argc > 2 ? argv[2] : "status";
+  if (!strcasecmp(what, "on")) { if (cli("WiFiOn", NULL, NULL)) return 1; printf("Wi-Fi is on\n"); return 0; }
+  if (!strcasecmp(what, "off")) { if (cli("WiFiLeave", NULL, NULL)) return 1; printf("Wi-Fi has left its network\n"); return 0; }
+  return do_network();
+}
+
+static int do_power(int argc, char **argv)
+{
+  const char *what = argc > 2 ? argv[2] : "";
+  long flags = (1L << 3) | (!strcasecmp(what, "restart") ? (1L << 5) : (1L << 6));
+  if (strcasecmp(what, "restart") && strcasecmp(what, "shutdown")) { printf("restart or shutdown?\n"); return 1; }
+  printf("The computer is %s\n", !strcasecmp(what, "restart") ? "restarting" : "shutting down");
+  fflush(stdout);
+  (void)_swix(0x42682 /* TaskManager_Shutdown */, _IN(0), flags);
+  return 0;
+}
+
+static int do_configure(int argc, char **argv)
+{
+  static const char *const pages[][2] = {
+    { "ai", "!AISetup" }, { "network", "!InetSetup" }, { "screen", "!ScrnSetup" }, { "theme", "!ThmeSetup" },
+    { "sound", "!SoundSetup" }, { "bluetooth", "!BTSetup" }, { "users", "!LockSetup" }, { "discs", "!DiscSetup" },
+    { "mouse", "!MousSetup" }, { "windows", "!WindSetup" }, { "printers", "!PrntSetup" }, { "bin", "!BinSetup" },
+    { "pinboard", "!PinSetup" }, { "iconbar", "!IconBarSetup" }, { "security", "!SecSetup" },
+    { "sharing", "!ShareSetup" }, { "memory", "!MemSetup" }, { "processor", "!CPUSetup" }, { "boot", "!BootLoader" },
+  };
+  const char *want = argc > 2 ? argv[2] : "";
+  for (size_t i = 0; i < sizeof pages / sizeof pages[0]; i++)
+    if (!strcasecmp(want, pages[i][0])) {
+      if (cli("Filer_Run BootResources:Configure.%s", pages[i][1], NULL) != 0) return 1;
+      printf("Configure's %s page is open\n", want);
+      return 0;
+    }
+  if (cli("Filer_Run BootResources:^.!Configure", NULL, NULL) == 0) { printf("Configure is open\n"); return 0; }
+  return 1;
+}
+
 static int do_help(int argc, char **argv)
 {
   if (argc < 3) { printf("Nothing to look for\n"); return 1; }
@@ -291,6 +401,14 @@ int main(int argc, char **argv)
   if (!strcmp(c, "network")) return do_network();
   if (!strcmp(c, "help")) return do_help(argc, argv);
   if (!strcmp(c, "start")) return do_start(argc, argv);
+  if (!strcmp(c, "recent") || !strcmp(c, "openrecent")) return do_recent(argc, argv);
+  if (!strcmp(c, "screenshot")) return do_screenshot();
+  if (!strcmp(c, "wallpaper")) return do_wallpaper(argc, argv);
+  if (!strcmp(c, "wifi")) return do_wifi(argc, argv);
+  if (!strcmp(c, "bluetooth")) return cli("BTInfo", NULL, NULL);
+  if (!strcmp(c, "battery")) return cli("BatteryInfo", NULL, NULL);
+  if (!strcmp(c, "power")) return do_power(argc, argv);
+  if (!strcmp(c, "configure")) return do_configure(argc, argv);
   printf("AITool: no tool called %s\n", c);
   return 1;
 }

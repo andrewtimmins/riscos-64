@@ -74,7 +74,7 @@ $(OBJ)/%.o: c/% $(OBJ)/AIHdr.h h/aimod h/aiswi h/aijson | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
 RES_NAME  := AI
-RES_FILES := Messages System
+RES_FILES := Messages System Route
 RES_EXTRA :=
 include $(TOOLS)/mk/resources.mk
 
