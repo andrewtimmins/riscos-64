@@ -64,6 +64,8 @@ static int     pkts_out;
 void          inet_lock(void) {}
 void          inet_unlock(void) {}
 unsigned long inet_now(void) { return now_cs; }
+uint32_t      inet_ms(void) { return (uint32_t)(now_cs * 10u); }
+void          inet_wake_ms(uint32_t ms) { (void)ms; }
 void          inet_changed(void) {}
 void          inet_socket_changed(void) {}
 void          inet_async_event(int id, uint16_t port) { (void)id; (void)port; }
@@ -91,6 +93,9 @@ void          igmp_drop_all(struct socket *so) { (void)so; }
 struct ifnet *igmp_out_if(const struct socket *so, uint32_t g) { (void)so; (void)g; return loif; }
 void          icmp_error(pkt_t *p, unsigned t, unsigned c) { (void)t; (void)c; pkt_free(p); }
 uint16_t      ip_next_id(void) { return 1; }
+uint8_t       ip_next_tos;
+unsigned      pkt_free_count(void) { return 1000; }
+bool          if_tx_room(unsigned n) { (void)n; return true; }
 bool          inet_aton_(const char *s, uint32_t *a, const char **end)
 {
   unsigned b[4]; int n = 0;

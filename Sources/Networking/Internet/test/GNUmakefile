@@ -18,6 +18,10 @@
 #              with the stack's lock held, order, the queue's limit, a
 #              sender stopped in a Transmit, no sender at all.
 #
+#   tcptest    modern TCP (c.tcp, Doc.Plans.NetworkStack) over a simulated
+#              path: RFC 7323's options, PAWS, autotuning, loss recovery,
+#              the RTO and congestion control, delayed ACKs, PMTU, ECN.
+#
 #   socktest   the socket handles (c.socket, c.tcp): a closed TCP socket
 #              gives its handle back at once and finishes (TIME_WAIT)
 #              without one; soall's reaping; Accept's EMFILE; under ASan.
@@ -31,11 +35,12 @@ CC      := cc
 CFLAGS  := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -pthread -Iwork/inc
 KLIB    := $(abspath ../../../Lib/KernelLib)
 
-all: work/sendtest work/socktest work/ip6test work/proxytest
+all: work/sendtest work/socktest work/ip6test work/proxytest work/tcptest
 	./work/sendtest
 	./work/socktest
 	./work/ip6test
 	./work/proxytest
+	./work/tcptest
 
 work/inc:
 	@mkdir -p work/inc
@@ -58,6 +63,9 @@ work/socktest: socktest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c
 
 work/ip6test: ip6test.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ ip6test.c
+work/tcptest: tcptest.c ../c/socket ../c/tcp ../c/udp ../c/cksum ../c/ip6 ../c/firewall v6stubs.h ../h/inet | work/inc
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ tcptest.c
+
 work/proxytest: proxytest.c ../h/proxy ../h/wol | work/inc
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ proxytest.c
 

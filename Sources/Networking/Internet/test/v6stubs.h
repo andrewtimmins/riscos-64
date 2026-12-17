@@ -30,3 +30,4 @@ void     icmp6_error(pkt_t *p, size_t o, unsigned t, unsigned c, uint32_t pa)
 { (void)o; (void)t; (void)c; (void)pa; pkt_free(p); }
 void     mld_report(ifnet_t *ifp, const in6_t *g, bool l) { (void)ifp; (void)g; (void)l; }
 void     inet_log(const char *t) { (void)t; }
+uint64_t inet_random(void) { static uint64_t x = 88172645463325252ull; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; }
