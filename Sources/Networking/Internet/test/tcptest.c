@@ -852,6 +852,70 @@ static void test_cubic(void)
   CHECK(cubic > 2500u * 30000u * 8 / 10, "CUBIC should use 80%% of the link: %u", cubic);
 }
 
+/* --- step 4: delayed ACKs and Nagle ------------------------------------------------ */
+
+static uint32_t ack_at, data_at;
+static void watch_delack(const seg_t *s)
+{
+  if (s->dir == 1 && s->len == 0 && (s->flags & TH_ACK) != 0 && ack_at == 0)
+    ack_at = now_ms;
+  if (s->dir == 0 && s->len != 0 && data_at == 0)
+    data_at = now_ms;
+}
+
+/* Two small writes, then the time until the receiver has both. */
+static uint32_t two_writes(int c, int s)
+{
+  static uint8_t buf[256];
+  int      e;
+  unsigned got = 0;
+  uint32_t start = now_ms;
+
+  sw(Socket_Write, c, (long)pattern, 100, 0, 0, &e);
+  sw(Socket_Write, c, (long)pattern + 100, 100, 0, 0, &e);
+  while (got < 200 && now_ms - start < 1000) {
+    long n = sw(Socket_Read, s, (long)buf, sizeof buf, 0, 0, &e);
+    if (e == 0 && n > 0)
+      got += (unsigned)n;
+    else
+      pump(1);
+  }
+  return got == 200 ? now_ms - start : 0;
+}
+
+static void test_delack(void)
+{
+  int      c, s, e, one = 1;
+  uint32_t t, start;
+
+  path(1, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  pump(100);
+  /* One segment alone: its ACK waits 40 ms (TCPTV_DELACK). */
+  ack_at = data_at = 0;
+  seen_hook = watch_delack;
+  start = now_ms;
+  sw(Socket_Write, c, (long)pattern, 500, 0, 0, &e);
+  pump(100);
+  seen_hook = NULL;
+  CHECK(ack_at != 0 && ack_at - start >= 40 && ack_at - start <= 42,
+        "the lone segment's ACK after %u ms (40 wanted)", ack_at - start);
+  {
+    static uint8_t buf[600];
+    sw(Socket_Read, s, (long)buf, sizeof buf, 0, 0, &e);
+  }
+  /* Nagle holds the second small write until the first is acknowledged:
+   * at most the delayed ACK's 40 ms, not the original's 200. */
+  t = two_writes(c, s);
+  CHECK(t >= 40 && t <= 45, "two small writes with Nagle: %u ms (40-45 wanted)", t);
+  pump(100);
+  sw(Socket_Setsockopt, c, IPPROTO_TCP, TCP_NODELAY, (long)&one, sizeof one, &e);
+  t = two_writes(c, s);
+  CHECK(t != 0 && t <= 3, "with TCP_NODELAY: %u ms", t);
+  pump(100);
+  close_pair(c, s);
+}
+
 int main(void)
 {
   int e;
@@ -879,6 +943,7 @@ int main(void)
   test_rto();
   test_cc_option();
   test_cubic();
+  test_delack();
 
   sw(Socket_Close, listener, 0, 0, 0, 0, &e);
   pump(70000);
