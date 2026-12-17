@@ -115,7 +115,11 @@ struct engine {
   std::string tmpl;
   bool qwen3 = false;
   std::vector<llama_token> have;        /* what sequence 0 of the KV cache holds, in order */
-  std::vector<llama_token> pre;         /* what sequence 1 holds: the long system prompt */
+  /* the system prompts kept whole, each in a sequence of its own (1 and
+   * 2): the routing step's and the answer's, so that neither costs the
+   * other's place (17/12/2026: with one, each question computed both) */
+  struct { std::vector<llama_token> pre; unsigned long used; } slot[2];
+  unsigned long uses = 0;
   std::string cache_dir;                /* POSIX name of the directory for prefix caches */
   int n_ctx = 4096;
 };
@@ -172,36 +176,37 @@ static bool prepare(engine &e, const std::vector<llama_token> &toks, size_t sys_
   size_t same = 0;
   llama_memory_t mem = llama_get_memory(e.ctx);
   while (same < e.have.size() && same < toks.size() && e.have[same] == toks[same]) same++;
-  if (sys_len > 300 && sys_len < toks.size() && same < sys_len) {
-    bool kept = e.pre.size() == sys_len && std::equal(e.pre.begin(), e.pre.end(), toks.begin());
+  if (sys_len > 120 && sys_len < toks.size() && same < sys_len) {
+    int k = -1;
+    for (int i = 0; i < 2; i++)
+      if (e.slot[i].pre.size() == sys_len && std::equal(e.slot[i].pre.begin(), e.slot[i].pre.end(), toks.begin())) k = i;
     llama_memory_seq_rm(mem, 0, -1, -1);
     e.have.clear();
-    if (!kept) {
+    if (k < 0) {
       char name[600];
-      bool loaded = false;
       std::vector<llama_token> got(sys_len);
       size_t n = 0;
+      k = e.slot[0].used <= e.slot[1].used ? 0 : 1;        /* the one used longest ago */
       snprintf(name, sizeof name, "%s/prefix-%016lx-%zu", e.cache_dir.c_str(), hash_tokens(toks, sys_len), sys_len);
       if (!e.cache_dir.empty() && access(name, R_OK) == 0 &&
           llama_state_seq_load_file(e.ctx, name, 0, got.data(), got.size(), &n) > 0 && n == sys_len &&
           memcmp(got.data(), toks.data(), n * sizeof(llama_token)) == 0) {
-        loaded = true;
-        say("AIEngine: the system prompt's %zu tokens loaded from its saved state", sys_len);
+        say("AIEngine: a system prompt's %zu tokens loaded from its saved state", sys_len);
       } else {
         llama_memory_seq_rm(mem, 0, -1, -1);
         double a = now_s();
         if (!decode(e, toks.data(), sys_len)) return false;
         size_t saved = e.cache_dir.empty() ? 0 : llama_state_seq_save_file(e.ctx, name, 0, toks.data(), sys_len);
-        say("AIEngine: the system prompt's %zu tokens took %.1f s; %s", sys_len, now_s() - a,
+        say("AIEngine: a system prompt's %zu tokens took %.1f s; %s", sys_len, now_s() - a,
             saved ? "saved for the next start" : "not saved");
       }
-      (void)loaded;
-      llama_memory_seq_rm(mem, 1, -1, -1);
-      llama_memory_seq_cp(mem, 0, 1, 0, (llama_pos)sys_len);
-      e.pre.assign(toks.begin(), toks.begin() + sys_len);
+      llama_memory_seq_rm(mem, k + 1, -1, -1);
+      llama_memory_seq_cp(mem, 0, k + 1, 0, (llama_pos)sys_len);
+      e.slot[k].pre.assign(toks.begin(), toks.begin() + sys_len);
     } else {
-      llama_memory_seq_cp(mem, 1, 0, 0, (llama_pos)sys_len);
+      llama_memory_seq_cp(mem, k + 1, 0, 0, (llama_pos)sys_len);
     }
+    e.slot[k].used = ++e.uses;
     e.have.assign(toks.begin(), toks.begin() + sys_len);
     same = sys_len;
   } else {
@@ -364,7 +369,7 @@ int main(int argc, char **argv)
   cp.n_ubatch = 256;
   cp.n_threads = threads;
   cp.n_threads_batch = threads;
-  cp.n_seq_max = 2;
+  cp.n_seq_max = 3;
   cp.kv_unified = true;
   cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
   cp.type_k = GGML_TYPE_Q8_0;
