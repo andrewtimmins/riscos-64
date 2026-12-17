@@ -176,6 +176,13 @@ hidden long __riscos_socket_setfl(long fd, long h, long flags);
 hidden long __riscos_filename(const char *posix, char *out, size_t size, long *kind,
                               unsigned long *load);
 
+/* A RISC OS name ("Choices:x", "<Choices$Write>.x", "ADFS::Disc.$.x")
+ * given to a call that takes a POSIX one (sys_names.c): whether name is
+ * one, and its POSIX name in out (name itself if it is not one, or if
+ * FileSwitch cannot make it whole). */
+hidden int __riscos_is_os_name(const char *name);
+hidden const char *__riscos_os_name(const char *name, char *out, size_t size);
+
 /* Names ending ",xxx" (sys_types.c): the RISC OS file type a ported
  * program gives a file by its name, as UnixLib has it on 32-bit RISC OS.
  * __riscos_typed_name is the name a call on an existing object uses: name
