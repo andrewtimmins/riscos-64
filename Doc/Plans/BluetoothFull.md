@@ -537,3 +537,22 @@ Order is by what a person gets per hour and by dependency.
        none is here, so these are written when one is (the behaviour is
        read from Linux's btrtl/btintel, which may be read but not copied).
     d. aptX (9): blocked on the tables.
+
+11. Status at the end of tbtfull's first run (17/12/2026)
+
+  Built and host-tested, one commit each: SBC XQ; LDAC (on by default);
+  LC3; BLE-MIDI as four ports, and the MIDI module on chunk &404C0; OBEX
+  Object Push both ways; PAN (PANU, and NAP on the existing NAT); HCI over
+  USB, SCO over USB (USB client interface version 4), Realtek patch
+  loading with linux-firmware's files in !Boot.Resources.Bluetooth.
+  Proven on the Pi 5 by TryBoot (kernel fb5d2d2a, before SCO over USB and
+  the firmware loader): every new * command answers, *BTInfo's new lines,
+  bt0 exists, !BTSetup opens (it ran off a 1080-line screen: fixed).
+  Not proven with devices: everything that needs a peer (a BLE-MIDI
+  instrument, a phone for OBEX and tethering, an LDAC or SBC XQ sink, a
+  USB adapter).
+  Not built: Intel's firmware download (secure boot; reading the version
+  and naming the file are built), Realtek's second file format
+  ('RTBTCore', the RTL8852 family), aptX and aptX HD (the clean room's
+  implementer plugs into h.a2dpcodec), LE Audio and the rest of phase 2.
+  The Bluetooth rune artwork stays (Andy, 17/12/2026).
