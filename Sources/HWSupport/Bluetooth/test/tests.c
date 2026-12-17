@@ -48,6 +48,7 @@
 #include "midiport.h"
 #include "obex.h"
 #include "bnep.h"
+#include "usbhci.h"
 #include <dlfcn.h>
 #include <math.h>
 
@@ -2856,6 +2857,60 @@ static void test_bnep(void)
   CHECK(bnep_decode(p, 3, us, them, false, &m, reply, &rn) == BNEP_BAD, "BNEP: an unknown packet type: bad");
 }
 
+/* --- HCI over USB: packets from a pipe's pieces (Doc.Plans.BluetoothFull 5.7) -- */
+
+static uint8_t  ua_got[8][300];
+static size_t   ua_len[8];
+static unsigned ua_n;
+
+static void ua_emit(void *ctx, const uint8_t *p, size_t n)
+{
+  (void)ctx;
+  if (ua_n < 8 && n <= sizeof ua_got[0]) {
+    memcpy(ua_got[ua_n], p, n);
+    ua_len[ua_n++] = n;
+  }
+}
+
+static void test_usbhci(void)
+{
+  static usbhci_asm_t ev = { .type = 4 }, acl = { .type = 2 };
+  uint8_t e[2 + 12], a[2 * (4 + 27)];
+
+  /* Command Complete for Read BD_ADDR, in pieces of 16 and less (an
+   * interrupt endpoint's packets) */
+  e[0] = 0x0E; e[1] = 12; e[2] = 1; e[3] = 0x09; e[4] = 0x10; e[5] = 0;
+  for (unsigned i = 0; i < 6; i++) e[6 + i] = (uint8_t)(0x10 + i);
+  e[12] = 0; e[13] = 0;
+  ua_n = 0;
+  usbhci_asm_feed(&ev, e, 5, ua_emit, NULL);
+  CHECK(ua_n == 0, "USB HCI: part of an event: nothing yet");
+  usbhci_asm_feed(&ev, e + 5, 9, ua_emit, NULL);
+  CHECK(ua_n == 1 && ua_len[0] == 15 && ua_got[0][0] == 4 && ua_got[0][1] == 0x0E && ua_got[0][7] == 0x10,
+        "USB HCI: an event whole, with H4's type byte 4 in front");
+  /* an event with no parameters */
+  {
+    static const uint8_t z[2] = { 0x1A, 0 };
+    ua_n = 0;
+    usbhci_asm_feed(&ev, z, 2, ua_emit, NULL);
+    CHECK(ua_n == 1 && ua_len[0] == 3, "USB HCI: an event with no parameters");
+  }
+  /* two ACL packets in one bulk transfer, then one split over two */
+  for (unsigned k = 0; k < 2; k++) {
+    uint8_t *p = a + k * 31;
+    p[0] = 0x40; p[1] = 0x20; p[2] = 27; p[3] = 0;
+    memset(p + 4, (int)(0xA0 + k), 27);
+  }
+  ua_n = 0;
+  usbhci_asm_feed(&acl, a, sizeof a, ua_emit, NULL);
+  CHECK(ua_n == 2 && ua_len[0] == 32 && ua_got[0][0] == 2 && ua_got[1][5] == 0xA1,
+        "USB HCI: two ACL packets in one transfer, each with type byte 2");
+  ua_n = 0;
+  usbhci_asm_feed(&acl, a, 3, ua_emit, NULL);
+  usbhci_asm_feed(&acl, a + 3, 28, ua_emit, NULL);
+  CHECK(ua_n == 1 && ua_len[0] == 32, "USB HCI: an ACL packet split inside its header put together");
+}
+
 int main(void)
 {
   test_crypto();
@@ -2891,6 +2946,7 @@ int main(void)
   test_blemidi();
   test_obex();
   test_bnep();
+  test_usbhci();
   printf("Bluetooth host tests: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
