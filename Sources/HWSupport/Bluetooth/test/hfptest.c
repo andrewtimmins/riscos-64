@@ -57,6 +57,9 @@ void bt_addr_text(const bdaddr_t *a, char out[BDADDR_TEXT])
 }
 bool bt_addr_equal(const bdaddr_t *a, const bdaddr_t *b) { return memcmp(a->b, b->b, 6) == 0; }
 void hci_pump(void) {}
+/* no USB adapter here (c.usbhci) */
+bool usbhci_active(void) { return false; }
+void usbhci_sco(bool on, bool transparent) { (void)on; (void)transparent; }
 
 static conn_t   the_conn = { .state = CONN_UP, .addr = { { 1, 2, 3, 4, 5, 6 } }, .handle = 0x0040, .encrypted = true };
 conn_t *conn_by_addr(const bdaddr_t *a) { return bt_addr_equal(a, &the_conn.addr) ? &the_conn : NULL; }
