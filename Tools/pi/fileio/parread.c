@@ -18,7 +18,7 @@
  * program sees them (17/12/2026, tfslocks; Tools.pi.fileio parread.sh
  * runs it on a board).
  *
- *   parread <directory> <files> <megabytes> <seconds> [writers]
+ *   parread <directory> <files> <megabytes> <seconds> [writers [output]]
  *
  * In <directory>: <files> files of <megabytes> each (pr0, pr1, ...), made
  * once with known contents (each 64 KB piece a function of the file and
@@ -387,6 +387,12 @@ int main(int argc, char **argv)
   file_bytes = (uint64_t)atoll(argv[3]) << 20;
   seconds = atof(argv[4]);
   nwriters = argc > 5 ? atoi(argv[5]) : 2;
+  /* Its lines to a file of its own if asked (parread.sh): a program's
+   * stdout redirected by *WimpTask's { > } came back as 26 bytes of
+   * nothing on the Pi 5, 17/12/2026. */
+  if (argc > 6 && freopen(argv[6], "w", stdout) == NULL)
+    return 2;
+  setvbuf(stdout, NULL, _IOLBF, 0);
   if (nfiles < 1 || nfiles > 64 || file_bytes < PIECE)
     return 2;
   if (make_files() != 0)

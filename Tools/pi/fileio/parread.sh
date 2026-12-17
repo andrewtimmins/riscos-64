@@ -37,13 +37,13 @@ OUT='ADFS::HardDisc.$.Scratch.parread-out'
 $RD cmd 'CDir ADFS::HardDisc.$.Scratch.parread' >/dev/null 2>&1 || true
 $RD put "$HERE/parread" 'ADFS::HardDisc.$.Scratch.parreadx' E1F
 $RD cmd "Delete $OUT" >/dev/null 2>&1 || true
-$RD cmd "WimpTask ADFS::HardDisc.\$.Scratch.parreadx /ADFS/HardDisc/Scratch/parread $N $MB $S { > $OUT }"
+$RD cmd "WimpTask ADFS::HardDisc.\$.Scratch.parreadx /ADFS/HardDisc/Scratch/parread $N $MB $S 2 /ADFS/HardDisc/Scratch/parread-out"
 i=0
 while :; do
   sleep 10
   i=$((i + 10))
   if $RD get "$OUT" "$HERE/parread-$L.txt" >/dev/null 2>&1 &&
-     grep -q "^parread: \(ok\|FAILED\)$" "$HERE/parread-$L.txt"; then
+     tr -d '\r' < "$HERE/parread-$L.txt" | grep -q "^parread: \(ok\|FAILED\)$"; then
     break
   fi
   [ $i -lt 1800 ] || { echo "parread.sh: no last line after 30 minutes"; break; }
