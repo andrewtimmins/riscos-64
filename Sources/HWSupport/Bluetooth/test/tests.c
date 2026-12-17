@@ -38,6 +38,8 @@
 #include "le.h"
 #include "smp.h"
 #include "gatt.h"
+#include "a2dpcodec.h"
+#include "aptx.h"
 #include "hog.h"
 #include "pair.h"
 #include "sbc.h"
@@ -1394,6 +1396,7 @@ static const uint8_t *last_sig(uint16_t their_cid, size_t *n)
 static unsigned pref_sbc(const bdaddr_t *a)  { (void)a; return AVDTP_PREF_SBC; }
 static unsigned pref_auto(const bdaddr_t *a) { (void)a; return AVDTP_PREF_AUTO; }
 static unsigned pref_xq(const bdaddr_t *a)   { (void)a; return AVDTP_PREF_SBC_XQ; }
+static unsigned pref_aptx(const bdaddr_t *a) { (void)a; return AVDTP_PREF_APTX; }
 
 static void test_avdtp_initiator(void)
 {
@@ -1782,6 +1785,142 @@ static void test_avdtp_acceptor(void)
   CHECK(o != NULL && n == 2 && o[0] == 0xE1, "AVDTP: an unsupported command gets a general reject");
   avdtp_disconnected(&the_conn);
   l2cap_reset();
+}
+
+/* aptX and aptX HD as registered vendor codecs (h.a2dpcodec, c.aptxa2dp;
+ * Doc/Plans/aptX-Spec.md 13): offered by Automatic before SBC, the one
+ * Configure asks for taken alone, listed and taken as acceptor, and their
+ * packets framed (aptX HD behind the RTP header, aptX bare). */
+static void test_avdtp_aptx(void)
+{
+  uint16_t       sig, media;
+  const uint8_t *o;
+  size_t         n;
+  uint8_t        d[48], label;
+  static const uint8_t hd_cap[]   = { 0x07, 13, 0x00, 0xFF, 0xD7, 0, 0, 0, 0x24, 0, 0x32, 0, 0, 0, 0 };
+  static const uint8_t aptx_cap[] = { 0x07, 9, 0x00, 0xFF, 0x4F, 0, 0, 0, 0x01, 0, 0xF3 };
+  static const uint8_t sbc_cap[]  = { 0x07, 6, 0x00, 0x00, 0x3F, 0xFF, 2, 53 };
+
+  CHECK(a2dp_vendor_register(&aptx_hd_vendor) && a2dp_vendor_register(&aptx_vendor), "aptX: both registered");
+  for (unsigned pass = 0; pass < 2; pass++) {
+    l2cap_reset();
+    avdtp_start();
+    avdtp_set_preference(pass == 0 ? pref_auto : pref_aptx);
+    sent_count = 0;
+    (void)avdtp_connect(&the_conn);
+    sig = outgoing_done(0, 0x0081, 1005);
+    o = last_sig(0x0081, &n);
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x01;
+    d[2] = 4 << 2; d[3] = 1 << 3; d[4] = 5 << 2; d[5] = 1 << 3; d[6] = 6 << 2; d[7] = 1 << 3;
+    data_in(sig, d, 8);
+    for (unsigned sep = 4; sep <= 6; sep++) {
+      const uint8_t *cap = sep == 4 ? sbc_cap : sep == 5 ? hd_cap : aptx_cap;
+      size_t         cn = sep == 4 ? sizeof sbc_cap : sep == 5 ? sizeof hd_cap : sizeof aptx_cap;
+      o = last_sig(0x0081, &n);
+      CHECK(o != NULL && (o[1] & 0x3F) == 0x02 && o[2] == sep << 2, "aptX: each sink SEP asked in turn");
+      label = o[0] >> 4;
+      d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x02; d[2] = 0x01; d[3] = 0;
+      memcpy(d + 4, cap, cn);
+      data_in(sig, d, 4 + cn);
+    }
+    o = last_sig(0x0081, &n);
+    if (pass == 0)
+      CHECK(o != NULL && n == 21 && (o[1] & 0x3F) == 0x03 && o[2] == 5 << 2 && o[3] == 4 << 2 && o[6] == 0x07 &&
+            o[7] == 13 && o[9] == 0xFF && o[10] == 0xD7 && o[11] == 0 && o[14] == 0x24 && o[15] == 0 &&
+            o[16] == 0x22 && o[17] == 0 && o[20] == 0,
+            "aptX: Automatic: Set Configuration of their SEP 5 from our SEP 4: aptX HD &000000D7/&0024, 44.1 kHz stereo");
+    else
+      CHECK(o != NULL && n == 17 && (o[1] & 0x3F) == 0x03 && o[2] == 6 << 2 && o[3] == 3 << 2 && o[7] == 9 &&
+            o[10] == 0x4F && o[14] == 0x01 && o[16] == 0x22,
+            "aptX: Configure's aptX: their SEP 6 from our SEP 3: aptX &0000004F/&0001, 44.1 kHz stereo");
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x03;
+    data_in(sig, d, 2);
+    {
+      const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+      char               t[80];
+      CHECK(c != NULL && c->vendor == (pass == 0 ? &aptx_hd_vendor : &aptx_vendor) && c->rate_hz == 44100 &&
+            c->codec == (pass == 0 ? AVDTP_CODEC_APTX_HD : AVDTP_CODEC_APTX), "aptX: the configuration kept");
+      avdtp_config_text(c, t, sizeof t);
+      CHECK(strcmp(t, pass == 0 ? "aptX HD 44100 Hz, stereo, 529 kbit/s" : "aptX 44100 Hz, stereo, 353 kbit/s") == 0,
+            "aptX: said as 'aptX HD 44100 Hz, stereo, 529 kbit/s' and 'aptX 44100 Hz, stereo, 353 kbit/s'");
+    }
+    o = last_sig(0x0081, &n);
+    label = o[0] >> 4;
+    sent_count = 0;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x06;              /* Open accepted */
+    data_in(sig, d, 2);
+    media = outgoing_done(0, 0x0082, 895);
+    CHECK(media != 0 && avdtp_state(&the_conn.addr) == AVDTP_OPEN, "aptX: the transport open");
+    CHECK(avdtp_stream_start(&the_conn.addr), "aptX: Start asked for");
+    fake_now += 600000ull;                                    /* past the hold after the transport opens */
+    avdtp_after_pump();
+    o = last_sig(0x0081, &n);
+    CHECK(o != NULL && (o[1] & 0x3F) == 0x07, "aptX: Start sent");
+    label = o[0] >> 4;
+    d[0] = (uint8_t)(label << 4 | 2); d[1] = 0x07;
+    data_in(sig, d, 2);
+    {
+      uint8_t pkt[24];
+      memset(pkt, 0x5A, sizeof pkt);
+      sent_count = 0;
+      CHECK(avdtp_send_framed(&the_conn.addr, (pass == 0 ? &aptx_hd_vendor : &aptx_vendor)->media, pkt, sizeof pkt, 0, 96),
+            "aptX: a media packet sent");
+      o = last_sig(0x0082, &n);
+      if (pass == 0)
+        CHECK(o != NULL && n == 12 + 24 && o[0] == 0x80 && o[1] == 96 && o[7] == 96 && o[11] == 1 && o[12] == 0x5A,
+              "aptX HD: the RTP header, then the periods (no payload header)");
+      else
+        CHECK(o != NULL && n == 24 && o[0] == 0x5A, "aptX: the periods alone");
+    }
+    avdtp_disconnected(&the_conn);
+  }
+
+  /* the sink configures our aptX HD SEP itself */
+  l2cap_reset();
+  avdtp_start();
+  avdtp_set_preference(pref_auto);
+  sent_count = 0;
+  sig = incoming(0x0019, 0x0090);
+  d[0] = 0x50; d[1] = 0x01;
+  data_in(sig, d, 2);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 8 && o[2] == (1 << 2) && o[4] == (4 << 2) && o[6] == (3 << 2) && o[7] == 0,
+        "aptX: Discover answered with SEP 1 (SBC), SEP 4 (aptX HD), SEP 3 (aptX), all sources");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 3 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 15 && o[4] == 0x07 && o[5] == 9 && o[7] == 0xFF && o[8] == 0x4F && o[12] == 0x01 &&
+        o[14] == 0x32, "aptX: SEP 3's capabilities: aptX at 44.1 and 48 kHz, stereo (&32)");
+  d[0] = 0x60; d[1] = 0x02; d[2] = 4 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 19 && o[5] == 13 && o[8] == 0xD7 && o[12] == 0x24 && o[14] == 0x32 && o[18] == 0,
+        "aptX HD: SEP 4's capabilities: &32 and four reserved octets");
+  d[0] = 0x70; d[1] = 0x03; d[2] = 4 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, hd_cap, sizeof hd_cap);                     /* both rates: not a configuration */
+  data_in(sig, d, 6 + sizeof hd_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 4 && o[0] == 0x73 && o[2] == 0x07 && o[3] == 0x29, "aptX HD: two rates at once refused (&29)");
+  d[0] = 0x80; d[1] = 0x03; d[2] = 4 << 2; d[3] = 3 << 2; d[4] = 0x01; d[5] = 0;
+  memcpy(d + 6, hd_cap, sizeof hd_cap);
+  d[6 + 10] = 0x12;                                         /* 48 kHz, stereo */
+  data_in(sig, d, 6 + sizeof hd_cap);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 2 && o[0] == 0x82, "aptX HD: the sink's Set Configuration of SEP 4 accepted");
+  {
+    const avdtp_sbc_t *c = avdtp_config(&the_conn.addr);
+    CHECK(c != NULL && c->vendor == &aptx_hd_vendor && c->rate_hz == 48000 && avdtp_vendor_kbps(c) == 576,
+          "aptX HD: taken as given: 48 kHz, 576 kbit/s");
+  }
+  d[0] = 0x90; d[1] = 0x04; d[2] = 4 << 2;
+  data_in(sig, d, 3);
+  o = last_sig(0x0090, &n);
+  CHECK(o != NULL && n == 19 && o[0] == 0x92 && o[8] == 0xD7 && o[14] == 0x12, "aptX HD: Get Configuration says it back");
+  avdtp_disconnected(&the_conn);
+  l2cap_reset();
+  avdtp_set_preference(NULL);
 }
 
 static void test_sdp_a2dp_record(void)
@@ -3002,6 +3141,7 @@ int main(void)
   test_avdtp_xq();
   test_avdtp_ldac();
   test_avdtp_acceptor();
+  test_avdtp_aptx();
   test_sdp_a2dp_record();
   test_h4();
   test_hidparse();
