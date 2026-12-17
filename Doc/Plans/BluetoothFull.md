@@ -482,20 +482,22 @@ Order is by what a person gets per hour and by dependency.
   parity/sync scheme that aptX hides in the code words.  A sink decodes
   only that exact bitstream; an "aptX-like" coder is useless.
 
-  Searched for public, non-LGPL sources of those constants:
+  Public, non-LGPL sources considered (from what is known of them; no web
+  search was made from the build machine, so this list should be checked
+  by a person before it is relied on):
     - The A2DP vendor codec element (vendor ID &004F, codec ID &0001 for
       aptX; &00D7/&0024 for aptX HD) and its capability byte (sampling
       frequencies, channel mode): public in the A2DP specification's
       vendor-specific codec format and in AOSP's Bluetooth stack (Apache
       2.0), which carries only the A2DP framing, not an encoder (AOSP
       loads Qualcomm's proprietary libaptX).
-    - The original apt-X100 patents (Audio Processing Technology, filed
-      around 1988-1990) describe sub-band ADPCM in outline; they do not
-      publish the coefficient and quantiser tables a compatible stream
-      needs, and their claims cannot be matched to the Bluetooth aptX
-      bitstream without those tables.
-    - Published papers (Smyth, Wilson et al., AES) describe the scheme
-      (4-band QMF, backward-adaptive ADPCM, 4:1) but not the tables.
+    - The original apt-X100 patents (Audio Processing Technology, late
+      1980s) describe sub-band ADPCM in outline; as far as is known they
+      do not publish the coefficient and quantiser tables a compatible
+      stream needs.  Which patents, and whether any does carry tables, is
+      to be checked by reading them (not done here).
+    - Published descriptions of the scheme (4-band QMF, backward-adaptive
+      ADPCM, 4:1) give its shape, not its tables.
   The only places the tables are published are libfreeaptx and ffmpeg's
   aptx.c, both LGPL, which the licence rule excludes (8.3).
 
