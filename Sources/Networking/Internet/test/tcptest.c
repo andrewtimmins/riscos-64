@@ -868,33 +868,41 @@ static void test_cc_option(void)
   close_pair(c, s);
 }
 
-/* A 20 Mbit/s bottleneck, 100 ms round trip, a queue a third of the path:
- * after each loss NewReno climbs back a segment a round trip, CUBIC on its
- * curve.  Bytes delivered in 30 s. */
-static unsigned cc_run(const char *cc, unsigned *losses)
+/* After a loss at a window of 400 segments on a 100 ms path, how far
+ * back the window has come in 4 s (RFC 9438 4.2: CUBIC's curve is back
+ * to 95% of W_max in about 3 s from 280; NewReno, halved to 200, a segment a round trip:
+ * 240).  The rings are grown first, so that only cwnd limits. */
+static uint32_t cc_after_loss(const char *cc)
 {
   int      c, s, e;
-  unsigned t0 = tail_drops;
+  tcpcb_t *tp;
+  uint32_t smss, cw;
 
-  path(50, 2500, 80000);
+  path(50, 0, 0);
   CHECK(connect_pair(&c, &s, 200), "connect");
   sw(Socket_Setsockopt, c, IPPROTO_TCP, TCP_CONGESTION, (long)cc, (long)strlen(cc) + 1, &e);
-  (void)bulk(c, s, 60u << 20, 30000);
-  *losses = tail_drops - t0;
+  CHECK(bulk(c, s, 30u << 20, 20000) != 0, "30 MB to grow the rings");
+  tp = socktab[c]->tcb;
+  smss = tcp_smss(tp);
+  tp->snd_cwnd = 400u * smss;
+  tp->snd_max = tp->snd_una + 400u * smss;   /* FlightSize, for the cut */
+  cc_cong_event(tp);
+  tp->snd_max = tp->snd_nxt;
+  tp->snd_cwnd = tp->snd_ssthresh;
+  (void)bulk(c, s, 30u << 20, 4000);
+  cw = tp->snd_cwnd / smss;
   close_pair(c, s);
   path(5, 0, 0);
   pump(2000);
-  return bulk_got;
+  return cw;
 }
 static void test_cubic(void)
 {
-  unsigned lr, lc, reno = cc_run("newreno", &lr), cubic = cc_run("cubic", &lc);
+  uint32_t reno = cc_after_loss("newreno"), cubic = cc_after_loss("cubic");
 
-  printf("30 s at 20 Mbit/s, 100 ms: NewReno %.2f MB/s (%u dropped at the queue), CUBIC %.2f MB/s (%u); "
-         "the link 2.5\n", reno / 30e6, lr, cubic / 30e6, lc);
-  CHECK(lr > 0 && lc > 0, "both met the queue's limit");
-  CHECK(cubic > reno + reno / 20, "CUBIC (%u) should beat NewReno (%u) by 5%%", cubic, reno);
-  CHECK(cubic > 2500u * 30000u * 8 / 10, "CUBIC should use 80%% of the link: %u", cubic);
+  printf("4 s after a loss at 400 segments, 100 ms: NewReno's window %u segments, CUBIC's %u\n", reno, cubic);
+  CHECK(reno >= 230 && reno <= 250, "NewReno at %u (about 240 wanted)", reno);
+  CHECK(cubic >= 380, "CUBIC at %u (380, 95%% of W_max, wanted)", cubic);
 }
 
 /* --- step 4: delayed ACKs and Nagle ------------------------------------------------ */
@@ -1096,6 +1104,52 @@ static void test_ecn(void)
   close_pair(c, s);
 }
 
+/* A reader slower than the path: what the receiver offers must fit its
+ * ring, or the segment that does not loses its tail and the rest queue
+ * out of order (the Pi 5's LAN rate halved while the scaled window was
+ * rounded up). */
+static int      room_sock;
+static unsigned room_over;
+static void watch_room(const seg_t *g)
+{
+  socket_t *so = socktab[room_sock];
+  if (g->dir == 1 && (g->flags & TH_SYN) == 0 && so != NULL && so->tcb != NULL &&
+      (int32_t)(g->ack + (g->win << so->tcb->rcv_scale) - (so->tcb->rcv_nxt + ring_space(&so->rcv))) > 0)
+    room_over++;
+}
+static void test_window_room(void)
+{
+  static uint8_t buf[3000];
+  int      c, s, e;
+  unsigned got = 0, written = 0, oo0 = inetstat.tcps_rcvoopack, rx0 = inetstat.tcps_sndrexmitpack;
+  uint32_t start = now_ms;
+
+  path(1, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  room_sock = s;
+  room_over = 0;
+  seen_hook = watch_room;
+  while (got < 1000000 && now_ms - start < 20000) {
+    long n;
+    if (written < 1000000) {
+      n = sw(Socket_Write, c, (long)(pattern + written), (long)(1000000 - written), 0, 0, &e);
+      if (e == 0 && n > 0)
+        written += (unsigned)n;
+    }
+    n = sw(Socket_Read, s, (long)buf, 1000 + (long)(now_ms % 2000), 0, 0, &e);
+    if (e == 0 && n > 0)
+      got += (unsigned)n;
+    pump(1);
+  }
+  seen_hook = NULL;
+  CHECK(got == 1000000, "%u of 1 MB through a slow reader", got);
+  CHECK(room_over == 0, "%u windows offered past the ring's room", room_over);
+  CHECK(inetstat.tcps_rcvoopack == oo0 && inetstat.tcps_sndrexmitpack == rx0,
+        "%u segments out of order, %u resent, on a path that loses nothing",
+        inetstat.tcps_rcvoopack - oo0, inetstat.tcps_sndrexmitpack - rx0);
+  close_pair(c, s);
+}
+
 int main(void)
 {
   int e;
@@ -1115,6 +1169,7 @@ int main(void)
   test_options();
   test_autotune();
   test_rcvbuf();
+  test_window_room();
   test_paws();
   test_old_peer();
   test_sack_blocks();
