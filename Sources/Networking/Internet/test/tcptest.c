@@ -348,6 +348,7 @@ static unsigned count_all(void)
  * millisecond, the sender keeping its ring full.  Returns the ms taken
  * (0 if it did not finish in limit_ms), and checks every byte. */
 static uint8_t *pattern;
+static unsigned bulk_got;
 static uint32_t bulk(int c, int s, unsigned total, uint32_t limit_ms)
 {
   static uint8_t in[1 << 20];
@@ -382,6 +383,7 @@ static uint32_t bulk(int c, int s, unsigned total, uint32_t limit_ms)
 #endif
   }
   CHECK(same, "bulk: the bytes that arrived are not what was sent");
+  bulk_got = got;
   return got == total ? now_ms - start : 0;
 }
 
@@ -738,6 +740,118 @@ static void test_limited_transmit(void)
   close_pair(c, s);
 }
 
+/* --- step 3: RFC 6298 timers, RFC 5681, CUBIC -------------------------------------- */
+
+static uint32_t syn_times[4];
+static unsigned nsyn;
+static bool drop_first_syn(const seg_t *s)
+{
+  if (s->dir == 0 && (s->flags & TH_SYN) != 0) {
+    if (nsyn < 4)
+      syn_times[nsyn] = now_ms;
+    if (nsyn++ == 0)
+      return true;
+  }
+  return false;
+}
+static unsigned first_flight;
+static uint32_t flight_start;
+static void count_first_flight(const seg_t *s)
+{
+  if (s->dir == 0 && s->len != 0 && now_ms == flight_start)
+    first_flight++;
+}
+
+static void test_rto(void)
+{
+  int      c, s, e;
+  tcpcb_t *tp;
+
+  /* A lost SYN is resent after RFC 6298's 1 s; the connection starts
+   * with one segment (RFC 5681 3.1). */
+  path(5, 0, 0);
+  nsyn = 0;
+  drop_hook = drop_first_syn;
+  CHECK(connect_pair(&c, &s, 1100), "connect after a lost SYN");
+  drop_hook = NULL;
+  CHECK(nsyn == 2 && syn_times[1] - syn_times[0] == 1000, "the SYN resent after %u ms (1000 wanted)",
+        nsyn >= 2 ? syn_times[1] - syn_times[0] : 0);
+  tp = socktab[c]->tcb;
+  CHECK(tp->snd_cwnd == tcp_smss(tp), "cwnd %u after a lost SYN (one segment, %u)", tp->snd_cwnd, tcp_smss(tp));
+  close_pair(c, s);
+
+  /* On a 2 ms path the RTO comes down to its floor, 200 ms. */
+  path(1, 0, 0);
+  CHECK(connect_pair(&c, &s, 20), "connect");
+  CHECK(bulk(c, s, 200000, 2000) != 0, "200 KB");
+  tp = socktab[c]->tcb;
+  CHECK(tp->t_rxtcur == 200, "RTO %u ms on a 2 ms path (200 wanted)", tp->t_rxtcur);
+  close_pair(c, s);
+
+  /* The initial window is ten segments (RFC 6928). */
+  path(50, 0, 0);
+  CHECK(connect_pair(&c, &s, 200), "connect");
+  tp = socktab[c]->tcb;
+  first_flight = 0;
+  flight_start = now_ms;
+  seen_hook = count_first_flight;
+  sw(Socket_Write, c, (long)pattern, 100000, 0, 0, &e);
+  seen_hook = NULL;
+  CHECK(first_flight == 10, "%u segments in the first flight (10 wanted)", first_flight);
+  pump(2000);
+  close_pair(c, s);
+}
+
+/* TCP_CONGESTION, both numbers. */
+static void test_cc_option(void)
+{
+  int  c, s, e, len;
+  char name[16];
+
+  path(5, 0, 0);
+  CHECK(connect_pair(&c, &s, 50), "connect");
+  len = sizeof name;
+  sw(Socket_Getsockopt, c, IPPROTO_TCP, TCP_CONGESTION, (long)name, (long)&len, &e);
+  CHECK(e == 0 && strcmp(name, "cubic") == 0, "default %s (cubic wanted), error %d", name, e);
+  sw(Socket_Setsockopt, c, IPPROTO_TCP, TCP_CONGESTION_BSD, (long)"NewReno", 8, &e);
+  CHECK(e == 0, "set newreno: %d", e);
+  len = sizeof name;
+  sw(Socket_Getsockopt, c, IPPROTO_TCP, TCP_CONGESTION, (long)name, (long)&len, &e);
+  CHECK(e == 0 && strcmp(name, "newreno") == 0 && len == 8, "now %s (%d)", name, len);
+  sw(Socket_Setsockopt, c, IPPROTO_TCP, TCP_CONGESTION, (long)"vegas", 6, &e);
+  CHECK(e == ENOENT, "an unknown name: %d (ENOENT wanted)", e);
+  close_pair(c, s);
+}
+
+/* A 20 Mbit/s bottleneck, 100 ms round trip, a queue a third of the path:
+ * after each loss NewReno climbs back a segment a round trip, CUBIC on its
+ * curve.  Bytes delivered in 30 s. */
+static unsigned cc_run(const char *cc, unsigned *losses)
+{
+  int      c, s, e;
+  unsigned t0 = tail_drops;
+
+  path(50, 2500, 80000);
+  CHECK(connect_pair(&c, &s, 200), "connect");
+  sw(Socket_Setsockopt, c, IPPROTO_TCP, TCP_CONGESTION, (long)cc, (long)strlen(cc) + 1, &e);
+  (void)bulk(c, s, 60u << 20, 30000);
+  *losses = tail_drops - t0;
+  close_pair(c, s);
+  path(5, 0, 0);
+  pump(2000);
+  return bulk_got;
+}
+static void test_cubic(void)
+{
+  unsigned lr, lc, reno = cc_run("newreno", &lr), cubic = cc_run("cubic", &lc);
+
+  printf("30 s at 20 Mbit/s, 100 ms: NewReno %.2f MB/s (%u dropped at the queue), CUBIC %.2f MB/s (%u); "
+         "the link 2.5\n", reno / 30e6, lr, cubic / 30e6, lc);
+  CHECK(lr > 0 && lc > 0, "both met the queue's limit");
+  CHECK(cubic > reno + reno / 20, "CUBIC (%u) should beat NewReno (%u) by 5%%", cubic, reno);
+  CHECK(cubic > 2500u * 30000u * 8 / 10, "CUBIC should use 80%% of the link: %u", cubic);
+}
+
 int main(void)
 {
   int e;
@@ -762,6 +876,9 @@ int main(void)
   test_sack_blocks();
   test_sack_recovery();
   test_limited_transmit();
+  test_rto();
+  test_cc_option();
+  test_cubic();
 
   sw(Socket_Close, listener, 0, 0, 0, 0, &e);
   pump(70000);

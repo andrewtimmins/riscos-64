@@ -107,15 +107,16 @@ static const uint8_t tcp_outflags[] = {
 #define TCPT_NTIMERS    5
 #define TCPTV_MSL       30000u
 #define TCPTV_SRTTBASE  0u
-#define TCPTV_RTOBASE   3000u
+#define TCPTV_RTOBASE   1000u           /* RFC 6298 2.1: 1 s before any measurement */
+#define TCPTV_RTOSYN    3000u           /* 5.7: 3 s once data flows, if a SYN was resent */
 #define TCPTV_PERSMIN   5000u
 #define TCPTV_PERSMAX   60000u
 #define TCPTV_KEEP_INIT 75000u
 #define TCPTV_KEEP_IDLE (120u * 60u * 1000u)
 #define TCPTV_KEEPINTVL 75000u
 #define TCPTV_KEEPCNT   8u
-#define TCPTV_MIN       1000u
-#define TCPTV_REXMTMAX  64000u
+#define TCPTV_MIN       200u            /* as Linux and FreeBSD (RFC 6298 2.4 says 1 s) */
+#define TCPTV_REXMTMAX  60000u          /* 2.5: at least 60 s */
 #define TCPTV_DELACK    200u            /* PR_FASTHZ's 200 ms */
 #define TCP_MAXRXTSHIFT 12
 
@@ -144,6 +145,14 @@ static bool tcp_do_rfc1323 = true;     /* window scaling and timestamps */
 static bool tcp_do_autorcvbuf = true, tcp_do_autosndbuf = true;
 static bool tcp_do_sack = true;        /* RFC 2018 */
 
+/* Congestion control: NewReno's growth (RFC 5681) or CUBIC's (RFC 9438),
+ * the default for new connections set by *InetTCP, each connection's by
+ * TCP_CONGESTION. */
+enum { CC_NEWRENO, CC_CUBIC };
+static const char *const cc_names[] = { "newreno", "cubic" };
+static unsigned tcp_cc_default = CC_CUBIC;
+#define TCP_IW_BYTES 14600u             /* RFC 6928: min(10 SMSS, max(2 SMSS, 14600)) */
+
 /* tcp_var.h */
 #define TF_ACKNOW      0x0001u
 #define TF_DELACK      0x0002u
@@ -155,6 +164,7 @@ static bool tcp_do_sack = true;        /* RFC 2018 */
 #define TF_RCVD_TSTMP  0x0100u         /* the peer's SYN did */
 #define TF_SACK_PERMIT 0x0200u         /* both ends do SACK (RFC 2018) */
 #define TF_RECOVERY    0x0400u         /* in fast recovery, to snd_recover */
+#define TF_SYNRXT      0x0800u         /* a SYN of ours was resent */
 
 #define TCP_RTT_SHIFT    3             /* srtt is kept in ms scaled by 8 (alpha 1/8) */
 #define TCP_RTTVAR_SHIFT 2             /* rttvar by 4 (beta 1/4) */
@@ -209,6 +219,10 @@ struct tcpcb {
    * (snd_recover); and the one segment tcp_output is to resend (NextSeg). */
   unsigned      scb_n;
   struct { uint32_t s, e; } scb[TCP_SCB_MAX];
+  /* congestion control */
+  uint8_t       cc_algo;
+  uint32_t      cc_acc;                /* bytes acknowledged towards the next increase */
+  uint32_t      cub_wmax, cub_epoch, cub_k, cub_origin, cub_west;   /* CUBIC: bytes, ms */
   uint32_t      sack_rxt, snd_recover;
   uint32_t      t_rxtseq;
   unsigned      t_rxtlen;
@@ -235,6 +249,7 @@ static void tcp_output(socket_t *so);
 
 static inline uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 static inline uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
+static inline uint64_t umin64(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 /* --- the timers -------------------------------------------------------------- */
 
@@ -326,6 +341,7 @@ static tcpcb_t *newtcpcb(void)
   tp->t_rxtcur = TCPTV_RTOBASE;
   tp->snd_cwnd = TCP_MAXWIN << 14;
   tp->snd_ssthresh = TCP_MAXWIN << 14;
+  tp->cc_algo = (uint8_t)tcp_cc_default;
   if (tcp_do_rfc1323) {
     tp->t_flags |= TF_REQ_SCALE | TF_REQ_TSTMP;
     while (tp->request_r_scale < TCP_MAX_WINSHIFT &&
@@ -474,8 +490,119 @@ static void tcp_mss(socket_t *so, unsigned offer)
   if (so->snd.size < mss)
     mss = so->snd.size;
   tp->t_maxseg = mss;
-  if (!in_localaddr(so->faddr))
-    tp->snd_cwnd = mss;
+}
+
+/* --- congestion control (RFC 5681, RFC 9438) --------------------------------- */
+
+/* The initial window (RFC 6928), one segment if a SYN was lost (RFC 5681 3.1). */
+static uint32_t cc_iw(const tcpcb_t *tp)
+{
+  uint32_t smss = tcp_smss(tp);
+
+  if ((tp->t_flags & TF_SYNRXT) != 0)
+    return smss;
+  return umin(10u * smss, umax(2u * smss, TCP_IW_BYTES));
+}
+
+/* The connection is established: the initial window, and RFC 6298 5.7's
+ * 3 s if a SYN went unanswered and no round trip has been measured. */
+static void cc_established(tcpcb_t *tp)
+{
+  tp->snd_cwnd = cc_iw(tp);
+  tp->cc_acc = 0;
+  tp->cub_wmax = tp->cub_epoch = 0;
+  if ((tp->t_flags & TF_SYNRXT) != 0 && tp->t_srtt == 0 && tp->t_rxtcur < TCPTV_RTOSYN)
+    tp->t_rxtcur = TCPTV_RTOSYN;
+}
+
+/* Integer cube root. */
+static uint32_t icbrt(uint64_t x)
+{
+  uint32_t lo = 0, hi = 2642245;           /* 2642245^3 < 2^64 */
+
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo + 1) / 2;
+    if ((uint64_t)mid * mid * mid <= x)
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  return lo;
+}
+
+/* CUBIC's window at t ms into the epoch (RFC 9438 4.2): C (t - K)^3 + W_max
+ * segments, C 0.4 a second cubed, in bytes. */
+static uint32_t cubic_w(const tcpcb_t *tp, uint32_t t, uint32_t smss)
+{
+  int64_t  d = (int64_t)t - (int64_t)tp->cub_k;
+  uint64_t a = (uint64_t)(d < 0 ? -d : d), off;
+
+  if (a > 100000)
+    a = 100000;                          /* 100 s: the window is at its limit by then */
+  off = a * a * a / 1000000u * smss * 2u / 5000u;
+  if (d < 0)
+    return off >= tp->cub_origin ? smss : (uint32_t)(tp->cub_origin - off);
+  return (uint32_t)umin64(tp->cub_origin + off, TCP_MAXWIN << 14);
+}
+
+/* acked new bytes, outside recovery: slow start below ssthresh, counting
+ * bytes to 2 SMSS an ACK (RFC 3465, RFC 5681 3.1); above it NewReno's
+ * SMSS a round trip (bytes counted to cwnd) or CUBIC's curve, never below
+ * what Reno would have (the Reno-friendly region, 4.3). */
+static void cc_ack(tcpcb_t *tp, uint32_t acked)
+{
+  uint32_t cw = tp->snd_cwnd, smss = tcp_smss(tp), now = inet_ms();
+
+  if (cw < tp->snd_ssthresh) {
+    cw += umin(acked, 2u * smss);
+    tp->snd_cwnd = umin(cw, TCP_MAXWIN << 14);
+    return;
+  }
+  if (tp->cc_algo != CC_CUBIC) {
+    tp->cc_acc += acked;
+    if (tp->cc_acc >= cw) {
+      tp->cc_acc -= cw;
+      tp->snd_cwnd = umin(cw + smss, TCP_MAXWIN << 14);
+    }
+    return;
+  }
+  if (tp->cub_epoch == 0) {
+    /* A new epoch (4.2): the curve from cwnd now to W_max. */
+    tp->cub_epoch = now != 0 ? now : 1u;
+    tp->cc_acc = 0;
+    tp->cub_west = cw;
+    if (tp->cub_wmax > cw) {
+      tp->cub_k = icbrt((uint64_t)(tp->cub_wmax - cw) * 2500000000u / smss);
+      tp->cub_origin = tp->cub_wmax;
+    } else {
+      tp->cub_k = 0;
+      tp->cub_origin = cw;
+    }
+  }
+  {
+    uint32_t t = now - tp->cub_epoch, rtt = tp->t_srtt >> TCP_RTT_SHIFT;
+    uint32_t target = cubic_w(tp, t + rtt, smss);
+    uint32_t alpha = tp->cub_west >= tp->cub_wmax ? 1000u : 529u;   /* 3(1-b)/(1+b) */
+
+    /* Reno's estimate: alpha SMSS a round trip (4.3). */
+    tp->cub_west += (uint32_t)((uint64_t)alpha * acked * smss / 1000u / cw);
+    if (cubic_w(tp, t, smss) < tp->cub_west) {
+      tp->snd_cwnd = umin(umax(cw, tp->cub_west), TCP_MAXWIN << 14);
+      return;
+    }
+    if (target < cw)
+      target = cw;
+    else if (target > cw + cw / 2)
+      target = cw + cw / 2;
+    /* (target - cwnd) / cwnd SMSS for each SMSS acknowledged (4.4, 4.5). */
+    {
+      uint32_t ncw = umax(cw / smss, 1u), incr;
+      tp->cc_acc += (uint32_t)umin64((uint64_t)(target - cw) * acked / smss, 0x7FFFFFFFu);
+      incr = tp->cc_acc / ncw;              /* bytes */
+      tp->cc_acc -= incr * ncw;
+      tp->snd_cwnd = umin(cw + incr, TCP_MAXWIN << 14);
+    }
+  }
 }
 
 /* --- tcp_output ------------------------------------------------------------- */
@@ -592,8 +719,9 @@ static void tcp_output(socket_t *so)
     return;
   /* After an idle spell longer than the RTO, slow start again. */
   idle = tp->snd_max == tp->snd_una;
-  if (idle && inet_ms() - tp->t_rcvtime >= tp->t_rxtcur)
-    tp->snd_cwnd = tcp_smss(tp);
+  if (idle && inet_ms() - tp->t_rcvtime >= tp->t_rxtcur &&
+      TCPS_HAVEESTABLISHED(tp->t_state))
+    tp->snd_cwnd = umin(tp->snd_cwnd, cc_iw(tp));   /* RFC 5681 4.1's restart window */
   snd_autotune(so, tp);
 again:
   sendalot = false;
@@ -993,12 +1121,21 @@ static void sack_output(socket_t *so)
   }
 }
 
-/* Congestion: ssthresh from what is in flight (RFC 5681 (4)). */
+/* Congestion: ssthresh from what is in flight, halved (RFC 5681 (4)) or,
+ * for CUBIC, times beta 0.7 (RFC 9438 4.6), whose W_max (4.7, with fast
+ * convergence) is where the next epoch's curve flattens. */
 static void cc_cong_event(tcpcb_t *tp)
 {
   uint32_t flight = tp->snd_max - tp->snd_una, smss = tcp_smss(tp);
 
-  tp->snd_ssthresh = umax(flight / 2, 2 * smss);
+  if (tp->cc_algo == CC_CUBIC) {
+    uint32_t cw = tp->snd_cwnd;
+    tp->cub_wmax = cw < tp->cub_wmax ? (uint32_t)((uint64_t)cw * 17 / 20) : cw;
+    tp->cub_epoch = 0;
+    tp->snd_ssthresh = umax((uint32_t)((uint64_t)flight * 7 / 10), 2 * smss);
+  } else
+    tp->snd_ssthresh = umax(flight / 2, 2 * smss);
+  tp->cc_acc = 0;
 }
 
 /* Three duplicate ACKs, or SACKs that say snd_una is lost: fast
@@ -1214,7 +1351,36 @@ void tcp_detach(socket_t *so)
   so->tcb = NULL;
 }
 
-/* tcp_ctloutput.  TCP_NODELAY: no Nagle (TF_NODELAY). */
+/* tcp_ctloutput.  TCP_NODELAY: no Nagle (TF_NODELAY).  TCP_CONGESTION: the
+ * connection's congestion control by name (Linux's number and FreeBSD's). */
+static int tcp_cc_lookup(const void *val, long len)
+{
+  char n[16];
+  long i;
+
+  for (i = 0; i < len && i < (long)sizeof n - 1 && ((const char *)val)[i] != 0; i++) {
+    char ch = ((const char *)val)[i];
+    n[i] = ch >= 'A' && ch <= 'Z' ? (char)(ch + 32) : ch;
+  }
+  n[i] = 0;
+  if (strcmp(n, "cubic") == 0)
+    return CC_CUBIC;
+  if (strcmp(n, "newreno") == 0 || strcmp(n, "reno") == 0)
+    return CC_NEWRENO;
+  return -1;
+}
+
+/* *InetTCP: the defaults for new connections. */
+const char *tcp_cc_default_name(void) { return cc_names[tcp_cc_default]; }
+int tcp_cc_set_default(const char *name)
+{
+  int cc = tcp_cc_lookup(name, (long)strlen(name));
+  if (cc < 0)
+    return -1;
+  tcp_cc_default = (unsigned)cc;
+  return 0;
+}
+
 int tcp_setopt(socket_t *so, int name, const void *val, long len)
 {
   tcpcb_t *tp = so->tcb;
@@ -1230,6 +1396,18 @@ int tcp_setopt(socket_t *so, int name, const void *val, long len)
     else
       tp->t_flags &= ~TF_NODELAY;
     return 0;
+  case TCP_CONGESTION:
+  case TCP_CONGESTION_BSD: {
+    int cc = tcp_cc_lookup(val, len);
+    if (cc < 0)
+      return ENOENT;
+    if (tp->cc_algo != (uint8_t)cc) {
+      tp->cc_algo = (uint8_t)cc;
+      tp->cub_wmax = tp->cub_epoch = 0;
+      tp->cc_acc = 0;
+    }
+    return 0;
+  }
   default:
     return ENOPROTOOPT;
   }
@@ -1246,6 +1424,19 @@ int tcp_getopt(socket_t *so, int name, void *val, int *len)
     *len = 4;
     *(int *)val = (tp->t_flags & TF_NODELAY) != 0;
     return 0;
+  case TCP_CONGESTION:
+  case TCP_CONGESTION_BSD: {
+    const char *n = cc_names[tp->cc_algo];
+    int l = (int)strlen(n) + 1;
+    if (*len <= 0)
+      return EINVAL;
+    if (l > *len)
+      l = *len;
+    memcpy(val, n, (size_t)l - 1);
+    ((char *)val)[l - 1] = 0;
+    *len = l;
+    return 0;
+  }
   default:
     return ENOPROTOOPT;
   }
@@ -1282,7 +1473,6 @@ static bool tcp_timers(socket_t *so, int timer)
     break;
 
   case TCPT_REXMT: {
-    unsigned win;
     if (++tp->t_rxtshift > TCP_MAXRXTSHIFT) {
       tp->t_rxtshift = TCP_MAXRXTSHIFT;
       inetstat.tcps_timeoutdrop++;
@@ -1308,12 +1498,14 @@ static bool tcp_timers(socket_t *so, int timer)
     tp->scb_n = 0;
     tp->snd_recover = tp->snd_max;
     tp->sack_rxt = tp->snd_una;
-    /* Slow start from one segment, ssthresh half the window. */
-    win = umin(tp->snd_wnd, tp->snd_cwnd) / 2 / tcp_smss(tp);
-    if (win < 2)
-      win = 2;
+    /* Slow start from one segment (RFC 5681 (5)); ssthresh from what
+     * was in flight at the first timeout, not lowered again by the next
+     * (RFC 5681 (4) and its note). */
+    if (tp->t_state < TCPS_ESTABLISHED)
+      tp->t_flags |= TF_SYNRXT;
+    else if (tp->t_rxtshift == 1)
+      cc_cong_event(tp);
     tp->snd_cwnd = tcp_smss(tp);
-    tp->snd_ssthresh = win * tcp_smss(tp);
     tp->t_dupacks = 0;
     tcp_output(so);
     break;
@@ -1889,6 +2081,7 @@ findpcb:
       else
         tp->t_flags |= TF_ACKNOW;
       tp->t_state = TCPS_ESTABLISHED;
+      cc_established(tp);
     } else {
       /* A simultaneous open. */
       tp->t_flags |= TF_ACKNOW;
@@ -2027,6 +2220,7 @@ checkseq:
       goto dropwithreset;
     inetstat.tcps_connects++;
     tp->t_state = TCPS_ESTABLISHED;
+    cc_established(tp);
     soisconnected(so);
     if (tlen == 0 && (tiflags & TH_FIN) == 0)
       (void)tcp_reass(so, 0, NULL, 0, 0);
@@ -2111,14 +2305,10 @@ process_ACK:
   if (acked == 0)
     goto step6;
   /* Open the congestion window: by a segment for each ACK below
-   * ssthresh (slow start), by about a segment a window above it
+   * ssthresh (slow start), then by NewReno's or CUBIC's rule
    * (congestion avoidance); not while recovering. */
-  if ((tp->t_flags & TF_RECOVERY) == 0) {
-    uint32_t cw = tp->snd_cwnd, incr = tcp_smss(tp);
-    if (cw > tp->snd_ssthresh)
-      incr = incr * incr / cw;
-    tp->snd_cwnd = umin(cw + incr, TCP_MAXWIN << 14);
-  }
+  if ((tp->t_flags & TF_RECOVERY) == 0)
+    cc_ack(tp, acked);
   if (acked > so->snd.count) {
     tp->snd_wnd -= so->snd.count;
     ring_drop(&so->snd, so->snd.count);
