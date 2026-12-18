@@ -48,10 +48,14 @@ import purepy  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
-import r64home  # noqa: E402
-CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(r64home.ports_cache(TREE),
-                                                          "debian-trixie-arm64")
+# On a machine the App Store gives MKDEBAPP_CACHE and there is no tree:
+# r64home (Tools/build) is the build machine's only (a card's !AppStore
+# stopped at "import r64home", 18/12/2026).
+CACHE = os.environ.get("MKDEBAPP_CACHE")
+if not CACHE:
+    sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
+    import r64home  # noqa: E402
+    CACHE = os.path.join(r64home.ports_cache(TREE), "debian-trixie-arm64")
 IDX = os.path.join(CACHE, "index")
 MIRROR = os.environ.get("DEBIAN_MIRROR", "https://deb.debian.org/debian")
 SECURITY = os.environ.get("DEBIAN_SECURITY", "https://deb.debian.org/debian-security")
