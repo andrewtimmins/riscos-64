@@ -240,9 +240,9 @@ int main(int argc, char *argv[])
     check(strstr(body, "#7 ") != NULL && strstr(body, "#8 ") == NULL, "the backtrace's top eight frames");
     check(strstr(body, "Modules list MD5:** ") != NULL, "the modules list's MD5");
     check(strstr(body, "andy") == NULL && strstr(body, "hunter2") == NULL, "the body is redacted as the report is");
-    n = report_issue_url("andrewtimmins/riscos-64-releases", title, body, "", 6144, url, sizeof url, &cut);
+    n = report_issue_url("andrewtimmins/riscos-64", title, body, "", 6144, url, sizeof url, &cut);
     check(!cut && n == strlen(url) && n <= 6144, "the summary fits in 6 KB");
-    check(strstr(url, "https://github.com/andrewtimmins/riscos-64-releases/issues/new?title=Crash%3A%20TestProg%20stopped%3A") == url,
+    check(strstr(url, "https://github.com/andrewtimmins/riscos-64/issues/new?title=Crash%3A%20TestProg%20stopped%3A") == url,
           "the address and the title, percent-encoded");
     check(strstr(url, "&labels=crash") != NULL && strstr(url, "&body=") != NULL && strchr(url, ' ') == NULL &&
           strchr(url, '\n') == NULL && strstr(url, "%0A") != NULL, "body encoded, newlines as %0A, label crash");

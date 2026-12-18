@@ -1013,11 +1013,11 @@ static void sys(void)
   snprintf(m.build, sizeof m.build, "b4b20258b0ab-20261218031500");
   snprintf(m.board, sizeof m.board, "BCM2837");
   m.mode = m.saved_mode = 1;
-  snprintf(m.repo, sizeof m.repo, "andrewtimmins/riscos-64-releases");
+  snprintf(m.repo, sizeof m.repo, "andrewtimmins/riscos-64");
   snprintf(m.saved_repo, sizeof m.saved_repo, "%s", m.repo);
   shot("system-update", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
   CHECK(showed("b4b20258b0ab-20261218031500") && showed("Check now") && showed("Not checked yet.") &&
-        showed("Install update from file...") && showed("andrewtimmins/riscos-64-releases"));
+        showed("Install update from file...") && showed("andrewtimmins/riscos-64"));
   m.state = SY_UP_FOUND;
   snprintf(m.status, sizeof m.status, "An update is available: c0ffee-20261219120000 (Fixes).");
   m.mode = 2;
