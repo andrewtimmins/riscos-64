@@ -203,6 +203,27 @@ int main(int argc, char *argv[])
     T(&l, "Caps a, Shift Caps a", K({ 0x04, 0, 1 }, { 0x04, S, 1 }), 'A', 'a');
     T(&l, "AltGr-a Caps (ae pair)", K({ 0x04, A, 1 }), 0xC6);
     T(&l, "Ctrl-AltGr-4 is the desktop's", K({ 0x21, A | C, 0 }), '4');
+    T(&l, "Shift-2", K({ 0x1F, S, 0 }), '"');
+    T(&l, "Shift-'", K({ 0x34, S, 0 }), '@');
+    T(&l, "# (ISO key by Return), Shift-#", K({ 0x32, 0, 0 }, { 0x32, S, 0 }), '#', '~');
+    /* The default (Andy, 18/12/2026) is UK: the built-in table, used
+     * when no layout file is read, must be this file's alone and Shift
+     * levels and its keyboard number (CMOS unset is country 1, UK). */
+    {
+      kl_layout_t d;
+      kl_default(&d);
+      if (d.keyboard != l.keyboard || d.keyboard != 1 || strcmp(d.name, l.name) != 0) {
+        printf("FAIL default is %s (%d), UK file %s (%d)\n", d.name, d.keyboard, l.name, l.keyboard);
+        failures++;
+      }
+      for (unsigned u = 0; u < KL_KEYS; u++)
+        for (unsigned v = 0; v < 2; v++)
+          if (d.key[u].level[v] != 0 && d.key[u].level[v] != l.key[u].level[v]) {
+            printf("FAIL default key %02X level %u: %X, UK file %X\n", u, v,
+                   (unsigned)d.key[u].level[v], (unsigned)l.key[u].level[v]);
+            failures++;
+          }
+    }
   }
   if (load(argv[1], "UKExtended", &l)) {
     T(&l, "AltGr-e", K({ 0x08, A, 0 }), 0xE9);
