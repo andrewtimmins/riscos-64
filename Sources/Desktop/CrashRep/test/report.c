@@ -152,6 +152,13 @@ int main(int argc, char *argv[])
   check(strstr(out, "TestLegacy      0.01") != NULL && strstr(out, "Task Manager") != NULL,
         "the modules and tasks are listed");
   check(strstr(out, "MD5 0123456789abcdef") != NULL, "the kernel file's MD5 is there");
+  {
+    char name[64], how[200];
+
+    report_row(out, msg, name, sizeof name, how, sizeof how);
+    check(strcmp(name, "TestProg") == 0 && strcmp(how, "A fault it did not handle (SIGSEGV)") == 0,
+          "a program fault's row in the list: the program and how, in short");
+  }
 
   /* A module fault. */
   memset(&r, 0, sizeof r);
@@ -169,6 +176,13 @@ int main(int argc, char *argv[])
   check(strstr(out, "TestLegacy+&568") != NULL && strstr(out, "&0000000000000008") != NULL,
         "the module's offset and the address");
   check(strstr(out, "Backtrace") == NULL, "no backtrace is claimed for a module");
+  {
+    char name[64], how[200];
+
+    report_row(out, msg, name, sizeof name, how, sizeof how);
+    check(strcmp(name, "TestLegacy") == 0 && strcmp(how, "Had a fault, and was stopped and started again") == 0,
+          "a module fault's row: the module and what happened to it");
+  }
   report_summary(&r, msg, line, sizeof line);
   check(strcmp(line, "The module TestLegacy had a fault, and was stopped and started again") == 0,
         "the summary line");
@@ -206,6 +220,13 @@ int main(int argc, char *argv[])
   report_write(&facts, msg, out, sizeof out);
   check(strstr(out, "The computer restarted after a problem") != NULL &&
         strstr(out, "watchdog: no progress") != NULL, "the last boot's stop is reported with its text");
+  {
+    char name[64], how[200];
+
+    report_row(out, msg, name, sizeof name, how, sizeof how);
+    check(name[0] == '\0' && strcmp(how, "The computer restarted after a problem") == 0,
+          "the last start's row names no program and says what happened");
+  }
 
   /* A GitHub issue from the program fault's report (written again). */
   {
