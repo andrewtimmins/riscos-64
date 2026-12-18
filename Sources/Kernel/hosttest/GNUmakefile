@@ -132,7 +132,7 @@ clean:
 # c.blockcache unchanged, with stand-ins for the kernel calls (bcstub/) and
 # the real headers for the rest (work/bcinc); BCHOST_NO_ASM on c.blockcache
 # only (bcstub/thread.h).  The -tsan one under setarch -R.
-BCH     := area block blockcache clock kmessages log memmap mutex oserror output pagecache \
+BCH     := area block blockcache clock kmessages log memmap mutex oserror output pagecache blockstream \
            pages reclaim spinlock waitq
 BCSRC   := bctest.c bcstub/bchost.c ../c/blockcache ../h/blockcache $(wildcard bcstub/*.h)
 BCFLAGS := -std=c11 -g -Wall -Wextra -iquote bcstub -iquote work/bcinc
