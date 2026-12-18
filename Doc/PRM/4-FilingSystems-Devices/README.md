@@ -51,6 +51,7 @@ entry).
 | 25 | [Power](25-Power.md) | CPUPerf and power modes, Portable (battery, lid, sleep) |
 | 30 | [Wi-Fi](30-WiFi.md) | WiFi module SWIs (&81CC0), the general supplicant, hotspot |
 | 31 | [Bluetooth](31-Bluetooth.md) | Bluetooth module SWIs (&81DC0), profiles, A2DP |
+| 32 | [Keyboard layouts](32-Keyboard.md) | InternationalKeyboard: layouts as files, dead keys, *Keyboard, IntKey SWIs (&83580), the Keyboard page |
 
 ## What has full register-level entries
 
