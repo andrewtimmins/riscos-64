@@ -51,7 +51,7 @@ The Pi 3 (`pi3`, `Images/BCM2837/work/kernel8.img`) and Pi 5 (`pi5`, `Images/BCM
 
 ### What a card image has without the long ports build
 
-A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the Linux and Windows applications, the native compiler in `$.Developer`) are left out and listed as PENDING. To make them, run `gmake ports` in `Ports` first (many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
+A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the Linux and Windows applications, the native compiler in `$.Developer`) are left out and listed as PENDING. To make them, run `./build ports-all` first (every port and the package repository: many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
 
 ## Where things go
 
@@ -63,6 +63,7 @@ The build keeps what is not part of the tree in one place, `RISCOS64_HOME`, by d
 | `ports-cache` | source releases the ports download | `PORTS_CACHE` |
 | `Reference` | RISC OS Open's HardDisc4 5.30, for the card images (`./build reference`) | `REFERENCE_DIR` |
 | `toolchain-build` | the source build of the toolchain; delete it afterwards | |
+| `tools-venv` | a Python venv with meson 1.11 or later, which the ports need and most distributions do not have yet (`./build tools-venv`; `./build image` and `./build ports-all` make it when needed) | `RISCOS64_TOOLS_VENV` |
 
 The few ports a board needs (FreeRDP for the RDP server and `!Remote`, SANE for `!Scan`, with OpenSSL, zlib, libpng and libjpeg) are built in the tree's `Ports/work` the first time, which takes about 2 GB, most of it OpenSSL's build. If another tree has built them already, `PORTSWORK=<that tree>/Ports/work ./build pinebook` uses them as they are.
 
@@ -81,6 +82,8 @@ Products stay in the tree, in each component's `work` folder (git ignores them).
 **The compiler fails to start, naming `libisl.so.23` or `libmpc.so.3`.** The prebuilt compiler uses the host's copies of these libraries: install the packages `./build doctor` names. It also needs glibc 2.38 or later (Debian 13, Ubuntu 24.04, Fedora 39 or later); on anything older use `--source`.
 
 **`mkpkg: ... unshare: write failed /proc/self/uid_map: Operation not permitted`.** The ports need unprivileged user namespaces: see "What you need" above.
+
+**`env: 'meson': No such file or directory`** (from `Ports/mkpkg` or `mkrepo`). The ports need meson 1.11 or later. Run `./build tools-venv`; `Ports/mkpkg` puts the venv's `bin` first on `PATH` by itself, so `gmake ports` in `Ports` works afterwards too.
 
 **`needs about N GB free`.** The build checks before it starts. Free some space, or set `BUILD_IGNORE_SPACE=1` if you know better.
 
