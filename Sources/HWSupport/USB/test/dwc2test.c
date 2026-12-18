@@ -41,6 +41,10 @@
 #include "usbdi.h"
 #include "usbhc.h"
 
+/* c.usb's count of finished transfers for the silent-interrupt check,
+ * which c.hcd adds to (9cf107bb7). */
+volatile unsigned long usb_dwc_done;
+
 /* The routines under their DWC names (c.hcd renames them). */
 void dwc2_pipe_init(usbd_pipe_t *pipe);
 int  dwc2_enqueue(usbd_xfer_t *xfer);
