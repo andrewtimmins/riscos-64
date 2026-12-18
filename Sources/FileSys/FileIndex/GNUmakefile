@@ -84,7 +84,12 @@ $(OBJ)/sdkinc/pagewords.h: $(CONFIGURE)/h/pagewords
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
 
-SDK_HEADERS := $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(OBJ)/sdkinc/calc.h \
+# KernelLib's h.alphabet, header only.
+$(OBJ)/sdkinc/alphabet.h: $(KERNELLIB)/h/alphabet
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+
+SDK_HEADERS := $(OBJ)/sdkinc/alphabet.h $(OBJ)/sdkinc/fileindex.h $(OBJ)/sdkinc/searchpanel.h $(OBJ)/sdkinc/calc.h \
                $(OBJ)/sdkinc/recent.h $(OBJ)/sdkinc/pagewords.h $(OBJ)/sdkinc/searchwins.h
 
 $(OBJ)/sdk/%.o: c/% $(SDK_HEADERS) $(SDK_LIBS)

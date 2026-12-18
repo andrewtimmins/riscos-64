@@ -19,23 +19,25 @@
 
 HOSTCC ?= cc
 WORK   := work
-CFLAGS := -std=c11 -D_DEFAULT_SOURCE -DNFS_HOST_TEST -O1 -g -Wall -Wextra -Werror -I$(WORK)/inc
+CFLAGS := -std=c11 -D_DEFAULT_SOURCE -DNFS_HOST_TEST -DFSNAMES_HOST -O1 -g -Wall -Wextra -Werror -I$(WORK)/inc
 
 .PHONY: all test clean
 
 all: test
 
-$(WORK)/inc/.made:
+$(WORK)/inc/.made: GNUmakefile
 	@mkdir -p $(WORK)/inc
 	ln -sf $(abspath ../h/xdr) $(WORK)/inc/xdr.h
 	ln -sf $(abspath ../h/nfsmod) $(WORK)/inc/nfsmod.h
 	ln -sf $(abspath ../../../Lib/KernelLib/h/shares) $(WORK)/inc/shares.h
+	ln -sf $(abspath ../../../Lib/KernelLib/h/vfs) $(WORK)/inc/vfs.h
+	ln -sf $(abspath ../../../Lib/KernelLib/h/fsnames) $(WORK)/inc/fsnames.h
 	printf 'typedef struct { int errnum; char errmess[252]; } _kernel_oserror;\n' > $(WORK)/inc/kernel.h
 	touch $@
 
-$(WORK)/nfs-host: c/hostmain ../c/xdr ../c/names ../../../Lib/KernelLib/c/shares ../h/xdr ../h/nfsmod | $(WORK)/inc/.made
+$(WORK)/nfs-host: c/hostmain ../c/xdr ../c/names ../../../Lib/KernelLib/c/shares ../../../Lib/KernelLib/c/fsnames ../h/xdr ../h/nfsmod $(WORK)/inc/.made
 	$(HOSTCC) $(CFLAGS) -include strings.h -o $@ -x c c/hostmain -x c ../c/xdr -x c ../c/names \
-	          -x c ../../../Lib/KernelLib/c/shares
+	          -x c ../../../Lib/KernelLib/c/shares -x c ../../../Lib/KernelLib/c/fsnames
 
 test: $(WORK)/nfs-host
 	$(WORK)/nfs-host
