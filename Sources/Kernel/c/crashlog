@@ -1,0 +1,365 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* crashlog.c: the crash records and OS_CrashLog (h.crashlog).
+ *
+ * The ring is static: nothing is allocated, at a fault or after it.  A
+ * writer takes the next sequence number with one atomic add, which gives
+ * it the slot (sequence modulo the ring), marks the slot's state odd
+ * (being written), fills it and stores its state even (the sequence
+ * twice, plus two) with release order.  A reader copies a slot only if
+ * its state is the even one for the sequence it wants, both before and
+ * after the copy; otherwise the record was overwritten (it is counted as
+ * missed) or is being written (tried again on the next call).  So a
+ * fault in a module, with the module's spinlock held and interrupts
+ * masked, writes its record at once and waits for nothing. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "cred.h"
+#include "crashlog.h"
+#include "kmessages.h"
+#include "lastwords.h"
+#include "log.h"
+#include "loginsession.h"
+#include "memcheck.h"
+#include "module.h"
+#include "process.h"
+#include "random.h"
+#include "stdio.h"
+#include "string.h"
+#include "swi.h"
+#include "swihandlers.h"
+#include "thread.h"
+
+typedef struct {
+  volatile uint64_t state;      /* 0 never; seq * 2 + 1 being written; seq * 2 + 2 kept */
+  crashlog_record_t record;
+} slot_t;
+
+static slot_t   ring[CRASHLOG_RECORDS];
+static uint64_t next_seq;       /* the last given; the first record is 1 */
+static uint64_t boot_id;
+
+static void copy(char *to, size_t size, const char *from)
+{
+  size_t n = 0;
+
+  if (from != NULL)
+    for (; n + 1 < size && from[n] != '\0'; n++)
+      to[n] = (from[n] >= ' ' && from[n] < 127) ? from[n] : '?';
+  to[n] = '\0';
+}
+
+crashlog_record_t *crashlog_begin(unsigned kind)
+{
+  uint64_t seq = __atomic_add_fetch(&next_seq, 1u, __ATOMIC_ACQ_REL);
+  slot_t  *s = &ring[seq % CRASHLOG_RECORDS];
+  uint8_t *b = (uint8_t *)&s->record;
+
+  __atomic_store_n(&s->state, seq * 2u + 1u, __ATOMIC_RELEASE);
+  for (size_t i = 0; i < sizeof s->record; i++)
+    b[i] = 0;
+  s->record.size = CRASHLOG_SIZE;
+  s->record.version = CRASHLOG_VERSION;
+  s->record.kind = kind;
+  s->record.seq = seq;
+  s->record.monotonic_ns = clock_monotonic_ns();
+  s->record.realtime_ns = clock_realtime_ns();
+  return &s->record;
+}
+
+void crashlog_done(crashlog_record_t *r)
+{
+  slot_t *s = (slot_t *)((uint8_t *)r - offsetof(slot_t, record));
+
+  __atomic_store_n(&s->state, r->seq * 2u + 2u, __ATOMIC_RELEASE);
+}
+
+void crashlog_task(crashlog_record_t *r, process_t *p, thread_t *t)
+{
+  if (p != NULL) {
+    r->task = p->id;
+    r->uid = p->cred.ruid;
+    r->session = p->login_session;
+    copy(r->task_name, sizeof r->task_name, p->name);
+    copy(r->exe, sizeof r->exe, p->exe);
+  }
+  if (t != NULL) {
+    r->thread = t->id;
+    copy(r->thread_name, sizeof r->thread_name, t->name);
+  }
+}
+
+void crashlog_frame(crashlog_record_t *r, const exception_frame_t *frame)
+{
+  uint64_t sp;
+
+  for (unsigned i = 0; i < 31; i++)
+    r->x[i] = frame->x[i];
+  r->pc = frame->elr;
+  r->lr = frame->x[30];
+  r->fp = frame->x[29];
+  r->esr = frame->esr;
+  r->far = frame->far;
+  r->spsr = frame->spsr;
+  if ((frame->spsr & 0xFu) == 0) {
+    __asm__ volatile("mrs %0, sp_el0" : "=r"(sp));
+    r->sp = sp;
+  } else
+    r->sp = (uint64_t)(uintptr_t)frame + sizeof *frame;
+}
+
+void crashlog_module(const exception_frame_t *frame, const char *title, uint64_t offset, bool hang)
+{
+  crashlog_record_t *r = crashlog_begin(hang ? CRASHLOG_MODULE_HANG : CRASHLOG_MODULE_FAULT);
+  uint64_t           base, size;
+  const char        *lr_title;
+
+  crashlog_frame(r, frame);
+  copy(r->module, sizeof r->module, title);
+  r->pc_offset = offset;
+  if (module_image_at(frame->x[30], &base, &size, &lr_title)) {
+    copy(r->lr_module, sizeof r->lr_module, lr_title);
+    r->lr_offset = frame->x[30] - base;
+  }
+  {
+    thread_t *t = thread_self();
+    if (t != NULL) {
+      r->thread = t->id;
+      copy(r->thread_name, sizeof r->thread_name, t->name);
+    }
+  }
+  copy(r->why, sizeof r->why, hang ? "held the RISC OS lock too long" : "a fault in its code");
+  crashlog_done(r);
+}
+
+void crashlog_stall(const char *why)
+{
+  crashlog_record_t *r = crashlog_begin(CRASHLOG_STALL);
+
+  copy(r->why, sizeof r->why, why);
+  crashlog_done(r);
+}
+
+/* --- OS_CrashLog --------------------------------------------------------- */
+
+static const os_error_t *bad_reason(void)
+{
+  return kernel_error(0x590, "CrashLogBadReason:Bad OS_CrashLog call");
+}
+
+static const os_error_t *bad_buffer(void)
+{
+  return kernel_error(0x591, "CrashLogBadBuffer:That buffer is not the caller's to write");
+}
+
+/* Whether the caller may see r: anyone sees a module's and the machine's
+ * (no task); a program's are its owner's, its login session's and the
+ * administrators'. */
+static bool may_see(const crashlog_record_t *r)
+{
+  process_t *me = process_self();
+
+  if (r->task == 0 || me == NULL)
+    return true;
+  return me->cred.ruid == r->uid || (r->session != 0 && login_session_of(me) == r->session) ||
+         cred_admin(me);
+}
+
+/* 0 Read: R1 the sequence to read from (the first is 1), R2 a buffer of
+ * R3 bytes (at least CRASHLOG_SIZE).  The first record kept at or after
+ * R1 that the caller may see goes in it.  Out R0 its sequence (0 none
+ * yet), R1 the sequence to ask for next, R2 how many from R1 on were
+ * overwritten before they could be read. */
+static const os_error_t *read_record(swi_t *s)
+{
+  uint64_t from = s->r[1] == 0 ? 1u : s->r[1];
+  uint64_t last = __atomic_load_n(&next_seq, __ATOMIC_ACQUIRE), missed = 0;
+  uint64_t to = s->r[2];
+
+  if (s->r[3] < CRASHLOG_SIZE || !memcheck(s, to, CRASHLOG_SIZE, true))
+    return bad_buffer();
+  if (last > CRASHLOG_RECORDS && from <= last - CRASHLOG_RECORDS) {
+    missed = last - CRASHLOG_RECORDS + 1u - from;
+    from = last - CRASHLOG_RECORDS + 1u;
+  }
+  for (; from <= last; from++) {
+    slot_t           *sl = &ring[from % CRASHLOG_RECORDS];
+    crashlog_record_t copy_of;
+    uint64_t          want = from * 2u + 2u, state = __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE);
+
+    if (state == from * 2u + 1u)
+      break;                              /* being written: next time */
+    if (state != want) {
+      missed++;                           /* overwritten already */
+      continue;
+    }
+    memcpy(&copy_of, (const void *)&sl->record, sizeof copy_of);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != want) {
+      missed++;
+      continue;
+    }
+    if (!may_see(&copy_of))
+      continue;
+    memcpy((void *)(uintptr_t)to, &copy_of, sizeof copy_of);
+    s->r[0] = from;
+    s->r[1] = from + 1u;
+    s->r[2] = missed;
+    return NULL;
+  }
+  s->r[0] = 0;
+  s->r[1] = from;
+  s->r[2] = missed;
+  return NULL;
+}
+
+/* 1 LastBoot: R1 a buffer (or 0) of R2 bytes, R3 the offset in the text
+ * to copy from.  Out R0 the text's length (0: the last boot did not end
+ * in a stop its last words kept), R1 the bytes copied. */
+static const os_error_t *last_boot(swi_t *s)
+{
+  uint64_t to = s->r[1], size = s->r[2], offset = s->r[3];
+  size_t   copied = 0, length;
+
+  if (to != 0 && size != 0 && !memcheck(s, to, size, true))
+    return bad_buffer();
+  length = lastwords_dump_copy(to != 0 ? (char *)(uintptr_t)to : NULL, (size_t)size,
+                               (size_t)offset, &copied);
+  s->r[0] = length;
+  s->r[1] = copied;
+  return NULL;
+}
+
+/* 3 Report: the calling program says it has stopped after a fault it
+ * caught itself (the translator, for the 32-bit program it runs).  R1 what
+ * happened (a line), R2 0 or a block of R3 words, its registers: for a
+ * 32-bit ARM program R0 to R15 (R4 bit 0 set), else X0 to X30, SP, PC. */
+static const os_error_t *report(swi_t *s)
+{
+  process_t         *p = process_self();
+  crashlog_record_t *r;
+  char               why[96];
+  unsigned           n = 0, words = (unsigned)s->r[3];
+  const uint64_t    *regs = (const uint64_t *)(uintptr_t)s->r[2];
+  uint32_t           regs32[16];
+
+  if (p == NULL)
+    return bad_reason();
+  if (s->r[1] != 0)
+    for (; n + 1 < sizeof why && memcheck(s, s->r[1] + n, 1, false) &&
+           *(const char *)(uintptr_t)(s->r[1] + n) >= ' ';
+         n++)
+      why[n] = *(const char *)(uintptr_t)(s->r[1] + n);
+  why[n] = '\0';
+  if ((s->r[4] & 1u) != 0) {
+    if (words > 16)
+      words = 16;
+    if (regs != NULL && !memcheck(s, s->r[2], words * 4u, false))
+      return bad_buffer();
+    if (regs != NULL)
+      memcpy(regs32, regs, words * 4u);
+  } else {
+    if (words > 33)
+      words = 33;
+    if (regs != NULL && !memcheck(s, s->r[2], words * 8u, false))
+      return bad_buffer();
+  }
+  r = crashlog_begin(CRASHLOG_PROGRAM_SAID);
+  crashlog_task(r, p, thread_self());
+  copy(r->why, sizeof r->why, why);
+  /* The file it runs, for a program that runs another (the translator):
+   * the first of its arguments that is not an option. */
+  if (p->argv_copy != NULL) {
+    const char *a = p->argv_copy, *end = p->argv_copy + p->argv_copy_size;
+    a += strnlen(a, (size_t)(end - a)) + 1;
+    while (a < end && *a == '-')
+      a += strnlen(a, (size_t)(end - a)) + 1;
+    if (a < end && *a != '\0')
+      copy(r->exe, sizeof r->exe, a);
+  }
+  if (s->r[5] != 0) {                     /* the name it goes by: its Wimp task's */
+    char name[32];
+    unsigned k = 0;
+    for (; k + 1 < sizeof name && memcheck(s, s->r[5] + k, 1, false) &&
+           *(const char *)(uintptr_t)(s->r[5] + k) >= ' ';
+         k++)
+      name[k] = *(const char *)(uintptr_t)(s->r[5] + k);
+    name[k] = '\0';
+    if (k != 0)
+      copy(r->task_name, sizeof r->task_name, name);
+  }
+  if (regs != NULL) {
+    if ((s->r[4] & 1u) != 0) {
+      r->flags |= CRASHLOG_ARM32;
+      for (unsigned i = 0; i < words; i++)
+        r->x[i] = regs32[i];
+      r->pc = words > 15 ? regs32[15] : 0;
+      r->lr = words > 14 ? regs32[14] : 0;
+      r->sp = words > 13 ? regs32[13] : 0;
+    } else {
+      for (unsigned i = 0; i < words && i < 31; i++)
+        r->x[i] = regs[i];
+      r->lr = words > 30 ? regs[30] : 0;
+      r->fp = words > 29 ? regs[29] : 0;
+      r->sp = words > 31 ? regs[31] : 0;
+      r->pc = words > 32 ? regs[32] : 0;
+    }
+  }
+  crashlog_done(r);
+  return NULL;
+}
+
+const os_error_t *swi_crash_log(swi_t *s)
+{
+  switch ((uint32_t)s->r[0]) {
+  case 0:
+    return read_record(s);
+  case 1:
+    return last_boot(s);
+  case 2: {                               /* LetGo: the last boot's report is reported */
+    process_t *p = process_self();
+    size_t     copied;
+    if (lastwords_dump_copy(NULL, 0, 0, &copied) != 0)
+      klog("crash log: the last boot's stop is reported by %s (task %u); OS_CrashLog 1 gives "
+           "nothing from now", p != NULL ? p->name : "the kernel", p != NULL ? p->id : 0u);
+    lastwords_dump_release();
+    return NULL;
+  }
+  case 3:
+    return report(s);
+  case 4:                                 /* Info */
+    if (boot_id == 0) {
+      uint64_t id = 0;
+      if (!random_bytes(&id, sizeof id) || id == 0)
+        id = clock_monotonic_ns() ^ 0x5A5A5A5A12345678ull;
+      uint64_t none = 0;
+      (void)__atomic_compare_exchange_n(&boot_id, &none, id, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE);
+    }
+    s->r[0] = __atomic_load_n(&next_seq, __ATOMIC_ACQUIRE) + 1u;
+    s->r[1] = boot_id;
+    s->r[2] = CRASHLOG_SIZE;
+    s->r[3] = CRASHLOG_RECORDS;
+    return NULL;
+  default:
+    return bad_reason();
+  }
+}
