@@ -29,7 +29,7 @@ WL_PROTO  := $(addprefix $(HOST)/wl/,wayland-protocol.o xdg-shell-protocol.o \
 .PHONY: test
 .SECONDARY:
 
-$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames h/xwm
+$(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames h/xwm h/appmenu h/portal h/dbus ../../Lib/KernelLib/h/latin1
 	@mkdir -p $(HOST)/inc
 	cp $(WL)/riscos64/wayland-version.h $@
 	cp h/keys $(HOST)/inc/keys.h
@@ -37,6 +37,10 @@ $(HOST)/inc/wayland-version.h: h/keys h/ext h/iconbar h/frames h/xwm
 	cp h/iconbar $(HOST)/inc/iconbar.h
 	cp h/frames $(HOST)/inc/frames.h
 	cp h/xwm $(HOST)/inc/xwm.h
+	cp ../../Lib/KernelLib/h/latin1 $(HOST)/inc/latin1.h
+	cp h/appmenu $(HOST)/inc/appmenu.h
+	cp h/portal $(HOST)/inc/portal.h
+	cp h/dbus $(HOST)/inc/dbus.h
 
 # Upstream's sources include "../config.h": compiled from a copy beside one.
 $(HOST)/wlsrc/src/%.c: $(WL)/upstream/src/%.c
@@ -52,7 +56,7 @@ $(HOST)/wl/%.o: $(WL)/riscos64/%.c
 	@mkdir -p $(HOST)/wl
 	$(CC_HOST) $(WL_FLAGS) -c -o $@ $<
 
-$(HOST)/server.o: c/server h/keys h/ext h/frames h/iconbar h/xwm $(HOST)/inc/wayland-version.h
+$(HOST)/server.o: c/server ../../Lib/KernelLib/h/latin1 h/keys h/ext h/frames h/iconbar h/xwm $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
@@ -76,6 +80,10 @@ $(HOST)/frames.o: c/frames h/frames h/iconbar $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
 
+$(HOST)/latin1.o: ../../Lib/KernelLib/c/latin1 ../../Lib/KernelLib/h/latin1 $(HOST)/inc/wayland-version.h
+	@mkdir -p $(HOST)
+	$(CC_HOST) $(FLAGS) -x c -c -o $@ $<
+
 $(HOST)/fakewimp.o: test/host/fakewimp.c h/xwm $(HOST)/inc/wayland-version.h
 	@mkdir -p $(HOST)
 	$(CC_HOST) $(FLAGS) -c -o $@ $<
@@ -83,7 +91,7 @@ $(HOST)/fakewimp.o: test/host/fakewimp.c h/xwm $(HOST)/inc/wayland-version.h
 # Without PIE: the server's RAM transfer buffer and window titles must be
 # below 4 GB, as on RISC OS, for a message's 32-bit word to name them.
 $(HOST)/server: $(HOST)/server.o $(HOST)/keys.o $(HOST)/keymap.o $(HOST)/ext.o $(HOST)/iconbar.o \
-                $(HOST)/frames.o \
+                $(HOST)/frames.o $(HOST)/latin1.o \
                 $(HOST)/fakewimp.o \
                 $(WL_SERVER) $(WL_PROTO)
 	$(CC_HOST) $(SAN) -no-pie -o $@ $^ $(shell pkg-config --libs libffi) -lpthread
@@ -97,5 +105,9 @@ $(HOST)/%: test/clients/%.c test/clients/wl-common.h $(WL_CLIENT) $(WL_PROTO) \
 HOST_CLIENTS := $(HOST)/wl-stress $(HOST)/wl-test $(HOST)/wl-clip $(HOST)/wl-kdedeco $(HOST)/wl-framelate $(HOST)/wl-frames $(HOST)/wl-winframe $(HOST)/wl-csd $(HOST)/wl-edge \
                 $(addprefix $(HOST)/,wl-viewport wl-fracscale wl-presentation wl-alpha)
 
+# Under each alphabet (KernelLib h.latin1): Latin1, UTF8, and UTF8 with the
+# RISC OS program a translated one, which reads and writes Latin-1.
 test: $(HOST)/server $(HOST_CLIENTS)
-	@test/host/run $(HOST)
+	@WL_FAKE_ALPHABET=101 test/host/run $(HOST)
+	@WL_FAKE_ALPHABET=111 test/host/run $(HOST)
+	@WL_FAKE_ALPHABET=111 WL_FAKE_TRANSLATED=1 test/host/run $(HOST)

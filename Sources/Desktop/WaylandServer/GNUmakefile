@@ -83,8 +83,16 @@ $(OBJ)/module.o: c/module $(OBJ)/WaylandHdr.h | libraries
 SERVER_CFLAGS := $(SDK_CFLAGS) -I$(WORK)/inc -Ih -Wno-unused-parameter
 headers:
 	$(call link_headers,$(WORK)/inc)
+	@ln -sf $(abspath $(KERNELLIB)/h/latin1) $(WORK)/inc/latin1.h
 
-$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar h/frames h/xwm h/appmenu h/dbus h/portal $(SDK_LIBS) | ports headers
+# KernelLib's Latin-1 and UTF-8 (h.latin1), compiled in on CLib as
+# Configure compiles machname: the one conversion the bridge shares with
+# the Wimp and the translator.
+$(OBJ)/sdk/latin1.o: $(KERNELLIB)/c/latin1 $(KERNELLIB)/h/latin1 $(SDK_LIBS) | ports headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SERVER_CFLAGS) -x c -c -o $@ $<
+
+$(OBJ)/sdk/%.o: c/% h/keys h/ext h/iconbar h/frames h/xwm h/appmenu h/dbus h/portal $(KERNELLIB)/h/latin1 $(SDK_LIBS) | ports headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SERVER_CFLAGS) -x c -c -o $@ $<
 
@@ -95,7 +103,7 @@ $(OBJ)/sdk/keymap.o: s/keymap Resources/Keymaps/gb
 
 SERVER_OBJS := $(OBJ)/sdk/server.o $(OBJ)/sdk/keys.o $(OBJ)/sdk/keymap.o $(OBJ)/sdk/ext.o \
                $(OBJ)/sdk/iconbar.o $(OBJ)/sdk/frames.o $(OBJ)/sdk/xwm.o \
-               $(OBJ)/sdk/appmenu.o $(OBJ)/sdk/dbus.o $(OBJ)/sdk/portal.o
+               $(OBJ)/sdk/appmenu.o $(OBJ)/sdk/dbus.o $(OBJ)/sdk/portal.o $(OBJ)/sdk/latin1.o
 $(WORK)/ServerTask: $(SERVER_OBJS) $(SDKLIB)/libwayland.a $(SDKLIB)/libffi.a $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(SERVER_OBJS) -lwayland -lffi
 

@@ -40,4 +40,10 @@ extern _kernel_oserror *_swix(int swi_no, unsigned int, ...);
 #define Wimp_SpriteOp        0x400E9
 #define Wimp_GetMenuState    0x400F4
 #define Wimp_TextOp          0x400F9
+#ifndef OS_FSControl
+#define OS_FSControl         0x29
+#endif
+#define OS_Descriptor        0x87
+#define DragASprite_Start    0x42400
+#define DragASprite_Stop     0x42401
 #endif
