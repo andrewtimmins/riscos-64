@@ -24,7 +24,7 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest
+all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest work/systest
 	./work/clicktest
 	./work/oldertest '$(PRINTDEFS)'
 	./work/archtest
@@ -37,6 +37,7 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	./work/nettest
 	@mkdir -p work/shots
 	./work/netshots
+	./work/systest
 	./work/pageshots
 	@mkdir -p work/plsprites
 	python3 ../../../../Networking/PhoneLink/App/mkapp work/plsprites/Templates work/plsprites/Sprites \
@@ -45,6 +46,40 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	SPRITES=work/plsprites python3 -I netrender work/shots
 	python3 -I ../mkres work/res > /dev/null
 	python3 -I tplrender work/res/BoardSetup/Templates work/shots boardtexts
+
+# The System page's merge (c.sysmerge) and update package (c.sysupdate).
+work/inc/sysmerge.h: ../h/sysmerge
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/sysupdate.h: ../h/sysupdate
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/aijson.h: ../../../../Desktop/AI/h/aijson
+	@mkdir -p work/inc
+	cp $< $@
+
+# SHA-256 and SHA-512 are mbedTLS's, Ed25519 dropbear's through the SFTPFS
+# module's c.curve25519, as the page has them.
+MBEDTLS  := ../../../../Lib/mbedTLS/upstream
+DROPBEAR := $(abspath ../../../../Networking/SSHServer/upstream/dropbear/src/curve25519.c)
+UP_FLAGS := -std=c11 -O1 -g -I$(MBEDTLS)/include -D_DEFAULT_SOURCE -w
+
+work/o/%.o: $(MBEDTLS)/library/%.c
+	@mkdir -p work/o
+	$(CC) $(UP_FLAGS) -c -o $@ $<
+
+work/o/curve25519.o: ../../../../Networking/SFTPFS/c/curve25519 $(DROPBEAR)
+	@mkdir -p work/o
+	$(CC) $(UP_FLAGS) -DDROPBEAR_CURVE25519_C='"$(DROPBEAR)"' -x c -c -o $@ $<
+
+UPD_OBJS := work/o/sha256.o work/o/sha512.o work/o/platform_util.o work/o/curve25519.o
+
+work/systest: systest.c ../c/sysmerge ../c/sysupdate ../../../../Desktop/AI/c/aijson work/inc/sysmerge.h \
+              work/inc/sysupdate.h work/inc/aijson.h $(UPD_OBJS)
+	$(CC) $(CFLAGS) -I$(MBEDTLS)/include -o $@ systest.c -x c ../c/sysmerge -x c ../c/sysupdate \
+	      -x c ../../../../Desktop/AI/c/aijson -x none $(UPD_OBJS)
 
 work/inc/screenfiles.h: ../h/screenfiles
 	@mkdir -p work/inc
@@ -120,8 +155,8 @@ work/inc/uipage.h: ../h/uipage
 # out here by pageshots and drawn with netrender: Scheduled jobs (c.
 # joblayout, with the Scheduler's rules, c.when).
 SCHEDULER := ../../../../Programmer/Scheduler
-PAGE_HEADERS := work/inc/secpage.h work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/raidpage.h work/inc/raid.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h work/inc/barpage.h work/inc/pinpanels.h work/inc/panelfile.h work/inc/timepage.h work/inc/syspage.h
-PAGE_SOURCES := ../c/uikit ../c/seclayout ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout ../c/raidlayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../../../../Desktop/Pinboard/c/panelfile ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout ../c/barlayout ../c/timelayout ../c/syslayout
+PAGE_HEADERS := work/inc/secpage.h work/inc/weather.h work/inc/uipage.h work/inc/qpage.h work/inc/prntpage.h work/inc/printspool.h work/inc/jobpage.h work/inc/raidpage.h work/inc/raid.h work/inc/when.h work/inc/firepage.h work/inc/inetstat.h work/inc/deskpage.h work/inc/filerpage.h work/inc/archfiles.h work/inc/pinpage.h work/inc/themepage.h work/inc/themefiles.h work/inc/sndpage.h work/inc/binpage.h work/inc/phonepage.h work/inc/devpage.h work/inc/castpage.h work/inc/barpage.h work/inc/pinpanels.h work/inc/panelfile.h work/inc/timepage.h work/inc/syspage.h work/inc/sysmerge.h
+PAGE_SOURCES := ../c/uikit ../c/seclayout ../c/prntlayout ../../../../Desktop/Printers/c/qlayout ../c/joblayout ../c/raidlayout $(SCHEDULER)/c/when ../c/firelayout ../c/desklayout ../c/filerlayout ../c/archfiles ../c/pinlayout ../../../../Desktop/Pinboard/c/weather ../../../../Desktop/Pinboard/c/panelfile ../c/themelayout ../c/themefiles ../c/sndlayout ../c/binlayout ../c/phonelayout ../../../../Networking/PhoneLink/App/c/devlayout ../c/castlayout ../c/barlayout ../c/timelayout ../c/syslayout ../c/sysmerge
 
 work/inc/pinpage.h: ../h/pinpage
 	@mkdir -p work/inc

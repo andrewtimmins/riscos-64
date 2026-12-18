@@ -982,6 +982,46 @@ static void sys(void)
   CHECK(!sy_restart_needed(&m));
   shot("system-text-user", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
   CHECK(showed("Only an administrator can change these settings."));
+
+  /* System resources: nothing dropped, then a dry run with one left out. */
+  m.admin = true;
+  m.section = SY_SEC_RESOURCES;
+  m.selected = -1;
+  snprintf(m.target, sizeof m.target, "ADFS::HardDisc.$.!Boot.Resources.!System");
+  shot("system-resources-empty", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("Drag a !System onto this page.") && showed("Nothing yet: drag a !System here"));
+  snprintf(m.source, sizeof m.source, "RAM::RamDisc0.$.New.!System");
+  m.nitems = 3;
+  m.items[0] = (sm_item_t){ SM_UPDATE, "500.Modules.CLib", 0xFFA, 609, 620, true };
+  m.items[1] = (sm_item_t){ SM_ADD, "360.Modules.NewMod", 0xFFA, -1, 150, true };
+  m.items[2] = (sm_item_t){ SM_REMOVE, "310.Modules.Gone", 0xFFA, -1, -1, false };
+  m.selected = 2;
+  shot("system-resources", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("500.Modules.CLib") && showed("6.09") && showed("6.20") && showed("1.50") && showed("Leave out") &&
+        showed("Include") && showed("2 of 3 changes will be made.  Click an entry to choose it.") && showed("Merge"));
+
+  /* Update RISC OS: what runs, an update found, an administrator's. */
+  memset(&m, 0, sizeof m);
+  m.admin = true;
+  m.section = SY_SEC_UPDATE;
+  m.percent = -1;
+  snprintf(m.version, sizeof m.version, "RISC OS 8.00 (17 Nov 2026)");
+  snprintf(m.build, sizeof m.build, "b4b20258b0ab-20261218031500");
+  snprintf(m.board, sizeof m.board, "BCM2837");
+  m.mode = m.saved_mode = 1;
+  snprintf(m.repo, sizeof m.repo, "andrewtimmins/riscos-64-releases");
+  snprintf(m.saved_repo, sizeof m.saved_repo, "%s", m.repo);
+  shot("system-update", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("b4b20258b0ab-20261218031500") && showed("Check now") && showed("Not checked yet.") &&
+        showed("Install update from file...") && showed("andrewtimmins/riscos-64-releases"));
+  m.state = SY_UP_FOUND;
+  snprintf(m.status, sizeof m.status, "An update is available: c0ffee-20261219120000 (Fixes).");
+  m.mode = 2;
+  shot("system-update-found", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("An update is available: c0ffee-20261219120000 (Fixes).") && showed("Click Set to keep these settings."));
+  snprintf(m.pending, sizeof m.pending, "An update (c0ffee-20261219120000) is being tried: it is finished when the computer next starts.");
+  shot("system-update-pending", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("An update (c0ffee-20261219120000) is being tried: it is finished when the computer next starts."));
 }
 
 /* --- Bin ------------------------------------------------------------------------ */
