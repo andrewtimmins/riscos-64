@@ -207,6 +207,60 @@ int main(int argc, char *argv[])
   check(strstr(out, "The computer restarted after a problem") != NULL &&
         strstr(out, "watchdog: no progress") != NULL, "the last boot's stop is reported with its text");
 
+  /* A GitHub issue from the program fault's report (written again). */
+  {
+    static char rep[65536], title[256], body[16384], url[65536];
+    char        note[300];
+    bool        cut;
+    size_t      n;
+
+    memset(&r, 0, sizeof r);
+    r.kind = CRASHLOG_PROGRAM_FAULT;
+    r.task = 41;
+    r.signal = 11;
+    r.esr = 0x96000045u;
+    r.pc = 0x81A2C;
+    snprintf(r.task_name, sizeof r.task_name, "TestProg");
+    snprintf(r.module, sizeof r.module, "TestProg");
+    snprintf(r.exe, sizeof r.exe, "HostFS::HardDisc4.$.Home.andy.Apps.TestProg");
+    r.frames = 12;
+    for (unsigned i = 0; i < 12; i++) {
+      r.frame[i].address = 0x8000 + i;
+      snprintf(r.frame[i].object, sizeof r.frame[i].object, "TestProg");
+    }
+    facts.rec = &r;
+    facts.lastboot = NULL;
+    facts.home = "HostFS::HardDisc4.$.Home.andy";
+    facts.user = "andy";
+    facts.kernel = "!Boot.Loader.kernel8/img  MD5 0123456789abcdef0123456789abcdef";
+    report_write(&facts, msg, rep, sizeof rep);
+    report_issue(rep, msg, title, sizeof title, body, sizeof body);
+    check(strcmp(title, "Crash: TestProg stopped: a fault it did not handle (SIGSEGV) "
+                        "(Raspberry Pi 3 Model B, kernel 01234567)") == 0, "the issue's title");
+    check(strstr(body, "#7 ") != NULL && strstr(body, "#8 ") == NULL, "the backtrace's top eight frames");
+    check(strstr(body, "Modules list MD5:** ") != NULL, "the modules list's MD5");
+    check(strstr(body, "andy") == NULL && strstr(body, "hunter2") == NULL, "the body is redacted as the report is");
+    n = report_issue_url("andrewtimmins/riscos-64-releases", title, body, "", 6144, url, sizeof url, &cut);
+    check(!cut && n == strlen(url) && n <= 6144, "the summary fits in 6 KB");
+    check(strstr(url, "https://github.com/andrewtimmins/riscos-64-releases/issues/new?title=Crash%3A%20TestProg%20stopped%3A") == url,
+          "the address and the title, percent-encoded");
+    check(strstr(url, "&labels=crash") != NULL && strstr(url, "&body=") != NULL && strchr(url, ' ') == NULL &&
+          strchr(url, '\n') == NULL && strstr(url, "%0A") != NULL, "body encoded, newlines as %0A, label crash");
+    /* The full report does not fit: cut at a line, with the note. */
+    snprintf(note, sizeof note, "\n\nFull report attached: drag the file onto this issue.");
+    n = report_issue_url("o/r", title, rep, note, 3000, url, sizeof url, &cut);
+    check(cut && n <= 3000 && n > 2500 && n == strlen(url) && strstr(url, "Full%20report%20attached") != NULL,
+          "a body over the cap is cut at a line to fit and says the full report is attached");
+    n = report_issue_url("o/r", title, rep, note, 200, url, sizeof url, &cut);
+    check(cut && strstr(url, "&labels=crash") != NULL, "a tiny cap still gives a whole address");
+    {
+      char enc[256];
+      bool c2;
+      report_issue_url("o/r", "a b&c=d/é", "", "", 100000, enc, sizeof enc, &c2);
+      check(strstr(enc, "title=a%20b%26c%3Dd%2F%C3%A9&body=") != NULL, "reserved and UTF-8 bytes are encoded");
+    }
+  }
+
   /* MD5, RFC 1321 A.5. */
   {
     static const char *const in[] = { "", "a", "abc", "message digest", "abcdefghijklmnopqrstuvwxyz",
