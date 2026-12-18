@@ -16,6 +16,13 @@
 # map and plain rows, and c.putscalev's NEON rows, against row_scaled's
 # stepping, built for AArch64 Linux and run under QEMU's user mode.
 #
+# And faulttest (faulttest.c, faultvdu.c, faultstubs.c): c.putscaled
+# refusing a sprite whose header says more than its size holds, with
+# nothing read past its end, and c.vdu started again after a fault with
+# its lock held letting the lock go (the Pi 5's hang of 18/12/2026).
+# Needs the module built first (gmake in ..), for work/o and KernelLib's
+# headers.
+#
 #   gmake          build and run
 #   gmake clean
 
@@ -24,8 +31,33 @@ QEMU   := qemu-aarch64-static
 CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Iwork/inc -static
 
 .PHONY: all clean
-all: work/scaletest
+all: work/scaletest work/faulttest
 	$(QEMU) -cpu cortex-a53 work/scaletest time
+	$(QEMU) -cpu cortex-a53 work/faulttest
+
+KLIB    := ../../../../Lib/KernelLib/work/inc
+MODFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -ffreestanding -fno-builtin \
+            -I../work/o -I../work/inc -I$(KLIB)
+
+work/fault-%.o: ../c/% ../h/vdu ../h/sprite
+	@mkdir -p work
+	$(CC) $(MODFLAGS) -x c -c -o $@ $<
+
+work/faultvdu.o: faultvdu.c ../h/vdu ../h/sprite
+	@mkdir -p work
+	$(CC) $(MODFLAGS) -c -o $@ $<
+
+work/faultstubs.o: faultstubs.c
+	@mkdir -p work
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-builtin -c -o $@ $<
+
+work/faulttest.o: faulttest.c
+	@mkdir -p work
+	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -c -o $@ $<
+
+work/faulttest: work/faulttest.o work/faultvdu.o work/faultstubs.o work/fault-vdu.o \
+                work/fault-putscaled.o
+	$(CC) -static -o $@ $^
 
 work/scaletest: scaletest.c ../c/putscalev ../h/putscalev
 	@mkdir -p work/inc
