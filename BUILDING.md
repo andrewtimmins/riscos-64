@@ -51,7 +51,7 @@ The Pi 3 (`pi3`, `Images/BCM2837/work/kernel8.img`) and Pi 5 (`pi5`, `Images/BCM
 
 ### What a card image has without the long ports build
 
-A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the Linux and Windows applications, the native compiler in `$.Developer`) are left out and listed as PENDING. To make them, run `./build ports-all` first (every port and the package repository: many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
+A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the native compiler in `$.Developer`; no card carries Linux or Windows applications, which people install themselves) are left out and listed as PENDING. To make them, run `./build ports-all` first (every port and the package repository: many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
 
 ## Where things go
 
