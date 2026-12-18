@@ -65,6 +65,7 @@ KERNEL_ELF := $(if $(filter 1,$(BOOT_SELFTESTS)),$(KERNEL_FULL_ELF),$(KERNEL)/wo
 COMMON_CORE := \
   FileSys/FileSwitch:FileSwitch FileSys/ResourceFS:ResourceFS Internat/MsgTrans:MessageTrans \
   Internat/Territory/TerritoryManager:TerritoryManager Internat/Territory/TerritoryModule:UK \
+  Internat/IntKey:InternationalKeyboard \
   FileSys/RAMFS:RAMFS FileSys/PipeFS:PipeFS FileSys/ProcFS:ProcFS Desktop/Free:Free \
   Programmer/Obey:Obey Programmer/BootCmds:BootCmds Programmer/Users:Users \
   Programmer/Scheduler:Scheduler Programmer/Squash:Squash Programmer/Translator:Translator \
