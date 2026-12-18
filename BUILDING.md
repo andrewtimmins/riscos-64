@@ -43,7 +43,7 @@ Then, for a whole card image:
 | Step | What it makes | Time (8 cores) | Disc space |
 |---|---|---|---|
 | `./build toolchain` | GCC 16.2 and binutils for `aarch64-elf`, with the SDK runtime, in `~/.cache/riscos64/toolchain` | under a minute (prebuilt); with `--source` GCC is built twice, an hour or more | 300 MB (8 GB while building from source) |
-| `./build pinebook --kernel-only` | the ROM: `Images/RK3399/work/Image` | 40 minutes of processor time (110 minutes on a heavily loaded 8-core machine: much of it runs one module at a time) | 1 GB |
+| `./build pinebook --kernel-only` | the ROM: `Images/RK3399/work/Image` | 30 minutes on an 8-core machine (22 minutes of processor time); 110 minutes when the machine was heavily loaded, as much of it runs one module at a time | 1 GB |
 | `./build pinebook` | the ROM, the few ports it needs, and the card's `!Boot` and `Apps` in `Images/RK3399/work/disc` | the ROM's time, the ports' (not timed here), then 45 minutes of processor time for the disc (58 minutes here) | about 4 GB: 1 GB the ROM, 2 GB the ports, 1 GB the disc |
 | `./build image pinebook` | `Images/RK3399/work/RiscOS-64-dev-pbp-<date>.img` and `.img.xz` | not yet timed; writing and compressing 7 GB takes a while | 8 GB more |
 
