@@ -38,7 +38,7 @@ CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/in
 
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-OBJECTS  := ModHead Entries Tables DateTime Transform
+OBJECTS  := ModHead Entries Tables DateTime Transform UTF8
 HEADERS  := Territory $(TERRITORY)
 
 .PHONY: all libraries tools clean FORCE
