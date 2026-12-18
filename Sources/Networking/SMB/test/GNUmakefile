@@ -23,9 +23,9 @@ HOSTCC  ?= cc
 WORK    := work
 KL      := ../../../Lib/KernelLib
 MBED    := ../../../Lib/mbedTLS/upstream
-CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DSMB_HOST_TEST -DSMB_CLIENT_PORT=4450 -O1 -g -Wall -Wextra \
+CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_GNU_SOURCE -DSMB_HOST_TEST -DFSNAMES_HOST -DSMB_CLIENT_PORT=4450 -O1 -g -Wall -Wextra \
            -Wno-unused-parameter -I$(WORK)/inc -I../h -I$(MBED)/include
-SOURCES := ../c/client ../c/server ../c/files ../c/auth ../c/rpc ../c/names ../c/crypt $(KL)/c/ntlm $(KL)/c/shares $(KL)/c/drives c/hostshim
+SOURCES := ../c/client ../c/server ../c/files ../c/auth ../c/rpc ../c/names ../c/crypt $(KL)/c/ntlm $(KL)/c/shares $(KL)/c/drives $(KL)/c/fsnames c/hostshim
 MBED_SRC := $(wildcard $(MBED)/library/*.c)
 MBED_OBJ := $(patsubst $(MBED)/library/%.c,$(WORK)/mbed/%.o,$(MBED_SRC))
 
@@ -38,6 +38,7 @@ $(WORK)/inc/.made:
 	ln -sf $(abspath $(KL)/h/vfs) $(WORK)/inc/vfs.h
 	ln -sf $(abspath $(KL)/h/shares) $(WORK)/inc/shares.h
 	ln -sf $(abspath $(KL)/h/ntlm) $(WORK)/inc/ntlm.h
+	ln -sf $(abspath $(KL)/h/fsnames) $(WORK)/inc/fsnames.h
 	ln -sf $(abspath $(KL)/h/drives) $(WORK)/inc/drives.h
 	ln -sf $(abspath ../h/smbmod) $(WORK)/inc/smbmod.h
 	ln -sf $(abspath ../h/srv) $(WORK)/inc/srv.h

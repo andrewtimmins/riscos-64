@@ -25,19 +25,20 @@
 HOSTCC   ?= cc
 WORK     := work
 INC      := $(WORK)/inc
-SOURCES  := ../c/volume ../c/iso ../c/udf ../c/riscos c/host
-CFLAGS   := -std=c11 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+SOURCES  := ../c/volume ../c/iso ../c/udf ../c/riscos c/host ../../../Lib/KernelLib/c/fsnames
+CFLAGS   := -std=c11 -D_DEFAULT_SOURCE -DFSNAMES_HOST -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
             -fno-sanitize-recover=all -I$(INC)
 
 .PHONY: all test clean
 
 all: $(WORK)/cdfsread
 
-$(INC)/.made: ../h/cdfs h/kernel ../../../Lib/KernelLib/h/vfs
+$(INC)/.made: ../h/cdfs h/kernel ../../../Lib/KernelLib/h/vfs ../../../Lib/KernelLib/h/fsnames
 	@mkdir -p $(INC)
 	ln -sf ../../../h/cdfs $(INC)/cdfs.h
 	ln -sf ../../h/kernel $(INC)/kernel.h
 	ln -sf ../../../../../Lib/KernelLib/h/vfs $(INC)/vfs.h
+	ln -sf ../../../../../Lib/KernelLib/h/fsnames $(INC)/fsnames.h
 	@touch $@
 
 $(WORK)/cdfsread: $(SOURCES) ../h/cdfs $(INC)/.made
