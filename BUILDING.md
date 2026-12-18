@@ -4,7 +4,7 @@ This page takes you from a fresh clone to a ROM, a card's `!Boot`, and a card im
 
 ## What you need
 
-- **Linux** (x86_64 is easiest; any Debian, Ubuntu or Fedora from 2024 on). macOS can build the ROMs but not the ports, the discs or the card images.
+- **Linux.** The prebuilt toolchain is for x86_64 with glibc 2.38 or later (Debian 13, Ubuntu 24.04, Fedora 39 or later); elsewhere `./build toolchain --source` builds it. macOS can build the ROMs, not the ports, the discs or the card images.
 - **About 15 GB free** for one board and its card image, **30 GB** for everything. A ROM alone needs about 2.5 GB.
 - An internet connection the first time (the toolchain, a few source releases, RISC OS Open's HardDisc4).
 
@@ -42,16 +42,16 @@ Then, for a whole card image:
 
 | Step | What it makes | Time (8 cores) | Disc space |
 |---|---|---|---|
-| `./build toolchain` | GCC 16.2 and binutils for `aarch64-elf`, with the SDK runtime, in `~/.cache/riscos64/toolchain` | 1 minute (prebuilt); about an hour with `--source` | 300 MB (8 GB while building from source) |
-| `./build pinebook --kernel-only` | the ROM: `Images/RK3399/work/Image` | TIME_KERNEL | 1.5 GB |
-| `./build pinebook` | the ROM, the few ports it needs, and the card's `!Boot` and `Apps` in `Images/RK3399/work/disc` | TIME_BOARD | 3.5 GB |
-| `./build image pinebook` | `Images/RK3399/work/RiscOS-64-dev-pbp-<date>.img` and `.img.xz` | 10 to 20 minutes more | 8 GB more |
+| `./build toolchain` | GCC 16.2 and binutils for `aarch64-elf`, with the SDK runtime, in `~/.cache/riscos64/toolchain` | under a minute (prebuilt); with `--source` GCC is built twice, an hour or more | 300 MB (8 GB while building from source) |
+| `./build pinebook --kernel-only` | the ROM: `Images/RK3399/work/Image` | 40 minutes of processor time (110 minutes on a heavily loaded 8-core machine: much of it runs one module at a time) | 1 GB |
+| `./build pinebook` | the ROM, the few ports it needs, and the card's `!Boot` and `Apps` in `Images/RK3399/work/disc` | the ROM's time, the ports' (not timed here), then 45 minutes of processor time for the disc (58 minutes here) | about 4 GB: 1 GB the ROM, 2 GB the ports, 1 GB the disc |
+| `./build image pinebook` | `Images/RK3399/work/RiscOS-64-dev-pbp-<date>.img` and `.img.xz` | not yet timed; writing and compressing 7 GB takes a while | 8 GB more |
 
-The Pi 3 (`pi3`, `Images/BCM2837/work/kernel8.img`) and Pi 5 (`pi5`, `Images/BCM2712/work/kernel_2712.img`) take about the same.
+The Pi 3 (`pi3`, `Images/BCM2837/work/kernel8.img`) and Pi 5 (`pi5`, `Images/BCM2712/work/kernel_2712.img`) are built the same way, from the same list of modules.
 
 ### What a card image has without the long ports build
 
-A card made this way boots to the desktop with every native application, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the Linux applications, the native compiler in `$.Developer`) are left out and listed as PENDING. To make them, run `gmake ports` in `Ports` first (many hours, about 60 GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
+A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the Linux and Windows applications, the native compiler in `$.Developer`) are left out and listed as PENDING. To make them, run `gmake ports` in `Ports` first (many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
 
 ## Where things go
 
@@ -72,7 +72,7 @@ Products stay in the tree, in each component's `work` folder (git ignores them).
 
 ## Troubleshooting
 
-**`aarch64-elf-ld: cannot find riscos64/lib/crtbegin.o`** (or `crtend.o`, or `libgcc.a`). Every RiscOS-64 program is linked with GCC's start and end files and `libgcc` built for RiscOS-64 on its own C library, the "SDK runtime". A stock `aarch64-elf` toolchain, such as Homebrew's `aarch64-elf-gcc`, does not have them. Run `./build toolchain`: it installs GCC 16.2 with the runtime, and `./build` uses it ahead of anything else on your `PATH`. The SDK now stops with a message saying this instead of failing at the link. If you build with `gmake` directly, put `~/.cache/riscos64/toolchain/bin` first on your `PATH`.
+**`aarch64-elf-ld: cannot find riscos64/lib/crtbegin.o`** (or `crtend.o`, or `libgcc.a`). Every RiscOS-64 program is linked with GCC's start and end files and `libgcc` built for RiscOS-64 on its own C library, the "SDK runtime". A stock `aarch64-elf` toolchain, such as Homebrew's `aarch64-elf-gcc`, does not have them. Run `./build toolchain`: it installs GCC 16.2 with the runtime, and `./build` uses it ahead of anything else on your `PATH`. The tree now stops early with `CLib: ERROR: the SDK runtime is missing` and says this, instead of failing at the link. If you build with `gmake` directly, put `~/.cache/riscos64/toolchain/bin` first on your `PATH`.
 
 **`aarch64-elf-gcc is 15.x; RiscOS-64 is built with 16.2.0`.** Another cross compiler is first on your `PATH`. `./build` puts its own first; with `gmake`, put `~/.cache/riscos64/toolchain/bin` first.
 
