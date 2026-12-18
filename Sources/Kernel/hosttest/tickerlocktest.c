@@ -66,7 +66,7 @@ static void add(script_t *s, int step)
 static script_t timer_script(bool smp_safe)
 {
   script_t s = { { 0 }, 0 };
-  unsigned held = ticker_holds(smp_safe);
+  unsigned held = ticker_holds(smp_safe, false);
 
   if (held & TICKER_LOCK_RISCOS)
     add(&s, RISC);
@@ -148,8 +148,13 @@ int main(void)
   script_t smp = timer_script(true), legacy = timer_script(false), wimp = wimp_script();
 
   /* The rule itself. */
-  check(ticker_holds(true) == 0, "an SMP-safe module's routine holds nothing");
-  check(ticker_holds(false) == TICKER_LOCK_RISCOS, "a legacy module's holds the RISC OS lock");
+  check(ticker_holds(true, false) == 0, "an SMP-safe module's routine holds nothing");
+  check(ticker_holds(false, false) == TICKER_LOCK_RISCOS, "a legacy module's holds the RISC OS lock");
+  check(ticker_holds(true, true) == TICKER_LOCK_RISCOS, "an exempted SMP-safe module's keeps it");
+  check(ticker_keeps_lock("Portable") && ticker_keeps_lock("TerritoryManager"),
+        "the audit's two exemptions are kept");
+  check(!ticker_keeps_lock("USB") && !ticker_keeps_lock("Port") && !ticker_keeps_lock("PortableX") &&
+        !ticker_keeps_lock(0), "nothing else is");
   check(ticker_lock_order_ok(0, TICKER_LOCK_MODULE), "a module's lock with nothing held");
   check(ticker_lock_order_ok(TICKER_LOCK_MODULE, TICKER_LOCK_RISCOS),
         "the RISC OS lock under a module's (a service call under the Wimp's lock)");
