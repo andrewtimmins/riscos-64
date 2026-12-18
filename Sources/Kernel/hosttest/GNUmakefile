@@ -38,6 +38,9 @@
 #               drive when done (a power cut at once keeps them), each format's type
 #   pagekeeptest c.pagekeep: closed files kept for the next open, the list and
 #               every invalidation case against a model of the VFS core
+#   bctest      c.blockcache on POSIX threads (bcstub/), every byte checked; not in
+#               all (a minute or more): gmake work/bctest work/bctest-tsan, how to
+#               run them at the top of bctest.c
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
@@ -123,6 +126,29 @@ work/fsfeedtest: fsfeedtest.c ../c/fsfeed ../h/fsfeed $(KLH)/vfs | work/inc
 
 clean:
 	rm -rf work
+
+# c.blockcache unchanged, with stand-ins for the kernel calls (bcstub/) and
+# the real headers for the rest (work/bcinc); BCHOST_NO_ASM on c.blockcache
+# only (bcstub/thread.h).  The -tsan one under setarch -R.
+BCH     := area block blockcache clock kmessages log memmap mutex oserror output pagecache \
+           pages reclaim spinlock waitq
+BCSRC   := bctest.c bcstub/bchost.c ../c/blockcache ../h/blockcache $(wildcard bcstub/*.h)
+BCFLAGS := -std=c11 -g -Wall -Wextra -iquote bcstub -iquote work/bcinc
+BCASM   := -DBCHOST_NO_ASM -Wno-unused-variable
+
+work/bcinc:
+	@mkdir -p work/bcinc
+	@for h in $(BCH); do ln -sf $(KH)/$$h work/bcinc/$$h.h; done
+	@ln -sf $(KLH)/vfs work/bcinc/vfs.h
+
+work/bctest: $(BCSRC) | work/bcinc
+	$(CC) $(BCFLAGS) -O2 $(BCASM) -c -o work/blockcache.o -x c ../c/blockcache
+	$(CC) $(BCFLAGS) -O2 -pthread -o $@ bctest.c bcstub/bchost.c work/blockcache.o
+
+work/bctest-tsan: $(BCSRC) | work/bcinc
+	$(CC) $(BCFLAGS) -O1 -fsanitize=thread $(BCASM) -c -o work/blockcache-tsan.o -x c ../c/blockcache
+	$(CC) $(BCFLAGS) -O1 -fsanitize=thread -pthread -o $@ bctest.c bcstub/bchost.c \
+	  work/blockcache-tsan.o
 
 # c.irq with stand-ins for the kernel calls (irqs/), and the real h.irq.
 work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
