@@ -100,13 +100,13 @@ $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: App/mkapp
 
 RES_NAME  := Notify
 RES_FILES :=
-RES_EXTRA := $(WORK)/NotifyApp,e1f Apps.!Notify.NotifyApp \
-             App/Resources/!Run,feb Apps.!Notify.!Run \
-             App/Resources/!Boot,feb Apps.!Notify.!Boot \
-             App/Resources/Messages Apps.!Notify.Messages \
-             App/Resources/!Help Apps.!Notify.!Help \
-             $(WORK)/Sprites,ff9 Apps.!Notify.!Sprites \
-             $(WORK)/Sprites11,ff9 Apps.!Notify.!Sprites11
+RES_EXTRA := $(WORK)/NotifyApp,e1f Resources.!Notify.NotifyApp \
+             App/Resources/!Run,feb Resources.!Notify.!Run \
+             App/Resources/!Boot,feb Resources.!Notify.!Boot \
+             App/Resources/Messages Resources.!Notify.Messages \
+             App/Resources/!Help Resources.!Notify.!Help \
+             $(WORK)/Sprites,ff9 Resources.!Notify.!Sprites \
+             $(WORK)/Sprites11,ff9 Resources.!Notify.!Sprites11
 include $(TOOLS)/mk/resources.mk
 
 # c.store on this computer.

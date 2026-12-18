@@ -191,7 +191,7 @@ Broadcast by the Notifications task when an action is chosen
 ## Service calls
 
 The module answers Service_StartWimp to start the Notifications task at
-every desktop (`*Desktop_Notify`), and carries `Apps.!Notify` in ResourceFS
+every desktop (`*Desktop_Notify`), and carries `Resources.!Notify` in ResourceFS
 (`c/module`, `notify_service`; `cmhg/NotifyHdr`).
 
 ## * Commands

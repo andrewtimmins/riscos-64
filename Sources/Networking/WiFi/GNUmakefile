@@ -117,13 +117,13 @@ RES_EXTRA := Firmware/cyfmac43455-sdio-minimal.bin Resources.WiFi.Firmware \
              Firmware/brcmfmac43456-sdio.bin Resources.WiFi.Firmware43456 \
              Firmware/brcmfmac43456-sdio.clm_blob Resources.WiFi.CLM43456 \
              Firmware/LICENCE.synaptics Resources.WiFi.Licence43456 \
-             $(WORK)/WiFiApp,e1f Apps.!WiFi.WiFiApp \
-             Resources/App/!Run,feb Apps.!WiFi.!Run \
-             Resources/App/!Boot,feb Apps.!WiFi.!Boot \
-             Resources/App/Messages Apps.!WiFi.Messages \
-             Resources/App/!Help Apps.!WiFi.!Help \
-             $(WORK)/Sprites,ff9 Apps.!WiFi.!Sprites \
-             $(WORK)/Templates Apps.!WiFi.Templates
+             $(WORK)/WiFiApp,e1f Resources.!WiFi.WiFiApp \
+             Resources/App/!Run,feb Resources.!WiFi.!Run \
+             Resources/App/!Boot,feb Resources.!WiFi.!Boot \
+             Resources/App/Messages Resources.!WiFi.Messages \
+             Resources/App/!Help Resources.!WiFi.!Help \
+             $(WORK)/Sprites,ff9 Resources.!WiFi.!Sprites \
+             $(WORK)/Templates Resources.!WiFi.Templates
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/WiFi.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

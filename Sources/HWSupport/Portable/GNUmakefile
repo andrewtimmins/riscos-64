@@ -68,7 +68,7 @@ $(OBJ)/%.o: c/% h/bmu h/sleep $(OBJ)/PortableHdr.h | libraries headers
 # !Power, the battery on the icon bar (App: c.power, mkapp, Resources),
 # in Apps as !WiFi is (Networking.WiFi): a program at &8000 on CLib, its
 # Templates and sprites made by mkapp, its Messages, !Boot, !Run and !Help,
-# carried in ResourceFS as Apps.!Power and started by *Desktop_Power.
+# carried in ResourceFS as Resources.!Power and started by *Desktop_Power.
 $(OBJ)/sdk/%.o: App/c/% h/powerrule $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
@@ -86,14 +86,14 @@ $(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: App/mkapp $(TOOLS
 
 RES_NAME  := Portable
 RES_FILES :=
-RES_EXTRA := $(WORK)/PowerApp,e1f Apps.!Power.PowerApp \
-             App/Resources/!Run,feb Apps.!Power.!Run \
-             App/Resources/!Boot,feb Apps.!Power.!Boot \
-             App/Resources/Messages Apps.!Power.Messages \
-             App/Resources/!Help Apps.!Power.!Help \
-             $(WORK)/Sprites,ff9 Apps.!Power.!Sprites \
-             $(WORK)/Sprites11,ff9 Apps.!Power.!Sprites11 \
-             $(WORK)/Templates Apps.!Power.Templates
+RES_EXTRA := $(WORK)/PowerApp,e1f Resources.!Power.PowerApp \
+             App/Resources/!Run,feb Resources.!Power.!Run \
+             App/Resources/!Boot,feb Resources.!Power.!Boot \
+             App/Resources/Messages Resources.!Power.Messages \
+             App/Resources/!Help Resources.!Power.!Help \
+             $(WORK)/Sprites,ff9 Resources.!Power.!Sprites \
+             $(WORK)/Sprites11,ff9 Resources.!Power.!Sprites11 \
+             $(WORK)/Templates Resources.!Power.Templates
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/Portable.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)

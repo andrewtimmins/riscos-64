@@ -53,7 +53,7 @@
 #include "swis.h"
 
 #define TASK_WORD   0x4B534154L
-#define DIR         "Resources:$.Apps.!Bluetooth"
+#define DIR         "Resources:$.Resources.!Bluetooth"
 
 #define Bluetooth_State    0x81DC0
 #define Bluetooth_Scan     0x81DC1

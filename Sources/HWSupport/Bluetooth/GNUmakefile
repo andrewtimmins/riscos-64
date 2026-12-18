@@ -112,7 +112,7 @@ $(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
 # !Bluetooth, the desktop's front end (Desktop.front): a program built on
 # CLib (Tools.mk.sdk/mk) at &8000, stripped and typed &E1F
 # by its name (Tools.resgen), with its Templates and sprites made by
-# Desktop.mkres, all in ResourceFS as Apps.!Bluetooth, which is where the
+# Desktop.mkres, all in ResourceFS as Resources.!Bluetooth, which is where the
 # Apps icon shows it.
 $(OBJ)/sdk/%.o: Desktop/%.c $(OBJ)/BluetoothHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
@@ -142,13 +142,13 @@ RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
              firmware/BCM43430A1.hcd Resources.Bluetooth.BCM43430A1 \
              firmware/BCM4345C5.hcd Resources.Bluetooth.BCM4345C5 \
              firmware/LICENCE.cypress Resources.Bluetooth.Licence \
-             $(WORK)/Front,e1f Apps.!Bluetooth.!RunImage \
-             Desktop/!Run,feb Apps.!Bluetooth.!Run \
-             Desktop/!Boot,feb Apps.!Bluetooth.!Boot \
-             $(WORK)/Sprites,ff9 Apps.!Bluetooth.!Sprites \
-             $(WORK)/Templates Apps.!Bluetooth.Templates \
-             Desktop/Messages Apps.!Bluetooth.Messages \
-             Desktop/Art/LICENSE Apps.!Bluetooth.ArtLicence \
+             $(WORK)/Front,e1f Resources.!Bluetooth.!RunImage \
+             Desktop/!Run,feb Resources.!Bluetooth.!Run \
+             Desktop/!Boot,feb Resources.!Bluetooth.!Boot \
+             $(WORK)/Sprites,ff9 Resources.!Bluetooth.!Sprites \
+             $(WORK)/Templates Resources.!Bluetooth.Templates \
+             Desktop/Messages Resources.!Bluetooth.Messages \
+             Desktop/Art/LICENSE Resources.!Bluetooth.ArtLicence \
              $(WORK)/Setup,e1f Resources.Bluetooth.!BTSetup.!RunImage \
              Desktop/!BTRun,feb Resources.Bluetooth.!BTSetup.!Run \
              Desktop/!BTBoot,feb Resources.Bluetooth.!BTSetup.!Boot \
