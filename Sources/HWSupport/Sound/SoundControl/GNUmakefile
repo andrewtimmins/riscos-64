@@ -74,7 +74,7 @@ $(WORK)/SoundControl: $(WORK)/SoundControl.elf | tools
 # !Volume, the volume control on the Modern icon bar (App: c.volume, mkapp,
 # Resources), in Apps as !Power is (HWSupport.Portable): a program at
 # &8000 on CLib, its Templates and sprites made by mkapp, carried in
-# ResourceFS as Apps.!Volume and started by *Desktop_Volume.
+# ResourceFS as Resources.!Volume and started by *Desktop_Volume.
 $(OBJ)/sdk/%.o: App/c/% $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -x c -c -o $@ $<
@@ -91,14 +91,14 @@ $(WORK)/Templates $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: App/mkapp $(TOOLS
 
 RES_NAME  := SoundCtrl
 RES_FILES := Messages
-RES_EXTRA := $(WORK)/VolumeApp,e1f Apps.!Volume.VolumeApp \
-             App/Resources/!Run,feb Apps.!Volume.!Run \
-             App/Resources/!Boot,feb Apps.!Volume.!Boot \
-             App/Resources/Messages Apps.!Volume.Messages \
-             App/Resources/!Help Apps.!Volume.!Help \
-             $(WORK)/Sprites,ff9 Apps.!Volume.!Sprites \
-             $(WORK)/Sprites11,ff9 Apps.!Volume.!Sprites11 \
-             $(WORK)/Templates Apps.!Volume.Templates
+RES_EXTRA := $(WORK)/VolumeApp,e1f Resources.!Volume.VolumeApp \
+             App/Resources/!Run,feb Resources.!Volume.!Run \
+             App/Resources/!Boot,feb Resources.!Volume.!Boot \
+             App/Resources/Messages Resources.!Volume.Messages \
+             App/Resources/!Help Resources.!Volume.!Help \
+             $(WORK)/Sprites,ff9 Resources.!Volume.!Sprites \
+             $(WORK)/Sprites11,ff9 Resources.!Volume.!Sprites11 \
+             $(WORK)/Templates Resources.!Volume.Templates
 include $(TOOLS)/mk/resources.mk
 
 -include $(wildcard $(OBJ)/*.d)

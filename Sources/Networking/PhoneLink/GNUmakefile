@@ -76,7 +76,7 @@ $(OBJ)/%.o: c/% $(HEADERS) | libraries headers
 # !PhoneLink, the paired phone on the icon bar (App: c.phonelink, mkapp,
 # Resources), as !Power is (HWSupport.Portable): a program on CLib, its
 # Templates and Classic sprites made by mkapp, carried in ResourceFS as
-# Apps.!PhoneLink and started by *Desktop_PhoneLink.
+# Resources.!PhoneLink and started by *Desktop_PhoneLink.
 # !PhoneLink is made as Configure's pages are: its c.plugin, and the
 # Network page's c.uikit and c.uipage making App c.devlayout's and
 # c.sendlayout's icons (as Desktop.Printers is).  The headers are linked
@@ -111,14 +111,14 @@ $(WORK)/Templates,fec $(WORK)/Sprites,ff9 &: App/mkapp $(TOOLS)/mk/wimpgrid.py
 
 RES_NAME  := PhoneLink
 RES_FILES :=
-RES_EXTRA := $(WORK)/PhoneLinkApp,e1f Apps.!PhoneLink.PhoneLinkApp \
-             App/Resources/!Run,feb Apps.!PhoneLink.!Run \
-             App/Resources/!Boot,feb Apps.!PhoneLink.!Boot \
-             App/Resources/!Help Apps.!PhoneLink.!Help \
-             App/Resources/Messages Apps.!PhoneLink.Messages \
-             $(WORK)/Sprites,ff9 Apps.!PhoneLink.!Sprites \
-             $(WORK)/Sprites,ff9 Apps.!PhoneLink.Sprites \
-             $(WORK)/Templates,fec Apps.!PhoneLink.Templates
+RES_EXTRA := $(WORK)/PhoneLinkApp,e1f Resources.!PhoneLink.PhoneLinkApp \
+             App/Resources/!Run,feb Resources.!PhoneLink.!Run \
+             App/Resources/!Boot,feb Resources.!PhoneLink.!Boot \
+             App/Resources/!Help Resources.!PhoneLink.!Help \
+             App/Resources/Messages Resources.!PhoneLink.Messages \
+             $(WORK)/Sprites,ff9 Resources.!PhoneLink.!Sprites \
+             $(WORK)/Sprites,ff9 Resources.!PhoneLink.Sprites \
+             $(WORK)/Templates,fec Resources.!PhoneLink.Templates
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/PhoneLink.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
