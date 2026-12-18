@@ -62,8 +62,13 @@ $(OBJ)/%.o: c/% $(OBJ)/SwitcherHdr.h | libraries headers
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# KernelLib's h.alphabet, header only, for the programs too.
+$(WORK)/inc/alphabet.h: $(KERNELLIB)/h/alphabet
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBS) | headers
+$(OBJ)/sdk/%.o: c/% $(OBJ)/SwitcherHdr.h $(SDK_LIBS) $(WORK)/inc/alphabet.h | headers
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 

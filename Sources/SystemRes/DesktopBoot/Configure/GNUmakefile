@@ -351,7 +351,12 @@ $(WORK)/inc/scanout.h: ../../../Lib/KernelLib/h/scanout
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
-$(OBJ)/%.o: c/% $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
+# Text in the current alphabet (the ellipsis, the degree sign).
+$(WORK)/inc/alphabet.h: ../../../Lib/KernelLib/h/alphabet
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/%.o: c/% $(WORK)/inc/alphabet.h $(WORK)/inc/plugin.h $(WORK)/inc/pagewords.h $(WORK)/inc/screenfiles.h $(NET_HEADERS) \
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(WORK)/inc/discenc.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
              $(WORK)/inc/installer.h $(WORK)/inc/parttypes.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
