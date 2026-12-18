@@ -62,6 +62,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("listing")
     ap.add_argument("--top", type=int, default=30)
+    ap.add_argument("--task-top", type=int, default=10,
+                    help="functions listed for each task (tdeskperf: 30 to see a task's own costs)")
     ap.add_argument("--tree", default=os.path.normpath(os.path.join(HERE, "..", "..")))
     ap.add_argument("--program", action="append", default=[],
                     help="NAME=ELF: the ELF of the task called NAME")
@@ -156,7 +158,7 @@ def main():
                          for cpu in sorted(cpus))
         print("\n%s, %s (%d busy samples = %.0f ms of CPU, %.1f%% of all; %s):" %
               (who, names.get(key, "?"), s, 1000.0 * s / rate, pct(s, busy), split))
-        for fn, n in c.most_common(10):
+        for fn, n in c.most_common(a.task_top):
             print("%8d %5.1f%%  %s" % (n, pct(n, s), fn))
 
 
