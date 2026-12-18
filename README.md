@@ -6,7 +6,7 @@ It runs on the Raspberry Pi 3B, 3B+ and Pi 5 (one card image for all three) and 
 
 ![Tabbed task window, Paper light theme](Doc/Screenshots/taskwindow-tabs-light.png)
 
-RiscOS-64 is an independent project. It is not associated with RISC OS Open Ltd, which publishes RISC OS 5; the two projects share an interface heritage, not an organisation. See [Licence](#licence) and [Acknowledgements](#acknowledgements).
+RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project and is not associated with RISC OS Open Ltd, which publishes RISC OS 5; the two projects share an interface heritage, not an organisation. See [Licence](#licence) and [Acknowledgements](#acknowledgements).
 
 ---
 
@@ -460,7 +460,7 @@ Please open an issue to discuss larger work before starting.
 
 ## Licence
 
-The project's own code is licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE), with [`NOTICE`](NOTICE)). It includes work from RISC OS Open Ltd's RISC OS 5 sources and third-party components under their own licences: permissive ones (MIT, BSD, zlib and similar) are built in, and the GPL and LGPL programs of the Unix and Windows software (`!Unix`, `!UnixGUI`, Wine and U-Boot) are separate programs that run on the system, shipped with their licences and a source offer. OSLib is GPL with a linking exception. [`Licensing`](Licensing) explains how the system is licensed and what a distributor must do, and [`Doc/Licences`](Doc/Licences) holds the notices and the audit, including items still to be settled. The NTFS filing system is Andy Timmins's own code, licensed to the project under Apache 2.0.
+The project's own code is copyright **RISC OS Developments Ltd** and licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE), with [`NOTICE`](NOTICE)). It includes work from RISC OS Open Ltd's RISC OS 5 sources and third-party components under their own licences: permissive ones (MIT, BSD, zlib and similar) are built in, and the GPL and LGPL programs of the Unix and Windows software (`!Unix`, `!UnixGUI`, Wine and U-Boot) are separate programs that run on the system, shipped with their licences and a source offer. OSLib is GPL with a linking exception. [`Licensing`](Licensing) explains how the system is licensed and what a distributor must do, and [`Doc/Licences`](Doc/Licences) holds the notices and the audit, including items still to be settled. The NTFS filing system is Andy Timmins's own code, licensed to the project under Apache 2.0.
 
 ## Acknowledgements
 
