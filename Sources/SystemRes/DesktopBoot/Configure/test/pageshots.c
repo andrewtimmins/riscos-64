@@ -969,6 +969,10 @@ static void sys(void)
   shot("system-text", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
   CHECK(showed("Use UTF-8 for text and filenames") && showed("Latin-1") &&
         showed("Territory's (Latin-1 in the UK)") && showed("A change takes effect when the computer restarts."));
+  m.not_kept = true;
+  shot("system-text-notkept", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("here lasts only until the next start."));
+  m.not_kept = false;
   m.utf8 = true;
   CHECK(sy_changed(&m));
   shot("system-text-changed", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
