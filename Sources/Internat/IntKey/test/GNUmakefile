@@ -17,7 +17,8 @@
 # checklayouts.py every layout file against its source (5.30's layouts
 # where RISC_OS_530 has them, xkeyboard-config's symbols in xkb).
 
-RISC_OS_530 ?= /projects/riscos-64/RiscOS/Sources/Internat/IntKey
+# The 32-bit tree's IntKey (RISCOS32, default RiscOS beside this tree).
+RISC_OS_530 ?= $(or $(RISCOS32),$(abspath ../../../../..)/RiscOS)/Sources/Internat/IntKey
 WORK := work
 
 .PHONY: all clean

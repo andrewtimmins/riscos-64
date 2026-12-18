@@ -56,7 +56,8 @@ prdefs: $(WORK)/prdefstest
 # !Printers.PDumpers (HardDisc4).
 TRANSLATOR := ../../../Programmer/Translator
 PDUMPSPT   := ../../../Printing/PDumperSpt
-PDUMPERS   ?= /projects/riscos-64/Reference/HardDisc4-5.30/HardDisc4/Printing/!Printers/PDumpers
+include ../../../../Tools/mk/home.mk
+PDUMPERS   ?= $(REFERENCE_DIR)/HardDisc4-5.30/HardDisc4/Printing/!Printers/PDumpers
 PDSOURCES  := c/pdhost ../c/pdumper ../c/prdefs ../c/pdf ../c/render $(TRANSLATOR)/c/arm $(PDUMPSPT)/c/pdspt \
               $(PDUMPSPT)/c/module
 # 5.30's PDumpers are squeezed: the translator's unsqueeze (c.mod32,

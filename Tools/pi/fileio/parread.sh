@@ -20,7 +20,6 @@ set -e
 H=$1; L=$2; N=${3:-8}; MB=${4:-64}; S=${5:-20}
 HERE=$(cd "$(dirname "$0")" && pwd)
 RDT=${RD_TOOL:-$HERE/../rd}
-[ -x "$RDT" ] || RDT=/projects/riscos-64/RiscOS-64/Tools/pi/rd
 RD="$RDT $H"
 [ -n "$H" ] && [ -n "$L" ] || { echo "parread.sh HOST LABEL [FILES] [MB] [SECONDS] | HOST clean"; exit 2; }
 if [ "$L" = clean ]; then
@@ -29,7 +28,6 @@ if [ "$L" = clean ]; then
 fi
 [ -x "$HERE/parread" ] || {
   SDK="$HERE/../../../Sources/Lib/CLib/work/sdk"
-  [ -d "$SDK" ] || SDK=/projects/riscos-64/RiscOS-64/Sources/Lib/CLib/work/sdk
   PATH=/opt/aarch64-elf/bin:$PATH aarch64-elf-gcc -B"$SDK/" -specs=riscos64.specs -std=gnu17 \
     -O2 -Wall -Wextra -o "$HERE/parread" "$HERE/parread.c" -lpthread
 }

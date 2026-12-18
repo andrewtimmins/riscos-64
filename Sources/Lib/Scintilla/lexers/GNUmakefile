@@ -22,7 +22,8 @@
 #                   program under $(CORPUS) (test/programs and, where it is
 #                   there, the 32-bit RISC OS tree)
 #   gmake tokens    BBCBasicTokens.h again from the BASIC module's source
-#                   (RISCOS32=<the 32-bit tree>)
+#                   (RISCOS32=<the 32-bit tree>, default RiscOS beside
+#                   this tree)
 
 include ../../../../Tools/mk/aarch64.mk
 include ../../../../Tools/mk/sdk.mk
@@ -34,7 +35,7 @@ OBJ      := $(WORK)/o
 HOST     := $(WORK)/host
 SCI      := ../upstream/scintilla
 LEX      := ../upstream/lexilla
-RISCOS32 ?= /projects/riscos-64/RiscOS
+RISCOS32 ?= $(abspath ../../../../..)/RiscOS
 CORPUS   ?= test/programs $(wildcard $(RISCOS32)/Sources) $(wildcard $(RISCOS32)/Library) $(wildcard $(RISCOS32)/Apps)
 
 SRC      := BBCBasic.cxx LexBBCBasic.cxx LexObey.cxx RiscOSLexers.cxx

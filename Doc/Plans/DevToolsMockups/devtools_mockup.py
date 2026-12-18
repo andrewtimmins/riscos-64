@@ -6,7 +6,7 @@ the Paper style with Theme-design-0412's mockup.py pieces.
   python3 devtools_mockup.py [output directory]
 
 MOCKUP_DIR names the directory holding mockup.py and its fonts (default
-/projects/riscos-64/Theme-design-0412); the output directory defaults to
+Theme-design-0412 in RISCOS64_HOME, Tools/build/home.sh); the output directory defaults to
 its devtools subdirectory.
 
 Every shape is drawn here: no vendor artwork and no screenshots of other
@@ -20,7 +20,9 @@ import re
 import sys
 
 sys.dont_write_bytecode = True
-THEME = os.environ.get('MOCKUP_DIR', '/projects/riscos-64/Theme-design-0412')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "Tools", "build"))
+import r64home  # noqa: E402  RISCOS64_HOME, where the design library is kept
+THEME = os.environ.get('MOCKUP_DIR') or os.path.join(r64home.home(), 'Theme-design-0412')
 sys.path.insert(0, THEME)
 import mockup as M                      # noqa: E402
 from mockup import (L, SS, W, H, STYLES, font, text, tw, rr, ring, shadow, frosted, sym,   # noqa: E402

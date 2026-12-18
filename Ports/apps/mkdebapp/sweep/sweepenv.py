@@ -18,7 +18,9 @@
 import os, sys
 MK = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, MK)
-W = os.environ.get("SWEEP_WORK") or os.path.join(os.environ.get("PORTS_CACHE", "/projects/riscos-64/ports-cache"), "sweep")
+sys.path.insert(0, os.path.join(MK, "..", "..", "..", "Tools", "build"))
+import r64home  # noqa: E402
+W = os.environ.get("SWEEP_WORK") or os.path.join(r64home.ports_cache(), "sweep")
 os.makedirs(W, exist_ok=True)
 SYMS = os.path.join(W, "debsyms")
 os.makedirs(SYMS, exist_ok=True)

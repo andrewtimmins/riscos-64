@@ -1,7 +1,7 @@
 # Printing in RISC OS 5.30: the facts
 
 05/12/2026 (tprint1).  What 5.30's printing is, from its source in
-/projects/riscos-64/RiscOS/Sources/Printing and the reference hard disc
+the 32-bit tree's Sources/Printing and the reference hard disc
 (Reference/HardDisc4-5.30), written in our words.  The published interface
 listed here is the contract RiscOS-64 keeps (Doc.Plans.Printing 1); the
 insides described are what we replace.
