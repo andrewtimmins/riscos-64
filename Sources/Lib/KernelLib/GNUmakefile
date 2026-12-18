@@ -46,7 +46,7 @@ CIPHER_CE := aesce
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands userdb shares ntlm drives machname fsx fsxformat \
+            bands userdb shares ntlm drives machname fsx fsxformat latin1 \
             $(CIPHER) $(FSCRYPT)
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
             $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/aesce.o
@@ -175,11 +175,21 @@ $(HOST)/t_fscrypt: $(addprefix c/,$(CIPHER) $(FSCRYPT)) h/cipher h/fscrypt test/
 	          -fno-sanitize-recover=all -I$(HOST)/cipherinc $(addprefix -x c c/,$(CIPHER) $(FSCRYPT)) \
 	          -x c test/c/t_fscrypt -o $@
 
+# RISC OS's Latin-1 and UTF-8 (h.latin1): the conversion the translator,
+# the Wimp and the Wayland bridge share: 5.30's table, ISO 8859-1, round trips.
+$(HOST)/t_latin1: c/latin1 h/latin1 test/c/t_latin1
+	@mkdir -p $(HOST)/latin1inc
+	@ln -sf ../../../h/latin1 $(HOST)/latin1inc/latin1.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -DLATIN1_HOST -I$(HOST)/latin1inc -x c c/latin1 \
+	          -x c test/c/t_latin1 -o $@
+
 test-ce: $(HOST)/t_cipher_ce
 	$(CE_RUN) -cpu max $(HOST)/t_cipher_ce | python3 -I test/cipher.py
 
-test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher $(HOST)/t_fscrypt
+test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher $(HOST)/t_fscrypt $(HOST)/t_latin1
 	$(HOST)/t_clib
+	$(HOST)/t_latin1
 	$(HOST)/t_fsx
 	$(HOST)/t_cipher | python3 -I test/cipher.py
 	$(HOST)/t_fscrypt | python3 -I test/fscrypt.py

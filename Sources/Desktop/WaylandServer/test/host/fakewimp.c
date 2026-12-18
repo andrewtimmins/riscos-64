@@ -697,6 +697,43 @@ static _kernel_oserror *fake(int swi, long *r, long **out)
         *out[0] = v;
       }
       return NULL;
+    /* OS_Descriptor 43 (DeviceSources, c.ext gpu_source): no more
+     * sources, so no GPU. */
+    case OS_Descriptor:
+      if (r[0] == 43 && out[0] != NULL)
+        *out[0] = -1;
+      return NULL;
+    /* OS_Byte 71, 127, the alphabet: WL_FAKE_ALPHABET (unset: 101,
+     * Latin1), so that the test runs under UTF8 (111) too. */
+    case OS_Byte:
+      if (r[0] == 71 && r[1] == 127 && out[1] != NULL) {
+        const char *a = getenv("WL_FAKE_ALPHABET");
+
+        *out[1] = a != NULL ? atol(a) : 101;
+      }
+      return NULL;
+    /* Wimp_ReadSysInfo 20, the tasks one by one: R5 bit 1 for the RISC OS
+     * program when WL_FAKE_TRANSLATED is set (a translated 32-bit program,
+     * which reads and writes Latin-1 whatever the alphabet). */
+    case Wimp_ReadSysInfo:
+      if (r[0] == 20) {
+        long k = r[1];
+
+        if (out[0] != NULL)
+          *out[0] = 0;
+        for (int i = 0; i < TASKS; i++) {
+          if (!tasks[i].used || k-- > 0)
+            continue;
+          if (out[0] != NULL)
+            *out[0] = 1;
+          if (out[2] != NULL)
+            *out[2] = tasks[i].handle;
+          if (out[5] != NULL)
+            *out[5] = i == app && getenv("WL_FAKE_TRANSLATED") != NULL ? 2 : 0;
+          break;
+        }
+      }
+      return NULL;
     case OS_ReadModeVariable:
       if (out[2] != NULL)
         *out[2] = r[1] == 4 || r[1] == 5 ? 1 : r[1] == 11 ? 1919 : r[1] == 12 ? 1079 : 0;
@@ -789,6 +826,8 @@ bool oscond_wait(oscond_t *c, osmutex_t *m, int64_t ns)
 /* --- c.xwm: no Xwayland on the host, so the window manager is absent ------ */
 
 #include "xwm.h"
+#include "appmenu.h"
+#include "portal.h"
 
 void xwm_init(struct wl_display *display, const char *runtime, uint32_t uid, int first,
               bool publish)
@@ -819,3 +858,25 @@ void xwm_moved(xwin_t *w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; }
 void xwm_resized(xwin_t *w, int32_t width, int32_t height) { (void)w; (void)width; (void)height; }
 void xwm_close(xwin_t *w) { (void)w; }
 void xwm_focus(xwin_t *w) { (void)w; }
+
+/* The app menus and the file portal (c.appmenu, c.portal), not run here:
+ * stubs, as xwm's are above. */
+uint32_t xwm_id(const xwin_t *w) { (void)w; return 0; }
+void appmenu_init(struct wl_display *display, const char *runtime, uint32_t uid)
+{ (void)display; (void)runtime; (void)uid; }
+void appmenu_client_added(void) {}
+bool appmenu_press(client_t *c, struct wl_resource *surface, uint32_t xid)
+{ (void)c; (void)surface; (void)xid; return false; }
+bool appmenu_menu_select(client_t *c, const int32_t *b) { (void)c; (void)b; return false; }
+void appmenu_client_gone(client_t *c) { (void)c; }
+bool portal_click(client_t *c, const int32_t *b) { (void)c; (void)b; return false; }
+bool portal_drag_end(client_t *c, const int32_t *b) { (void)c; (void)b; return false; }
+bool portal_key(client_t *c, const int32_t *b) { (void)c; (void)b; return false; }
+bool portal_close(client_t *c, const int32_t *b) { (void)c; (void)b; return false; }
+bool portal_message(client_t *c, uint32_t reason, const int32_t *m)
+{ (void)c; (void)reason; (void)m; return false; }
+void portal_client_gone(client_t *c) { (void)c; }
+bool portal_window(int32_t window) { (void)window; return false; }
+bool portal_ro_to_posix(const char *ro, char *out, size_t size) { (void)ro; (void)out; (void)size; return false; }
+bool portal_posix_to_ro(const char *px, char *out, size_t size) { (void)px; (void)out; (void)size; return false; }
+void portal_uri_of(const char *px, char *out, size_t size) { (void)px; if (size > 0) out[0] = 0; }
