@@ -67,6 +67,8 @@ The build keeps what is not part of the tree in one place, `RISCOS64_HOME`, by d
 
 The few ports a board needs (FreeRDP for the RDP server and `!Remote`, SANE for `!Scan`, with OpenSSL, zlib, libpng and libjpeg) are built in the tree's `Ports/work` the first time, which takes about 2 GB, most of it OpenSSL's build. If another tree has built them already, `PORTSWORK=<that tree>/Ports/work ./build pinebook` uses them as they are.
 
+The developer tools that are not part of the build keep their files in `RISCOS64_HOME` too, each overridable: QEMU instances in `qemu` (`RQ_HOME`, `Tools/qemu/rq`) and `qemu-virt` (`RQV_HOME`, `Tools/qemu/rqv`); the board's lock and ledger in `.sdd/DesktopPort` (`SDD_DIR`, the board scripts in `Tools/pi`, `Tools/posix` and `Tools/rig`); soak reports in `Backups/reliable` (`Tools/reliable/soak --report`). The 32-bit RISC OS source tree, which some host tests compare against, is expected as `RiscOS` beside this tree (`RISCOS32` names another).
+
 `./build env` shows what the build will use. On the original build machine these live beside the tree (in the tree's parent folder) and the compiler is on the `PATH`; the build finds them there without any setting.
 
 Products stay in the tree, in each component's `work` folder (git ignores them). `git clean -xdf` removes every one.

@@ -13,7 +13,9 @@ import os
 import sys
 
 sys.dont_write_bytecode = True
-LIB = os.environ.get('MOCKLIB', '/projects/riscos-64/Theme-design-0412')
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "Tools", "build"))
+import r64home  # noqa: E402  RISCOS64_HOME, where the design library is kept
+LIB = os.environ.get('MOCKLIB') or os.path.join(r64home.home(), 'Theme-design-0412')
 sys.path.insert(0, LIB)
 from mockup import *            # noqa: F401,F403
 from mockup import (L, SS, W, H, STYLES, font, text, tw, rr, ring, shadow, frosted, sym, stroke,

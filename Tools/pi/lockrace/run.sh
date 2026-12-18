@@ -38,15 +38,18 @@ H=${1:-}; IMG=${2:-}; T=${3:-}; ROUNDS=${4:-3}
 [ -n "$H" ] && [ -f "$IMG" ] && [ -n "$T" ] || { echo "run.sh HOST IMAGE TAG [ROUNDS]"; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 RD=${RD_TOOL:-$HERE/../rd}
-[ -x "$RD" ] || RD=/projects/riscos-64/RiscOS-64/Tools/pi/rd
 O=$HERE/results-$T; mkdir -p "$O"
-LEDGER=/projects/riscos-64/.sdd/DesktopPort/progress.md
+# The board's lock and ledger (the DesktopPort rules), outside the tree:
+# SDD_DIR, default RISCOS64_HOME/.sdd/DesktopPort (Tools/build/home.sh).
+. "$HERE/../../../Tools/build/home.sh"
+SDD=${SDD_DIR:-$(riscos64_home "$HERE/../../..")/.sdd/DesktopPort}
+LEDGER=$SDD/progress.md
 STAGE='ADFS::HardDisc.$.Scratch.klockrace'
 STOUT='ADFS::HardDisc.$.Scratch.lockrace-st'
 say() { echo "$(date +%T) $*" | tee -a "$O/run.log"; }
 alive() { timeout 20 "$RD" "$H" cmd 'Echo alive' 2>/dev/null | grep -q alive; }
 
-exec 9>/projects/riscos-64/.sdd/DesktopPort/board.lock
+exec 9>"$SDD/board.lock"
 flock -w 1800 9 || { echo "board.lock not had in 30 minutes"; exit 1; }
 
 # The image, staged and read back.

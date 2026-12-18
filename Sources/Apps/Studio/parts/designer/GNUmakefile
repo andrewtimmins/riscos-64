@@ -25,8 +25,11 @@
 #                  proves only that it is C
 #   gmake clean
 
-REFERENCE ?= /projects/riscos-64/Reference/HardDisc4-5.30
-RISCOS    ?= /projects/riscos-64/RiscOS
+# REFERENCE_DIR (Tools/mk/home.mk); the 32-bit tree (RISCOS32, default
+# RiscOS beside this tree).
+include ../../../../../Tools/mk/home.mk
+REFERENCE ?= $(REFERENCE_DIR)/HardDisc4-5.30
+RISCOS    ?= $(or $(RISCOS32),$(abspath $(R64_TREE)/..)/RiscOS)
 
 # Real files the model test edits and undoes.
 MODEL_FILES ?= "$(REFERENCE)/HardDisc4/Apps/!Squash/Templates,fec" \

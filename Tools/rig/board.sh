@@ -7,12 +7,16 @@
 # is on another kernel (an agent's TryBoot), the lock is let go and the
 # check is made again a minute later.
 R=$(dirname "$0")
+# The board's lock and ledger (the DesktopPort rules), outside the tree:
+# SDD_DIR, default RISCOS64_HOME/.sdd/DesktopPort (Tools/build/home.sh).
+. "$R/../../Tools/build/home.sh"
+SDD=${SDD_DIR:-$(riscos64_home "$R/../..")/.sdd/DesktopPort}
 while :; do
-  exec 9>/projects/riscos-64/.sdd/DesktopPort/board.lock
+  exec 9>"$SDD/board.lock"
   flock 9
   # The last reboot in the ledger must not have been into a TryBoot kernel
   # (the lock is let go only once an agent is back on Loader, but say so).
-  last=$(grep "REBOOT at" /projects/riscos-64/.sdd/DesktopPort/progress.md | tail -1)
+  last=$(grep "REBOOT at" "$SDD/progress.md" | tail -1)
   if ! echo "$last" | grep -q "TryBoot of" &&
      "$R/../pi/rd" 192.168.0.76 cmd HVS 2>/dev/null | grep -q "the firmware has the display"; then
     date
