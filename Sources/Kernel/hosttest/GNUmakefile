@@ -32,6 +32,7 @@
 #   irqtest     c.irq: the silent-interrupt check, owners, OS_Interrupts
 #   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
 #               against a module's own lock, every interleaving of the 14/12 hang
+#   quiettest   h.quietwatch: the other CPUs said while CPU 0 is quiet (the 18/12 hang)
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -39,7 +40,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -61,6 +62,7 @@ work/inc:
 	@ln -sf $(abspath ../../Arch/AArch64/h/hyp) work/inc/hyp.h
 	@ln -sf $(KH)/loginrule work/inc/loginrule.h
 	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
+	@ln -sf $(KH)/quietwatch work/inc/quietwatch.h
 
 work/crashtest: crashtest.c ../c/crashwalk ../h/crashwalk | work/inc
 	$(CC) $(CFLAGS) -o $@ crashtest.c -x c ../c/crashwalk -x none
@@ -127,3 +129,7 @@ work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
 work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
 	$(CC) $(CFLAGS) -o $@ tickerlocktest.c
+
+work/quiettest: quiettest.c ../h/quietwatch | work/inc
+	@ln -sf $(KH)/quietwatch work/inc/quietwatch.h
+	$(CC) $(CFLAGS) -o $@ quiettest.c
