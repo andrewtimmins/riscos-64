@@ -12,14 +12,14 @@ This page takes you from a fresh clone to a ROM, a card's `!Boot`, and a card im
 
 ```
 sudo apt install build-essential make python3 python3-pil git curl xz-utils patch perl file \
-    util-linux cmake pkg-config mtools fdisk libisl23 libmpc3 libmpfr6 libgmp10 libzstd1 zlib1g
+    util-linux cmake ninja-build pkg-config mtools fdisk libisl23 libmpc3 libmpfr6 libgmp10 libzstd1 zlib1g
 ```
 
 and on Fedora:
 
 ```
 sudo dnf install gcc make python3 python3-pillow git curl xz patch perl file util-linux \
-    cmake pkgconf mtools isl libmpc mpfr gmp libzstd zlib
+    cmake ninja-build pkgconf mtools isl libmpc mpfr gmp libzstd zlib
 ```
 
 The ports are built inside an unprivileged user namespace. Ubuntu 24.04 and later restrict those; if `./build doctor` says so, run `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
