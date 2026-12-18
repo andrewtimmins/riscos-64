@@ -34,6 +34,8 @@
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   quiettest   h.quietwatch: the other CPUs said while CPU 0 is quiet (the 18/12 hang)
 #   tickerduetest h.tickerdue: when a ticker comes due, a re-arm from its routine
+#   blockstreamtest h.blockstream: the block cache's sequential readers of a device,
+#               one as before, eight interleaved each with its own read-ahead
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 #   pagekeeptest c.pagekeep: closed files kept for the next open, the list and
@@ -46,7 +48,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest blockstreamtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -170,3 +172,7 @@ work/tickerduetest: tickerduetest.c ../h/tickerdue | work/inc
 work/pagekeeptest: pagekeeptest.c ../c/pagekeep ../h/pagekeep | work/inc
 	@ln -sf $(KH)/pagekeep work/inc/pagekeep.h
 	$(CC) $(CFLAGS) -o $@ pagekeeptest.c -x c ../c/pagekeep -x none
+
+work/blockstreamtest: blockstreamtest.c ../h/blockstream | work/inc
+	@ln -sf $(KH)/blockstream work/inc/blockstream.h
+	$(CC) $(CFLAGS) -o $@ blockstreamtest.c
