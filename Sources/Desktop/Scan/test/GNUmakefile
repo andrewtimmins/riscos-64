@@ -20,7 +20,8 @@
 # Needs the host's libpng and libjpeg (and their headers).
 
 RECIPE  := ../../../../Ports/recipes/sane-backends
-CACHE   ?= /projects/riscos-64/ports-cache
+include ../../../../Tools/mk/home.mk
+CACHE   ?= $(PORTS_CACHE)
 RELEASE := sane-backends-1.4.0
 WORK    := work
 SANE    := $(abspath $(WORK)/sane/$(RELEASE))

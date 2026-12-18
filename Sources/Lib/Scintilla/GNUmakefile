@@ -26,7 +26,7 @@
 include ../../../Tools/mk/aarch64.mk
 include ../../../Tools/mk/sdk.mk
 
-CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),/opt/aarch64-elf/bin/$(CROSS)g++)
+CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(dir $(realpath $(shell command -v $(CROSS)gcc 2>/dev/null)))$(CROSS)g++)
 HOSTCXX  ?= g++
 WORK     := work
 OBJ      := $(WORK)/o

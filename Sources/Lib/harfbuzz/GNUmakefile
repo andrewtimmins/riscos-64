@@ -38,7 +38,7 @@ TESTLIBS_hbshape  := -lfreetype -lpng -lz -lstdc++
 
 include ../CLib/port.mk
 
-CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),/opt/aarch64-elf/bin/$(CROSS)g++)
+CXX      := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(dir $(realpath $(shell command -v $(CROSS)gcc 2>/dev/null)))$(CROSS)g++)
 CXXFLAGS := $(USE_SDK) -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -DHAVE_PTHREAD=1 -DHAVE_FREETYPE=1 -I$(SDKDIR)/include/freetype2 -Wall
 
