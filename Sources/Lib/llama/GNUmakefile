@@ -25,6 +25,7 @@
 # library makes a thread on the paths AIEngine uses.
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 WORK     := work
 U        := upstream
@@ -41,7 +42,7 @@ CPU_CXX  := $(addprefix $(U)/ggml/src/ggml-cpu/,ggml-cpu.cpp repack.cpp hbm.cpp 
             tiled/tiled-kernel.cpp)
 LLAMA_CXX := $(filter-out $(U)/src/llama-quant.cpp,$(wildcard $(U)/src/*.cpp)) $(wildcard $(U)/src/models/*.cpp)
 
-DEFS     := -specs=riscos64.specs -D_GNU_SOURCE -D__riscos64__ -D_XOPEN_SOURCE=600 -DNDEBUG \
+DEFS     := $(SDK_FLAGS) -D_GNU_SOURCE -D__riscos64__ -D_XOPEN_SOURCE=600 -DNDEBUG \
             -DGGML_SCHED_MAX_COPIES=4 -DGGML_USE_CPU -DGGML_USE_CPU_REPACK -DGGML_USE_LLAMAFILE
 INC      := -Iriscos64 -I$(U)/ggml/include -I$(U)/ggml/src -I$(U)/ggml/src/ggml-cpu -I$(U)/include -I$(U)/src
 WARN     := -w
@@ -61,19 +62,19 @@ define variant
 $(1)_OBJ := $$(patsubst $(U)/%.c,$(WORK)/$(1)/%.c.o,$$(BASE_C) $$(CPU_C)) \
             $$(patsubst $(U)/%.cpp,$(WORK)/$(1)/%.cpp.o,$$(BASE_CXX) $$(CPU_CXX) $$(LLAMA_CXX))
 
-$(WORK)/$(1)/ggml/src/ggml-cpu/%.c.o: $(U)/ggml/src/ggml-cpu/%.c riscos64/ggml-threads.h
+$(WORK)/$(1)/ggml/src/ggml-cpu/%.c.o: $(U)/ggml/src/ggml-cpu/%.c riscos64/ggml-threads.h | $$(SDK_LIBS)
 	@mkdir -p $$(dir $$@)
 	$$(CC) $$(CFLAGS_L) $$(ARCH_$(1)) -include ggml-threads.h -c -o $$@ $$<
 
-$(WORK)/$(1)/ggml/src/ggml-cpu/%.cpp.o: $(U)/ggml/src/ggml-cpu/%.cpp
+$(WORK)/$(1)/ggml/src/ggml-cpu/%.cpp.o: $(U)/ggml/src/ggml-cpu/%.cpp | $$(SDK_LIBS)
 	@mkdir -p $$(dir $$@)
 	$$(CXX) $$(CXXFLAGS_L) $$(ARCH_$(1)) -c -o $$@ $$<
 
-$(WORK)/$(1)/%.c.o: $(U)/%.c
+$(WORK)/$(1)/%.c.o: $(U)/%.c | $$(SDK_LIBS)
 	@mkdir -p $$(dir $$@)
 	$$(CC) $$(CFLAGS_L) $$(ARCH_v80) -c -o $$@ $$<
 
-$(WORK)/$(1)/%.cpp.o: $(U)/%.cpp
+$(WORK)/$(1)/%.cpp.o: $(U)/%.cpp | $$(SDK_LIBS)
 	@mkdir -p $$(dir $$@)
 	$$(CXX) $$(CXXFLAGS_L) $$(ARCH_v80) -c -o $$@ $$<
 

@@ -23,9 +23,11 @@
 # installed into the toolchain by gmake install.
 #
 #   gmake          work/sdk: riscos64.specs and riscos64/ (include/, lib/:
-#                  libc.a, libriscos.a, crt1.o, crti.o, crtn.o, riscos64.ld);
-#                  and the test programs in work/test
-#   gmake cxx      the C++ runtime and compiler (below)
+#                  libc.a, libriscos.a, crt1.o, crti.o, crtn.o, riscos64.ld,
+#                  and GCC's run-time files: crtbegin.o, crtend.o, libgcc.a,
+#                  libstdc++ and its headers, below); and the test programs
+#                  in work/test
+#   gmake cxx      sdk, and the C++ compiler into the toolchain (below)
 #   gmake ports    cxx, then every port in PORTS, built on it and installed
 #   gmake install  work/sdk into the toolchain's lib directory (DESTDIR)
 #   gmake clean
@@ -119,7 +121,8 @@ POSIX_TESTS := t_stdio t_malloc t_math t_printf t_setjmp t_dirent t_pthread t_ti
 
 all: sdk tests
 
-sdk: $(SPECS) $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib $(SDK)/.glibcabi
+sdk: $(SPECS) $(SDK)/riscos64-dynamic.specs $(SDKDIR)/lib/libriscos.a $(SDK)/.oslib $(SDK)/.glibcabi \
+     $(WORK)/sdk-runtime.stamp
 
 FORCE:
 
@@ -398,7 +401,7 @@ install:
 	rm -rf $(DESTDIR)/riscos64
 	cp -a $(SDKDIR) $(SPECS) $(DESTDIR)/
 
-# --- C++ -----------------------------------------------------------------
+# --- C++ and GCC's run-time files -------------------------------------------
 #
 # C++ (Doc.Plans.SDK, "C++"): from stages made by cxx/mkgcc, the runtime
 # built on this SDK (libgcc with its unwinder, crtbegin and crtend,
@@ -412,30 +415,92 @@ install:
 # through dl_iterate_phdr as well as registered ones.  The compiler
 # (GCC_STAGE) is unchanged by that.  libstdc++-symbols.ver is its version
 # script, which the clib recipe gives libstdc++.so.6.
-GCC_STAGE ?= /projects/riscos-64/gccbuild/stage
-CXX_STAGE ?= /projects/riscos-64/gccbuild/stage-cxxrt
-CXX_HOST  := aarch64-unknown-linux-gnu
-TOOLCHAIN ?= /opt/aarch64-elf
+#
+# The run-time files are part of "sdk" itself, not only of "cxx" (its stamp
+# is outside work/sdk, which the ports' clib recipe hashes): every program
+# the specs file links takes crtbegin.o, crtend.o and libgcc.a from
+# riscos64/lib, so an SDK without them made programs that
+# either failed to link ("cannot find riscos64/lib/crtbegin.o", on a machine
+# with a stock aarch64-elf toolchain) or picked up whatever copy an older
+# "gmake install" had left in the toolchain, which made a program differ
+# with the order things were built in (BUILDING.md, 18/12/2026).
+#
+# Where they come from, the first that is there:
+#   SDK_RUNTIME   a directory laid out as lib/ (the files) and include/c++/;
+#                 by default <toolchain>/riscos64-runtime, which the
+#                 toolchain archive ("./build toolchain";
+#                 Tools/build/packtoolchain) carries
+#   CXX_STAGE     mkgcc's stage, configured for STAGE_PREFIX (default
+#                 $(RISCOS64_HOME)/gccbuild/stage-cxxrt, Tools/mk/home.mk)
+# SDK_BOOTSTRAP=1 takes the compiler's own crtbegin, crtend and libgcc
+# instead, only to build the runtime itself from source (Tools/build/
+# mktoolchain, before mkgcc).
+include $(TOOLS)/mk/home.mk
 GCC_VER   := 16.2.0
+CXX_HOST  := aarch64-unknown-linux-gnu
+# The toolchain's prefix, wherever it is installed: the directory above the
+# bin that the PATH's $(CC) is in (through any link to it).
+GCC_PREFIX := $(abspath $(dir $(realpath $(shell command -v $(CC) 2>/dev/null)))..)
+TOOLCHAIN ?= $(GCC_PREFIX)
+GCCBUILD  ?= $(RISCOS64_HOME)/gccbuild
+GCC_STAGE ?= $(GCCBUILD)/stage
+CXX_STAGE ?= $(GCCBUILD)/stage-cxxrt
+# The --prefix mkgcc configured, which is part of every path in its stages.
+STAGE_PREFIX ?= /opt/aarch64-elf
+SDK_RUNTIME ?= $(firstword $(wildcard $(TOOLCHAIN)/riscos64-runtime))
+ifneq ($(SDK_RUNTIME),)
+RT_GCC := $(SDK_RUNTIME)/lib
+RT_CXX := $(SDK_RUNTIME)/lib
+RT_INC := $(SDK_RUNTIME)/include/c++/$(GCC_VER)
+else
+RT_GCC := $(CXX_STAGE)$(STAGE_PREFIX)/lib/gcc/aarch64-elf/$(GCC_VER)
+RT_CXX := $(CXX_STAGE)$(STAGE_PREFIX)/$(CXX_HOST)/lib
+RT_INC := $(CXX_STAGE)$(STAGE_PREFIX)/$(CXX_HOST)/include/c++/$(GCC_VER)
+endif
+RT_FILES  := libgcc.a crtbegin.o crtend.o
 CXX_LIBS  := libstdc++.a libsupc++.a libstdc++exp.a libstdc++fs.a libstdc++-symbols.ver
 # The C++ driver: on the PATH if it has been linked there, else the
 # toolchain's own.
 CXX       := $(or $(shell command -v $(CROSS)g++ 2>/dev/null),$(TOOLCHAIN)/bin/$(CROSS)g++)
 
-cxx: sdk
-	cp -p $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/lib/gcc/aarch64-elf/$(GCC_VER)/,libgcc.a crtbegin.o crtend.o) \
-	   $(SDKDIR)/lib/
-	cp -p $(addprefix $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/lib/,$(CXX_LIBS)) $(SDKDIR)/lib/
+$(WORK)/sdk-runtime.stamp: $(SDKDIR)/lib/libc.a $(wildcard $(addprefix $(RT_GCC)/,$(RT_FILES)) $(addprefix $(RT_CXX)/,$(CXX_LIBS)))
+ifeq ($(SDK_BOOTSTRAP),1)
+	@echo "CLib: SDK_BOOTSTRAP: the compiler's own crtbegin, crtend and libgcc (no C++ runtime yet)"
+	cp -p $(shell $(CC) -print-file-name=crtbegin.o) $(shell $(CC) -print-file-name=crtend.o) \
+	   $(shell $(CC) -print-libgcc-file-name) $(SDKDIR)/lib/
+else
+	@for f in $(addprefix $(RT_GCC)/,$(RT_FILES)) $(addprefix $(RT_CXX)/,$(CXX_LIBS)) $(RT_INC)/cstdlib; do \
+	  [ -e "$$f" ] && continue; \
+	  echo "CLib: ERROR: the SDK runtime is missing: no $$f" >&2; \
+	  echo "CLib: every program links crtbegin.o, crtend.o and libgcc.a built for RiscOS-64 (GCC 16.2" >&2; \
+	  echo "CLib: built on this C library), which a stock aarch64-elf toolchain does not have." >&2; \
+	  echo "CLib: Get them with \"./build toolchain\" at the top of the tree (BUILDING.md), or name" >&2; \
+	  echo "CLib: a directory holding them: SDK_RUNTIME=<dir> (lib/, include/c++/)." >&2; \
+	  exit 1; done
+	cp -p $(addprefix $(RT_GCC)/,$(RT_FILES)) $(SDKDIR)/lib/
+	cp -p $(addprefix $(RT_CXX)/,$(CXX_LIBS)) $(SDKDIR)/lib/
 	rm -rf $(SDKDIR)/include/c++
 	mkdir -p $(SDKDIR)/include/c++
-	cp -a $(CXX_STAGE)$(TOOLCHAIN)/$(CXX_HOST)/include/c++/$(GCC_VER) $(SDKDIR)/include/c++/
-	cmp -s $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-g++ $(TOOLCHAIN)/bin/aarch64-elf-g++ || \
-	  cp $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-g++ $(GCC_STAGE)$(TOOLCHAIN)/bin/aarch64-elf-c++ \
-	     $(TOOLCHAIN)/bin/
-	cmp -s $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
-	       $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus || \
-	  cp $(GCC_STAGE)$(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
-	     $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/
+	cp -a $(RT_INC) $(SDKDIR)/include/c++/
+endif
+	touch $@
+
+# The C++ driver and compiler into the toolchain, from mkgcc's stage, where
+# there is one (a toolchain from "./build toolchain" has them already).
+cxx: sdk
+	@if [ -d $(GCC_STAGE)$(STAGE_PREFIX)/bin ]; then \
+	  cmp -s $(GCC_STAGE)$(STAGE_PREFIX)/bin/aarch64-elf-g++ $(TOOLCHAIN)/bin/aarch64-elf-g++ || \
+	    cp $(GCC_STAGE)$(STAGE_PREFIX)/bin/aarch64-elf-g++ $(GCC_STAGE)$(STAGE_PREFIX)/bin/aarch64-elf-c++ \
+	       $(TOOLCHAIN)/bin/; \
+	  cmp -s $(GCC_STAGE)$(STAGE_PREFIX)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
+	         $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus || \
+	    cp $(GCC_STAGE)$(STAGE_PREFIX)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus \
+	       $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/; \
+	elif ! [ -x $(TOOLCHAIN)/libexec/gcc/aarch64-elf/$(GCC_VER)/cc1plus ]; then \
+	  echo "CLib: ERROR: no C++ compiler in $(TOOLCHAIN) and no mkgcc stage in $(GCC_STAGE)" >&2; \
+	  echo "CLib: (\"./build toolchain\" at the top of the tree installs one: BUILDING.md)" >&2; \
+	  exit 1; \
+	fi
 
 $(TESTOUT)/t_cxx.elf: test/cxx/t_cxx $(SPECS) $(SDKDIR)/lib/libstdc++.a $(SDKDIR)/lib/libc.a $(SDKDIR)/lib/libriscos.a
 	@mkdir -p $(TESTOUT)

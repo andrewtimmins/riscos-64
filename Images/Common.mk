@@ -47,6 +47,10 @@
 
 S := $(ROOT)/Sources
 
+# RISCOS64_HOME and REFERENCE_DIR (RISC OS Open's HardDisc4 5.30, which
+# Tools/build/fetchref fetches): what the build takes from outside the tree.
+include $(ROOT)/Tools/mk/home.mk
+
 # The boot self-tests (Sources.Kernel GNUmakefile, BOOT_SELFTESTS): 0, the
 # default, a kernel that makes only its minimum checks at boot, in every
 # board's image; gmake BOOT_SELFTESTS=1 makes the image with the kernel that
@@ -240,7 +244,7 @@ boot: components
 	@$(MAKE) -s -C $(S)/Desktop/AI engine
 	@rm -rf '$(WORK)/disc'
 	@python3 -I $(ROOT)/Tools/mkboot/mkboot --desktopboot $(DESKBOOT) --out '$(WORK)/disc/!Boot' \
-	   --zip $(ROOT)/../Reference/dl/HardDisc4.5.30.zip \
+	   --zip $(REFERENCE_DIR)/dl/HardDisc4.5.30.zip \
 	   --nettime $(S)/Networking/NetTime/$(WORK)/NetTime \
 	   --utility $(OSVER) --translator $(S)/Programmer/Translator --report $(WORK)/disc/rmensure \
 	   --modules $(MODULES) $(if $(USR),--usr $(USR)) $(if $(UNIXROOT),--unixroot $(UNIXROOT))

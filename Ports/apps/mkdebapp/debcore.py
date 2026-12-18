@@ -48,7 +48,9 @@ import purepy  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(os.environ.get("PORTS_CACHE", "/projects/riscos-64/ports-cache"),
+sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
+import r64home  # noqa: E402
+CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(r64home.ports_cache(TREE),
                                                           "debian-trixie-arm64")
 IDX = os.path.join(CACHE, "index")
 MIRROR = os.environ.get("DEBIAN_MIRROR", "https://deb.debian.org/debian")
@@ -1387,7 +1389,7 @@ def build(a):
     run_caches(A)
 
     sdk = os.environ.get("SDK") or next((d for d in (os.path.join(TREE, "Sources/Lib/CLib/work/sdk"),
-                                                    "/projects/riscos-64/RiscOS-64/Sources/Lib/CLib/work/sdk")
+                                                    os.path.join(TREE, "Sources", "Lib", "CLib", "work", "sdk"))
                                          if os.path.exists(os.path.join(d, "riscos64/lib/libc.so"))), None)
     libc = a.libc or (os.path.join(sdk, "riscos64/lib/libc.so") if sdk else None)
     # Compat objects.

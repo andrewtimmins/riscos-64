@@ -349,9 +349,18 @@ Known limits: the Pi 3's GPU supports OpenGL 2.1 and GLES 2.0 only; casting send
 
 ## Building
 
-You need a Linux or macOS host with:
+**Start with [BUILDING.md](BUILDING.md):** three commands from a fresh clone to a ROM and a card's `!Boot`, and one more for a card image:
 
-- an `aarch64-elf` GCC and binutils with thread-local storage support (the project builds GCC 16.2 from source; prebuilt toolchains configured `--disable-tls` do not work);
+```
+./build doctor            # what this machine is missing, and how to install it
+./build toolchain         # GCC 16.2 for aarch64-elf with the SDK runtime
+./build pinebook          # or pi3, or pi5
+./build image pinebook    # or pi
+```
+
+The rest of this section is what `./build` runs, for working on one part. You need a Linux or macOS host with:
+
+- GCC 16.2 and binutils for `aarch64-elf` with the SDK runtime (crtbegin, crtend, libgcc and libstdc++ built on CLib), which `./build toolchain` installs; a stock `aarch64-elf` toolchain, such as Homebrew's, lacks the runtime, and one configured `--disable-tls` does not work;
 - GNU make 4 or later (`gmake` on macOS);
 - a host C compiler, for the tools in `Tools`;
 - Python 3, for the card image and package tools;

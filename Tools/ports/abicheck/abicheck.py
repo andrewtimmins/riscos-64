@@ -51,8 +51,10 @@ sys.path.insert(0, HERE)
 import elfabi  # noqa: E402
 
 TREE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
+sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
+import r64home  # noqa: E402
 MKDEB = os.path.join(TREE, "Ports", "apps", "mkdebapp")
-PORTS_CACHE = os.environ.get("PORTS_CACHE", "/projects/riscos-64/ports-cache")
+PORTS_CACHE = r64home.ports_cache(TREE)
 CACHE = os.environ.get("ABICHECK_CACHE") or os.path.join(PORTS_CACHE, "debian-abi")
 DEBCACHE = os.path.join(PORTS_CACHE, "debian-trixie-arm64")
 CACHE_LIMIT = int(os.environ.get("ABICHECK_CACHE_GB", "20")) << 30

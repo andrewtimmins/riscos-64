@@ -24,6 +24,7 @@
 #   gmake clean
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS    := ../../../Tools
 BIN      := $(TOOLS)/work/bin
@@ -37,17 +38,20 @@ OBJECTS  := $(OBJ)/AIHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ
 CFLAGS   := $(PRIVILEGED_CFLAGS) -DAIJ_NO_FLOAT -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-SDKCC    := $(CC) -specs=riscos64.specs
-SDKCXX   := $(CXX) -specs=riscos64.specs
+# The programs are built on the tree's SDK (Tools/mk/sdk.mk: -B names it),
+# not one a "gmake install" left in the toolchain, which a machine built
+# from BUILDING.md does not have (and which was older than the tree's).
+SDKCC    := $(CC) $(SDK_FLAGS)
+SDKCXX   := $(CXX) $(SDK_FLAGS)
 UCFLAGS  := -O2 -std=gnu11 -Wall -Wextra -I$(WORK)/inc
 UCXXFLAGS := -O2 -std=gnu++17 -Wall -Wno-deprecated-declarations -Wno-unused-result \
              -I$(LLAMA)/upstream/include -I$(LLAMA)/upstream/ggml/include -I$(WORK)/inc
 
-.PHONY: all engine headers libraries tools test clean FORCE
+.PHONY: all engine headers libraries tools test clean sdkports FORCE
 
 all: $(WORK)/AI
 
-headers:
+headers: | $(SDK_LIBS)
 	@mkdir -p $(WORK)/inc
 	@cp -p h/aijson $(WORK)/inc/aijson.h
 	@cp -p h/aiswi $(WORK)/inc/aiswi.h
@@ -88,7 +92,13 @@ $(WORK)/AI: $(WORK)/AI.elf | tools
 
 engine: $(WORK)/AIEngine $(WORK)/AIEngine82 $(WORK)/AIRun $(WORK)/AIFetch $(WORK)/AIServe $(WORK)/aibench $(WORK)/aiask
 
-$(WORK)/AIFetch: Engine/aifetch.c | headers
+# AIFetch's libraries, into the tree's SDK as the Filer puts zlib there.
+sdkports: | $(SDK_LIBS)
+	@$(MAKE) -s -C ../../Lib/zlib install
+	@$(MAKE) -s -C ../../Lib/openssl install
+	@$(MAKE) -s -C ../../Lib/curl install
+
+$(WORK)/AIFetch: Engine/aifetch.c | headers sdkports
 	$(SDKCC) $(UCFLAGS) -Wno-unused-result -o $@ $< -lcurl -lssl -lcrypto -lz
 
 $(WORK)/AIServe: Engine/aiserve.c $(WORK)/u/aijson.o h/aiswi | headers
