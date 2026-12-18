@@ -4,7 +4,7 @@
 
 It runs on the Raspberry Pi 3B, 3B+ and Pi 5 (one card image for all three) and on the Pinebook Pro.
 
-![Tabbed task window, Paper light theme](Doc/Screenshots/taskwindow-tabs-light.png)
+![The Paper desktop on the Pinebook Pro: a Filer window with its toolbar, and the clock, weather, battery, system, network and recent-files widgets](Doc/Screenshots/desktop-paper.png)
 
 RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project and is not associated with RISC OS Open Ltd, which publishes RISC OS 5; the two projects share an interface heritage, not an organisation. See [Licence](#licence) and [Acknowledgements](#acknowledgements).
 
