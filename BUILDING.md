@@ -64,6 +64,8 @@ The build keeps what is not part of the tree in one place, `RISCOS64_HOME`, by d
 | `Reference` | RISC OS Open's HardDisc4 5.30, for the card images (`./build reference`) | `REFERENCE_DIR` |
 | `toolchain-build` | the source build of the toolchain; delete it afterwards | |
 
+The few ports a board needs (FreeRDP for the RDP server and `!Remote`, SANE for `!Scan`, with OpenSSL, zlib, libpng and libjpeg) are built in the tree's `Ports/work` the first time, which takes about 2 GB, most of it OpenSSL's build. If another tree has built them already, `PORTSWORK=<that tree>/Ports/work ./build pinebook` uses them as they are.
+
 `./build env` shows what the build will use. On the original build machine these live beside the tree (in the tree's parent folder) and the compiler is on the `PATH`; the build finds them there without any setting.
 
 Products stay in the tree, in each component's `work` folder (git ignores them). `git clean -xdf` removes every one.
