@@ -46,6 +46,8 @@ static int   failed, checks, icons;
 static char  messages[64 * 1024];
 static char  texts[64 * 1024];               /* every icon's text in the last layout */
 static size_t ntexts;
+static char  sprites[16 * 1024];             /* every sprite icon's name in it */
+static size_t nsprites;
 
 #define CHECK(c) do { checks++; if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failed++; } } while (0)
 
@@ -83,6 +85,8 @@ void ui_icon(ui_kind_t kind, int x0, int y0, int x1, int y1, const char *text, u
   }
   if (text != NULL && ntexts + strlen(text) + 2 < sizeof texts)
     ntexts += (size_t)sprintf(texts + ntexts, "%s\n", text);
+  if (kind == UI_SPRITE && extra != NULL && nsprites + strlen(extra) + 2 < sizeof sprites)
+    nsprites += (size_t)sprintf(sprites + nsprites, "\n%s\n", extra);
   if (out == NULL)
     return;
   fprintf(out, "%d %d %d %d %d %u %u %d %d|%s|%s\n", (int)kind, x0, y0, x1, y1, fg, bg, on ? 1 : 0,
@@ -109,6 +113,8 @@ static void shot(const ns_model_t *m, const char *name)
   icons = 0;
   ntexts = 0;
   texts[0] = 0;
+  nsprites = 0;
+  sprites[0] = 0;
   ns_toolbar(m);
   h = ns_layout(m);
   fprintf(out, "# %d\n", h);
@@ -260,11 +266,22 @@ static bool showed(const char *want)
   return strstr(texts, want) != NULL;
 }
 
+/* The last layout plotted the sprite called name. */
+static bool sprite_shown(const char *name)
+{
+  char want[40];
+
+  snprintf(want, sizeof want, "\n%s\n", name);
+  return strstr(sprites, want) != NULL;
+}
+
 static void laid_out(const ns_model_t *m)
 {
   icons = 0;
   ntexts = 0;
   texts[0] = 0;
+  nsprites = 0;
+  sprites[0] = 0;
   out = NULL;
   (void)ns_layout(m);
 }
@@ -318,6 +335,60 @@ static void speeds(void)
   m.wifi_rate = 8667;                                /* 802.11ac 2x2 80 MHz */
   laid_out(&m);
   CHECK(showed(", 866.7 Mb/s"));
+}
+
+/* Bluetooth (18/12/2026, Andy: bt0 was shown as "Wi-Fi"): a phone's
+ * tethering, bt0, is wireless (ranked after a wired adapter) but is not
+ * Wi-Fi: its kind, its sprite, its state and its speed are its own, and
+ * Wi-Fi's state (off, not joined) is not shown for it. */
+static void bluetooth(void)
+{
+  ns_model_t    m;
+  ns_adapter_t *b;
+  char          t[160];
+
+  machine(&m);
+  b = &m.ifs[2];
+  memset(b, 0, sizeof *b);
+  strcpy(b->unit, "bt0");
+  strcpy(b->driver, "Bluetooth: Bluetooth PAN (tethering)");
+  b->present = b->up = b->wireless = b->bluetooth = true;
+  b->link_known = b->link = true;
+  b->addr = ip(172, 20, 10, 2);
+  b->mask = ip(255, 255, 255, 240);
+  memcpy(b->mac, "\xb8\x27\xeb\x77\x88\x99", 6);
+  b->mtu = 1500;
+  b->dhcp_known = true;
+  b->dhcp_state = 3;
+  b->configured = true;
+  strcpy(b->cfg.unit, "bt0");
+  b->cfg.enabled = b->cfg.dhcp = true;
+  m.selected = 2;
+  m.wifi_rate = 722;
+  CHECK(strcmp(ns_kind(b), "Bluetooth") == 0);
+  CHECK(strcmp(ns_kind(&m.ifs[1]), "Wi-Fi") == 0);
+  ns_state_text(&m, b, t, sizeof t);
+  CHECK(strcmp(t, "Connected") == 0);
+  shot(&m, "adapters-bluetooth");
+  CHECK(sprite_shown("ns_bt"));
+  CHECK(sprite_shown("ns_wifi"));                    /* wl0 still Wi-Fi */
+  laid_out(&m);
+  CHECK(showed("Bluetooth"));
+  CHECK(!showed("Speed 72.2 Mb/s"));                /* Wi-Fi's rate is not bt0's */
+  /* Wi-Fi off: wl0 says so, bt0 does not. */
+  m.wifi_on = false;
+  m.wifi_state = 0;
+  ns_state_text(&m, b, t, sizeof t);
+  CHECK(strcmp(t, "Connected") == 0);
+  ns_state_text(&m, &m.ifs[1], t, sizeof t);
+  CHECK(strcmp(t, "Off") == 0);
+  /* The phone gone. */
+  b->link = false;
+  b->addr = 0;
+  ns_state_text(&m, b, t, sizeof t);
+  CHECK(strcmp(t, "Not connected") == 0);
+  shot(&m, "adapters-bluetooth-down");
+  CHECK(sprite_shown("ns_btx") && !sprite_shown("ns_bt"));
 }
 
 /* Cancel (c.netmodel): everything edited put back as the files have it,
@@ -396,6 +467,7 @@ int main(void)
     fclose(f);
   CHECK(n > 0);
 
+  bluetooth();
   machine(&m);
   shot(&m, "adapters-ethernet");
   m.selected = 1;
