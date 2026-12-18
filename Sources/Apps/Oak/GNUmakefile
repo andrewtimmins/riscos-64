@@ -27,7 +27,7 @@ PAPER := ../../SystemRes/DesktopBoot/Themes/mkpaper
 
 .PHONY: all clean
 
-all: $(WORK)/OakApp $(WORK)/Sprites,ff9
+all: $(WORK)/OakApp $(WORK)/Sprites,ff9 $(WORK)/Templates
 
 $(WORK)/inc/aiswi.h: $(AI)/h/aiswi
 	@mkdir -p $(WORK)/inc
@@ -39,6 +39,10 @@ $(WORK)/OakApp: c/main $(WORK)/inc/aiswi.h $(SDK_LIBS)
 $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9 &: mktile $(PAPER)
 	@mkdir -p $(WORK)
 	python3 -I mktile oak '!oak' $(WORK)/Sprites,ff9 $(WORK)/Sprites11,ff9
+
+$(WORK)/Templates: mktemplates
+	@mkdir -p $(WORK)
+	python3 -I mktemplates $@
 
 clean:
 	rm -rf $(WORK)
