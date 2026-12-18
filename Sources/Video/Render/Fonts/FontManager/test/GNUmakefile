@@ -15,8 +15,9 @@ NOTO_SRC := notosanstest.c $(MKSPLASH)/c/riscos ../c/outlines ../c/raster ../c/e
 HEADERS  := $(wildcard $(MKSPLASH)/h/*) ../h/font $(KERNEL_H)/version
 FONTS    := ../Resources/UK/Fonts
 NOTOSANS := ../../../../../SystemRes/DesktopBoot/Fonts/NotoSans
-all: work/rastertest work/notosanstest work/contexttest work/fonts/.made facetest
+all: work/rastertest work/notosanstest work/contexttest work/utf8test work/fonts/.made facetest
 	./work/rastertest $(FONTS)
+	./work/utf8test
 	./work/contexttest
 	./work/notosanstest work/fonts
 
@@ -80,6 +81,12 @@ work/inc/.made: $(HEADERS)
 CTX_SRC  := contexttest.c ../c/context
 work/contexttest: $(CTX_SRC) work/inc/.made
 	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ $(foreach f,$(CTX_SRC),-x c $(f))
+
+# A UTF8 font's reading of a string (c.encoding, font_next_char): bytes
+# that are not UTF-8 read as their Latin-1 characters, never dropped.
+UTF8_SRC := utf8test.c $(MKSPLASH)/c/riscos ../c/outlines ../c/raster ../c/encoding
+work/utf8test: $(UTF8_SRC) work/inc/.made
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -o $@ $(foreach f,$(UTF8_SRC),-x c $(f))
 
 work/rastertest: $(SOURCES) work/inc/.made
 	$(CC) $(CFLAGS) -o $@ $(foreach f,$(SOURCES),-x c $(f))
