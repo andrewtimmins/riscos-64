@@ -547,6 +547,7 @@ static inline void vfs_disc_name_clean(char *name)
  * keeps the other disc in use. */
 #define VFS_MOUNT_DEVICE       8u
 #define VFS_MOUNT_NAME_BACK      1024u   /* KernelLib h.vfs */
+#define VFS_MOUNT_UTF8_NAMES     2048u   /* KernelLib h.vfs */
 #define VFS_MOUNT_NAME_BACK_SIZE 24u
 #define VFS_MOUNT_AT_DIRECTORY 16u
 /* VFS_MOUNT_OWN_OPENS: the filing system keeps its own rule on objects

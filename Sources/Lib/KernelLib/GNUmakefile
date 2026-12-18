@@ -46,7 +46,7 @@ CIPHER_CE := aesce
 # Standard C, and the C runtime.
 SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             runtime start errno time threads mtx cnd once tss exit getenv signal fileio stdiofile termios mman posix \
-            bands userdb shares ntlm drives machname fsx fsxformat latin1 \
+            bands userdb shares ntlm drives machname fsx fsxformat latin1 fsnames \
             $(CIPHER) $(FSCRYPT)
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
             $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/aesce.o
@@ -146,6 +146,14 @@ $(HOST)/t_fsx: c/fsx h/fsx test/c/t_fsx
 	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	          -fno-sanitize-recover=all -I$(HOST)/fsxinc -x c c/fsx -x c test/c/t_fsx -o $@
 
+# File names between Unicode discs and the alphabet (h.fsnames).
+$(HOST)/t_fsnames: c/fsnames h/fsnames test/c/t_fsnames
+	@mkdir -p $(HOST)/fsninc
+	@ln -sf ../../../h/fsnames $(HOST)/fsninc/fsnames.h
+	$(HOSTCC) -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	          -fno-sanitize-recover=all -DFSNAMES_HOST -I$(HOST)/fsninc -x c c/fsnames \
+	          -x c test/c/t_fsnames -o $@
+
 # Disc encryption's cryptography (h.cipher): published test vectors, and
 # test/cipher.py, which checks XTS and HKDF against Python's cryptography.
 $(HOST)/t_cipher: $(addprefix c/,$(CIPHER)) h/cipher test/c/t_cipher
@@ -187,10 +195,11 @@ $(HOST)/t_latin1: c/latin1 h/latin1 test/c/t_latin1
 test-ce: $(HOST)/t_cipher_ce
 	$(CE_RUN) -cpu max $(HOST)/t_cipher_ce | python3 -I test/cipher.py
 
-test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_cipher $(HOST)/t_fscrypt $(HOST)/t_latin1
+test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_fsnames $(HOST)/t_cipher $(HOST)/t_fscrypt $(HOST)/t_latin1
 	$(HOST)/t_clib
 	$(HOST)/t_latin1
 	$(HOST)/t_fsx
+	$(HOST)/t_fsnames
 	$(HOST)/t_cipher | python3 -I test/cipher.py
 	$(HOST)/t_fscrypt | python3 -I test/fscrypt.py
 

@@ -5,11 +5,24 @@ N      ?= 10000
 IMG    ?= /dev/shm/fatfs-dirscale.img
 SRC    := ../c/dir ../c/fat ../c/name ../c/time
 CFLAGS := -O2 -std=gnu11 -Istub -Iinc -include stdint.h
+KLIB   := ../../../Lib/KernelLib
+NSRC   := ../c/dir ../c/fat ../c/name ../c/time ../c/exdir ../c/exfat ../c/exname $(KLIB)/c/fsnames
 
-dirscale: dirscale.c $(SRC) stub/swis.h
+inc/.made: ../h/fat ../h/exfat $(KLIB)/h/fsnames
 	mkdir -p inc
 	for f in ../h/*; do ln -sf ../$$f inc/$$(basename $$f).h; done
-	cc $(CFLAGS) -o $@ dirscale.c $(foreach f,$(SRC),-x c $(f)) -x none
+	ln -sf ../$(KLIB)/h/fsnames inc/fsnames.h
+	touch $@
+
+dirscale: dirscale.c $(SRC) $(KLIB)/c/fsnames stub/swis.h inc/.made
+	cc $(CFLAGS) -DFSNAMES_HOST -o $@ dirscale.c $(foreach f,$(SRC) $(KLIB)/c/fsnames,-x c $(f)) -x none
+
+# Names in UTF-8 (names.c, namescheck): FAT32 and exFAT images.
+names: names.c $(NSRC) stub/swis.h inc/.made
+	cc $(CFLAGS) -Wall -fsanitize=address,undefined -DFSNAMES_HOST -o $@ names.c $(foreach f,$(NSRC),-x c $(f)) -x none
+
+names-check: names
+	./namescheck
 
 check: dirscale
 	truncate -s 0 $(IMG)
@@ -22,4 +35,4 @@ check: dirscale
 	truncate -s 0 $(IMG)
 	@echo "dirscale: $(N) files, image clean"
 
-.PHONY: check
+.PHONY: check names-check
