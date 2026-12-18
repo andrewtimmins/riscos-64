@@ -36,6 +36,7 @@
 #include "filerpage.h"
 #include "pinpage.h"
 #include "binpage.h"
+#include "syspage.h"
 #include "phonepage.h"
 #include "castpage.h"
 #include "barpage.h"
@@ -934,6 +935,53 @@ static void pinboard(void)
     shot("pinboard-icons-modern", PP_WIDTH, pp_toolbar_v, pp_layout_v, &m);
     CHECK(showed("Send minimised windows to the window list and Alt+Tab"));
   }
+}
+
+/* --- System ------------------------------------------------------------------------ */
+
+static void sy_toolbar_v(const void *m) { sy_toolbar(m); }
+static int  sy_layout_v(const void *m) { return sy_layout(m); }
+
+static void sys(void)
+{
+  static sy_model_t m;
+  char              line[64];
+
+  load_messages("SystemSetup");
+  /* The switch and *Configure Alphabet: UTF8 on, Default off, and an
+   * alphabet set some other way left alone while the switch is. */
+  CHECK(sy_is_utf8(SY_ALPHABET_UTF8) && !sy_is_utf8(SY_ALPHABET_DEFAULT) && !sy_is_utf8(102));
+  sy_configure_line(SY_ALPHABET_DEFAULT, true, line, sizeof line);
+  CHECK(strcmp(line, "Configure Alphabet UTF8") == 0);
+  sy_configure_line(SY_ALPHABET_UTF8, false, line, sizeof line);
+  CHECK(strcmp(line, "Configure Alphabet Default") == 0);
+  sy_configure_line(102, false, line, sizeof line);
+  CHECK(line[0] == 0);
+  sy_configure_line(SY_ALPHABET_UTF8, true, line, sizeof line);
+  CHECK(line[0] == 0);
+  CHECK(strcmp(sy_alphabet_name(101), "Latin-1") == 0 && strcmp(sy_alphabet_name(111), "UTF-8") == 0);
+
+  memset(&m, 0, sizeof m);
+  m.admin = true;
+  m.configured = SY_ALPHABET_DEFAULT;
+  m.now = SY_ALPHABET_LATIN1;
+  CHECK(!sy_restart_needed(&m) && !sy_changed(&m));
+  shot("system-text", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("Use UTF-8 for text and filenames") && showed("Latin-1") &&
+        showed("Territory's (Latin-1 in the UK)") && showed("A change takes effect when the computer restarts."));
+  m.utf8 = true;
+  CHECK(sy_changed(&m));
+  shot("system-text-changed", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("UTF-8") && showed("Click Set to keep this setting.  It takes effect when the computer restarts."));
+  m.configured = SY_ALPHABET_UTF8;
+  CHECK(sy_restart_needed(&m) && !sy_changed(&m));
+  shot("system-text-restart", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("Restart now") && showed("Restart the computer to use the new setting."));
+  m.now = SY_ALPHABET_UTF8;
+  m.admin = false;
+  CHECK(!sy_restart_needed(&m));
+  shot("system-text-user", SY_WIDTH, sy_toolbar_v, sy_layout_v, &m);
+  CHECK(showed("Only an administrator can change these settings."));
 }
 
 /* --- Bin ------------------------------------------------------------------------ */
@@ -2135,6 +2183,7 @@ int main(void)
   sound();
   pinboard();
   bin();
+  sys();
   phone();
   phonelink();
   casting();

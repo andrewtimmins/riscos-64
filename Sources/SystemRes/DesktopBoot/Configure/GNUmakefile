@@ -36,7 +36,7 @@ all: $(OUT)/!BootLoader/!RunImage,e1f $(OUT)/!UnixSetup/!RunImage,e1f \
      $(OUT)/!InetSetup/!RunImage,e1f $(OUT)/!MousSetup/!RunImage,e1f $(OUT)/!CPUSetup/!RunImage,e1f \
      $(OUT)/!MemSetup/!RunImage,e1f $(OUT)/!BoardSetup/!RunImage,e1f $(OUT)/!BoardSetup/KBFlash,ffa $(OUT)/!ShareSetup/!RunImage,e1f \
      $(OUT)/!AcctSetup/!RunImage,e1f $(OUT)/!WineSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f $(OUT)/!CamSetup/!RunImage,e1f $(OUT)/!FilrSetup/!RunImage,e1f $(OUT)/!PinSetup/!RunImage,e1f $(OUT)/!JobSetup/!RunImage,e1f $(OUT)/!FireSetup/!RunImage,e1f $(OUT)/!SecSetup/!RunImage,e1f $(OUT)/!JoySetup/!RunImage,e1f \
-     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(OUT)/!AISetup/!RunImage,e1f $(OUT)/!PhoneSetup/!RunImage,e1f $(OUT)/!CastSetup/!RunImage,e1f $(OUT)/!IconBarSetup/!RunImage,e1f $(OUT)/!RAIDSetup/!RunImage,e1f $(OUT)/!VMSetup/!RunImage,e1f $(OUT)/!TimeSetup/!RunImage,e1f $(OUT)/!KbdSetup/!RunImage,e1f $(WORK)/Properties/!Properties/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
+     $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!BinSetup/!RunImage,e1f $(OUT)/!AISetup/!RunImage,e1f $(OUT)/!PhoneSetup/!RunImage,e1f $(OUT)/!CastSetup/!RunImage,e1f $(OUT)/!IconBarSetup/!RunImage,e1f $(OUT)/!RAIDSetup/!RunImage,e1f $(OUT)/!VMSetup/!RunImage,e1f $(OUT)/!TimeSetup/!RunImage,e1f $(OUT)/!KbdSetup/!RunImage,e1f $(OUT)/!SysMerge/!RunImage,e1f $(WORK)/Properties/!Properties/!RunImage,e1f $(WORK)/stubs $(WORK)/iconsdone $(WORK)/App/!Configure/!RunImage,e1f
 
 $(WORK)/inc/plugin.h: h/plugin
 	@mkdir -p $(WORK)/inc
@@ -106,7 +106,7 @@ UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/raidpage.h 
               $(WORK)/inc/filerpage.h $(WORK)/inc/proppage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
               $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
               $(WORK)/inc/binpage.h $(WORK)/inc/vmcfgpage.h $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/qcow2.h $(WORK)/inc/vmcat.h $(WORK)/inc/vmget.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/castpage.h $(WORK)/inc/barpage.h $(WORK)/inc/weather.h \
-              $(WORK)/inc/aipage.h $(WORK)/inc/aijson.h $(WORK)/inc/aiswi.h $(WORK)/inc/timepage.h $(WORK)/inc/kbdpage.h
+              $(WORK)/inc/aipage.h $(WORK)/inc/aijson.h $(WORK)/inc/aiswi.h $(WORK)/inc/timepage.h $(WORK)/inc/kbdpage.h $(WORK)/inc/syspage.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/kbdpage.h: h/kbdpage
@@ -153,6 +153,10 @@ $(OBJ)/weather.o: $(PINBOARD)/c/weather $(WORK)/inc/weather.h $(SDK_LIBS)
 FILER := ../../../Desktop/Filer
 
 $(WORK)/inc/binpage.h: h/binpage
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/syspage.h: h/syspage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -378,7 +382,7 @@ $(WORK)/res/MemSetup/Templates \
 $(WORK)/res/WindowSetup/Templates $(WORK)/res/NetSetup/Templates \
 $(WORK)/res/MouseSetup/Templates $(WORK)/res/BoardSetup/Templates \
 $(WORK)/res/ShareSetup/Templates $(WORK)/res/AcctSetup/Templates $(WORK)/res/WineSetup/Templates \
-$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/Properties/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/SecSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/AISetup/Templates $(WORK)/res/PhoneSetup/Templates $(WORK)/res/CastSetup/Templates $(WORK)/res/IconBarSetup/Templates $(WORK)/res/RAIDSetup/Templates $(WORK)/res/VMSetup/Templates $(WORK)/res/TimeSetup/Templates $(WORK)/res/KbdSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
+$(WORK)/res/ThemeSetup/Templates $(WORK)/res/CameraSetup/Templates $(WORK)/res/FilerSetup/Templates $(WORK)/res/Properties/Templates $(WORK)/res/PinSetup/Templates $(WORK)/res/FireSetup/Templates $(WORK)/res/SecSetup/Templates $(WORK)/res/JoySetup/Templates $(WORK)/res/JobSetup/Templates $(WORK)/res/PrntSetup/Templates $(WORK)/res/DeskSetup/Templates $(WORK)/res/SoundSetup/Templates $(WORK)/res/BinSetup/Templates $(WORK)/res/AISetup/Templates $(WORK)/res/PhoneSetup/Templates $(WORK)/res/CastSetup/Templates $(WORK)/res/IconBarSetup/Templates $(WORK)/res/RAIDSetup/Templates $(WORK)/res/VMSetup/Templates $(WORK)/res/TimeSetup/Templates $(WORK)/res/KbdSetup/Templates $(WORK)/res/SystemSetup/Templates $(WORK)/res/ConfigApp/Templates &: mkres ../../../../Tools/mk/wimpgrid.py
 	@python3 -I mkres $(WORK)/res > /dev/null
 
 # A page: its source directory (1), its C file (2) and the name it is
@@ -619,6 +623,12 @@ $(eval $(call page,PinSetup,pinsetup,PinSetup))
 # (Andy, 05/12/2026), its icon mkicons' co_bin.
 EXTRA_BinSetup := $(OBJ)/binlayout.o $(OBJ)/bin.o $(UI_OBJS)
 $(eval $(call page,BinSetup,binsetup,BinSetup))
+# System (c.syssetup, c.syslayout; h.syspage), published as !SysMerge in
+# 5.30 System Merge's place on 8.00 (as the Users page takes Lock's), with
+# 5.30's own icon, co_system (copied in iconsdone): Text (UTF-8, *Configure
+# Alphabet).
+EXTRA_SystemSetup := $(OBJ)/syslayout.o $(UI_OBJS)
+$(eval $(call page,SystemSetup,syssetup,SysMerge))
 # AI (c.aisetup, c.ailayout; Desktop.AI h.aiswi, c.aijson; Doc.Plans.AI 5.2,
 # 6): Oak's settings, the models and the tools, its icon mkicons' co_ai.
 $(OBJ)/aijson.o: ../../../Desktop/AI/c/aijson $(WORK)/inc/aijson.h $(SDK_LIBS)
@@ -687,9 +697,11 @@ $(WORK)/iconsdone: $(WORK)/icons/BootLoader/CoSprite11 $(WORK)/stubs \
                    $(OUT)/!PrntSetup/!RunImage,e1f $(OUT)/!DeskSetup/!RunImage,e1f $(OUT)/!SoundSetup/!RunImage,e1f $(OUT)/!ThmeSetup/!RunImage,e1f \
                    $(OUT)/!BinSetup/!RunImage,e1f $(OUT)/!AISetup/!RunImage,e1f $(OUT)/!PhoneSetup/!RunImage,e1f $(OUT)/!CastSetup/!RunImage,e1f \
                    $(OUT)/!IconBarSetup/!RunImage,e1f $(OUT)/!RAIDSetup/!RunImage,e1f $(OUT)/!VMSetup/!RunImage,e1f \
-                   $(OUT)/!TimeSetup/!RunImage,e1f $(OUT)/!KbdSetup/!RunImage,e1f
+                   $(OUT)/!TimeSetup/!RunImage,e1f $(OUT)/!KbdSetup/!RunImage,e1f $(OUT)/!SysMerge/!RunImage,e1f
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!KbdSetup/$$s,ff9" $(OUT)/!KbdSetup/ || exit 1; done
+	for s in CoSprite CoSprite22 CoSprite11; do \
+	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!SysMerge/$$s,ff9" $(OUT)/!SysMerge/ || exit 1; done
 	for s in CoSprite CoSprite22 CoSprite11; do \
 	  cp "../HardDisc4/!Boot/RO500Hook/Res/Configure/!ThmeSetup/$$s,ff9" $(OUT)/!ThmeSetup/ || exit 1; done
 	cp $(WORK)/icons/ThemeSetup/Sprites $(OUT)/!ThmeSetup/Sprites,ff9
