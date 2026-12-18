@@ -1,8 +1,9 @@
 #!/bin/sh
 # prof.sh HOST LABEL start|stop: *Profile around an interaction; stop
 # fetches the report and the raw listing and names it (profsym.py).
-H=$1; L=$2; HERE=$(dirname "$0"); OUT=${OUT:-/projects/riscos-64/Backups/deskperf-1812/pinebook}
-RD="timeout 120 /projects/riscos-64/RiscOS-64/Tools/pi/rd $H cmd"
+H=$1; L=$2; HERE=$(dirname "$0"); OUT=${OUT:-work/$H}
+mkdir -p "$OUT"
+RD="timeout 120 $HERE/../pi/rd $H cmd"
 case $3 in
   start) $RD "Profile Start ${4:-2000}" ;;
   stop) $RD "Profile Stop" >/dev/null; $RD "Profile Report" > "$OUT/$L.prof.report"
