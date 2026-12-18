@@ -30,11 +30,16 @@ which window and icon it hit and which task owns that icon.
 **Aiming QEMU's mouse**, measured on 05/10/2026, because `-device
 usb-mouse` is *relative* and "move to x,y" is not a thing:
 
-  - `mouse_move -3000 -3000` parks the pointer at the **top left**:
-    OS units 0,1535 on a 1024x768 screen (2048x1536 OS units).
-  - From there, **positive dy moves down**, negative moves up.
-  - One QEMU unit is one pixel, which is two OS units: `mouse_move 42
-    745` from the corner lands at OS 84,45, which is pixel 42,745.
+  - **Never park at the top left** (`mouse_move -3000 -3000`): since
+    06/12 that is the Wimp's hot corner, which opens the window
+    overview, and the next click only puts the overview away. Parking
+    there before every click lost every click (18/12/2026: two people
+    thought QEMU's clicks were broken). Use `rq click N X Y` / `rq point
+    N X Y` (Tools/qemu/rq), which park at the **bottom left**: `mouse_move
+    0 3000`, then `mouse_move -3000 0`, then `mouse_move X Y-767`.
+  - **Positive dy moves down**, negative moves up.
+  - One QEMU unit is one pixel, which is two OS units.
+  - `rq start N --tablet` adds a usb-tablet (absolute) for VNC clients.
   - `*USBInfo` prints the pointer's position, so the aim can be checked
     rather than assumed: "Mouse: device 3 at 84,45, buttons &0".
   - A click is `mouse_button 1` then `mouse_button 0`, about 0.15s apart;

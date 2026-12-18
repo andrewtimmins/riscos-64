@@ -58,8 +58,39 @@ rq rd 1 cmd 'Echo hello'       # Tools/pi/rd against its forwarded port
 rq shot 1 /tmp/shot.png        # the screen as PNG, by the monitor's screendump (about 1 s)
 rq shot 1 /tmp/shot.png --rd   # the same through rd shot (about 40 s)
 rq log 1                       # the serial log
+rq click 1 133 727             # Select on pixel 133,727 (the Apps icon), by the USB mouse
+rq point 1 400 300             # only put the pointer there
+rq start 1 --wait --tablet     # with a usb-tablet as well, for a VNC client
 rq stop 1 ; rq reset 1
 ```
+
+### Clicking
+
+QEMU's `usb-mouse` is relative: the monitor's `mouse_move` moves it by so
+many pixels, so a script parks it against two edges first and moves from
+there. Park it at the **bottom** left (`rq point` and `rq click` do), never
+the top left: the top left corner is the desktop's hot corner (Desktop.Wimp
+c.motion, Modern style), which opens the window overview, and the next click
+then only puts the overview away. A script that parked there before each
+click (`mouse_move -3000 -3000`) lost every click while the pointer moved as
+it should (18/12/2026): it looked as if QEMU's clicks did not work.
+
+`rq start --wait` returns when the desktop is drawn, but the boot sequence
+goes on for a minute or two after (the Filer has held the Wimp for 2 s at a
+time). A click then is not lost, only acted on late: allow 10 s before
+deciding it did nothing.
+
+For a person at a QEMU window or a VNC client, `-device usb-tablet` is
+better than `usb-mouse`: QEMU gives it absolute positions, so the pointer is
+where the host's is and never has to be pushed against an edge. The USB
+driver takes any absolute pointer (X and Y absolute in its report
+descriptor, no relative pointer) and the kernel puts it on the screen
+(PointerV Report with "Frac" in R4, Kernel c.mousebuf). `rq start N
+--tablet` gives the instance a tablet in place of the mouse; the monitor's
+`mouse_move` does nothing to a tablet, so `rq point` and `rq click` then
+drive it through the VNC port, exactly. QEMU's VNC server takes a client's
+pointer as absolute only once the client has sent SetEncodings, as every
+real client does.
 
 The console is the mini UART, which is QEMU's second serial port: `-serial
 null` goes first, then the console `-serial` (rq and `Images/BCM2837`'s
