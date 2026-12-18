@@ -36,11 +36,13 @@
 
 #include "page.h"
 #include "area.h"
+#include "block.h"
 #include "cache.h"
 #include "memmap.h"
 #include "mutex.h"
 #include "clock.h"
 #include "pagecache.h"
+#include "pagekeep.h"
 #include "pages.h"
 #include "reclaim.h"
 #include "string.h"
@@ -441,8 +443,13 @@ void pagecache_free(pagecache_t *pc)
  * is under twice the reclaim high-water mark, nor past 64 MB of one file
  * (the rest of such a file is read from the driver as before).  A node
  * leaves the list as it goes (pagecache_forget, pagecache_discard),
- * before it is freed. */
-#define READERS_MOST    256u
+ * before it is freed.  Since 18/12/2026 a closed file may be kept, node
+ * and pages, for the next open (h.pagekeep, "Closed files kept" below):
+ * the list has room for those as well as for as many open files as
+ * before, and the shrinker gives back the kept files' pages first, the
+ * least recently closed first. */
+#define READ_OPEN_MOST  256u
+#define READERS_MOST    (READ_OPEN_MOST + PAGEKEEP_MOST)
 #define READ_PAGES_MOST (64ull * 1024 * 1024 / PAGE_SIZE)
 
 static mutex_t           readers_lock = MUTEX_INIT;
@@ -450,10 +457,34 @@ static struct vfs_node  *readers[READERS_MOST];
 static unsigned          nreaders;
 static bool              readers_shrinking;
 
-static uint64_t readers_shrink(uint64_t want, bool direct)
+static mutex_t           keep_lock = MUTEX_INIT;   /* the kept list, and page_kept */
+static pagekeep_list_t   keep;
+
+/* The kept files' pages that nothing borrows and nothing changed, the
+ * least recently closed file's first.  The files stay listed with what
+ * pages they have left: a node is let go of only where that cannot be
+ * reached from reclaim (whose caller may hold anything). */
+static uint64_t keep_shrink(uint64_t want, bool direct)
 {
   uint64_t given = 0;
 
+  if (direct) {
+    if (!mutex_trylock(&keep_lock))
+      return 0;
+  } else
+    mutex_lock(&keep_lock);
+  for (unsigned i = keep.count; i-- > 0 && given < want;)
+    given += pagecache_trim_some(keep.e[i].node, true);
+  mutex_unlock(&keep_lock);
+  return given;
+}
+
+static uint64_t readers_shrink(uint64_t want, bool direct)
+{
+  uint64_t given = keep_shrink(want, direct);
+
+  if (given >= want)
+    return given;
   if (direct) {
     if (!mutex_trylock(&readers_lock))
       return 0;
@@ -736,4 +767,162 @@ void pagecache_wrote_locked(struct vfs_node *n, uint64_t offset, const void *buf
     offset += chunk;
     length -= chunk;
   }
+}
+
+/* --- Closed files kept (18/12/2026, tpagekeep) ---------------------------- */
+
+/* h.pagekeep says what and why.  The list's lock is never held while
+ * waiting for a node's (the shrinker only tries one), nor a node's while
+ * waiting for the list's; a node is put only with neither held, and never
+ * by a call that may come from reclaim. */
+
+struct vfs_node *pagecache_keep(struct vfs_node *n)
+{
+  vfs_mount_t     *m = n->mount;
+  pagekeep_facts_t f;
+  pagekeep_entry_t e;
+  vfs_attr_t       attr;
+  void            *evicted = NULL;
+
+  if (__atomic_load_n(&n->cache, __ATOMIC_ACQUIRE) == NULL)
+    return NULL;                   /* nothing read: the usual case for a write */
+  memset(&f, 0, sizeof f);
+  f.opens = n->opens;
+  f.maps = __atomic_load_n(&n->maps, __ATOMIC_RELAXED);
+  f.orphan = n->orphan_dir != NULL;
+  f.unlinked = n->unlinked;
+  f.removed = n->removed;
+  f.names_cached = __atomic_load_n(&m->cache_serial, __ATOMIC_ACQUIRE) != 0 &&
+                   (m->flags & VFS_MOUNT_GONE) == 0 && m->device != NULL;
+  f.streams = (m->driver->flags & VFS_DRIVER_STREAMS) != 0;
+  f.driver_open = m->driver->open != NULL;
+  f.file = true;                   /* asked below, once the rest says yes */
+  f.pages = true;                  /* and these with the node's lock, below */
+  if (!pagekeep_eligible(&f))
+    return NULL;                   /* the usual answer off ADFS: no lock taken */
+  /* The names lock is held: the node's is only tried, so that nothing
+   * new waits in that order, and a node busy now is simply not kept. */
+  if (!mutex_trylock(&n->lock))
+    return NULL;
+  f.pages = false;
+  if (n->cache != NULL) {
+    /* Only a file whose pages the shrinker can find (one read through the
+     * cache, so listed), so that what is kept is given back when memory
+     * is wanted. */
+    f.pages = n->cache->pages != NULL && __atomic_load_n(&n->read_listed, __ATOMIC_ACQUIRE);
+    f.image = n->cache->image != NULL;
+    for (cached_page_t *c = n->cache->pages; c != NULL && !f.dirty; c = c->next)
+      f.dirty = c->dirty;
+  }
+  mutex_unlock(&n->lock);
+  if (!pagekeep_eligible(&f))
+    return NULL;
+  if (VFS_CALL(m, get_attr, n->ino, &attr) != NULL || attr.kind != VFS_FILE)
+    return NULL;
+  e = (pagekeep_entry_t){ n, m, attr.size, attr.load, attr.exec };
+  mutex_lock(&keep_lock);
+  if (pagekeep_add(&keep, &e, &evicted)) {
+    vfs_node_hold(n);
+    __atomic_store_n(&n->page_kept, true, __ATOMIC_RELEASE);
+  }
+  if (evicted != NULL)
+    __atomic_store_n(&((struct vfs_node *)evicted)->page_kept, false, __ATOMIC_RELEASE);
+  mutex_unlock(&keep_lock);
+  return evicted;
+}
+
+void pagecache_unkeep(struct vfs_node *n)
+{
+  bool was;
+
+  if (!__atomic_load_n(&n->page_kept, __ATOMIC_ACQUIRE))
+    return;
+  mutex_lock(&keep_lock);
+  was = pagekeep_remove(&keep, n);
+  if (was)
+    __atomic_store_n(&n->page_kept, false, __ATOMIC_RELEASE);
+  mutex_unlock(&keep_lock);
+  if (was)
+    vfs_node_put(n);
+}
+
+/* Everything on mount (NULL: everything) let go of; how many. */
+static unsigned unkeep_mount(const struct vfs_mount *m)
+{
+  void    *gone[PAGEKEEP_MOST];
+  unsigned count;
+
+  mutex_lock(&keep_lock);
+  count = pagekeep_remove_mount(&keep, m, gone);
+  for (unsigned i = 0; i < count; i++)
+    __atomic_store_n(&((struct vfs_node *)gone[i])->page_kept, false, __ATOMIC_RELEASE);
+  mutex_unlock(&keep_lock);
+  for (unsigned i = 0; i < count; i++)
+    vfs_node_put(gone[i]);
+  return count;
+}
+
+void pagecache_unkeep_mount(struct vfs_mount *m)
+{
+  if (m != NULL)
+    (void)unkeep_mount(m);
+}
+
+unsigned pagecache_unkeep_all(void)
+{
+  return unkeep_mount(NULL);
+}
+
+void pagecache_unkeep_device(struct block_device *whole)
+{
+  for (;;) {
+    vfs_mount_t *m = NULL;
+
+    /* A kept node holds its mount, so the mount is there to look at. */
+    mutex_lock(&keep_lock);
+    for (unsigned i = 0; i < keep.count && m == NULL; i++) {
+      vfs_mount_t *on = keep.e[i].mount;
+      if (on->device != NULL && block_whole(on->device) == whole)
+        m = on;
+    }
+    mutex_unlock(&keep_lock);
+    if (m == NULL)
+      return;
+    if (unkeep_mount(m) == 0)
+      return;
+  }
+}
+
+void pagecache_kept_open(struct vfs_node *n)
+{
+  vfs_attr_t        attr;
+  pagekeep_entry_t *e;
+  bool              stale = false;
+
+  if (!__atomic_load_n(&n->page_kept, __ATOMIC_ACQUIRE))
+    return;
+  if (VFS_CALL(n->mount, get_attr, n->ino, &attr) != NULL)
+    return;
+  mutex_lock(&keep_lock);
+  if ((e = pagekeep_find(&keep, n)) != NULL && !pagekeep_same(e, attr.size, attr.load, attr.exec)) {
+    stale = true;
+    e->size = attr.size;
+    e->load = attr.load;
+    e->exec = attr.exec;
+  }
+  mutex_unlock(&keep_lock);
+  /* Changed in a way the cache did not see: what it holds is not to be
+   * trusted (as progimage_keep does for a program's file). */
+  if (stale)
+    pagecache_trim(n);
+}
+
+void pagecache_kept_files(unsigned *files, uint64_t *pages)
+{
+  mutex_lock(&keep_lock);
+  *files = keep.count;
+  *pages = 0;
+  for (unsigned i = 0; i < keep.count; i++)
+    *pages += pagecache_pages(keep.e[i].node);
+  mutex_unlock(&keep_lock);
 }

@@ -34,12 +34,14 @@
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
+#   pagekeeptest c.pagekeep: closed files kept for the next open, the list and
+#               every invalidation case against a model of the VFS core
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest pagekeeptest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -127,3 +129,7 @@ work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
 work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 	@ln -sf $(KH)/tickerlock work/inc/tickerlock.h
 	$(CC) $(CFLAGS) -o $@ tickerlocktest.c
+
+work/pagekeeptest: pagekeeptest.c ../c/pagekeep ../h/pagekeep | work/inc
+	@ln -sf $(KH)/pagekeep work/inc/pagekeep.h
+	$(CC) $(CFLAGS) -o $@ pagekeeptest.c -x c ../c/pagekeep -x none
