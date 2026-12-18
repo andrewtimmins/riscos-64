@@ -14,18 +14,20 @@
 #
 # The thumbnails' host tests (Doc.Plans.Thumbnails 5): MD5 against RFC
 # 1321's suite, the URI and Thumb::MTime, the PNG text reader, the
-# resampler, and the GIF decoder against pictures PIL makes and reads.
+# resampler, and the GIF decoder against pictures PIL makes and reads;
+# and a viewer's height as its contents change (h.viewsize).
 #
 #   gmake          build and run
 
 WORK := work
 
 .PHONY: all clean
-all: $(WORK)/thumbtest $(WORK)/bintest $(WORK)/safebootest
+all: $(WORK)/thumbtest $(WORK)/bintest $(WORK)/safebootest $(WORK)/viewsizetest
 	python3 mkgifs $(WORK)
 	$(WORK)/thumbtest $(WORK)
 	$(WORK)/bintest
 	$(WORK)/safebootest
+	$(WORK)/viewsizetest
 
 $(WORK)/inc/thumbname.h: ../h/thumbname
 	@mkdir -p $(WORK)/inc
@@ -47,6 +49,11 @@ $(WORK)/bintest: c/bintest ../h/binpath
 $(WORK)/safebootest: c/safebootest ../h/safeboot
 	@mkdir -p $(WORK)
 	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ -x c c/safebootest
+
+# How tall a viewer is when its contents change (h.viewsize).
+$(WORK)/viewsizetest: c/viewsizetest ../h/viewsize
+	@mkdir -p $(WORK)
+	gcc -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -o $@ -x c c/viewsizetest
 
 clean:
 	rm -rf $(WORK)
