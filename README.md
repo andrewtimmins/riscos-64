@@ -18,6 +18,8 @@ RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project an
 - [Screenshots](#screenshots) and [Tour](#tour)
 - [Search](#search)
 - [Notifications and quick settings](#notifications-and-quick-settings)
+- [Oak, the AI assistant](#oak-the-ai-assistant)
+- [International text and UTF-8](#international-text-and-utf-8)
 - [Platforms](#platforms)
 - [Improvements over RISC OS 5](#improvements-over-risc-os-5)
 - [Features](#features): [core](#core-system), [desktop](#desktop), [storage](#storage), [networking](#networking-and-devices), [phones](#phones), [displays](#displays-and-graphics), [audio](#audio), [and lots more](#and-lots-more)
@@ -52,6 +54,8 @@ The cards carry RiscOS-64, its own applications, the Configure pages and the cla
 - **SMP and pre-emptive.** All cores run threads at the core of the kernel. RISC OS programs keep their single-threaded behaviour inside a compatibility domain; native programs use `OS_Thread` and `OS_Futex` directly.
 - **The RISC OS 5.30 interface.** SWIs, vectors, services, Wimp messages, module titles and file formats keep their published meanings, so existing knowledge and software carry over.
 - **Old programs just run.** A translator runs 26-bit (RISC OS 3 and 4) and 32-bit (RISC OS 5) applications, command-line tools and modules unchanged, on every machine.
+- **Oak, an AI assistant that runs on the machine.** Press Super+O and ask: Oak answers from a language model running on the computer's own processors, and can find and open files, start programs, change settings, set alarms and, if you allow it, work the desktop for you. Nothing you ask leaves the machine (Pi 5 and Pinebook Pro; it needs 2 GB of memory). See [Oak, the AI assistant](#oak-the-ai-assistant).
+- **Text in any alphabet, when you want it.** An optional UTF-8 mode for text and file names across the Font Manager, Wimp and Filer, with fallback fonts so Chinese, Japanese, Korean, Greek and Cyrillic draw, and 29 keyboard layouts. See [International text and UTF-8](#international-text-and-utf-8).
 - **Search from anywhere.** Press Ctrl-Space (or click the magnifier on the icon bar) and type: applications, Configure pages, folders, files (by name and by contents) and recent files appear as you type, with a calculator and unit converter on top. See [Search](#search).
 - **Linux programs run natively** through the LinuxSubsystem module, with our own Wayland server and Xwayland, side by side with RISC OS windows. You install the ones you want (Debian's arm64 packages, through `!AppStore`); none come on the card.
 - **Windows programs** (ARM64) run through Wine, started by a double-click on an `.exe` or `.msi`.
@@ -59,6 +63,7 @@ The cards carry RiscOS-64, its own applications, the Configure pages and the cla
 - **A modern desktop.** The Paper theme in light and dark, the Classic 5.30 look when you want it, a tabbed task window, a Filer with a toolbar, a Bin and undo, notifications, a lock screen, multi-user accounts with fast user switching, search, casting, screen recording and more than 40 Configure pages.
 - **Updates and crash reports built in.** The System page checks the project's GitHub releases and installs a signed update, trying the new kernel once before keeping it; a crash reporter says when a program or module stops and can open a pre-filled GitHub issue.
 - **A real storage stack.** One VFS with POSIX and RISC OS names on one tree; ADFS (including the new G format), FAT/exFAT, NTFS, ext2/3/4, Btrfs, UFS1 and UFS2, CD and DVD images, software RAID that interoperates with Linux `mdadm`, and network filing from ShareFS, NFS, SMB, SFTP, WebDAV and cloud drives.
+- **Security built in.** Whole-disc encryption (LUKS2, which Linux's `cryptsetup` also opens), and a Security page whose protections, on unless turned off, stop a failing module or a misbehaving program from taking the machine down, while old programs run as they always did.
 - **Phones integrate.** KDE Connect compatible notifications, clipboard, files and SMS; phone storage as a disc; the phone's screen in a window.
 - **A developer SDK that makes porting easy:** GCC 16, a musl-based C library with a RISC OS layer, OSLib 7.00 and RISC_OSLib, `!Studio` (an IDE written for RISC OS), examples, and tools such as `portcheck` and `asmport` for bringing old programs across.
 
@@ -154,6 +159,37 @@ RISC OS 5.30 has no notification service; RiscOS-64 adds one (`Sources/Desktop/N
 
 ---
 
+## Oak, the AI assistant
+
+**Oak** is the assistant built into RISC OS 8 (the name is a nod to Acorn). It runs a small language model on the computer itself: there is no cloud service, no account and no subscription, and what you ask is not sent anywhere. Under the desktop everything is plainly called AI: the `AI` module, its `AI_*` SWIs, the `*AI` commands, `!Boot.Resources.!AI` and the AI page in Configure. Design in [`Doc/Plans/AI.md`](Doc/Plans/AI.md), reference in [`Doc/PRM/3-Desktop/13-AI.md`](Doc/PRM/3-Desktop/13-AI.md).
+
+- **Ask from anywhere.** Super+O (the logo key and O) opens a small box in the middle of the screen; type a question and press Return. `!Oak` on the icon bar opens the full chat window, where the answer appears as it is written. Oak can start when you log in (a per-person tick on the AI page).
+- **It does things, not only talks.** Oak has tools to find, read and open files, reopen recent ones, start applications, read and change settings, open a Configure page, set the theme, wallpaper and volume, report Wi-Fi, Bluetooth, battery and system state, take a screenshot, list tasks, search the help, set and cancel alarms in `!Alarm`, and shut down or restart. Anything that changes the machine asks first in an **"Oak wants to..."** box (Allow, Allow for this session, Don't allow), and each tool can be turned off on the AI page.
+- **Desktop control, if you switch it on.** Oak can work the desktop for you: it finds windows, buttons and menu items by what they say and clicks, chooses and types as a person would. It is off by default and set per person; every action is asked about, a banner shows while it is in control and Escape stops it at once; it never types into a password field and never touches programs you exclude; every step is logged.
+- **Built into the desktop.** "Ask Oak about this file" in the Filer's menu summarises or explains a file, and in `!Help` Super+H has Oak explain the help message on show in plain English. Any application can do the same with the `Message_AIAskOak` protocol, or ask directly with `AI_Session`, `AI_Ask` and `AI_Read`.
+- **Tools anyone can add.** A tool is a folder in `!Boot.Resources.!AI.Tools` with a manifest in the Model Context Protocol (MCP) shape (JSON Schema arguments, a risk level) and a `*` command, Obey file, BASIC or native program to run. Tools always run as the person who asked, with that person's permissions; programs can register their own while they run.
+- **Linux programs can use it too.** An OpenAI-compatible service on `127.0.0.1` (off by default, switched on from the AI page) lets programs in `!Unix` use the same model; nothing outside the computer can reach it, and it offers no tools.
+- **How it runs.** The `AI` module (SMP-safe, in every board's ROM) holds sessions, the tool loop, confirmations, history and settings; the model runs in a separate program, **AIEngine**, built from llama.cpp (MIT) on the CPU, with a second build that uses the processor's dot-product instructions where they exist. It starts when asked and stops when idle, and the module restarts it if it fails, so a fault in the model cannot take the system down. History is kept per person in their own Choices.
+- **Models.** None are in the card image. The AI page downloads one from Hugging Face, checks its SHA-256 and shows its licence: the default is chosen by memory (Qwen3 1.7B on machines with 6 GB or more, Qwen3 0.6B below that, both Apache 2.0); a `.gguf` model file you already have can be dragged onto the page. Downloading a model is the only part that needs the network.
+- **Which machines.** The Pi 5 and the Pinebook Pro. Oak needs at least 2 GB of memory, so on the 1 GB Pi 3 the module is present but says plainly that AI is not supported on that machine.
+- **From the command line:** `*AI <question>`, `*AITools`, `*AIStatus`, `*AIStop` and `*AIConfigure`.
+
+---
+
+## International text and UTF-8
+
+RISC OS has always used 8-bit alphabets (Latin-1 in the UK). RiscOS-64 keeps that as the default and adds UTF-8 as an option, so text and file names can hold characters from any language.
+
+- **One switch.** `*Configure Alphabet UTF8`, or the UTF-8 switch on Configure's System page, turns it on (it is **off by default** and takes effect at the next start). Off, the machine uses its territory's alphabet exactly as RISC OS always has.
+- **Across the desktop.** The Font Manager, the Wimp, the Filer and the filing systems handle UTF-8 text and file names, so a file called `Café` or `東京` shows and opens like any other, and names from Linux programs and network shares, which use UTF-8, show as they were written.
+- **Your old files still work.** Names made under Latin-1 still show correctly, and either spelling of a name (Latin-1 or UTF-8) finds the file. `*UTF8Names <directory>` lists such names and `-Convert` renames them to UTF-8.
+- **Fonts for every script it draws.** Noto Sans and Noto Sans CJK are on the card as fallback fonts: when a font lacks a character the Font Manager takes it from them, so Chinese, Japanese, Korean, Greek and Cyrillic text draw in any font. `Font$Fallback` chooses other fallback faces.
+- **Keyboards.** 29 layouts (the 22 of RISC OS 5.30 and 7 more) with dead keys, chosen on the Keyboard page; each keyboard can have its own layout.
+- **Old programs are safe.** Translated 26-bit and 32-bit programs always see Latin-1 text and names, whatever the desktop uses, because they were written for it.
+- **Not yet:** right-to-left scripts (such as Arabic and Hebrew) and the shaping that Indic scripts need are not done.
+
+---
+
 ## Platforms
 
 | Platform | Status |
@@ -188,7 +224,9 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 | Networking | IPv4 stack | IPv4 and IPv6, firewall with NAT, WireGuard VPN, SSH and VNC servers, host Wi-Fi supplicant, Bluetooth |
 | Network files | Third-party | ShareFS, NFS, SMB, SFTP, WebDAV and cloud drives built in |
 | Graphics | CPU rendering | GPU-accelerated OpenGL and OpenGL ES through Mesa; a compositor with GPU effects; several displays |
-| Text | Latin-1 and other 8-bit alphabets | The same, plus UTF-8 for text and file names as an option |
+| Text | Latin-1 and other 8-bit alphabets | The same, plus UTF-8 for text and file names as an option, with CJK, Greek and Cyrillic fallback fonts |
+| AI | None | Oak, an assistant running a local language model, with tools that act on the desktop after asking |
+| Security | Any program can run code privileged; a module fault stops the machine | Whole-disc encryption (LUKS2), a failed module is restarted rather than stopping the machine, checks on privileged code, a Security page |
 | Other operating systems' software | None | Linux programs (LinuxSubsystem, Wayland, Xwayland), Windows ARM64 programs (Wine), and virtual machines |
 | Users | Single user | Multi-user accounts, a lock screen, fast user switching, `RunAs`, per-account home folders and permissions |
 | Desktop | Classic look | Paper theme (light and dark) and Classic, translucent menus, notifications, search, quick settings |
@@ -209,6 +247,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - ELF programs run at EL0 in their own processes; the kernel claims Linux programs for the LinuxSubsystem.
 - **System updates.** Configure's System page merges a newer `!System` into the machine's, the RISC OS 5.30 way (System Merge), and **Update RISC OS** checks the project's GitHub releases (pre-releases included) for a signed update package. The package's signatures are checked, the new kernel is started once with `TryBoot`, and only then made the one the board starts. A read-only GitHub token can be given for a private repository. Design in [`Doc/Plans/SystemUpdate`](Doc/Plans/SystemUpdate).
 - **Crash reports.** `!CrashRep` shows a notice when a program or module stops, keeps a list of reports with their details, and its **Report...** button opens a pre-filled issue on this project's GitHub in your browser, using your own account.
+- **Security page.** Protections that are on unless an administrator turns them off: programs cannot run their own code privileged (26-bit and 32-bit programs are not affected), a native module that faults or hangs is stopped and restarted instead of stopping the computer, debuggers and drags reach only the asking person's programs, applications on plugged-in discs run only their safe start-up lines until run, a policy for unsigned modules loaded from disc, and a key that RemoteDebug clients must prove they hold. A program that needs the old behaviour can be given an exception on its own.
 - Debugging: a Debugger module with RISC OS commands and a GDB stub, remote debugging over the network (`RemoteDebug`), and a serial log.
 - Users, Keyring, Scheduler (scheduled jobs), `RunAs`, TryBoot (try a kernel once, then fall back) and a boot-loader Configure page.
 - Documentation: [`Doc/Kernel`](Doc/Kernel), [`Doc/Interface`](Doc/Interface) (ABI, programs, graphics, discs and more) and the programmer's reference in [`Doc/PRM`](Doc/PRM) and [`Doc/Reference`](Doc/Reference).
@@ -217,8 +256,10 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 
 - **Themes.** The Paper theme, light and dark, with accent colours, translucent menus and icon bar, slim scroll bars and a choice of title-bar buttons; or the Classic 5.30 look. Both are first-class.
 - **Wimp and Font Manager** written in C: real outline fonts, ColourTrans, Draw and sprites, per-thread Font Manager state, and a compositor.
-- **UTF-8, if you want it.** `*Configure Alphabet UTF8` (or the switch on the System page; off by default) uses UTF-8 for text and file names. Existing Latin-1 names still show and match, `*UTF8Names` converts a folder's names, and Noto Sans and Noto Sans CJK are the fallback fonts for characters a font lacks (`Font$Fallback` chooses others). Old 26-bit and 32-bit programs always see Latin-1.
-- **Keyboards.** 29 layouts (22 from RISC OS 5.30 and 7 more), with dead keys, chosen on the Keyboard page; UK is the default. Each keyboard can have its own layout when several are plugged in.
+- **UTF-8, if you want it**, with fallback fonts for other scripts, and **29 keyboard layouts**: see [International text and UTF-8](#international-text-and-utf-8).
+- **Oak**, the on-device AI assistant (Super+O), with an AI page in Configure: see [Oak, the AI assistant](#oak-the-ai-assistant).
+- **Window overview.** Win+Tab, or pushing the pointer into the top left corner, shows every window (RISC OS, Linux and Windows) as a picture in a grid; type to narrow it to matching titles. Windows open, close and minimise with short animations in the Paper theme.
+- **Accessibility.** A screen magnifier that follows the pointer and the caret (Ctrl+Alt+M), a high-contrast Paper theme, Reduce motion (which also tells programs through `Wimp$ReduceMotion`), and full keyboard use of dialogues and menus (Tab, Shift+Tab, the arrow keys, Return and Escape).
 - **Tabbed task window.** Several shells in one window: the `*` prompt, a Unix shell, BBC BASIC or Python as profiles, with copy and paste, search, a profile editor in Configure, and "open task window here" from the Filer.
 - **Filer.** Universal Filer with a Bin that remembers where things came from, with undo; sprite and image previews and thumbnails; a toolbar with a Properties window (general, permissions, sharing and details) and an optional path bar; file sharing.
 - **!Configure.** More than 40 native pages, among them: file sharing, firewall, network, online accounts, SSH server, VNC server, remote desktop, Filer, fonts, help, Pinboard, theme, windows, desktops, icon bar, Bluetooth, board, camera, controllers, discs, RAM discs, RAID, keyboard, microphone, mouse, screen, screen recording, casting, sound, phone, boot, loader, processor, memory, scheduled jobs, spelling, system, crash reports, time and date, users, accounts, printers, task window, Unix, Wayland, Wine and virtual machines. A search box finds a page.
@@ -228,7 +269,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **Fast user switching.** Switch between signed-in users without logging out: each person's programs keep running, the lock screen lists everyone who is signed in, and a password is asked for on return.
 - **Search and indexing.** A file index with a search panel, spelling and dictionaries.
 - **Pinboard and widgets.** Clock, weather, battery, system and network panels on the desktop.
-- **Printing.** Printer drivers and print spooler with CUPS-compatible backends for Linux programs, network printers, ink-level reporting, scanners (SANE) and the 5.30 PDumpers for older printers.
+- **Printing.** RISC OS programs print through the 5.30 printer driver SWIs to a driver that produces vector PDF; printer drivers and print spooler with CUPS-compatible backends for Linux programs, network printers, ink-level reporting, scanners (SANE) and the 5.30 PDumpers for older printers.
 - **Camera and microphone** support, screen recording (`!Recorder`: whole screen, an area or a window), and a night-light that warms the display after sunset.
 
 ### Storage
@@ -247,15 +288,18 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
   - **FileIndex** for search.
 - **Software RAID** (`Sources/HWSupport/RAID`): levels 0, 1, 5 and 10, md v1.2 superblocks and write-intent bitmaps, assembly of arrays made by Linux `mdadm` and the reverse, spares, rebuild and scrub, with a RAID page under Configure.
 - **Block layer** with SD (SDHOST and SDHCI), USB mass storage and an NVMe driver for the Pinebook Pro's PCIe slot (not yet proven on hardware).
+- **Encrypted discs.** The Discs page encrypts a whole disc as LUKS2 (AES-256-XTS where the processor has AES instructions, Adiantum where it does not), with a passphrase and a recovery key, and unlocks it with the passphrase or from the keyring; Linux's `cryptsetup` opens the same discs. The key stays in the kernel's key store, never in a program.
+- **Quotas** per account on each disc, set from the Discs page.
 - **Disc manager** under Configure: a partition editor and disc status, and **Grow to fill the card**, which enlarges the last partition at the next start when the card is bigger than the image.
-- **Network filing:** ShareFS server and client, NFS, SMB, SFTP, WebDAV, and **CloudFS** for online accounts (such as Dropbox and Box); network discs appear on the icon bar like any other disc.
+- **Network filing:** our own **servers and clients** for ShareFS, NFS (version 3) and SMB (for Windows, macOS and Linux), shared from the File sharing page or a Filer window's Share button; SFTP and WebDAV clients; and **CloudFS** for online accounts (such as Dropbox and Box); network discs appear on the icon bar like any other disc.
 
 ### Networking and devices
 
 - **TCP/IP:** the Internet module, with IPv4 and IPv6 (neighbour discovery, ICMPv6), DHCP, a name resolver, NAT, a proxy and a **firewall** with per-service rules managed on the Firewall page.
 - **Wi-Fi:** drivers for the Pi's and the Pinebook's Broadcom chips, with a chip-independent **host supplicant** (`Sources/Networking/Supplicant`): WPA2 and **WPA3** (SAE), and enterprise 802.1X with EAP-TLS and MSCHAPv2. Known networks are remembered and joined automatically, the supplicant follows roams between access points and group rekeys, a **hotspot** (access point) mode shares the connection, WPS and **Wi-Fi Direct** (P2P, used for casting) are included, and a Network page manages it all.
-- **Bluetooth** (`Sources/HWSupport/Bluetooth`): our own host stack on the boards' Broadcom controllers: HCI over UART, L2CAP, SDP (client and server), secure pairing (SMP and classic) with a persistent store, **Bluetooth Low Energy** and GATT, **HID** and **HID over GATT** (keyboards, mice and gamepads, several at once), **A2DP** audio to headphones and speakers (AVDTP, SBC) with **AVRCP** remote control, **hands-free and headset** profiles (HFP and HSP) and serial ports over RFCOMM. A Bluetooth Configure page and an icon-bar helper manage pairing and connection.
-- **WireGuard** VPN (a Network page section; OpenVPN is not supported yet), a system-wide **proxy** setting, **Wake-on-LAN**, **SSH server**, **VNC server** (and an extra VNC display), remote desktop, and **NetTime**.
+- **Bluetooth** (`Sources/HWSupport/Bluetooth`): our own host stack on the boards' Broadcom controllers: HCI over UART, L2CAP, SDP (client and server), secure pairing (SMP and classic) with a persistent store, **Bluetooth Low Energy** and GATT, **HID** and **HID over GATT** (keyboards, mice and gamepads, several at once), **A2DP** audio to headphones and speakers (AVDTP, SBC) with **AVRCP** remote control, **hands-free and headset** profiles (HFP and HSP) and serial ports over RFCOMM. High-quality audio with **aptX**, **aptX HD** and **LDAC** as well as SBC, wideband speech for headsets, **PAN** networking, **OBEX** file transfer, **Bluetooth MIDI** instruments through the RISC OS MIDI module's SWIs (so existing MIDI software plays to them), and USB Bluetooth adapters as well as the built-in controllers. A Bluetooth Configure page and an icon-bar helper manage pairing and connection.
+- **WireGuard** VPN (a Network page section; OpenVPN is not supported yet), a system-wide **proxy** setting, **Wake-on-LAN**, **SSH server**, **VNC server** (and an extra VNC display), an **RDP server** so Windows' Remote Desktop can sign in to the machine, and **NetTime**.
+- **Finds and is found on the local network:** Multicast DNS and DNS-SD (`Sources/Networking/DNSSD`, written from the RFCs) make the machine reachable as `<name>.local` and advertise its shared discs and printers; it can be silenced from the Network page.
 - **USB:** a full host stack with hubs, keyboards, mice, touchpads, presenters, game controllers, absolute pointers such as QEMU's USB tablet, and mass storage, several input devices at once.
 - **Other hardware:** GPIO, CPU performance and clock control, battery and power key, watchdog, camera, and an I2C tool.
 - **Online accounts** for cloud drives, and TLS through the AcornSSL interface on mbedTLS and OpenSSL.
@@ -298,6 +342,7 @@ The small things add up. A selection, each of which has a Configure page, a menu
 - **A Task Manager** (the Switcher) with memory and CPU use per task.
 - **Hibernate** (a Processor page option) and **sleep**, including lid close on the Pinebook Pro; **CPU speed and performance mode** per session; a **low-battery** clock cap; **USB-C power delivery** on the Pinebook Pro.
 - **Debian packages:** double-click a `.deb` to install it into the Unix tree.
+- **`!Alarm`**, RISC OS 5.30's alarm clock rewritten in C, for reminders (Oak can set them for you).
 - **Scheduled jobs:** run a command at a time or interval, with a Scheduled jobs page.
 - **Spell checking** as a desktop-wide service, with dictionaries.
 - **Keyring:** saved passwords, one store per account, unlocked at log-in.
@@ -345,7 +390,7 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 - **CLib**: musl 1.2.6 with its system calls made SWIs, plus `libriscos`, the RISC OS layer. One library gives you standard C, POSIX and the whole RISC OS API.
 - **OSLib and RISC_OSLib.** The real OSLib 7.00 (GPL with a linking exception), built for AArch64 with its changes kept apart (`Sources/Lib/OSLib-upstream`); OSLib-style typed SWI headers generated by `swigen` for the SWIs new to RiscOS-64; and RISC_OSLib, ported (Apache 2.0).
 - **`swigen`, `cmhg`, `modlink`, `resgen`, `romlink`**: the module tools in [`Tools`](Tools), each a portable C program. `cmhg` reads CMHG files in the standard format and writes AArch64 module headers.
-- **`!Studio`**: an IDE for RISC OS written for RiscOS-64: project tree, editor with syntax highlighting, a visual **Designer** for windows, build and Release/Debug configurations, errors by throwback, a terminal and an AI assistant. It runs on the board.
+- **`!Studio`**: an IDE for RISC OS written for RiscOS-64: project tree, editor with syntax highlighting, a visual **Designer** for windows, build and Release/Debug configurations, errors by throwback, a terminal, git and a side-by-side diff. It runs on the board. (A built-in AI coding agent for it is planned, not built.)
 - **Desktop tools**: `!Compiler`, `!Linker` and `!Builder`, plus command-line `cc`, `c++`, `link`, `make`, `ar`, `strip`, `nm` and `objdump`.
 - **Makefile helpers**: `CUtil`, `CApp`, `CModule` and `CLibrary`.
 - **Examples** in [`Examples`](Examples): Hello, desktop applications, Window, Editor, drag and drop, files, graphics, sound, threads, POSIX, modules, networking (`Fetch`), C++, OSLib and RISC_OSLib demos, one program per chapter of the guide.
