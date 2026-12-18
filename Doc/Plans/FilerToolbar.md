@@ -700,7 +700,11 @@ Windows', macOS's and Linux's file managers do, with RISC OS's way kept as the d
   parent open the parent's window, as 5.30.
 - **On.** A Select double click on a folder (or an image), or Return with one folder selected,
   shows that folder in the same window: its title, contents and path bar change, it is scrolled
-  to the top, the selection goes, the size, view and sort stay (per window).  A window already
+  to the top, the selection goes, the width, view and sort stay (per window).  The height
+  follows the new folder as 5.30's does when a viewer's contents change (s.Recache; h.viewsize,
+  18/12/2026, after Andy found a window one row deep for a small folder stayed one row deep for a
+  big one): a window showing all of the old folder and shorter than a new viewer is made a new
+  viewer's height and cut to the new folder; one the user made taller or that scrolls is left.  A window already
   showing that folder elsewhere is left alone (no jump between windows), so two windows may show
   one folder.  Parent (the toolbar's up arrow), Backspace, Alt+Up and the menu's Open parent go
   to the parent in the same window; Adjust on Parent opens the parent's own window.  Alt+Left and
