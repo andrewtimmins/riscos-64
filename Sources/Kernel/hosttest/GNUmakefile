@@ -36,12 +36,14 @@
 #   tickerduetest h.tickerdue: when a ticker comes due, a re-arm from its routine
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
+#   pagekeeptest c.pagekeep: closed files kept for the next open, the list and
+#               every invalidation case against a model of the VFS core
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -138,3 +140,7 @@ work/quiettest: quiettest.c ../h/quietwatch | work/inc
 work/tickerduetest: tickerduetest.c ../h/tickerdue | work/inc
 	@ln -sf $(KH)/tickerdue work/inc/tickerdue.h
 	$(CC) $(CFLAGS) -o $@ tickerduetest.c
+
+work/pagekeeptest: pagekeeptest.c ../c/pagekeep ../h/pagekeep | work/inc
+	@ln -sf $(KH)/pagekeep work/inc/pagekeep.h
+	$(CC) $(CFLAGS) -o $@ pagekeeptest.c -x c ../c/pagekeep -x none
