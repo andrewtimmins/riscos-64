@@ -292,6 +292,10 @@ $(WORK)/inc/kbfetch.h: h/kbfetch
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
+$(WORK)/inc/kbhttp.h: h/kbhttp
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
 $(WORK)/inc/kbflash.h: $(KBFLASH)/h/kbflash
 	@mkdir -p $(WORK)/inc
 	cp $< $@
@@ -404,7 +408,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/alphabet.h $(WORK)/inc/plugin.h $(WORK)/inc/pageword
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(WORK)/inc/discenc.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
              $(WORK)/inc/installer.h $(WORK)/inc/parttypes.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
-             $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
+             $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbhttp.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
              $(WORK)/inc/scanout.h $(UI_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
@@ -504,7 +508,7 @@ $(eval $(call page,MemSetup,memsetup,MemSetup))
 # And the keyboard and touchpad firmware (c.kbfiles, tested here by
 # test.kbtest; c.kbfetch, HTTPS through AcornSSL) on KBFlash's SWIs, the
 # module carried in !BoardSetup and loaded when wanted.
-EXTRA_BoardSetup := $(OBJ)/installer.o $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
+EXTRA_BoardSetup := $(OBJ)/installer.o $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o $(OBJ)/kbhttp.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 $(KBFLASH)/$(WORK)/KBFlash: FORCE
@@ -664,7 +668,7 @@ $(eval $(call page,BinSetup,binsetup,BinSetup))
 # 5.30's own icon, co_system (copied in iconsdone): Text (UTF-8, *Configure
 # Alphabet) and System resources (c.sysmerge: 5.30's System Merge).
 EXTRA_SystemSetup := $(OBJ)/syslayout.o $(OBJ)/sysmerge.o $(OBJ)/sysupdate.o $(OBJ)/sysinstall.o \
-                     $(OBJ)/kbfetch.o $(OBJ)/aijson.o $(OBJ)/mbed_sha256.o $(OBJ)/mbed_sha512.o \
+                     $(OBJ)/kbfetch.o $(OBJ)/kbhttp.o $(OBJ)/aijson.o $(OBJ)/mbed_sha256.o $(OBJ)/mbed_sha512.o \
                      $(OBJ)/mbed_platform_util.o $(OBJ)/sy_curve25519.o $(UI_OBJS)
 $(eval $(call page,SystemSetup,syssetup,SysMerge))
 # The keys updates are checked with (h.sysupdate): the Ports key's public

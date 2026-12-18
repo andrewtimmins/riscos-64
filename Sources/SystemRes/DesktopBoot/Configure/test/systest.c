@@ -458,11 +458,62 @@ static void update_checks(void)
                              "\"browser_download_url\":\"https://example/x.tar\"}]}";
     char j[200], s[200], tag[40], u[200];
 
-    CHECK(su_github_assets(gh, sizeof gh - 1, j, s, sizeof j, tag, sizeof tag));
+    CHECK(su_github_assets(gh, sizeof gh - 1, false, j, s, sizeof j, tag, sizeof tag));
     CHECK(strcmp(j, "https://example/r.json") == 0 && strcmp(s, "https://example/r.sig") == 0 &&
           strcmp(tag, "v8.00-1") == 0);
-    CHECK(su_github_asset(gh, sizeof gh - 1, "x.tar", u, sizeof u) && strcmp(u, "https://example/x.tar") == 0);
-    CHECK(!su_github_assets("{\"assets\":[]}", 13, j, s, sizeof j, tag, sizeof tag));
+    CHECK(su_github_asset(gh, sizeof gh - 1, "x.tar", false, u, sizeof u) && strcmp(u, "https://example/x.tar") == 0);
+    CHECK(!su_github_asset(gh, sizeof gh - 1, "x.tar", true, u, sizeof u));     /* no API url given */
+    CHECK(!su_github_assets("{\"assets\":[]}", 13, false, j, s, sizeof j, tag, sizeof tag));
+  }
+  {
+    /* /releases: newest first, the card image's pre-release (no index)
+     * and a draft passed over, the release after them meant; its assets'
+     * API urls for a private repository. */
+#define A(rel, id, name) "{\"id\":" #id ",\"name\":\"" name "\",\"url\":\"https://api/assets/" #id "\"," \
+                         "\"browser_download_url\":\"https://dl/" rel "/" name "\"}"
+    static const char list[] =
+        "[{\"tag_name\":\"preview-18122026\",\"draft\":false,\"prerelease\":true,\"assets\":["
+        A("card", 1, "riscos64-card.img.xz") "]},"
+        "{\"tag_name\":\"draft\",\"draft\":true,\"assets\":[" A("draft", 2, "riscos64-release.json") ","
+        A("draft", 3, "riscos64-release.sig") "]},"
+        "{\"tag_name\":\"only-json\",\"draft\":false,\"assets\":[" A("half", 4, "riscos64-release.json") "]},"
+        "{\"tag_name\":\"v8.00-2\",\"draft\":false,\"prerelease\":true,\"assets\":[" A("good", 5, "riscos64-release.json")
+        "," A("good", 6, "riscos64-release.sig") "," A("good", 7, "x.tar") "]},"
+        "{\"tag_name\":\"v8.00-1\",\"draft\":false,\"assets\":[" A("old", 8, "riscos64-release.json") ","
+        A("old", 9, "riscos64-release.sig") "," A("old", 10, "x.tar") "]}]";
+    static const char none[] = "[{\"tag_name\":\"preview-18122026\",\"draft\":false,\"prerelease\":true,\"assets\":["
+                               A("card", 1, "riscos64-card.img.xz") "]}]";
+#undef A
+    char j[200], s[200], tag[40], u[200];
+
+    CHECK(su_github_assets(list, sizeof list - 1, false, j, s, sizeof j, tag, sizeof tag));
+    CHECK(strcmp(j, "https://dl/good/riscos64-release.json") == 0 && strcmp(s, "https://dl/good/riscos64-release.sig") == 0 &&
+          strcmp(tag, "v8.00-2") == 0);
+    CHECK(su_github_assets(list, sizeof list - 1, true, j, s, sizeof j, tag, sizeof tag));
+    CHECK(strcmp(j, "https://api/assets/5") == 0 && strcmp(s, "https://api/assets/6") == 0);
+    CHECK(su_github_asset(list, sizeof list - 1, "x.tar", false, u, sizeof u) && strcmp(u, "https://dl/good/x.tar") == 0);
+    CHECK(su_github_asset(list, sizeof list - 1, "x.tar", true, u, sizeof u) && strcmp(u, "https://api/assets/7") == 0);
+    CHECK(!su_github_asset(list, sizeof list - 1, "riscos64-card.img.xz", false, u, sizeof u));
+    CHECK(!su_github_assets(none, sizeof none - 1, false, j, s, sizeof j, tag, sizeof tag) && j[0] == 0);
+    CHECK(!su_github_assets("[]", 2, false, j, s, sizeof j, tag, sizeof tag));
+    CHECK(!su_github_assets("{\"message\":\"Not Found\"}", 23, false, j, s, sizeof j, tag, sizeof tag));
+  }
+  {
+    /* The token file's line; why a request was refused. */
+    char t[SU_TOKEN];
+
+    snprintf(t, sizeof t, "  ghp_Abc123_xyz-9.Q \r\nsecond line\n");
+    CHECK(su_token_clean(t) && strcmp(t, "ghp_Abc123_xyz-9.Q") == 0);
+    snprintf(t, sizeof t, "github_pat_11AAAA");
+    CHECK(su_token_clean(t) && strcmp(t, "github_pat_11AAAA") == 0);
+    snprintf(t, sizeof t, "abc def");
+    CHECK(!su_token_clean(t) && t[0] == 0);
+    snprintf(t, sizeof t, "abc:Host: evil");
+    CHECK(!su_token_clean(t) && t[0] == 0);
+    snprintf(t, sizeof t, " \n");
+    CHECK(!su_token_clean(t));
+    CHECK(strcmp(su_api_failure(404, false), "NoRepo") == 0 && strcmp(su_api_failure(404, true), "NoRepoToken") == 0);
+    CHECK(strcmp(su_api_failure(401, true), "BadToken") == 0 && su_api_failure(500, false) == NULL);
   }
   /* Builds, boards, hashes. */
   CHECK(su_build_newer("abc-20261218120000", "abd-dirty-20261201000000"));

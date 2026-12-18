@@ -24,7 +24,7 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest work/systest
+all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest work/systest work/updtest
 	./work/clicktest
 	./work/oldertest '$(PRINTDEFS)'
 	./work/archtest
@@ -38,6 +38,7 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	@mkdir -p work/shots
 	./work/netshots
 	./work/systest
+	./work/updtest
 	./work/pageshots
 	@mkdir -p work/plsprites
 	python3 ../../../../Networking/PhoneLink/App/mkapp work/plsprites/Templates work/plsprites/Sprites \
@@ -53,6 +54,10 @@ work/inc/sysmerge.h: ../h/sysmerge
 	cp $< $@
 
 work/inc/sysupdate.h: ../h/sysupdate
+	@mkdir -p work/inc
+	cp $< $@
+
+work/inc/kbhttp.h: ../h/kbhttp
 	@mkdir -p work/inc
 	cp $< $@
 
@@ -79,6 +84,13 @@ UPD_OBJS := work/o/sha256.o work/o/sha512.o work/o/platform_util.o work/o/curve2
 work/systest: systest.c ../c/sysmerge ../c/sysupdate ../../../../Desktop/AI/c/aijson work/inc/sysmerge.h \
               work/inc/sysupdate.h work/inc/aijson.h $(UPD_OBJS)
 	$(CC) $(CFLAGS) -I$(MBEDTLS)/include -o $@ systest.c -x c ../c/sysmerge -x c ../c/sysupdate \
+	      -x c ../../../../Desktop/AI/c/aijson -x none $(UPD_OBJS)
+
+# The System page's online check (c.kbhttp, c.sysupdate) against
+# updserver as a private repository, on systest's work/upd/rel.
+work/updtest: updtest.c ../c/kbhttp ../c/sysupdate ../../../../Desktop/AI/c/aijson work/inc/kbhttp.h \
+              work/inc/sysupdate.h work/inc/aijson.h $(UPD_OBJS)
+	$(CC) $(CFLAGS) -I$(MBEDTLS)/include -o $@ updtest.c -x c ../c/kbhttp -x c ../c/sysupdate \
 	      -x c ../../../../Desktop/AI/c/aijson -x none $(UPD_OBJS)
 
 work/inc/screenfiles.h: ../h/screenfiles
