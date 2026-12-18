@@ -36,6 +36,7 @@ void  bt_unlock(bt_lock_t *l) { (void)l; }
 static char log_[512];
 static int  checks, failures;
 static long alphabet = 101;                /* OS_Byte 71's answer: Latin1, or 111 UTF8 */
+static long kbstatus = 0x10;               /* OS_Byte 202: Caps Lock off, Num Lock on */
 
 static void put(const char *s) { strncat(log_, s, sizeof log_ - strlen(log_) - 1); }
 
@@ -45,15 +46,24 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
   va_list ap;
   char    one[32];
 
+  long    was = kbstatus;
+  static _kernel_oserror none = { 0x1E6, "SWI not known" };
+
   va_start(ap, mask);
   for (int i = 0; i < 10; i++)
     if (mask & (1u << i))
       in[i] = va_arg(ap, long);
+  if (swi == IntKey_Press) {               /* no InternationalKeyboard: the built-in table */
+    va_end(ap);
+    return &none;
+  }
+  if (swi == OS_Byte && in[0] == 202)
+    kbstatus = (kbstatus & in[2]) ^ in[1];
   for (int i = 0; i < 10; i++)
     if (mask & (1u << (31 - i))) {
       long *out = va_arg(ap, long *);
-      *out = swi == OS_Byte ? (in[0] == 71 ? alphabet : 0) : 1000;   /* OS_Byte variables 0
-                                                                    * (no repeat); the clock */
+      *out = swi == OS_Byte ? (in[0] == 71 ? alphabet : in[0] == 202 ? was : 0) : 1000;
+      /* OS_Byte variables 0 (no repeat); the clock */
     }
   va_end(ap);
   if (swi == OS_Byte && in[0] == 153) {

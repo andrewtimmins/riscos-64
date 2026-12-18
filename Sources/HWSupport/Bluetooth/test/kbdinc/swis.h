@@ -11,5 +11,6 @@
 #define OS_CallAfter          0x3B
 #define OS_RemoveTickerEvent  0x3D
 #define OS_ReadMonotonicTime  0x42
+#define IntKey_Press          0x83584   /* answered with an error: no module */
 _kernel_oserror *_swix(int swi, unsigned mask, ...);
 #endif
