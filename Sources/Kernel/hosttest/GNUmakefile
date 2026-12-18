@@ -33,6 +33,7 @@
 #   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   quiettest   h.quietwatch: the other CPUs said while CPU 0 is quiet (the 18/12 hang)
+#   tickerduetest h.tickerdue: when a ticker comes due, a re-arm from its routine
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 
@@ -40,7 +41,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -133,3 +134,7 @@ work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 work/quiettest: quiettest.c ../h/quietwatch | work/inc
 	@ln -sf $(KH)/quietwatch work/inc/quietwatch.h
 	$(CC) $(CFLAGS) -o $@ quiettest.c
+
+work/tickerduetest: tickerduetest.c ../h/tickerdue | work/inc
+	@ln -sf $(KH)/tickerdue work/inc/tickerdue.h
+	$(CC) $(CFLAGS) -o $@ tickerduetest.c
