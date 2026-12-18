@@ -3,7 +3,7 @@
 <!-- Generated from Sources/Kernel/SWIs by Doc/PRM/Tools/swimd.py, then checked by hand. Regenerate rather than edit the entries. -->
 
 This chapter gives the full entry for every kernel SWI that RiscOS-64 adds to the
-RISC OS set: OS_VFS (&80) to OS_Interrupts (&95). The numbers are RiscOS-64's own; the
+RISC OS set: OS_VFS (&80) to OS_CrashLog (&96). The numbers are RiscOS-64's own; the
 register of numbers is `Doc/Plans/Allocations`.
 
 ## How to read an entry
@@ -5852,7 +5852,6 @@ RiscOS-64's own (Doc.Plans.Security; Kernel h.security).  Each protection is a b
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/security.
 
-
 ### OS_Interrupts (SWI &95)
 
 *Each device's interrupts, who has it, and the work its driver says it has done.*
@@ -5905,3 +5904,96 @@ RiscOS-64's own (Kernel h.irq, "Silent interrupts").  A driver with a polling fa
 | On exit | R3 (X3) | int32 | how many devices there are (HAL_IRQMax, as the kernel uses it) |
 
 **Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/irq.
+
+### OS_CrashLog (SWI &96)
+
+*The facts of each crash since the start, for a crash reporter.*
+
+**Status:** New in RiscOS-64 (number allocated by RiscOS-64; see Doc/Plans/Allocations).
+
+**Safety:** SAFE: runs without the RISC OS lock, and may run on several CPUs at once; interrupts on while it runs.
+Each reason has its own level, given in its heading.
+
+RiscOS-64's own (Kernel h.crashlog; Desktop.CrashRep, the desktop's crash reporter, is built on it).  The kernel keeps the last 16 crashes it finds as fixed records: a program ended by a fault it did not handle or by a signal that dumps core, a program that says so itself (the translator, for a 26- or 32-bit program), a module stopped after a fault or a hang (and started again), and a module's OS_Debug 14.  Each record is written where the crash is found, with nothing allocated and no lock taken; nothing is sent anywhere.  A program's records are seen by its owner, its login session and the administrators; the others by anyone.  The record (2048 bytes, version 1) is crashlog_record_t in Kernel h.crashlog.
+
+**Errors:**
+
+| Error | Name | errno | Message |
+|---|---|---|---|
+| &590 | CrashLogBadReason | EINVAL | Bad OS_CrashLog call |
+| &591 | CrashLogBadBuffer | EFAULT | That buffer is not the caller's to write |
+
+**Reason codes** (in R0):
+
+| Reason | Name | Safety | Interrupts | Summary |
+|---|---|---|---|---|
+| &00 | Read | SAFE | on | Reads the first record kept from a sequence number on. |
+| &01 | LastBoot | SAFE | on | Reads the report of the stop the last boot ended in. |
+| &02 | LetGo | SAFE | on | The last boot's report has been reported: LastBoot gives 0 from now. |
+| &03 | Report | SAFE | on | The calling program has stopped after a fault it caught itself. |
+| &04 | Info | SAFE | on | The next sequence, this start's identity and the record's size. |
+
+#### OS_CrashLog &00: Read
+
+*Reads the first record kept from a sequence number on.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &00 |
+| On entry | R1 (X1) | uint64 | the sequence to read from (the first record is 1) |
+| On entry | R2 (X2) | address | a buffer for the record |
+| On entry | R3 (X3) | size | its size, at least 2048 |
+| On exit | R0 (X0) | uint64 | the record's sequence, or 0 if there is none yet |
+| On exit | R1 (X1) | uint64 | the sequence to ask for next |
+| On exit | R2 (X2) | uint64 | how many from R1 on were overwritten before they could be read |
+
+#### OS_CrashLog &01: LastBoot
+
+*Reads the report of the stop the last boot ended in.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &01 |
+| On entry | R1 (X1) | address | a buffer, or 0 |
+| On entry | R2 (X2) | size | its size |
+| On entry | R3 (X3) | uint64 | the offset in the report to copy from |
+| On exit | R0 (X0) | uint64 | the report's length, 0 if the last boot did not end in a stop its last words kept |
+| On exit | R1 (X1) | uint64 | the bytes copied |
+
+The text *CrashDump writes (Kernel c.lastwords): the report of a CPU found stopped, a fault in the kernel, a spinlock that never came, or no progress (OS_Debug 14), with what led to it and the log's end. Nothing on a board whose HAL keeps no RAM across a reset.
+
+#### OS_CrashLog &02: LetGo
+
+*The last boot's report has been reported: LastBoot gives 0 from now.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &02 |
+
+#### OS_CrashLog &03: Report
+
+*The calling program has stopped after a fault it caught itself.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &03 |
+| On entry | R1 (X1) | string | what happened, a line |
+| On entry | R2 (X2) | address | its registers, or 0 |
+| On entry | R3 (X3) | uint32 | how many: 32-bit words R0 to R15 (R4 bit 0), else 64-bit X0 to X30, SP, PC |
+| On entry | R4 (X4) | bits32 | bit 0: a 32-bit ARM program's registers |
+| On entry | R5 (X5) | string | the name it goes by (its Wimp task's), or 0 for the task's own |
+
+#### OS_CrashLog &04: Info
+
+*The next sequence, this start's identity and the record's size.* SAFE; interrupts on while it runs.
+
+| | Register | Width | Meaning |
+|---|---|---|---|
+| On entry | R0 (X0) | uint32 | &04 |
+| On exit | R0 (X0) | uint64 | the sequence the next record will have |
+| On exit | R1 (X1) | uint64 | a number this start of the machine is known by (random) |
+| On exit | R2 (X2) | uint32 | a record's size |
+| On exit | R3 (X3) | uint32 | how many records are kept |
+
+**Source:** Sources/Kernel/SWIs (definition); Sources/Kernel/c/crashlog.
+
