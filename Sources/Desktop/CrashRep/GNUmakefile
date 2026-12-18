@@ -32,8 +32,15 @@ WORK     := work
 OBJ      := $(WORK)/o
 OBJECTS  := $(OBJ)/CrashRepHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o
 APP_SOURCES := main report md5
-APP_OBJECTS := $(addprefix $(OBJ)/sdk/,$(addsuffix .o,$(APP_SOURCES)))
-APP_HEADERS := $(OBJ)/inc/crashrec.h $(OBJ)/inc/report.h $(OBJ)/inc/md5.h
+# The Reports window's list is the Printers page's: Configure's c.uikit
+# (uk_list) made Wimp icons by its c.uipage (up_update) on its c.plugin,
+# compiled from Configure's own sources as !Printers and !PhoneLink do,
+# so there is one list and no copy of it.
+CFG         := ../../SystemRes/DesktopBoot/Configure
+CFG_SOURCES := plugin uikit uipage
+APP_OBJECTS := $(addprefix $(OBJ)/sdk/,$(addsuffix .o,$(APP_SOURCES) $(CFG_SOURCES)))
+APP_HEADERS := $(OBJ)/inc/crashrec.h $(OBJ)/inc/report.h $(OBJ)/inc/md5.h $(OBJ)/inc/plugin.h \
+               $(OBJ)/inc/uipage.h
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ)/inc -I$(OBJ) -I$(KERNELLIB)/$(WORK)/inc
 
@@ -76,9 +83,21 @@ $(OBJ)/inc/%.h: App/h/%
 	@mkdir -p $(OBJ)/inc
 	cp $< $@
 
+$(OBJ)/inc/plugin.h: $(CFG)/h/plugin
+	@mkdir -p $(OBJ)/inc
+	cp $< $@
+
+$(OBJ)/inc/uipage.h: $(CFG)/h/uipage
+	@mkdir -p $(OBJ)/inc
+	cp $< $@
+
 $(OBJ)/sdk/%.o: App/c/% $(APP_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
 	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
+
+$(addprefix $(OBJ)/sdk/,$(addsuffix .o,$(CFG_SOURCES))): $(OBJ)/sdk/%.o: $(CFG)/c/% $(APP_HEADERS) $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ)/inc -x c -c -o $@ $<
 
 $(WORK)/CrashRepTask: $(APP_OBJECTS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJECTS)
