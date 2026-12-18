@@ -141,6 +141,37 @@ static void logf_(const char *fmt, ...)
   }
 }
 
+/* What the tool says, kept and written out at the end (aidesk_main):
+ * while this program is a Wimp task its standard output was found empty
+ * by AIRun (Pinebook, 17/12/2026), so the words go to the file AIRun
+ * names in AIRun$Out, or to standard output when there is none. */
+static char   said[4096];
+static size_t said_len;
+
+static void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *fmt, ...)
+{
+  va_list ap;
+  int n;
+  va_start(ap, fmt);
+  n = vsnprintf(said + said_len, sizeof said - said_len, fmt, ap);
+  va_end(ap);
+  if (n > 0) said_len = said_len + (size_t)n < sizeof said ? said_len + (size_t)n : sizeof said - 1;
+}
+
+static void said_out(void)
+{
+  char out[256], posix[400];
+  FILE *f = NULL;
+  if ((_kernel_getenv("AIRun$Out", out, sizeof out) == NULL && out[0]) ||
+      (_kernel_getenv("AIDesk$Out", out, sizeof out) == NULL && out[0])) {
+    if (filename_to_posix(out, posix, sizeof posix) >= 0) f = fopen(posix, "w");
+    if (f == NULL) f = fopen(out, "w");
+  }
+  if (f) { fwrite(said, 1, said_len, f); fclose(f); }
+  else { fwrite(said, 1, said_len, stdout); fflush(stdout); }
+}
+
 /* --- what the Wimp says ------------------------------------------------------ */
 
 typedef struct {
@@ -379,6 +410,9 @@ static int find_window(const char *want)
 {
   int best = -1, score = 0;
   for (int i = 0; i < nwins; i++) {
+    /* a window with no title bar and no caret is furniture (a program's
+     * hot key window, off the screen), never what a person means */
+    if ((wins[i].flags & 3) == 0) continue;
     int s = match(wins[i].title, want) * 2, t = match(wins[i].taskname, want) * 2 - 1;
     if (t > s) s = t;
     if ((wins[i].flags & 4) != 0) s -= 1;          /* a pane: its parent first */
@@ -552,7 +586,7 @@ static bool point_and_click(int x, int y, int button, const char *what)
 static bool refuse_window(const win_t *w)
 {
   if (is_excluded(w->taskname, w->title)) {
-    printf("%s is on your list of programs Oak may not control (Configure, AI).\n", w->taskname[0] ? w->taskname : w->title);
+    say("%s is on your list of programs Oak may not control (Configure, AI).\n", w->taskname[0] ? w->taskname : w->title);
     logf_("refused: %s (%s) is excluded", w->title, w->taskname);
     return true;
   }
@@ -566,7 +600,7 @@ static int window_or_start(const char *want)
   int i;
   read_windows();
   if ((i = find_window(want)) >= 0) return i;
-  if (is_excluded(want, want)) { printf("%s is on your list of programs Oak may not control.\n", want); return -2; }
+  if (is_excluded(want, want)) { say("%s is on your list of programs Oak may not control.\n", want); return -2; }
   {
     char name[256] = "";
     long type = 0;
@@ -587,12 +621,12 @@ static int window_or_start(const char *want)
         if (_swix(OS_File, _INR(0, 1) | _OUT(0), 17L, t, &type) == NULL && type != 0) snprintf(name, sizeof name, "%s", t);
       }
     }
-    if (!name[0]) { printf("No window called %s is open, and no program of that name was found.\n", want); return -1; }
+    if (!name[0]) { say("No window called %s is open, and no program of that name was found.\n", want); return -1; }
     {
       char cmd[300];
       snprintf(cmd, sizeof cmd, "Filer_Run %s", name);
       logf_("starting %s", name);
-      if (_kernel_oscli(cmd) < 0) { printf("%s could not be started.\n", a); return -1; }
+      if (_kernel_oscli(cmd) < 0) { say("%s could not be started.\n", a); return -1; }
     }
   }
   for (int t = 0; t < 40; t++) {                 /* up to 12 seconds */
@@ -604,7 +638,7 @@ static int window_or_start(const char *want)
       return find_window(want);
     }
   }
-  printf("%s was started but no window of it appeared.\n", want);
+  say("%s was started but no window of it appeared.\n", want);
   return -1;
 }
 
@@ -631,17 +665,17 @@ static int find_icon(const char *want)
 
 static int do_windows(void)
 {
-  if (!read_windows()) { printf("This desktop cannot list its windows (Wimp_Extend 73).\n"); return 1; }
+  if (!read_windows()) { say("This desktop cannot list its windows (Wimp_Extend 73).\n"); return 1; }
   int shown = 0;
   for (int i = 0; i < nwins; i++) {
     if ((wins[i].flags & 2) == 0 && (wins[i].flags & 1) == 0) continue;    /* no title bar, no caret: furniture */
     if (is_excluded(wins[i].taskname, wins[i].title)) continue;
-    printf("%s%s%s%s%s\n", wins[i].title[0] ? wins[i].title : "(no title)",
+    say("%s%s%s%s%s\n", wins[i].title[0] ? wins[i].title : "(no title)",
            wins[i].taskname[0] ? " (" : "", wins[i].taskname, wins[i].taskname[0] ? ")" : "",
            (wins[i].flags & 1) ? ", has the caret" : shown == 0 ? ", at the front" : "");
     shown++;
   }
-  if (shown == 0) printf("No windows are open.\n");
+  if (shown == 0) say("No windows are open.\n");
   logf_("listed %d windows", shown);
   return 0;
 }
@@ -650,17 +684,17 @@ static int do_find(const char *window, const char *text)
 {
   int w;
   read_windows();
-  if ((w = find_window(window)) < 0) { printf("No window called %s is open.\n", window); return 1; }
+  if ((w = find_window(window)) < 0) { say("No window called %s is open.\n", window); return 1; }
   if (refuse_window(&wins[w])) return 1;
   read_icons(wins[w].handle);
   int found = 0;
   for (int i = 0; i < nicons; i++)
     if (icons[i].text[0] && (text[0] == 0 || match(icons[i].text, text))) {
-      printf("\"%s\"%s%s\n", icons[i].text, (icons[i].flags & IF_SHADED) ? " (greyed out)" : "",
+      say("\"%s\"%s%s\n", icons[i].text, (icons[i].flags & IF_SHADED) ? " (greyed out)" : "",
              password_field(icons[i].valid) ? " (a password field)" : "");
       if (++found >= 40) break;
     }
-  if (found == 0) printf("Nothing in %s says %s.\n", wins[w].title, text);
+  if (found == 0) say("Nothing in %s says %s.\n", wins[w].title, text);
   logf_("looked in %s for \"%s\": %d found", wins[w].title, text, found);
   return 0;
 }
@@ -677,14 +711,14 @@ static int do_click(const char *window, const char *control)
     for (int k = 0; k < nwins && i < 0; k++)
       if (wins[k].parent == wins[w].handle) { read_icons(wins[k].handle); if ((i = find_icon(control)) >= 0) w = k; }
   }
-  if (i < 0) { printf("There is nothing called %s in %s.\n", control, wins[w].title); return 1; }
-  if (icons[i].flags & IF_SHADED) { printf("%s is greyed out in %s, so it cannot be clicked.\n", icons[i].text, wins[w].title); return 1; }
-  if (!icons[i].inside) { printf("%s is in %s but scrolled out of view.\n", icons[i].text, wins[w].title); return 1; }
+  if (i < 0) { say("There is nothing called %s in %s.\n", control, wins[w].title); return 1; }
+  if (icons[i].flags & IF_SHADED) { say("%s is greyed out in %s, so it cannot be clicked.\n", icons[i].text, wins[w].title); return 1; }
+  if (!icons[i].inside) { say("%s is in %s but scrolled out of view.\n", icons[i].text, wins[w].title); return 1; }
   if (!point_and_click((icons[i].x0 + icons[i].x1) / 2, (icons[i].y0 + icons[i].y1) / 2, 0, icons[i].text)) {
-    printf("%s\n", stopped ? "Stopped: you pressed Escape." : "The click could not be made.");
+    say("%s\n", stopped ? "Stopped: you pressed Escape." : "The click could not be made.");
     return 1;
   }
-  printf("Clicked %s in %s.\n", icons[i].text[0] ? icons[i].text : control, wins[w].title);
+  say("Clicked %s in %s.\n", icons[i].text[0] ? icons[i].text : control, wins[w].title);
   return 0;
 }
 
@@ -713,7 +747,7 @@ static int do_menu(const char *window, const char *path)
     part[parts][n] = 0;
     if (n) parts++;
   }
-  if (parts == 0) { printf("No menu items given.\n"); return 1; }
+  if (parts == 0) { say("No menu items given.\n"); return 1; }
   banner_start();
   read_windows();
   w = find_window(window);
@@ -724,7 +758,7 @@ static int do_menu(const char *window, const char *path)
     /* an icon on the icon bar: by its program's name or its text */
     int best = -1, score = 0;
     char tn[40];
-    if (is_excluded(window, window)) { printf("%s is on your list of programs Oak may not control.\n", window); return 1; }
+    if (is_excluded(window, window)) { say("%s is on your list of programs Oak may not control.\n", window); return 1; }
     read_icons(-2);
     for (int i = 0; i < nicons; i++) {
       task_name(icons[i].task, tn, sizeof tn);
@@ -732,25 +766,25 @@ static int do_menu(const char *window, const char *path)
       if (match(icons[i].text, window) * 2 > s) s = match(icons[i].text, window) * 2;
       if (s > score) { score = s; best = i; }
     }
-    if (best < 0) { printf("No window or icon bar icon called %s.\n", window); return 1; }
+    if (best < 0) { say("No window or icon bar icon called %s.\n", window); return 1; }
     if (!point_and_click((icons[best].x0 + icons[best].x1) / 2, (icons[best].y0 + icons[best].y1) / 2, 1, "the icon bar menu"))
       goto stop;
   }
   owner = read_menu();
-  if (owner <= 0 || nitems == 0) { printf("No menu opened.\n"); return 1; }
+  if (owner <= 0 || nitems == 0) { say("No menu opened.\n"); return 1; }
   for (int k = 0; k < parts; k++) {
     int i = menu_item(k, part[k]);
     if (i < 0) {
-      printf("The menu has no item %s.  It has:", part[k]);
-      for (int j = 0; j < nitems; j++) if (items[j].level == k && items[j].item >= 0) printf(" %s;", items[j].text);
-      printf("\n");
+      say("The menu has no item %s.  It has:", part[k]);
+      for (int j = 0; j < nitems; j++) if (items[j].level == k && items[j].item >= 0) say(" %s;", items[j].text);
+      say("\n");
       (void)keypress_combo("Escape");
       return 1;
     }
-    if (items[i].extra & 2) { printf("%s is greyed out.\n", items[i].text); (void)keypress_combo("Escape"); return 1; }
+    if (items[i].extra & 2) { say("%s is greyed out.\n", items[i].text); (void)keypress_combo("Escape"); return 1; }
     if (k == parts - 1) {
       if (!point_and_click((items[i].x0 + items[i].x1) / 2, (items[i].y0 + items[i].y1) / 2, 0, items[i].text)) goto stop;
-      printf("Chose %s.\n", path);
+      say("Chose %s.\n", path);
       return 0;
     }
     /* onto the item's arrow: the Wimp opens its submenu */
@@ -772,7 +806,7 @@ static int do_menu(const char *window, const char *path)
   }
   return 0;
 stop:
-  printf("%s\n", stopped ? "Stopped: you pressed Escape." : "The menu could not be worked.");
+  say("%s\n", stopped ? "Stopped: you pressed Escape." : "The menu could not be worked.");
   return 1;
 }
 
@@ -781,7 +815,7 @@ static bool caret_ok(char *where, size_t size)
 {
   int32_t c[6];
   (void)_swix(Wimp_GetCaretPosition, _IN(1), c);
-  if (c[0] < 0) { printf("Nothing has the caret, so there is nowhere to type.\n"); return false; }
+  if (c[0] < 0) { say("Nothing has the caret, so there is nowhere to type.\n"); return false; }
   read_windows();
   for (int i = 0; i < nwins; i++)
     if (wins[i].handle == c[0]) {
@@ -791,7 +825,7 @@ static bool caret_ok(char *where, size_t size)
   if (c[1] >= 0 && read_icons(c[0]))
     for (int i = 0; i < nicons; i++)
       if (icons[i].icon == c[1] && password_field(icons[i].valid)) {
-        printf("The caret is in a password field: Oak never types there.\n");
+        say("The caret is in a password field: Oak never types there.\n");
         logf_("refused: the caret is in a password field of %s", where);
         return false;
       }
@@ -820,29 +854,29 @@ static int do_type(const char *text)
       p += n;
       if (!wait_watching(3)) goto stop;
     }
-    printf("Typed %zu characters into %s.\n", total, where);
+    say("Typed %zu characters into %s.\n", total, where);
   }
   return 0;
 stop:
-  printf("Stopped: you pressed Escape.\n");
+  say("Stopped: you pressed Escape.\n");
   return 1;
 }
 
 static int do_key(const char *key)
 {
   char where[80] = "the desktop";
-  if (!keypress_valid(key)) { printf("%s is not a key Oak knows: say Return, Escape, Tab, Ctrl+S, Shift+F12 ...\n", key); return 1; }
+  if (!keypress_valid(key)) { say("%s is not a key Oak knows: say Return, Escape, Tab, Ctrl+S, Shift+F12 ...\n", key); return 1; }
   {
     int32_t c[6];
     (void)_swix(Wimp_GetCaretPosition, _IN(1), c);
     if (c[0] >= 0 && !caret_ok(where, sizeof where)) return 1;
   }
   banner_start();
-  if (!wait_watching(10)) { printf("Stopped: you pressed Escape.\n"); return 1; }
+  if (!wait_watching(10)) { say("Stopped: you pressed Escape.\n"); return 1; }
   logf_("pressing %s in %s", key, where);
-  if (keypress_combo(key) != NULL) { printf("%s could not be pressed.\n", key); return 1; }
+  if (keypress_combo(key) != NULL) { say("%s could not be pressed.\n", key); return 1; }
   (void)wait_watching(20);
-  printf("Pressed %s.\n", key);
+  say("Pressed %s.\n", key);
   return 0;
 }
 
@@ -861,8 +895,9 @@ int aidesk_main(int argc, char **argv)
   }
   read_settings();
   if (!control_on) {
-    printf("Desktop control is off: you can turn it on for yourself in Configure, AI.\n");
+    say("Desktop control is off: you can turn it on for yourself in Configure, AI.\n");
     logf_("refused %s: desktop control is off for this person", what);
+    said_out();
     return 1;
   }
   if (!strcmp(what, "windows")) rc = do_windows();
@@ -871,7 +906,7 @@ int aidesk_main(int argc, char **argv)
   else if (!strcmp(what, "menu") && argc > 4) rc = do_menu(argv[3], argv[4]);
   else if (!strcmp(what, "type") && argc > 3) rc = do_type(argv[3]);
   else if (!strcmp(what, "key") && argc > 3) rc = do_key(argv[3]);
-  else { printf("Syntax: AITool desktop windows | find <window> <text> | click <window> <control> | menu <window> <path> | type <text> | key <key>\n"); rc = 1; }
+  else { say("Syntax: AITool desktop windows | find <window> <text> | click <window> <control> | menu <window> <path> | type <text> | key <key>\n"); rc = 1; }
   {
     /* AIDesk$Hold: centiseconds the banner stays after the step, for
      * screenshots of it when trying the tools by hand */
@@ -880,6 +915,7 @@ int aidesk_main(int argc, char **argv)
       (void)wait_watching((unsigned)atoi(hold));
   }
   banner_end();
+  said_out();
   logf_("%s finished: %s", what, rc == 0 ? "done" : stopped ? "stopped by Escape" : "not done");
   return rc;
 }
