@@ -1,0 +1,681 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* imap.c: !Mail's IMAP connection (h.imap).
+ *
+ * IMAP4rev1 (RFC 3501), only what version 0 needs: the greeting,
+ * CAPABILITY, LOGIN, SELECT INBOX, FETCH of the newest messages' FROM,
+ * SUBJECT and DATE (BODY.PEEK[HEADER.FIELDS], so nothing is marked read),
+ * UID FETCH of one message whole (BODY.PEEK[]) and LOGOUT.  A response is
+ * complete when the line tagged with the command's tag has come; literals
+ * ({n} at a line's end, then n bytes) are stepped over, so a tag in a
+ * message's text is never taken for the end.
+ *
+ * The connection is made as Apps.VMs c.vmget makes its: Resolver, then
+ * AcornSSL (the server's name for SNI and for checking its certificate,
+ * no prompting, the handshake done at once under the full timeout) or a
+ * plain socket; after that each receive waits at most 1 cs. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "kernel.h"
+#include "swis.h"
+
+#include "imap.h"
+
+#define Socket_Creat           0x41200
+#define Socket_Connect         0x41204
+#define Socket_Recv            0x41205
+#define Socket_Send            0x41208
+#define Socket_Setsockopt      0x4120C
+#define Socket_Close           0x41210
+#define AcornSSL_Creat         0x50F80
+#define AcornSSL_Connect       0x50F82
+#define AcornSSL_Close         0x50F84
+#define AcornSSL_Recv          0x50F87
+#define AcornSSL_Handshake     0x50F94
+#define AcornSSL_Setsockopt    0x50F8B
+#define AcornSSL_Send          0x50F8F
+#define Resolver_GetHostByName 0x46000
+#define SOL_SOCKET             0xFFFF
+#define SO_RCVTIMEO            0x1006
+#define SO_SNDTIMEO            0x1005
+#define SO_ACORNSSL_HOSTNAME   0x11E0
+#define SO_ACORNSSL_PROMPTTIME 0x11E1
+
+#define STALL_CS   3000                /* 30 s without a byte: the server has gone */
+#define STEP_CS    5                   /* the most one step works for */
+#define RX_MAX     (48u * 1024u * 1024u)
+
+typedef enum { P_NONE, P_GREET, P_CAPA, P_LOGIN, P_SELECT, P_READY, P_JOB } phase_t;
+typedef enum { J_NONE, J_LIST, J_FETCH } job_t;
+
+static imap_account_t acct;
+static phase_t        phase;
+static job_t          job;
+static unsigned       want_max;
+static uint32_t       want_uid;
+static bool           tls;
+static long           sock = -1;
+static char           status[240];
+static unsigned       tagno;
+static char           tag[12];
+static bool           wait_line;       /* the greeting: any line */
+static char          *rx;
+static size_t         rx_n, rx_cap, scan;
+static size_t         tag_off, tag_len;
+static unsigned long  last_data;
+static unsigned       exists;
+static imap_row_t    *rows;
+static unsigned       nrows;
+static char          *body;
+static size_t         body_n;
+static bool           retried;
+
+/* --- the log ---------------------------------------------------------------------------------- */
+
+static char   log_file[200];
+static char   log_buf[16384];
+static size_t log_n;
+
+void imap_log_to(const char *file)
+{
+  snprintf(log_file, sizeof log_file, "%s", file != NULL ? file : "");
+  log_n = 0;
+}
+
+static void logf_(const char *what, const char *s, size_t n)
+{
+  size_t wl = strlen(what);
+
+  if (log_file[0] == '\0')
+    return;
+  if (n > 300)
+    n = 300;
+  if (log_n + wl + n + 2 > sizeof log_buf)
+    log_n = 0;
+  memcpy(log_buf + log_n, what, wl);
+  log_n += wl;
+  for (size_t i = 0; i < n; i++)
+    log_buf[log_n++] = s[i] == '\r' || s[i] == '\n' ? ' ' : s[i];
+  log_buf[log_n++] = '\n';
+  (void)_swix(OS_File, _INR(0, 2) | _INR(4, 5), 10L, log_file, 0xFFFL, log_buf, log_buf + log_n);
+}
+
+/* --- small things ----------------------------------------------------------------------------- */
+
+static unsigned long now_cs(void)
+{
+  unsigned long t = 0;
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return t;
+}
+
+static void close_sock(void)
+{
+  if (sock >= 0)
+    (void)_swix(tls ? AcornSSL_Close : Socket_Close, _IN(0), sock);
+  sock = -1;
+  phase = P_NONE;
+}
+
+static int fail(const char *fmt, const char *a)
+{
+  snprintf(status, sizeof status, fmt, a != NULL ? a : "");
+  logf_("! ", status, strlen(status));
+  close_sock();
+  job = J_NONE;
+  return IMAP_FAILED;
+}
+
+const char *imap_status(void)
+{
+  return status;
+}
+
+static const char *find_crlf(const char *p, const char *end)
+{
+  for (; p + 1 < end; p++)
+    if (p[0] == '\r' && p[1] == '\n')
+      return p;
+  return NULL;
+}
+
+/* A literal's length if the line ends {n} (or {n+}), else -1. */
+static long literal_at_end(const char *line, size_t len)
+{
+  size_t i;
+  long   n = 0;
+
+  if (len < 3 || line[len - 1] != '}')
+    return -1;
+  i = len - 2;
+  if (line[i] == '+')
+    i--;
+  while (i > 0 && line[i] >= '0' && line[i] <= '9')
+    i--;
+  if (line[i] != '{' || i == len - 2)
+    return -1;
+  for (size_t k = i + 1; k < len - 1 && line[k] >= '0' && line[k] <= '9'; k++)
+    n = n * 10 + (line[k] - '0');
+  return n;
+}
+
+/* --- the connection --------------------------------------------------------------------------- */
+
+typedef struct {
+  char  *h_name;
+  char **h_aliases;
+  int    h_addrtype, h_length;
+  char **h_addr_list;
+} hostent_t;
+
+static bool do_connect(void)
+{
+  long             st = -1, s = -1;
+  hostent_t       *he = NULL;
+  uint8_t          sa[16];
+  int64_t          tv[2] = { 15, 0 };
+  _kernel_oserror *e;
+  uint32_t         addr = 0;
+  unsigned         a0, a1, a2, a3;
+  char             dummy;
+
+  if (sscanf(acct.server, "%u.%u.%u.%u%c", &a0, &a1, &a2, &a3, &dummy) == 4 && a0 < 256 && a1 < 256 && a2 < 256 &&
+      a3 < 256)
+    addr = a0 << 24 | a1 << 16 | a2 << 8 | a3;
+  else {
+    if (_swix(Resolver_GetHostByName, _IN(1) | _OUTR(0, 1), acct.server, &st, &he) != NULL || st != 0 || he == NULL ||
+        he->h_addr_list == NULL || he->h_addr_list[0] == NULL) {
+      fail("The server %s could not be found. Check its name, and that this computer is on the network.",
+           acct.server);
+      return false;
+    }
+    const uint8_t *a = (const uint8_t *)he->h_addr_list[0];
+    addr = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+  }
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[2] = (uint8_t)(acct.port >> 8);
+  sa[3] = (uint8_t)acct.port;
+  sa[4] = (uint8_t)(addr >> 24);
+  sa[5] = (uint8_t)(addr >> 16);
+  sa[6] = (uint8_t)(addr >> 8);
+  sa[7] = (uint8_t)addr;
+  tls = acct.tls;
+  if (tls) {
+    uint32_t zero = 0;
+
+    if ((e = _swix(AcornSSL_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL) {
+      fail("A secure connection needs the AcornSSL module: %s", e->errmess);
+      return false;
+    }
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_ACORNSSL_HOSTNAME, acct.server,
+                8L);                       /* optval is the name; optlen 8 (c.api): not its length */
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_ACORNSSL_PROMPTTIME, &zero, 4L);
+    (void)_swix(AcornSSL_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_RCVTIMEO, tv, 16L);
+    if ((e = _swix(AcornSSL_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+      (void)_swix(AcornSSL_Close, _IN(0), s);
+      fail("Could not connect to the server: %s", e->errmess);
+      return false;
+    }
+    if ((e = _swix(AcornSSL_Handshake, _IN(0), s)) != NULL) {
+      (void)_swix(AcornSSL_Close, _IN(0), s);
+      fail("The secure connection to the server failed: %s", e->errmess);
+      return false;
+    }
+  } else {
+    if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s)) != NULL) {
+      fail("Could not make a connection: %s", e->errmess);
+      return false;
+    }
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_RCVTIMEO, tv, 16L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_SNDTIMEO, tv, 16L);
+    if ((e = _swix(Socket_Connect, _INR(0, 2), s, sa, 16L)) != NULL) {
+      (void)_swix(Socket_Close, _IN(0), s);
+      fail("Could not connect to the server: %s", e->errmess);
+      return false;
+    }
+  }
+  sock = s;
+  {
+    int64_t quick[2] = { 0, 10000 };
+    (void)_swix(tls ? AcornSSL_Setsockopt : Socket_Setsockopt, _INR(0, 4), s, (long)SOL_SOCKET, (long)SO_RCVTIMEO,
+                quick, 16L);
+  }
+  logf_("= connected to ", acct.server, strlen(acct.server));
+  return true;
+}
+
+static bool send_all(const char *data, size_t len)
+{
+  while (len > 0) {
+    long             n = 0;
+    _kernel_oserror *e = _swix(tls ? AcornSSL_Send : Socket_Send, _INR(0, 3) | _OUT(0), sock, data, (long)len, 0L, &n);
+    if (e != NULL || n <= 0)
+      return false;
+    data += n;
+    len -= (size_t)n;
+  }
+  return true;
+}
+
+/* A command sent with the next tag; what it waits for set up. */
+static bool command(const char *text, bool secret)
+{
+  char line[600];
+
+  snprintf(tag, sizeof tag, "m%u", ++tagno);
+  snprintf(line, sizeof line, "%s %s\r\n", tag, text);
+  if (secret)
+    logf_("> ", tag, strlen(tag));
+  else
+    logf_("> ", line, strlen(line));
+  rx_n = 0;
+  scan = 0;
+  wait_line = false;
+  last_data = now_cs();
+  return send_all(line, strlen(line));
+}
+
+/* An IMAP quoted string. */
+static void quote(char *out, size_t size, const char *s)
+{
+  size_t k = 0;
+
+  if (size < 3)
+    return;
+  out[k++] = '"';
+  for (; *s != '\0' && k + 3 < size; s++) {
+    if (*s == '"' || *s == '\\')
+      out[k++] = '\\';
+    out[k++] = *s;
+  }
+  out[k++] = '"';
+  out[k] = '\0';
+}
+
+/* The response so far complete? (the tagged line, or for the greeting
+ * any line). */
+static bool complete(void)
+{
+  while (scan < rx_n) {
+    const char *line = rx + scan, *crlf = find_crlf(line, rx + rx_n);
+    size_t      len;
+    long        lit;
+
+    if (crlf == NULL)
+      return false;
+    len = (size_t)(crlf - line);
+    if (wait_line || (len > strlen(tag) && memcmp(line, tag, strlen(tag)) == 0 && line[strlen(tag)] == ' ')) {
+      tag_off = scan;
+      tag_len = len;
+      return true;
+    }
+    scan += len + 2;
+    if ((lit = literal_at_end(line, len)) >= 0)
+      scan += (size_t)lit;
+  }
+  return false;
+}
+
+/* The tagged line's result: 'O' OK, 'N' NO, 'B' BAD, and its text. */
+static char result(const char **text)
+{
+  const char *p = rx + tag_off + strlen(tag) + 1;
+  size_t      left = tag_len - strlen(tag) - 1;
+
+  *text = p;
+  if (left >= 2 && strncmp(p, "OK", 2) == 0)
+    return 'O';
+  if (left >= 2 && strncmp(p, "NO", 2) == 0)
+    return 'N';
+  return 'B';
+}
+
+/* Each untagged line of the response: f(line, len, literal, its length,
+ * the line after the literal, its length). */
+typedef void walk_fn(const char *line, size_t len, const char *lit, size_t litlen, const char *rest, size_t restlen);
+static void walk(walk_fn *f)
+{
+  size_t off = 0;
+
+  while (off < tag_off) {
+    const char *line = rx + off, *crlf = find_crlf(line, rx + rx_n), *lit = NULL, *rest = NULL;
+    size_t      len, litlen = 0, restlen = 0;
+    long        n;
+
+    if (crlf == NULL)
+      return;
+    len = (size_t)(crlf - line);
+    off += len + 2;
+    if ((n = literal_at_end(line, len)) >= 0 && off + (size_t)n <= rx_n) {
+      lit = rx + off;
+      litlen = (size_t)n;
+      off += (size_t)n;
+      rest = rx + off;
+      if ((crlf = find_crlf(rest, rx + rx_n)) != NULL) {
+        restlen = (size_t)(crlf - rest);
+        off += restlen + 2;
+      }
+    }
+    f(line, len, lit, litlen, rest, restlen);
+  }
+}
+
+static uint32_t number_after(const char *s, size_t n, const char *word)
+{
+  size_t wl = strlen(word);
+
+  for (size_t i = 0; i + wl < n; i++)
+    if (memcmp(s + i, word, wl) == 0 && (i == 0 || s[i - 1] == ' ' || s[i - 1] == '('))
+      return (uint32_t)strtoul(s + i + wl, NULL, 10);
+  return 0;
+}
+
+static void on_select(const char *line, size_t len, const char *lit, size_t litlen, const char *rest, size_t restlen)
+{
+  (void)lit, (void)litlen, (void)rest, (void)restlen;
+  if (len > 9 && line[0] == '*' && memcmp(line + len - 7, " EXISTS", 7) == 0)
+    exists = (unsigned)strtoul(line + 2, NULL, 10);
+}
+
+static void on_list(const char *line, size_t len, const char *lit, size_t litlen, const char *rest, size_t restlen)
+{
+  imap_row_t *r;
+  uint32_t    uid;
+
+  if (len < 10 || line[0] != '*' || lit == NULL)
+    return;
+  if ((r = realloc(rows, (nrows + 1) * sizeof *rows)) == NULL)
+    return;
+  rows = r;
+  r = &rows[nrows];
+  memset(r, 0, sizeof *r);
+  r->seq = (uint32_t)strtoul(line + 2, NULL, 10);
+  uid = number_after(line, len, "UID ");
+  if (uid == 0 && rest != NULL)
+    uid = number_after(rest, restlen, "UID ");
+  r->uid = uid;
+  if ((r->header = malloc(litlen + 1)) == NULL)
+    return;
+  memcpy(r->header, lit, litlen);
+  r->header[litlen] = '\0';
+  r->hlen = litlen;
+  if (uid != 0)
+    nrows++;
+  else
+    free(r->header);
+}
+
+static void on_fetch(const char *line, size_t len, const char *lit, size_t litlen, const char *rest, size_t restlen)
+{
+  (void)rest, (void)restlen;
+  if (len < 10 || line[0] != '*' || lit == NULL || body != NULL)
+    return;
+  if ((body = malloc(litlen + 1)) == NULL)
+    return;
+  memcpy(body, lit, litlen);
+  body[litlen] = '\0';
+  body_n = litlen;
+}
+
+static int newest_first(const void *a, const void *b)
+{
+  const imap_row_t *x = a, *y = b;
+  return x->seq < y->seq ? 1 : x->seq > y->seq ? -1 : 0;
+}
+
+/* The job's own command, the connection ready. */
+static bool start_job(void)
+{
+  char c[200];
+
+  phase = P_JOB;
+  if (job == J_LIST) {
+    unsigned lo;
+
+    for (unsigned i = 0; i < nrows; i++)
+      free(rows[i].header);
+    free(rows);
+    rows = NULL;
+    nrows = 0;
+    if (exists == 0) {
+      snprintf(status, sizeof status, "The inbox is empty.");
+      phase = P_READY;
+      return true;
+    }
+    lo = exists > want_max ? exists - want_max + 1 : 1;
+    snprintf(status, sizeof status, "Fetching the list of messages...");
+    snprintf(c, sizeof c, "FETCH %u:%u (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])", lo, exists);
+  } else {
+    free(body);
+    body = NULL;
+    body_n = 0;
+    snprintf(status, sizeof status, "Fetching the message...");
+    snprintf(c, sizeof c, "UID FETCH %u (BODY.PEEK[])", (unsigned)want_uid);
+  }
+  return command(c, false);
+}
+
+/* --- the steps -------------------------------------------------------------------------------- */
+
+static void begin(const imap_account_t *a, job_t j)
+{
+  /* Another server or user: a new connection. */
+  if (sock >= 0 && (strcmp(a->server, acct.server) != 0 || a->port != acct.port || a->tls != acct.tls ||
+                    strcmp(a->user, acct.user) != 0 || strcmp(a->password, acct.password) != 0))
+    close_sock();
+  acct = *a;
+  job = j;
+  retried = false;
+  if (sock >= 0 && phase == P_READY) {
+    if (!start_job()) {
+      /* The connection had gone: once more, from the start. */
+      close_sock();
+      retried = true;
+    }
+  }
+  if (sock < 0)
+    snprintf(status, sizeof status, "Connecting to %s...", acct.server);
+}
+
+void imap_list(const imap_account_t *a, unsigned max)
+{
+  want_max = max;
+  begin(a, J_LIST);
+}
+
+void imap_fetch(const imap_account_t *a, uint32_t uid)
+{
+  want_uid = uid;
+  begin(a, J_FETCH);
+}
+
+/* The response complete: what comes next. */
+static int advance(void)
+{
+  const char *text;
+  char        c, words[200];
+  char        u[260], p[260], line[600];
+
+  if (phase == P_GREET) {
+    size_t n = tag_len < sizeof words - 1 ? tag_len : sizeof words - 1;
+    memcpy(words, rx + tag_off, n);
+    words[n] = '\0';
+    logf_("< ", words, n);
+    if (strncmp(words, "* OK", 4) != 0 && strncmp(words, "* PREAUTH", 9) != 0)
+      return fail("The server did not accept the connection: %s", words);
+    phase = P_CAPA;
+    if (!command("CAPABILITY", false))
+      return fail("The server closed the connection.%s", NULL);
+    return IMAP_BUSY;
+  }
+  c = result(&text);
+  {
+    size_t n = tag_len < sizeof words - 1 ? tag_len : sizeof words - 1;
+    memcpy(words, rx + tag_off, n);
+    words[n] = '\0';
+    logf_("< ", words, n);
+  }
+  switch (phase) {
+  case P_CAPA:
+    snprintf(status, sizeof status, "Logging in as %s...", acct.user);
+    quote(u, sizeof u, acct.user);
+    quote(p, sizeof p, acct.password);
+    snprintf(line, sizeof line, "LOGIN %s %s", u, p);
+    phase = P_LOGIN;
+    if (!command(line, true))
+      return fail("The server closed the connection.%s", NULL);
+    return IMAP_BUSY;
+  case P_LOGIN:
+    if (c != 'O') {
+      snprintf(words, sizeof words, "%.*s", (int)(tag_len - (size_t)(text - (rx + tag_off))), text);
+      return fail("The server refused the login: %s. Check the user name and password in Account...", words);
+    }
+    snprintf(status, sizeof status, "Opening the inbox...");
+    phase = P_SELECT;
+    exists = 0;
+    if (!command("SELECT INBOX", false))
+      return fail("The server closed the connection.%s", NULL);
+    return IMAP_BUSY;
+  case P_SELECT:
+    if (c != 'O') {
+      snprintf(words, sizeof words, "%.*s", (int)(tag_len - (size_t)(text - (rx + tag_off))), text);
+      return fail("The inbox could not be opened: %s", words);
+    }
+    walk(on_select);
+    if (!start_job())
+      return fail("The server closed the connection.%s", NULL);
+    if (phase == P_READY) {                /* nothing to fetch */
+      job = J_NONE;
+      return IMAP_DONE;
+    }
+    return IMAP_BUSY;
+  case P_JOB:
+    if (c != 'O') {
+      snprintf(words, sizeof words, "%.*s", (int)(tag_len - (size_t)(text - (rx + tag_off))), text);
+      return fail("The server could not do that: %s", words);
+    }
+    if (job == J_LIST) {
+      walk(on_list);
+      qsort(rows, nrows, sizeof *rows, newest_first);
+      snprintf(status, sizeof status, "%u messages in the inbox; the newest %u shown.", exists, nrows);
+    } else {
+      walk(on_fetch);
+      if (body == NULL)
+        return fail("The server did not send the message.%s", NULL);
+      snprintf(status, sizeof status, "%u messages in the inbox.", exists);
+    }
+    phase = P_READY;
+    job = J_NONE;
+    return IMAP_DONE;
+  default:
+    return IMAP_BUSY;
+  }
+}
+
+int imap_step(void)
+{
+  unsigned long start = now_cs();
+
+  if (job == J_NONE)
+    return IMAP_IDLE;
+  if (sock < 0) {
+    if (!do_connect())
+      return IMAP_FAILED;
+    phase = P_GREET;
+    rx_n = 0;
+    scan = 0;
+    wait_line = true;
+    tag[0] = '\0';
+    last_data = now_cs();
+    return IMAP_BUSY;                      /* the desktop a turn after the handshake */
+  }
+  for (;;) {
+    long             n = 0;
+    _kernel_oserror *e;
+
+    if (rx_cap - rx_n < 65536) {
+      size_t c = rx_cap ? rx_cap * 2 : 262144;
+      char  *q;
+      if (c > RX_MAX || (q = realloc(rx, c)) == NULL)
+        return fail("The message is too big to fetch.%s", NULL);
+      rx = q;
+      rx_cap = c;
+    }
+    e = _swix(tls ? AcornSSL_Recv : Socket_Recv, _INR(0, 3) | _OUT(0), sock, rx + rx_n, (long)(rx_cap - rx_n - 1), 0L,
+              &n);
+    if (e != NULL) {
+      unsigned code = (unsigned)(e->errnum & 0xFF);
+      if (code == 35 || code == 11 || code == 60 || code == 110 || code == 4 || code == 0x9F) {
+        if (now_cs() - last_data > STALL_CS)
+          return fail("The server stopped answering.%s", NULL);
+        return IMAP_BUSY;
+      }
+      return fail("The connection failed: %s", e->errmess);
+    }
+    if (n <= 0) {
+      /* A connection kept from before that the server has since closed:
+       * once more, from the start. */
+      if (phase == P_JOB && !retried) {
+        retried = true;
+        close_sock();
+        return IMAP_BUSY;
+      }
+      return fail("The server closed the connection.%s", NULL);
+    }
+    rx_n += (size_t)n;
+    rx[rx_n] = '\0';
+    last_data = now_cs();
+    if (complete()) {
+      int r = advance();
+      if (r != IMAP_BUSY)
+        return r;
+    }
+    if (now_cs() - start >= STEP_CS)
+      return IMAP_BUSY;
+  }
+}
+
+const imap_row_t *imap_rows(unsigned *n)
+{
+  *n = nrows;
+  return rows;
+}
+
+unsigned imap_exists(void)
+{
+  return exists;
+}
+
+const char *imap_body(size_t *n)
+{
+  *n = body_n;
+  return body;
+}
+
+void imap_close(void)
+{
+  if (sock >= 0 && phase == P_READY) {
+    (void)command("LOGOUT", false);
+  }
+  close_sock();
+  job = J_NONE;
+}
