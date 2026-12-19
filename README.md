@@ -39,7 +39,7 @@ Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/risc
 - **A Raspberry Pi SD card image** (`.img.xz`). The same card starts the Pi 3B, the Pi 3B+ and the Pi 5.
 - **A Pinebook Pro SD card image** (`.img.xz`). It boots from the microSD slot; nothing is written to the eMMC or SPI flash.
 - **A QEMU kit**: a Pi 3 kernel and a start script that runs the Pi card image in `qemu-system-aarch64 -M raspi3b`, with a USB tablet so the pointer follows the host's.
-- **A signed update package** (`riscos64-release.json` and its `.sig`, with a package for each board), which **Update RISC OS** on Configure's System page reads to update a running machine.
+- **Signed update packages** (`riscos64-release.json` and its `.sig`, with a package for each board), which **Update RISC OS** on Configure's System page reads to update a running machine. The first release carries none (every machine on it is current); later releases do.
 - **The cross toolchain** for x86-64 Linux (GCC 16.2.0 and binutils 2.47, with their source), the same one `./build toolchain` installs.
 
 Write a card image to a card of **8 GB or more** with Raspberry Pi Imager or balenaEtcher (both take the `.img.xz` as it is), or from a Linux shell with `xzcat image.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync` (check the device name first: `dd` overwrites whatever it is given). On the first start a wizard creates the first account.
