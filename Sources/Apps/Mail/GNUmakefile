@@ -39,7 +39,7 @@ HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/plugin.h $(OBJ)/inc/ui
 .PHONY: all clean test mock
 .SECONDARY:
 
-all: $(APP)/!RunImage,e1f $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 $(APP)/Messages,fff \
+all: $(APP)/ToolSprites,ff9 $(APP)/!RunImage,e1f $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 $(APP)/Messages,fff \
      $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff
 
 $(OBJ)/inc/%.h: h/%
@@ -70,6 +70,11 @@ $(APP)/!RunImage,e1f: $(WORK)/Mail
 $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 &: mkapp $(TOOLS)/mk/wimpgrid.py $(CFG)/mkicons
 	@mkdir -p $(APP)
 	@python3 mkapp $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 > /dev/null
+
+# The toolbar's pictures (Bin.mktoolbar), merged into the Wimp's pool.
+$(APP)/ToolSprites,ff9: Bin/mktoolbar
+	@mkdir -p $(APP)
+	python3 Bin/mktoolbar $@ > /dev/null
 
 $(APP)/Messages,fff: Resources/Messages
 	@mkdir -p $(APP)
