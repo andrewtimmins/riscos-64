@@ -17,7 +17,7 @@ Andy approved the mock-ups ("the mockups look good"), 20/12/2026.
    gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I/tmp/b -x c c/ical -x c test/icaltest.c -o /tmp/b/icaltest && /tmp/b/icaltest test/ics
    Not yet built with the aarch64 SDK (Tools/mk/sdk.mk): do that when it joins GNUmakefile.
 2. Add `caltest` target to GNUmakefile (coordinator owns GNUmakefile in tmail: add on merge).
-3. c/caldav + h/caldav (portable: HTTP/1.1, XML multistatus, discovery, calendar list, calendar-query,
+3. (written, compiles clean on host, NOT yet tested) c/caldav + h/caldav (portable: HTTP/1.1, XML multistatus, discovery, calendar list, calendar-query,
    sync-collection + multiget, PUT/DELETE with ETags; transport by callbacks) and c/calnet (RISC OS
    Socket_/AcornSSL_ transport, connect on osthread as c/imap does; threads may not malloc).
 4. test/mockcaldav.py, host test, then test/calfetch in QEMU (rq instance 43 only).
