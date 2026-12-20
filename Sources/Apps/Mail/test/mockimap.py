@@ -14,14 +14,16 @@
 # limitations under the License.
 """A plain-text IMAP server for testing !Mail (Apps.Mail), no TLS.
 
-  mockimap.py [port] [--no-move] [--dump dir]
+  mockimap.py [port] [--no-move] [--second] [--dump dir]
 
 Answers CAPABILITY (with MOVE unless --no-move), LOGIN (user "test",
 password "secret"; anything else is refused), LIST, SELECT of any of its
 mailboxes (INBOX, Drafts, Sent, Spam (\\Junk), Trash, Projects,
 Projects/RISC OS), FETCH n:m (UID FLAGS BODY.PEEK[HEADER.FIELDS (...)]),
 UID FETCH (BODY[] marks it \\Seen), UID STORE +/-FLAGS, UID COPY, UID MOVE,
-EXPUNGE, NOOP and LOGOUT.  The INBOX's messages are plain, quoted-printable
+EXPUNGE, CREATE, RENAME, DELETE, SUBSCRIBE, UNSUBSCRIBE, NOOP and LOGOUT.
+--second serves another account's mailboxes instead (user "test2",
+password "secret2"), nested two deep, the delimiter ".".  The INBOX's messages are plain, quoted-printable
 Latin-1, multipart/alternative with base64 UTF-8, an HTML-only one and RFC
 2047 encoded subjects.  Changes are kept while it runs.  --dump writes
 each INBOX message as a file (for test.mimetest) and stops."""
@@ -120,7 +122,34 @@ FOLDERS = [("\\HasNoChildren", "INBOX"), ("\\HasNoChildren \\Drafts", "Drafts"),
 BOXES = {"INBOX": [[101 + i, m, {"\\Seen"} if i < 2 else set()] for i, m in enumerate(MESSAGES)],
          "Drafts": [], "Sent": [[1, SENT, {"\\Seen"}]], "Spam": [], "Trash": [], "Projects": [],
          "Projects/RISC OS": [[1, PROJECT, set()]]}
-NEXT = {name: 200 for name in BOXES}
+DELIM = "/"
+
+def second_server():
+    """--second: another account's server, its hierarchy delimiter ".",
+    other folders and messages, nested two deep."""
+    global FOLDERS, BOXES, DELIM
+    DELIM = "."
+    work = crlf("""From: Erin Office <erin@work.example>
+To: test2@work.example
+Date: Sat, 19 Dec 2026 16:45:00 +0000
+Subject: Quarterly figures
+
+The figures are in the shared folder.
+""")
+    plan = crlf("""From: Frank <frank@work.example>
+To: test2@work.example
+Date: Sun, 20 Dec 2026 07:10:00 +0000
+Subject: Plan for 2027
+
+Draft attached next week.
+""")
+    FOLDERS = [("\\HasChildren", "INBOX"), ("\\HasNoChildren \\Sent", "INBOX.Sent"),
+               ("\\HasNoChildren \\Trash", "INBOX.Trash"), ("\\HasChildren", "Clients"),
+               ("\\HasChildren", "Clients.Acme"), ("\\HasNoChildren", "Clients.Acme.2026")]
+    BOXES = {"INBOX": [[1, work, set()], [2, plan, set()]], "INBOX.Sent": [], "INBOX.Trash": [], "Clients": [],
+             "Clients.Acme": [[1, plan, {"\\Seen"}]], "Clients.Acme.2026": []}
+
+NEXT = {}
 LOCK = threading.Lock()
 
 def headers_of(m, fields):
@@ -166,14 +195,14 @@ def serve(conn):
             elif cmd == "LOGIN":
                 words = [re.sub(r"\\(.)", r"\1", q) if q or not a else a
                          for q, a in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', arg)]
-                if words == ["test", "secret"]:
+                if words == (["test2", "secret2"] if DELIM == "." else ["test", "secret"]):
                     authed = True
                     send("%s OK LOGIN completed\r\n" % tag)
                 else:
                     send("%s NO [AUTHENTICATIONFAILED] Invalid credentials\r\n" % tag)
             elif cmd == "LIST" and authed:
                 for a, n in FOLDERS:
-                    send('* LIST (%s) "/" "%s"\r\n' % (a, n))
+                    send('* LIST (%s) "%s" "%s"\r\n' % (a, DELIM, n))
                 send("%s OK LIST completed\r\n" % tag)
             elif cmd == "SELECT" and authed:
                 name = mailbox(arg)
@@ -206,10 +235,12 @@ def serve(conn):
                         send(b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (n, uid, len(msg)) + msg + b")\r\n")
                 send("%s OK UID FETCH completed\r\n" % tag)
             elif cmd == "UID STORE" and authed and box is not None:
-                uid = int(arg.split(" ")[0])
+                rng = arg.split(" ")[0]
+                lo, hi = (rng.split(":") + [rng])[:2]
+                lo, hi = int(lo), (10 ** 9 if hi == "*" else int(hi))
                 flags = re.findall(r"\\\w+", arg.split("(", 1)[1]) if "(" in arg else []
                 for u, msg, fl in box:
-                    if u == uid:
+                    if lo <= u <= hi:
                         for x in flags:
                             (fl.discard if "-FLAGS" in arg.upper() else fl.add)(x)
                 send("%s OK STORE completed\r\n" % tag)
@@ -237,6 +268,33 @@ def serve(conn):
                     else:
                         n += 1
                 send("%s OK EXPUNGE completed\r\n" % tag)
+            elif cmd in ("CREATE", "DELETE", "SUBSCRIBE", "UNSUBSCRIBE") and authed:
+                name = mailbox(arg)
+                if cmd == "CREATE":
+                    if name in BOXES:
+                        send("%s NO [ALREADYEXISTS] Mailbox exists\r\n" % tag)
+                        continue
+                    BOXES[name] = []
+                    FOLDERS.append(("\\HasNoChildren", name))
+                elif cmd == "DELETE":
+                    if name not in BOXES or name == "INBOX":
+                        send("%s NO [NONEXISTENT] No such mailbox\r\n" % tag)
+                        continue
+                    del BOXES[name]
+                    FOLDERS[:] = [(a, n) for a, n in FOLDERS if n != name]
+                send("%s OK %s completed\r\n" % (tag, cmd))
+            elif cmd == "RENAME" and authed:
+                old = mailbox(arg)
+                rest = arg[len(arg) - len(arg.lstrip()):]
+                m = re.match(r'("(?:[^"\\]|\\.)*"|\S+) (.*)', arg)
+                new = mailbox(m.group(2)) if m else ""
+                if old not in BOXES or not new or new in BOXES:
+                    send("%s NO cannot rename\r\n" % tag)
+                    continue
+                for n in [n for n in list(BOXES) if n == old or n.startswith(old + DELIM)]:
+                    BOXES[new + n[len(old):]] = BOXES.pop(n)
+                FOLDERS[:] = [(a, new + n[len(old):] if n == old or n.startswith(old + DELIM) else n) for a, n in FOLDERS]
+                send("%s OK RENAME completed\r\n" % tag)
             elif cmd == "NOOP":
                 send("%s OK NOOP\r\n" % tag)
             elif cmd == "LOGOUT":
@@ -258,6 +316,10 @@ def main():
     global NOMOVE
     NOMOVE = "--no-move" in args
     args = [a for a in args if a != "--no-move"]
+    if "--second" in args:
+        second_server()
+        args = [a for a in args if a != "--second"]
+    NEXT.update({name: 200 for name in BOXES})
     port = int(args[0]) if args else 1143
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
