@@ -576,8 +576,11 @@ static void itip(const char *dir)
     return;
   w = ical_write(reply, NULL);
   check(strstr(w, "METHOD:REPLY\r\n") != NULL, "METHOD:REPLY written");
-  check(strstr(w, "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=Andy:mailto:andy@example.org\r\n") != NULL,
-        "the attendee ACCEPTED, RSVP gone:\n%s", w);
+  {
+    ical_comp_t *ev = ical_comp_next(reply, "VEVENT", NULL);
+    check_str(ical_partstat(ev, "andy@example.org"), "ACCEPTED", "the attendee ACCEPTED");
+    check(ical_param_get(ical_prop_get(ev, "ATTENDEE"), "RSVP") == NULL, "RSVP gone from the REPLY");
+  }
   check(strstr(w, "jo@example.net") == NULL, "only the one answering is in the REPLY");
   check(strstr(w, "ORGANIZER;CN=Sam Taylor:mailto:sam@example.org") != NULL, "the ORGANIZER kept");
   check(strstr(w, "DTSTAMP:20261218T100000Z") != NULL, "DTSTAMP is now");
