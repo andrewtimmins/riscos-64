@@ -14,6 +14,19 @@
   at most 1 cs), not on its own thread (c.imap uses malloc; CLib's malloc is
   not safe on an OS_Thread).
 
+- 06:20 seen on screen with the padded-lists build (fbbb52122):
+  Work's Inbox chosen, its two messages listed; Acme collapsed to "+ Acme";
+  a click on Frank showed him and marked him read (Inbox (2) -> (1)):
+  MailShots/modern-12-work-inbox-acme-collapsed.png
+  Message context menu opens (Open/Reply/Reply all/Forward, Mark read,
+  Move to >, Delete, Accounts..., Quit): MailShots/modern-13-message-menu.png
+  BUT Open, Mark read, Move to, Delete were shaded although the job had
+  finished: check busy()/the menu was built while the open was running.
+  Icon bar menu (Info >, Accounts..., Quit) works.
+- Double click on a message: the reading pane showed it but NO window of its
+  own appeared (MailShots/modern-14-double-click-own-window.png). Next step:
+  check want_window in choose_row/finished(W_OPEN) and msgwin_open.
+
 ## Written, built, NOT yet driven on screen
 - Context menus (message / folder / account / reading pane / elsewhere),
   Adjust keeps the menu open; Move to submenu as a tree.
