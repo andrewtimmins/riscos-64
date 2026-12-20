@@ -17,8 +17,15 @@ Andy approved the mock-ups ("the mockups look good"), 20/12/2026.
    gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I/tmp/b -x c c/ical -x c test/icaltest.c -o /tmp/b/icaltest && /tmp/b/icaltest test/ics
    Not yet built with the aarch64 SDK (Tools/mk/sdk.mk): do that when it joins GNUmakefile.
 2. Add `caltest` target to GNUmakefile (coordinator owns GNUmakefile in tmail: add on merge).
-3. (written, compiles clean on host, NOT yet tested) c/caldav + h/caldav (portable: HTTP/1.1, XML multistatus, discovery, calendar list, calendar-query,
+3. (done: 26 host checks pass against test/mockcaldav.py, ASan/UBSan clean) c/caldav + h/caldav (portable: HTTP/1.1, XML multistatus, discovery, calendar list, calendar-query,
    sync-collection + multiget, PUT/DELETE with ETags; transport by callbacks) and c/calnet (RISC OS
    Socket_/AcornSSL_ transport, connect on osthread as c/imap does; threads may not malloc).
-4. test/mockcaldav.py, host test, then test/calfetch in QEMU (rq instance 43 only).
-5. Doc/Plans/Mail 9.1 "type &F7F? see decision 7" wording to tidy.
+4. (done) test/mockcaldav.py + test/caldavtest.c. Run:
+   B=/tmp/b; cp h/ical $B/ical.h; cp h/caldav $B/caldav.h
+   gcc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I$B -x c c/ical -x c c/caldav -x c test/caldavtest.c -o $B/caldavtest
+   python3 test/mockcaldav.py 18443 test/ics &   # then: $B/caldavtest 18443 ; kill the mock by its PID
+5. NEXT: c/calnet (RISC OS transport: Socket_/AcornSSL_ SWIs, connect on an osthread like c/imap; threads may not malloc),
+   test/calfetch (command-line: discover + query a month + print), built with the SDK, run in QEMU rq instance 43 only
+   against mockcaldav on the host (10.0.2.2). Not started. TLS path (AcornSSL) untested: the mock is plain HTTP.
+6. caltest target in GNUmakefile (tmail's agent owns GNUmakefile: add at merge).
+7. Doc/Plans/Mail 9.1 "type &F7F? see decision 7" wording to tidy.
