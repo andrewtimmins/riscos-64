@@ -25,13 +25,16 @@ KERNELLIB := ../../Lib/KernelLib
 WORK      := work
 OBJ       := $(WORK)/o
 OBJECTS   := $(OBJ)/URIHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o
-CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -Ih -I$(KERNELLIB)/$(WORK)/inc
+CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 LIBRARIES := $(KERNELLIB)/$(WORK)/libkernellib.a
 
-.PHONY: all libraries tools clean FORCE
+.PHONY: all headers libraries tools clean FORCE
 .SECONDARY:
 
 all: $(WORK)/URI
+
+headers:
+	$(call link_headers,$(WORK)/inc)
 
 libraries: $(LIBRARIES)
 
@@ -50,12 +53,12 @@ $(OBJ)/URIHdr.s $(OBJ)/URIHdr.h &: cmhg/URIHdr VersionNum | tools libraries
 $(OBJ)/URIHdr.o: $(OBJ)/URIHdr.s
 	$(AS) -o $@ $<
 
-$(OBJ)/module.o: c/module h/uri $(OBJ)/URIHdr.h | libraries
+$(OBJ)/module.o: c/module h/uri $(OBJ)/URIHdr.h | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
-$(OBJ)/sdk/task.o: c/task h/uri $(SDK_LIBS)
+$(OBJ)/sdk/task.o: c/task h/uri $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -Ih -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 $(WORK)/URITask.elf: $(OBJ)/sdk/task.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/task.o

@@ -9,11 +9,18 @@
 - Secret Service already exists: Ports/recipes/keyringd (no Recipe yet). Session bus: Ports/apps/UnixGUI/launch session_bus().
 - Secrets today: !AcctSetup keeps CloudFS secrets in Choices Network.Secrets (KernelLib h.drives), not the Keyring module.
 
+- Libraries built in the worktree (CLib SDK, KernelLib, mbedTLS, Tools).
+- Sources/Networking/URI: AcornURI module (c/module: SWIs, chain in RMA, Service_URI, handlers
+  table Choices:URI.Handlers, *URIinfo/*URIdispatch/*URIHandlers) and its task (c/task, program
+  in ResourceFS Resources.URI.URITask: MProcess unicast->broadcast, fallbacks table ->
+  Alias$Open_URI_ -> Alias$URLOpen_, ReturnResult, &F91 files). BUILDS (gmake in URI); NOT RUN YET.
+
 ## In progress
-- Building CLib SDK, KernelLib, mbedTLS, Tools in the worktree (background).
+- Proving URI in QEMU (not started). Private SWI URI_Task &4E3BF between module and task.
 
 ## Next
-1. Sources/Networking/URI module (cmhg chunk 0x4E380, title AcornURI), task program in ResourceFS (WiFi pattern, h.desktopoffer).
+1. QEMU-test URI: rd put work/URI, RMLoad, *Desktop_AcornURI, *URIHandlers Set https riscos <cmd>, *URIdispatch.
+   Add to Images/BCM2837 ROM module list once proven.
 2. Configure !URISetup "Default apps".
 3. QEMU: RQ_HOME=/projects/riscos-64/qemu-toa, base -> qemu-tkbd/base.qcow2 + its rd.key + kernel8.img; instance 44 only.
 4. OnlineAccounts module (chunk 0x835C0 provisional; Service 0x81C60), move CloudFS c/signin + c/oauthmsg.
