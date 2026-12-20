@@ -16,7 +16,7 @@
   Alias$Open_URI_ -> Alias$URLOpen_, ReturnResult, &F91 files). BUILDS (gmake in URI); NOT RUN YET.
 
 ## In progress
-- Proving URI in QEMU (not started). Private SWI URI_Task &4E3BF between module and task.
+- STOPPED 20/12 ~06:30 (battery). URI module never run: QEMU 44 booted (RQ_HOME=/projects/riscos-64/qemu-toa) then stopped untested. Private SWI URI_Task &4E3BF between module and task.
 
 ## Next
 1. QEMU-test URI: rd put work/URI, RMLoad, *Desktop_AcornURI, *URIHandlers Set https riscos <cmd>, *URIdispatch.
