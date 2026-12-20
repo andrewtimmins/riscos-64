@@ -51,6 +51,60 @@ static long thread(long reason, long r1, long r2, long r3, long r4, long out[10]
 	return 0;
 }
 
+/* prctl's process controls: OS_Process 27, ProcessControl (Kernel
+ * c.prctl; Doc.Interface.Programs): R1 the control, R2 0 read or 1 set,
+ * R3 the value -> R0 the value.  The names are OS_Thread 11's. */
+enum { PC_PDEATHSIG = 0, PC_NO_NEW_PRIVS = 1, PC_DUMPABLE = 2, PC_SUBREAPER = 3 };
+
+static long proc_control(long which, long set, long value, long *out)
+{
+	long r[10], e;
+	__riscos_regs(r);
+	r[0] = 27; r[1] = which; r[2] = set; r[3] = value;
+	if ((e = __riscos_call(OS_Process, r)) < 0) return e;
+	if (out) *out = r[0];
+	return 0;
+}
+
+static long prctl_(long op, long b, long c, long d, long e)
+{
+	long v, err;
+	switch (op) {
+	case PR_SET_NAME:
+		return thread(T_SETNAME, 0, b, 0, 0, NULL);
+	case PR_GET_NAME:
+		return thread(T_SETNAME, 0, 0, b, 0, NULL);
+	case PR_SET_PDEATHSIG:
+		if ((unsigned long)b > 64) return -EINVAL;
+		return proc_control(PC_PDEATHSIG, 1, b, NULL);
+	case PR_GET_PDEATHSIG:
+		if ((err = proc_control(PC_PDEATHSIG, 0, 0, &v)) < 0) return err;
+		*(int *)b = (int)v;
+		return 0;
+	case PR_SET_NO_NEW_PRIVS:
+		if (b != 1 || c || d || e) return -EINVAL;
+		return proc_control(PC_NO_NEW_PRIVS, 1, 1, NULL);
+	case PR_GET_NO_NEW_PRIVS:
+		if (b || c || d || e) return -EINVAL;
+		if ((err = proc_control(PC_NO_NEW_PRIVS, 0, 0, &v)) < 0) return err;
+		return v;
+	case PR_SET_DUMPABLE:
+		if ((unsigned long)b > 1) return -EINVAL;
+		return proc_control(PC_DUMPABLE, 1, b, NULL);
+	case PR_GET_DUMPABLE:
+		if ((err = proc_control(PC_DUMPABLE, 0, 0, &v)) < 0) return err;
+		return v;
+	case PR_SET_CHILD_SUBREAPER:
+		return proc_control(PC_SUBREAPER, 1, b != 0, NULL);
+	case PR_GET_CHILD_SUBREAPER:
+		if ((err = proc_control(PC_SUBREAPER, 0, 0, &v)) < 0) return err;
+		*(int *)b = (int)v;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 /* A thread's scheduling (OS_Thread 10), the thread named as Linux names
  * it.  Linux's process id is the id of the process's first thread, so
  * sched_getaffinity(getpid(), ...) and the like mean that thread; here a
@@ -485,8 +539,7 @@ hidden long __riscos_sys_thread(long n, long a, long b, long c, long d, long e, 
 		if (b) *(unsigned *)b = 0;
 		return 0;
 	case SYS_prctl:
-		if (a == PR_SET_NAME) return thread(T_SETNAME, 0, b, 0, 0, NULL);
-		return -EINVAL;
+		return prctl_(a, b, c, d, e);
 	case SYS_sched_setattr:
 		return set_attr(a, (const struct sched_attr_ *)b, c);
 	case SYS_sched_getattr:
