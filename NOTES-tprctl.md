@@ -34,8 +34,9 @@ Not merged, not pushed.
   the SDK headers. No link, no image, no QEMU, no board, no suites.
 
 ## Untested / open questions
-- Whether launch's chain block runs after cred_exec (environment c:1066); if before,
-  a setuid chain keeps pdeath_signal. Check the order, move the copy if needed.
+- Order checked for c/environment ~1055-1083: cred_exec runs before process_launch,
+  so the chain block sees cred.exec_set. Confirm the other start path (~670-719)
+  also calls cred_exec before launch.
 - PDEATHSIG is task-level: Linux sends it when the *thread* that made the child ends.
   Follow-up: record the creating thread id in process_t (fork/start) and fire from
   thread exit too.
