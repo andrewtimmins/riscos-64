@@ -14,14 +14,17 @@
 # limitations under the License.
 """A plain-text IMAP server for testing !Mail (Apps.Mail), no TLS.
 
-  mockimap.py [port] [--dump dir]
+  mockimap.py [port] [--no-move] [--dump dir]
 
-Answers CAPABILITY, LOGIN (user "test", password "secret"; anything else
-is refused), SELECT INBOX, FETCH n:m (UID BODY.PEEK[HEADER.FIELDS (...)]),
-UID FETCH u (BODY.PEEK[]), NOOP and LOGOUT, over a few fake messages:
-plain, quoted-printable Latin-1, multipart/alternative with base64 UTF-8,
-an HTML-only one and RFC 2047 encoded subjects.  --dump writes each
-message as a file (for test.mimetest) and stops."""
+Answers CAPABILITY (with MOVE unless --no-move), LOGIN (user "test",
+password "secret"; anything else is refused), LIST, SELECT of any of its
+mailboxes (INBOX, Drafts, Sent, Spam (\\Junk), Trash, Projects,
+Projects/RISC OS), FETCH n:m (UID FLAGS BODY.PEEK[HEADER.FIELDS (...)]),
+UID FETCH (BODY[] marks it \\Seen), UID STORE +/-FLAGS, UID COPY, UID MOVE,
+EXPUNGE, NOOP and LOGOUT.  The INBOX's messages are plain, quoted-printable
+Latin-1, multipart/alternative with base64 UTF-8, an HTML-only one and RFC
+2047 encoded subjects.  Changes are kept while it runs.  --dump writes
+each INBOX message as a file (for test.mimetest) and stops."""
 import base64, os, re, socket, sys, threading
 
 def crlf(s):
@@ -96,12 +99,29 @@ Content-Type: text/html; charset=utf-8\r
 --b1_xyz--\r
 """).encode("latin-1")
 
-UIDS = [101, 102, 103, 104, 105]
-SEEN = {101, 102}
-DELETED = set()
+# The mailboxes: each a list of [uid, message, flags], in sequence order.
+SENT = crlf("""From: Test Person <test@example.org>
+To: Alice Example <alice@example.org>
+Date: Sat, 19 Dec 2026 08:05:00 +0000
+Subject: Re: First message, plain text
+
+Thanks Alice, it arrived.
+""")
+PROJECT = crlf("""From: Dave <dave@example.org>
+To: test@example.org
+Date: Sat, 19 Dec 2026 11:20:00 +0000
+Subject: Build notes for the weekend
+
+The image is on the server.  Nothing else to report.
+""")
 FOLDERS = [("\\HasNoChildren", "INBOX"), ("\\HasNoChildren \\Drafts", "Drafts"), ("\\HasNoChildren \\Sent", "Sent"),
            ("\\HasNoChildren \\Junk", "Spam"), ("\\HasNoChildren \\Trash", "Trash"), ("\\HasChildren", "Projects"),
            ("\\HasNoChildren", "Projects/RISC OS")]
+BOXES = {"INBOX": [[101 + i, m, {"\\Seen"} if i < 2 else set()] for i, m in enumerate(MESSAGES)],
+         "Drafts": [], "Sent": [[1, SENT, {"\\Seen"}]], "Spam": [], "Trash": [], "Projects": [],
+         "Projects/RISC OS": [[1, PROJECT, set()]]}
+NEXT = {name: 200 for name in BOXES}
+LOCK = threading.Lock()
 
 def headers_of(m, fields):
     head = m.split(b"\r\n\r\n", 1)[0] + b"\r\n"
@@ -112,6 +132,12 @@ def headers_of(m, fields):
         if name in fields:
             out += l + b"\r\n"
     return out + b"\r\n"
+
+def mailbox(arg):
+    """A quoted or atom mailbox name, INBOX in any case as INBOX."""
+    m = re.match(r'"((?:[^"\\]|\\.)*)"', arg)
+    name = re.sub(r"\\(.)", r"\1", m.group(1)) if m else arg.split(" ")[0]
+    return "INBOX" if name.upper() == "INBOX" else name
 
 def serve(conn):
     f = conn.makefile("rb")
@@ -130,68 +156,96 @@ def serve(conn):
         tag = parts[0]
         cmd = parts[1].upper() if len(parts) > 1 else ""
         arg = parts[2] if len(parts) > 2 else ""
-        if cmd == "CAPABILITY":
-            send("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n%s OK done\r\n" % tag)
-        elif cmd == "LOGIN":
-            m = re.match(r'"((?:[^"\\]|\\.)*)" "((?:[^"\\]|\\.)*)"', arg) or re.match(r'(\S+) (\S+)', arg)
-            if m and m.group(1) == "test" and m.group(2) == "secret":
-                authed = True
-                send("%s OK LOGIN completed\r\n" % tag)
+        if cmd == "UID" and " " in arg:
+            sub, arg = arg.split(" ", 1)
+            cmd = "UID " + sub.upper()
+        with LOCK:
+            box = BOXES.get(folder) if folder else None
+            if cmd == "CAPABILITY":
+                send("* CAPABILITY IMAP4rev1 AUTH=PLAIN%s\r\n%s OK done\r\n" % ("" if NOMOVE else " MOVE", tag))
+            elif cmd == "LOGIN":
+                words = [re.sub(r"\\(.)", r"\1", q) if q or not a else a
+                         for q, a in re.findall(r'"((?:[^"\\]|\\.)*)"|(\S+)', arg)]
+                if words == ["test", "secret"]:
+                    authed = True
+                    send("%s OK LOGIN completed\r\n" % tag)
+                else:
+                    send("%s NO [AUTHENTICATIONFAILED] Invalid credentials\r\n" % tag)
+            elif cmd == "LIST" and authed:
+                for a, n in FOLDERS:
+                    send('* LIST (%s) "/" "%s"\r\n' % (a, n))
+                send("%s OK LIST completed\r\n" % tag)
+            elif cmd == "SELECT" and authed:
+                name = mailbox(arg)
+                if name not in BOXES:
+                    send("%s NO no such mailbox\r\n" % tag)
+                    continue
+                folder = name
+                send("* FLAGS (\\Seen \\Deleted)\r\n* %d EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n"
+                     "%s OK [READ-WRITE] SELECT completed\r\n" % (len(BOXES[name]), tag))
+            elif cmd == "FETCH" and authed and box is not None:
+                rng = arg.split(" ", 1)[0]
+                lo, hi = (rng.split(":") + [rng])[:2]
+                hf = re.search(r"HEADER\.FIELDS \(([^)]*)\)", arg)
+                fields = set(hf.group(1).upper().split()) if hf else set()
+                for n in range(int(lo), min(int(hi), len(box)) + 1):
+                    uid, msg, fl = box[n - 1]
+                    if not hf:
+                        send("* %d FETCH (UID %d FLAGS (%s))\r\n" % (n, uid, " ".join(sorted(fl))))
+                        continue
+                    h = headers_of(msg, fields)
+                    send(b"* %d FETCH (UID %d FLAGS (%s) BODY[HEADER.FIELDS (%s)] {%d}\r\n"
+                         % (n, uid, " ".join(sorted(fl)).encode(), " ".join(sorted(fields)).encode(), len(h)) + h + b")\r\n")
+                send("%s OK FETCH completed\r\n" % tag)
+            elif cmd == "UID FETCH" and authed and box is not None:
+                uid = int(arg.split(" ")[0])
+                for n, (u, msg, fl) in enumerate(box, 1):
+                    if u == uid:
+                        if "PEEK" not in arg.upper():
+                            fl.add("\\Seen")
+                        send(b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (n, uid, len(msg)) + msg + b")\r\n")
+                send("%s OK UID FETCH completed\r\n" % tag)
+            elif cmd == "UID STORE" and authed and box is not None:
+                uid = int(arg.split(" ")[0])
+                flags = re.findall(r"\\\w+", arg.split("(", 1)[1]) if "(" in arg else []
+                for u, msg, fl in box:
+                    if u == uid:
+                        for x in flags:
+                            (fl.discard if "-FLAGS" in arg.upper() else fl.add)(x)
+                send("%s OK STORE completed\r\n" % tag)
+            elif cmd in ("UID COPY", "UID MOVE") and authed and box is not None and (cmd == "UID COPY" or not NOMOVE):
+                uid_s, rest = arg.split(" ", 1)
+                dest = mailbox(rest)
+                if dest not in BOXES:
+                    send("%s NO [TRYCREATE] no such mailbox\r\n" % tag)
+                    continue
+                for n, item in enumerate(box, 1):
+                    if item[0] == int(uid_s):
+                        BOXES[dest].append([NEXT[dest], item[1], set(item[2]) - {"\\Deleted"}])
+                        NEXT[dest] += 1
+                        if cmd == "UID MOVE":
+                            del box[n - 1]
+                            send("* %d EXPUNGE\r\n" % n)
+                        break
+                send("%s OK %s completed\r\n" % (tag, cmd[4:]))
+            elif cmd == "EXPUNGE" and authed and box is not None:
+                n = 1
+                while n <= len(box):
+                    if "\\Deleted" in box[n - 1][2]:
+                        del box[n - 1]
+                        send("* %d EXPUNGE\r\n" % n)
+                    else:
+                        n += 1
+                send("%s OK EXPUNGE completed\r\n" % tag)
+            elif cmd == "NOOP":
+                send("%s OK NOOP\r\n" % tag)
+            elif cmd == "LOGOUT":
+                send("* BYE bye\r\n%s OK LOGOUT\r\n" % tag)
+                return
             else:
-                send("%s NO [AUTHENTICATIONFAILED] Invalid credentials\r\n" % tag)
-        elif cmd == "LIST" and authed:
-            for a, n in FOLDERS:
-                send('* LIST (%s) "/" "%s"\r\n' % (a, n))
-            send("%s OK LIST completed\r\n" % tag)
-        elif cmd == "SELECT" and authed and arg.strip('"').upper() != "INBOX":
-            folder = arg.strip('"')
-            send("* 0 EXISTS\r\n%s OK [READ-WRITE] SELECT completed\r\n" % tag)
-        elif cmd == "SELECT" and authed:
-            folder = "INBOX"
-            send("* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n%s OK [READ-WRITE] SELECT completed\r\n"
-                 % (len(MESSAGES), tag))
-        elif cmd == "FETCH" and authed:
-            rng = arg.split(" ", 1)[0]
-            lo, hi = (rng.split(":") + [rng])[:2]
-            fields = set(re.search(r"HEADER\.FIELDS \(([^)]*)\)", arg).group(1).upper().split())
-            for n in range(int(lo), int(hi) + 1):
-                h = headers_of(MESSAGES[n - 1], fields)
-                fl = b"\\Seen" if UIDS[n - 1] in SEEN else b""
-                send(b"* %d FETCH (UID %d FLAGS (%s) BODY[HEADER.FIELDS (%s)] {%d}\r\n" % (n, UIDS[n - 1], fl, " ".join(sorted(fields)).encode(), len(h)) + h + b")\r\n")
-            send("%s OK FETCH completed\r\n" % tag)
-        elif cmd == "UID" and authed and arg.upper().startswith("STORE"):
-            uid = int(arg.split(" ")[1])
-            if "\\Seen" in arg:
-                (SEEN.add if "+FLAGS" in arg else SEEN.discard)(uid)
-            if "\\Deleted" in arg:
-                DELETED.add(uid)
-            send("%s OK STORE completed\r\n" % tag)
-        elif cmd == "UID" and authed and arg.upper().startswith("COPY"):
-            send("%s OK COPY completed\r\n" % tag)
-        elif cmd == "EXPUNGE" and authed:
-            for uid in sorted(DELETED, reverse=True):
-                if uid in UIDS:
-                    i = UIDS.index(uid)
-                    send("* %d EXPUNGE\r\n" % (i + 1))
-                    del UIDS[i]; del MESSAGES[i]
-            DELETED.clear()
-            send("%s OK EXPUNGE completed\r\n" % tag)
-        elif cmd == "UID" and authed and arg.upper().startswith("FETCH"):
-            uid = int(arg.split(" ")[1])
-            if uid in UIDS:
-                n = UIDS.index(uid) + 1
-                m = MESSAGES[n - 1]
-                if "PEEK" not in arg.upper():
-                    SEEN.add(uid)
-                send(b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (n, uid, len(m)) + m + b")\r\n")
-            send("%s OK UID FETCH completed\r\n" % tag)
-        elif cmd == "NOOP":
-            send("%s OK NOOP\r\n" % tag)
-        elif cmd == "LOGOUT":
-            send("* BYE bye\r\n%s OK LOGOUT\r\n" % tag)
-            return
-        else:
-            send("%s BAD unknown or not allowed\r\n" % tag)
+                send("%s BAD unknown or not allowed\r\n" % tag)
+
+NOMOVE = False
 
 def main():
     args = sys.argv[1:]
@@ -201,6 +255,9 @@ def main():
         for i, m in enumerate(MESSAGES):
             open(os.path.join(d, "m%d" % (i + 1)), "wb").write(m)
         return
+    global NOMOVE
+    NOMOVE = "--no-move" in args
+    args = [a for a in args if a != "--no-move"]
     port = int(args[0]) if args else 1143
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
