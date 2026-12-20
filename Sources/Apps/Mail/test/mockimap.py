@@ -97,6 +97,11 @@ Content-Type: text/html; charset=utf-8\r
 """).encode("latin-1")
 
 UIDS = [101, 102, 103, 104, 105]
+SEEN = {101, 102}
+DELETED = set()
+FOLDERS = [("\\HasNoChildren", "INBOX"), ("\\HasNoChildren \\Drafts", "Drafts"), ("\\HasNoChildren \\Sent", "Sent"),
+           ("\\HasNoChildren \\Junk", "Spam"), ("\\HasNoChildren \\Trash", "Trash"), ("\\HasChildren", "Projects"),
+           ("\\HasNoChildren", "Projects/RISC OS")]
 
 def headers_of(m, fields):
     head = m.split(b"\r\n\r\n", 1)[0] + b"\r\n"
@@ -114,6 +119,7 @@ def serve(conn):
         conn.sendall(b if isinstance(b, bytes) else b.encode())
     send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] Mock IMAP ready\r\n")
     authed = False
+    folder = None
     while True:
         line = f.readline()
         if not line:
@@ -133,7 +139,15 @@ def serve(conn):
                 send("%s OK LOGIN completed\r\n" % tag)
             else:
                 send("%s NO [AUTHENTICATIONFAILED] Invalid credentials\r\n" % tag)
+        elif cmd == "LIST" and authed:
+            for a, n in FOLDERS:
+                send('* LIST (%s) "/" "%s"\r\n' % (a, n))
+            send("%s OK LIST completed\r\n" % tag)
+        elif cmd == "SELECT" and authed and arg.strip('"').upper() != "INBOX":
+            folder = arg.strip('"')
+            send("* 0 EXISTS\r\n%s OK [READ-WRITE] SELECT completed\r\n" % tag)
         elif cmd == "SELECT" and authed:
+            folder = "INBOX"
             send("* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] ok\r\n%s OK [READ-WRITE] SELECT completed\r\n"
                  % (len(MESSAGES), tag))
         elif cmd == "FETCH" and authed:
@@ -142,13 +156,33 @@ def serve(conn):
             fields = set(re.search(r"HEADER\.FIELDS \(([^)]*)\)", arg).group(1).upper().split())
             for n in range(int(lo), int(hi) + 1):
                 h = headers_of(MESSAGES[n - 1], fields)
-                send(b"* %d FETCH (UID %d BODY[HEADER.FIELDS (%s)] {%d}\r\n" % (n, UIDS[n - 1], " ".join(sorted(fields)).encode(), len(h)) + h + b")\r\n")
+                fl = b"\\Seen" if UIDS[n - 1] in SEEN else b""
+                send(b"* %d FETCH (UID %d FLAGS (%s) BODY[HEADER.FIELDS (%s)] {%d}\r\n" % (n, UIDS[n - 1], fl, " ".join(sorted(fields)).encode(), len(h)) + h + b")\r\n")
             send("%s OK FETCH completed\r\n" % tag)
+        elif cmd == "UID" and authed and arg.upper().startswith("STORE"):
+            uid = int(arg.split(" ")[1])
+            if "\\Seen" in arg:
+                (SEEN.add if "+FLAGS" in arg else SEEN.discard)(uid)
+            if "\\Deleted" in arg:
+                DELETED.add(uid)
+            send("%s OK STORE completed\r\n" % tag)
+        elif cmd == "UID" and authed and arg.upper().startswith("COPY"):
+            send("%s OK COPY completed\r\n" % tag)
+        elif cmd == "EXPUNGE" and authed:
+            for uid in sorted(DELETED, reverse=True):
+                if uid in UIDS:
+                    i = UIDS.index(uid)
+                    send("* %d EXPUNGE\r\n" % (i + 1))
+                    del UIDS[i]; del MESSAGES[i]
+            DELETED.clear()
+            send("%s OK EXPUNGE completed\r\n" % tag)
         elif cmd == "UID" and authed and arg.upper().startswith("FETCH"):
             uid = int(arg.split(" ")[1])
             if uid in UIDS:
                 n = UIDS.index(uid) + 1
                 m = MESSAGES[n - 1]
+                if "PEEK" not in arg.upper():
+                    SEEN.add(uid)
                 send(b"* %d FETCH (UID %d BODY[] {%d}\r\n" % (n, uid, len(m)) + m + b")\r\n")
             send("%s OK UID FETCH completed\r\n" % tag)
         elif cmd == "NOOP":
