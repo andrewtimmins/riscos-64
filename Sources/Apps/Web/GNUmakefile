@@ -37,11 +37,11 @@ THEMES := ../../SystemRes/DesktopBoot/Themes/mkicons
 .PHONY: all preview clean
 .SECONDARY:
 
-all: $(APP)/Messages,fff $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
+all: $(APP)/Choices,e1f $(APP)/Messages,fff $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
 	@mkdir -p $(APP)
 	cp $(WORK)/res/*,ff9 $(APP)/
 
-$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll c/lists c/choices c/help $(SDK_LIBS)
+$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll c/lists c/choices c/help c/downloads $(SDK_LIBS)
 	@mkdir -p $(WORK)/o $(WORK)/inc
 	@ln -sf $(abspath ../../Lib/KernelLib/h/filerbar) $(WORK)/inc/filerbar.h
 	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
@@ -53,7 +53,27 @@ $(APP)/!RunImage,e1f: $(WORK)/Web
 	@mkdir -p $(APP)
 	$(CROSS)strip -o $@ $<
 
-$(APP)/Templates,fec: mktemplates
+# The Choices program: a page as Configure's are (c.plugin, c.uikit, c.uipage), as !Studio's Choices
+CFG := ../../SystemRes/DesktopBoot/Configure
+$(WORK)/inc/.cfg:
+	@mkdir -p $(WORK)/inc
+	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
+	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
+	@touch $@
+$(WORK)/o/wchoices.o: c/wchoices $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) $(WORK)/inc/.cfg
+	@mkdir -p $(WORK)/o
+	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -x c -c -o $@ $<
+$(WORK)/o/cfg_%.o: $(CFG)/c/% $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) $(WORK)/inc/.cfg
+	@mkdir -p $(WORK)/o
+	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -x c -c -o $@ $<
+CHOICES_OBJS := $(WORK)/o/wchoices.o $(WORK)/o/cfg_plugin.o $(WORK)/o/cfg_uikit.o $(WORK)/o/cfg_uipage.o
+$(WORK)/Choices: $(CHOICES_OBJS) $(SDK_LIBS)
+	$(CC) $(SDK_FLAGS) -o $@ $(CHOICES_OBJS)
+$(APP)/Choices,e1f: $(WORK)/Choices
+	@mkdir -p $(APP)
+	$(CROSS)strip -o $@ $<
+
+$(APP)/Templates,fec: mktemplates ../../../Tools/mk/wimpgrid.py
 	@mkdir -p $(APP)
 	python3 -I mktemplates $@
 
