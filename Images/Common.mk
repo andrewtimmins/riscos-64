@@ -120,8 +120,9 @@ COMMON_DESKTOP := \
 # before the stack; printing; the stack, its clients and servers (idle until
 # started); the discs and their formats; the kernel's test modules; and
 # GPIO, CPUPerf and Portable (which answers CPUPerf's Service_Portable Freeze),
-# then the crash reporter (Desktop.CrashRep, OS_CrashLog), last so that no
-# other module's number moves for it.
+# then the crash reporter (Desktop.CrashRep, OS_CrashLog), and LineEditor
+# (OS_ReadLine's editing and history, on ReadLineV), last so that no other
+# module's number moves for them.
 COMMON_LATE := \
   Networking/WiFi:WiFi HWSupport/Bluetooth:Bluetooth Audio/MIDI:MIDI \
   Video/Render/DrawFile:DrawFile Printing/PDriver:PDriver Printing/PDumperSpt:PDumperSpt \
@@ -138,7 +139,7 @@ COMMON_LATE := \
   FileSys/ExtFS:ExtFS FileSys/UFS:UFS FileSys/Btrfs:Btrfs FileSys/ADFS:ADFS FileSys/ArchiveFS:ArchiveFS \
   HWSupport/RAID:RAID HWSupport/BlockDevices:BlockDevices HWSupport/Crypt:Crypt Kernel/test:TestLegacy Kernel/test:TestSMP \
   HWSupport/GPIO:GPIO HWSupport/CPUPerf:CPUPerf HWSupport/Portable:Portable \
-  Desktop/CrashRep:CrashReports
+  Desktop/CrashRep:CrashReports Utilities/LineEditor:LineEditor
 
 # Built for the card, not in the ROM: NetTime (loaded by !Boot's TimeSetup,
 # as on 5.30), PerfTest (*RMLoaded for a measurement).

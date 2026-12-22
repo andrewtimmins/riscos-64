@@ -87,7 +87,7 @@ include ../Common.mk
 # of the ROM's modules, in its order.
 SMOKE_TITLES := FileSwitch ResourceFS MessageTrans TerritoryManager UK RAMFS PipeFS ProcFS Free \
   Obey BootCmds Users Squash Translator Terminal Dash VDU SprExtend Hourglass ScreenBlanker \
-  ScreenModes ColourTrans Draw FontManager Debugger FatFS ADFS TestLegacy TestSMP
+  ScreenModes ColourTrans Draw FontManager Debugger FatFS ADFS TestLegacy TestSMP LineEditor
 MODULES_SMOKE := $(call modpaths,$(foreach m,$(ROM_LIST),$(if $(filter $(call common_field,$(m),2),$(SMOKE_TITLES)),$(m))))
 
 .PHONY: all card smoke smoke-image clean
