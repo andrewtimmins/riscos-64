@@ -31,16 +31,20 @@ WORK    := work
 OBJ     := $(WORK)/o
 APP     := $(WORK)/!Mail
 CFG     := ../../SystemRes/DesktopBoot/Configure
-SOURCES := main imap mime
+SOURCES := main imap mime ical caldav calnet calview calevent
 CFG_SOURCES := plugin uikit uipage
 OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(CFG_SOURCES)))
-HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
+HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/ical.h $(OBJ)/inc/caldav.h $(OBJ)/inc/calnet.h \
+           $(OBJ)/inc/calview.h $(OBJ)/inc/calevent.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
 
-.PHONY: all clean test mock
+# gmake CALTEST=1: c.calevent's test hook (Mail$CalTest; never in the default build)
+CALTEST_DEFS := $(if $(CALTEST),-DCALEVENT_TEST)
+
+.PHONY: all clean test mock caltest calmock
 .SECONDARY:
 
 all: $(APP)/ToolSprites,ff9 $(APP)/!RunImage,e1f $(APP)/Templates,fec $(APP)/!Sprites,ff9 $(APP)/!Sprites11,ff9 $(APP)/Messages,fff \
-     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff
+     $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/calfetch,e1f
 
 $(OBJ)/inc/%.h: h/%
 	@mkdir -p $(OBJ)/inc
@@ -54,11 +58,19 @@ $(OBJ)/inc/uipage.h: $(CFG)/h/uipage
 
 $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))): $(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
-	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) $(CALTEST_DEFS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
 
 $(addprefix $(OBJ)/,$(addsuffix .o,$(CFG_SOURCES))): $(OBJ)/%.o: $(CFG)/c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
 	$(CC) $(SDK_CFLAGS) -I$(OBJ)/inc -x c -c -o $@ $<
+
+# test.calfetch: c.caldav over c.calnet from the command line (QEMU, with
+# test.mockcaldav on the host: calfetch http://10.0.2.2:18443/ test secret 2026-12)
+$(OBJ)/calfetch.o: test/calfetch.c $(HEADERS) $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
+$(WORK)/calfetch,e1f: $(OBJ)/calfetch.o $(OBJ)/ical.o $(OBJ)/caldav.o $(OBJ)/calnet.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(filter %.o,$^)
 
 $(WORK)/Mail: $(OBJECTS) $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJECTS)
@@ -106,6 +118,26 @@ $(WORK)/host/mimetest: c/mime h/mime test/mimetest.c
 
 mock:
 	python3 test/mockimap.py 1143
+
+# c.ical and c.caldav on this computer (c.caldav against test.mockcaldav).
+caltest: $(WORK)/host/icaltest $(WORK)/host/caldavtest
+	$(WORK)/host/icaltest test/ics
+	python3 test/mockcaldav.py 18443 test/ics & pid=$$!; sleep 1; $(WORK)/host/caldavtest 18443; r=$$?; kill $$pid; exit $$r
+
+$(WORK)/host/icaltest: c/ical h/ical test/icaltest.c
+	@mkdir -p $(WORK)/host/inc
+	cp h/ical $(WORK)/host/inc/ical.h
+	$(HOSTCC) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          -x c c/ical -x c test/icaltest.c -o $@
+$(WORK)/host/caldavtest: c/ical c/caldav h/ical h/caldav test/caldavtest.c
+	@mkdir -p $(WORK)/host/inc
+	cp h/ical $(WORK)/host/inc/ical.h
+	cp h/caldav $(WORK)/host/inc/caldav.h
+	$(HOSTCC) -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fsanitize=address,undefined -I$(WORK)/host/inc \
+	          -x c c/ical -x c c/caldav -x c test/caldavtest.c -o $@
+
+calmock:
+	python3 test/mockcaldav.py 18443 test/ics
 
 -include $(wildcard $(OBJ)/*.d)
 
