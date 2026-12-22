@@ -27,7 +27,14 @@
  * The connection is made as Apps.VMs c.vmget makes its: Resolver, then
  * AcornSSL (the server's name for SNI and for checking its certificate,
  * no prompting, the handshake done at once under the full timeout) or a
- * plain socket; after that each receive waits at most 1 cs. */
+ * plain socket; after that each receive waits at most 1 cs.
+ *
+ * Each connection is worked by a thread of its own (worker), which may
+ * malloc like any other since osthread_create makes musl's threads too.
+ * One lock covers every connection: c.main holds it except while it is
+ * in Wimp_Poll (imap_let_go, imap_hold), so it reads rows, bodies and
+ * folders that no worker is changing; a worker gives it up between
+ * steps when c.main is waiting for it, and while it connects. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,23 +107,74 @@ struct imap {
   char           cmds[3][900];
   unsigned       ncmds, cmd_at;
   bool           can_move;
-  /* The connecting thread (connect_worker). */
-  osthread_t        conn_thread;
-  volatile int      conn_state;  /* 0 none, 1 running, 2 finished */
+  /* The thread that works the connection (worker), and the result of
+   * its last job until imap_step hands it to c.main. */
+  osthread_t        worker;
+  bool              has_result;
+  int               result;
+  /* What connect_worker connects to and leaves. */
   imap_account_t    conn_acct;
   long              conn_sock;
   char              conn_err[240];
 };
 
-static imap_t *C;
+/* The connection being worked on: each thread its own. */
+static __thread imap_t *C;
+
+static osmutex_t      lock = OSMUTEX_INIT;
+static oscond_t       wake = OSCOND_INIT;    /* a job to do, or c.main let the lock go */
+static volatile int   main_waiting;          /* c.main wants the lock */
+
+void imap_hold(void)
+{
+  __atomic_add_fetch(&main_waiting, 1, __ATOMIC_ACQ_REL);
+  osmutex_lock(&lock);
+  __atomic_sub_fetch(&main_waiting, 1, __ATOMIC_ACQ_REL);
+}
+
+void imap_let_go(void)
+{
+  oscond_broadcast(&wake);
+  osmutex_unlock(&lock);
+}
+
+static int step(void);
+
+/* A connection's own thread: its job worked in steps, the lock given up
+ * between them whenever c.main asks for it. */
+static void worker(void *arg)
+{
+  osmutex_lock(&lock);
+  C = arg;
+  for (;;) {
+    if (C->job == J_NONE || C->has_result) {
+      (void)oscond_wait(&wake, &lock, 200000000);        /* 0.2 s */
+      continue;
+    }
+    int r = step();
+    if (r != IMAP_BUSY) {
+      C->result = r;
+      C->has_result = true;
+    }
+    if (__atomic_load_n(&main_waiting, __ATOMIC_ACQUIRE) != 0)
+      (void)oscond_wait(&wake, &lock, 10000000);         /* 10 ms: c.main's turn */
+  }
+}
 
 imap_t *imap_new(void)
 {
   imap_t *c = calloc(1, sizeof *c);
 
   if (c != NULL) {
+    osthread_attr_t at = OSTHREAD_ATTR_DEFAULT;
+
     c->sock = -1;
     c->conn_sock = -1;
+    at.name = "Mail IMAP";
+    if (osthread_create(&c->worker, &at, worker, c) != NULL) {
+      free(c);
+      return NULL;
+    }
   }
   return c;
 }
@@ -154,8 +212,6 @@ imap_t *imap_new(void)
 #define ncmds        (C->ncmds)
 #define cmd_at       (C->cmd_at)
 #define can_move     (C->can_move)
-#define conn_thread  (C->conn_thread)
-#define conn_state   (C->conn_state)
 #define conn_acct    (C->conn_acct)
 #define conn_sock    (C->conn_sock)
 #define conn_err     (C->conn_err)
@@ -198,11 +254,8 @@ static unsigned long now_cs(void)
   return t;
 }
 
-static void connect_forget(void);
-
 static void close_sock(void)
 {
-  connect_forget();
   if (sock >= 0)
     (void)_swix(on_tls ? AcornSSL_Close : Socket_Close, _IN(0), sock);
   sock = -1;
@@ -290,11 +343,10 @@ typedef struct {
   char **h_addr_list;
 } hostent_t;
 
-/* The connection is made on a thread of its own (osthread.h: SWIs and
- * the string functions only, no malloc): the name looked up, the TCP
- * connection and the TLS handshake can each take seconds, and the task
- * goes on polling meanwhile.  It works on its own copy of the account
- * and leaves a socket or the words of what went wrong. */
+/* The connection made, on the connection's worker without the lock: the
+ * name looked up, the TCP connection and the TLS handshake can each take
+ * seconds, and c.main goes on meanwhile.  It works on its own copy of
+ * the account and leaves a socket or the words of what went wrong. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wshadow"
 static void connect_worker(void *arg)
@@ -376,47 +428,27 @@ static void connect_worker(void *arg)
   }
   conn_sock = s;
 out:
-  __atomic_store_n(&conn_state, 2, __ATOMIC_RELEASE);
+  return;
 }
 #pragma GCC diagnostic pop
 
-/* The connecting thread, if any, waited for; a socket it made and that
- * is no longer wanted closed. */
-static void connect_forget(void)
-{
-  if (conn_state == 0)
-    return;
-  (void)osthread_join(&conn_thread);
-  conn_state = 0;
-  if (conn_sock >= 0)
-    (void)_swix(conn_acct.tls ? AcornSSL_Close : Socket_Close, _IN(0), conn_sock);
-  conn_sock = -1;
-}
-
-/* On null events: the thread started, or its result taken.  True when
- * the connection is made (sock set); false while it is being made or
- * when it failed (then IMAP_FAILED in *r). */
+/* On the worker: the connection made, the lock let go meanwhile.  True
+ * when it is (sock set); false when it failed (then IMAP_FAILED in *r)
+ * or when c.main closed the connection meanwhile (IMAP_BUSY: no job). */
 static bool do_connect(int *r)
 {
-  _kernel_oserror *e;
-
   *r = IMAP_BUSY;
-  if (conn_state == 0) {
-    osthread_attr_t at = OSTHREAD_ATTR_DEFAULT;
-
-    conn_acct = acct;
-    at.name = "Mail connect";
-    conn_state = 1;
-    if ((e = osthread_create(&conn_thread, &at, connect_worker, C)) != NULL) {
-      conn_state = 0;
-      *r = fail("Could not start the connection: %s", e->errmess);
-    }
+  conn_acct = acct;
+  osmutex_unlock(&lock);
+  connect_worker(C);
+  osmutex_lock(&lock);
+  if (job == J_NONE) {
+    /* imap_close meanwhile */
+    if (conn_sock >= 0)
+      (void)_swix(conn_acct.tls ? AcornSSL_Close : Socket_Close, _IN(0), conn_sock);
+    conn_sock = -1;
     return false;
   }
-  if (__atomic_load_n(&conn_state, __ATOMIC_ACQUIRE) != 2)
-    return false;
-  (void)osthread_join(&conn_thread);
-  conn_state = 0;
   if (conn_sock < 0) {
     *r = fail("%s", conn_err);
     return false;
@@ -996,6 +1028,16 @@ static int advance(void)
 int imap_step(imap_t *c)
 {
   C = c;
+  if (c->has_result) {
+    c->has_result = false;
+    return c->result;
+  }
+  return job == J_NONE ? IMAP_IDLE : IMAP_BUSY;
+}
+
+/* One step of the job, on the worker. */
+static int step(void)
+{
   unsigned long start = now_cs();
 
   if (job == J_NONE)
@@ -1086,4 +1128,5 @@ void imap_close(imap_t *c)
   }
   close_sock();
   job = J_NONE;
+  c->has_result = false;
 }
