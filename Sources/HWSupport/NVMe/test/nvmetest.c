@@ -39,7 +39,9 @@ typedef struct {
   bool     trimmed[SECTORS];
   /* behaviour */
   unsigned lbads, mdts, dstrd;
-  bool     vwc, dsm, ignore_io, fatal, fail_next_write;
+  bool     vwc, dsm, ignore_io, fatal, fail_next_write, gone;
+  unsigned drop_next;                  /* commands ignored, then answered again */
+  unsigned lines;                      /* log lines the driver said */
   unsigned flushes, dsm_ranges, reads, writes, max_prp_pages;
   /* Held I/O: commands kept, finished in reverse when let go. */
   bool     hold;
@@ -170,6 +172,10 @@ static void nvm(const uint32_t *c)
 
   if (sim->ignore_io)
     return;
+  if (sim->drop_next > 0) {
+    sim->drop_next--;
+    return;
+  }
   if (sim->hold) {
     sim->held[sim->nheld++] = c;
     return;
@@ -229,6 +235,8 @@ static void let_go(void)
 static uint32_t sim_rd(void *ctx, unsigned off)
 {
   (void)ctx;
+  if (sim->gone)
+    return 0xFFFFFFFFu;
   if (off == NVME_CSTS && sim->fatal)
     return sim->reg[off / 4] | NVME_CSTS_CFS;
   return sim->reg[off / 4];
@@ -265,6 +273,9 @@ static void sim_wr(void *ctx, unsigned off, uint32_t v)
       sim->reg[NVME_CSTS / 4] |= NVME_CSTS_RDY;
     } else if ((v & NVME_CC_EN) == 0) {
       sim->reg[NVME_CSTS / 4] &= ~NVME_CSTS_RDY;
+      sim->fatal = false;              /* a reset clears CSTS.CFS */
+      sim->nheld = 0;
+      sim->hold = false;
     }
     if ((v & (3u << 14)) == NVME_CC_SHN_NORMAL)
       sim->reg[NVME_CSTS / 4] |= NVME_CSTS_SHST_DONE;
@@ -274,7 +285,22 @@ static void sim_wr(void *ctx, unsigned off, uint32_t v)
 static uint64_t sim_now(void *ctx) { (void)ctx; return sim->now += 1000; }
 static void sim_sleep(void *ctx, unsigned us) { (void)ctx; sim->now += (uint64_t)us * 1000u; }
 
-static const nvme_platform_t plat = { sim_rd, sim_wr, sim_now, sim_sleep, NULL, NULL, NULL };
+static void sim_log(void *ctx, const char *line)
+{
+  (void)ctx;
+  sim->lines++;
+  if (getenv("NVMETEST_LOG") != NULL)
+    printf("log: %s\n", line);
+}
+
+static void sim_link(void *ctx, char *to, size_t size)
+{
+  (void)ctx;
+  snprintf(to, size, "link up, Gen 2 x1 (simulated)");
+}
+
+static const nvme_platform_t plat = { sim_rd, sim_wr, sim_now, sim_sleep, NULL, NULL, NULL,
+                                      sim_log, sim_link };
 
 static void reset_sim(unsigned lbads, unsigned mdts, unsigned dstrd)
 {
@@ -368,19 +394,71 @@ int main(void)
   CHECK(nvme_read(&n, 3, 40, b) == NULL && memcmp(a, b, 40 * 4096) == 0);
   CHECK(nvme_discard(&n, 0, 8) == NULL && sim->dsm_ranges == 0);
 
-  /* 8. A command that never completes: a 30 s timeout, then refused. */
+  /* 8. A command that never completes: a 30 s timeout, a controller
+   * reset and the command put in again, twice; then given up (an error,
+   * the drive still used); when the drive answers again it is used again;
+   * three resets in a row with no completion drop it. */
   reset_sim(9, 5, 0);
   CHECK(nvme_start(&n, &plat, &m) == NULL);
   sim->ignore_io = true;
-  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.timeouts == 1 && n.dead);
+  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.timeouts == 3 && n.resets == 3 && !n.dead);
+  CHECK(n.in_flight == 0 && !n.slot[0].used && sim->lines > 0);
+  sim->ignore_io = false;
+  CHECK(nvme_write(&n, 7, 1, a) == NULL && memcmp(sim->disc + 7 * 512, a, 512) == 0);
+  sim->ignore_io = true;
+  CHECK(nvme_read(&n, 0, 1, b) != NULL && !n.dead);   /* the write's completion came between */
+  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && n.resets == 7);
   CHECK(nvme_read(&n, 0, 1, b) != NULL);
 
-  /* 9. A fatal controller status. */
+  /* 8a. One lost command: one reset, put in again, it completes (the
+   * caller sees nothing but the delay). */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat, &m) == NULL);
+  CHECK(nvme_write(&n, 300, 1, a) == NULL);
+  sim->drop_next = 1;
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 300, 1, b) == NULL && memcmp(a, b, 512) == 0);
+  CHECK(n.timeouts == 1 && n.resets == 1 && n.recovered == 1 && !n.dead && n.errors == 0);
+  for (unsigned i = 0; i < 200; i++)    /* the queues wrap after the reset */
+    CHECK(nvme_write(&n, i, 1, a + i) == NULL);
+  CHECK(memcmp(sim->disc + 199 * 512, a + 199, 512) == 0);
+  CHECK(nvme_get_log(&n, 2, 512, b) == NULL);
+
+  /* 8b. Several in at once, one lost: all of them come back. */
+  {
+    nvme_seg_t  sg[4];
+    int         k[4];
+    const char *why;
+    sim->drop_next = 0;
+    for (unsigned i = 0; i < 4; i++) {
+      sg[i].phys = (uint64_t)(uintptr_t)(b + 4096u * i);
+      sg[i].bytes = 512;
+    }
+    sim->hold = true;
+    for (unsigned i = 0; i < 4; i++)
+      k[i] = nvme_io_submit(&n, 0x02, 300, 1, &sg[i], 1, &why);
+    sim->hold = false;                  /* held ones are lost at the reset */
+    for (unsigned i = 0; i < 4; i++)
+      CHECK(k[i] >= 0 && nvme_io_wait(&n, k[i]) == NULL);
+    CHECK(n.resets == 2 && n.in_flight == 0 && !n.dead);
+    CHECK(memcmp(b + 4096u * 3, a, 512) == 0);
+  }
+
+  /* 8c. The link gone (every register &FFFFFFFF): dropped, and said why. */
   reset_sim(9, 5, 0);
   CHECK(nvme_start(&n, &plat, &m) == NULL);
   sim->ignore_io = true;
+  sim->gone = true;
+  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "does not answer") != NULL);
+  sim->gone = false;
+
+  /* 9. A fatal controller status: reset, which clears it; the command
+   * put in again completes. */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat, &m) == NULL);
+  sim->drop_next = 1;
   sim->fatal = true;
-  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "CFS") != NULL);
+  CHECK(nvme_read(&n, 0, 1, b) == NULL && n.resets == 1 && !n.dead);
 
   /* 11. Straight from segments: a first piece that starts part way into
    * a page, a whole page, and a short last one (the block layer's). */

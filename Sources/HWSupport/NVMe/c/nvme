@@ -33,8 +33,17 @@
  * 12/12/2026, Doc.Plans.BlockLayer): up to NVME_SLOTS at once from as
  * many threads, each with its own command identifier (its slot's number)
  * and PRP list page; whoever looks at the completion queue marks every
- * slot it finds finished, under the platform's lock. */
+ * slot it finds finished, under the platform's lock.
+ *
+ * A command not complete in 30 s, or CSTS.CFS (22/12/2026, after a Pi 5's
+ * drive was dropped twice in a day): the state is logged (diagnose: CSTS,
+ * the queues' heads, tails and phase, the PCIe link and AER status), then
+ * the controller is reset and the commands still in are put in again, as
+ * Linux's nvme_timeout and nvme_reset_ctrl do; the drive is dropped only
+ * if it does not answer, does not reset, or resets bring nothing back.
+ * Until then the first timeout dropped the drive until a power cycle. */
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -83,6 +92,23 @@ static const char *fail(nvme_t *n, const char *why)
   snprintf(n->why, sizeof n->why, "%s", why);
   return n->why;
 }
+
+static void say(nvme_t *n, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void say(nvme_t *n, const char *fmt, ...)
+{
+  char    line[256];
+  va_list ap;
+
+  if (n->p->log == NULL)
+    return;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  n->p->log(n->p->ctx, line);
+}
+
+static const char *reset_controller(nvme_t *n, const char *cause);
+static void diagnose(nvme_t *n, bool admin, unsigned cid, uint64_t waited_ns);
 
 /* Waits for the controller's ready bit to be want, up to CAP.TO. */
 static bool wait_ready(nvme_t *n, bool want)
@@ -155,18 +181,48 @@ static const char *submit(nvme_t *n, bool admin, sqe_t *c, uint32_t *result)
       return NULL;
     }
     waited_ns = n->p->now_ns(n->p->ctx) - start;
-    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0) {
-      n->dead = true;
-      return fail(n, "NVMe: the controller reports a fatal status (CSTS.CFS)");
-    }
-    if (waited_ns > (uint64_t)COMMAND_TIMEOUT_MS * 1000000u) {
-      n->timeouts++;
-      n->dead = true;
-      return fail(n, "NVMe: a command did not complete in 30 s; the drive is no longer used");
+    {
+      uint32_t    csts = rd(n, NVME_CSTS);
+      bool        cfs = csts != 0xFFFFFFFFu && (csts & NVME_CSTS_CFS) != 0;
+      bool        late = waited_ns > (uint64_t)COMMAND_TIMEOUT_MS * 1000000u;
+      const char *re;
+
+      if (cfs || late) {
+        if (late)
+          n->timeouts++;
+        diagnose(n, admin, cid, waited_ns);
+        /* At start, or a command of a reset's own: nothing to go back to. */
+        if (!n->started || n->resetting) {
+          if (!n->resetting)
+            n->dead = true;
+          return fail(n, cfs ? "NVMe: the controller reports a fatal status (CSTS.CFS)"
+                             : "NVMe: an admin command did not complete in 30 s");
+        }
+        /* The caller holds the queue lock (admin_command). */
+        if ((re = reset_controller(n, cfs ? "CSTS.CFS" : "an admin command timed out")) != NULL)
+          return re;
+        return fail(n, cfs ? "NVMe: the controller reported a fatal status and was reset"
+                           : "NVMe: an admin command did not complete in 30 s; the controller was reset");
+      }
     }
     if (++spins > 200u)
       n->p->sleep_us(n->p->ctx, 200);
   }
+}
+
+static void q_lock(nvme_t *n);
+static void q_unlock(nvme_t *n);
+
+/* An admin command after start: under the queue lock, so that a reset
+ * (which remakes the admin queue too) is never under way meanwhile. */
+static const char *admin_command(nvme_t *n, sqe_t *c, uint32_t *result)
+{
+  const char *e;
+
+  q_lock(n);
+  e = submit(n, true, c, result);
+  q_unlock(n);
+  return e;
 }
 
 /* --- I/O commands, several at once -------------------------------------- */
@@ -197,6 +253,8 @@ static void reap(nvme_t *n)
     if (((dw3 >> 16) & 1u) != (n->iocq_phase ? 1u : 0u))
       break;
     cid = (uint16_t)dw3;
+    n->last_sqhd = (uint16_t)e[2];
+    n->completions++;
     n->iocq_head = (n->iocq_head + 1u) % n->io_entries;
     if (n->iocq_head == 0)
       n->iocq_phase = !n->iocq_phase;
@@ -212,6 +270,7 @@ static void reap(nvme_t *n)
   if (any) {
     barrier();
     wr(n, NVME_DOORBELL + 3u * n->dstrd, n->iocq_head);
+    n->last_completion_ns = n->p->now_ns(n->p->ctx);
   }
 }
 
@@ -300,6 +359,8 @@ static int submit_sqe(nvme_t *n, sqe_t *c, const nvme_seg_t *seg, unsigned nseg,
       return -1;
     }
   }
+  memcpy(n->slot[k].cmd, c->dw, 64);
+  n->slot[k].resubmits = 0;
   memcpy(page(n, PG_IOSQ) + (size_t)n->iosq_tail * 64u, c, 64);
   n->iosq_tail = (n->iosq_tail + 1u) % n->io_entries;
   barrier();
@@ -348,15 +409,21 @@ static bool cq_hint(nvme_t *n)
 const char *nvme_io_wait(nvme_t *n, int k)
 {
   uint64_t start = n->p->now_ns(n->p->ctx), csts_at = start;
+  unsigned gen = __atomic_load_n(&n->generation, __ATOMIC_ACQUIRE);
   bool     slept = false;
   uint16_t status;
 
   n->waits++;
   for (;;) {
     uint64_t now;
+    unsigned g;
 
     if (__atomic_load_n(&n->slot[k].done, __ATOMIC_ACQUIRE))
       break;
+    if (n->dead) {
+      status = NVME_STATUS_GIVEN_UP;
+      goto over;
+    }
     if (cq_hint(n)) {
       q_lock(n);
       reap(n);
@@ -364,24 +431,38 @@ const char *nvme_io_wait(nvme_t *n, int k)
       continue;
     }
     now = n->p->now_ns(n->p->ctx);
+    /* A reset put the command in again: its time starts again. */
+    g = __atomic_load_n(&n->generation, __ATOMIC_ACQUIRE);
+    if (g != gen) {
+      gen = g;
+      start = csts_at = now;
+      continue;
+    }
     if (now - csts_at >= CSTS_NS) {
+      uint32_t csts = rd(n, NVME_CSTS);
       csts_at = now;
-      if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0) {
-        n->dead = true;
-        return fail(n, "NVMe: the controller reports a fatal status (CSTS.CFS)");
+      if (csts != 0xFFFFFFFFu && (csts & NVME_CSTS_CFS) != 0) {
+        q_lock(n);
+        if (n->generation == gen && !n->dead && !n->slot[k].done) {
+          diagnose(n, false, (unsigned)k, now - start);
+          (void)reset_controller(n, "CSTS.CFS");
+        }
+        q_unlock(n);
+        continue;
       }
     }
     if (now - start > (uint64_t)COMMAND_TIMEOUT_MS * 1000000u) {
       /* Looked at once more under the lock: it may have finished as the
-       * time ran out. */
+       * time ran out, or another waiter may have reset meanwhile. */
       q_lock(n);
       reap(n);
+      if (!n->slot[k].done && !n->dead && n->generation == gen) {
+        n->timeouts++;
+        diagnose(n, false, (unsigned)k, now - start);
+        (void)reset_controller(n, "a command did not complete in 30 s");
+      }
       q_unlock(n);
-      if (__atomic_load_n(&n->slot[k].done, __ATOMIC_ACQUIRE))
-        break;
-      n->timeouts++;
-      n->dead = true;
-      return fail(n, "NVMe: a command did not complete in 30 s; the drive is no longer used");
+      continue;
     }
     if (now - start < SPIN_NS) {
 #ifdef __aarch64__
@@ -396,9 +477,21 @@ const char *nvme_io_wait(nvme_t *n, int k)
     n->p->sleep_us(n->p->ctx, now - start < SHORT_NS ? 20u : 200u);
   }
   status = n->slot[k].status;
+over:
   q_lock(n);
+  if (!n->slot[k].done && n->in_flight > 0)
+    n->in_flight--;                    /* given up by a failed reset */
   n->slot[k].used = false;
   q_unlock(n);
+  if (status == NVME_STATUS_GIVEN_UP) {
+    n->errors++;
+    if (n->dead)
+      return n->why[0] != 0 ? n->why : "NVMe: the controller has failed";
+    snprintf(n->why, sizeof n->why,
+             "NVMe: a command did not complete, put in again by %u controller resets",
+             NVME_RESUBMITS);
+    return n->why;
+  }
   if ((status & 0x7FFu) != 0) {
     n->errors++;
     n->last_status = status;
@@ -406,6 +499,213 @@ const char *nvme_io_wait(nvme_t *n, int k)
              (unsigned)((status >> 8) & 7u), (unsigned)(status & 0xFFu));
     return n->why;
   }
+  return NULL;
+}
+
+/* --- when a command does not complete ------------------------------------ */
+
+/* What a timeout looked like, for the log: the controller's status, the
+ * completion queue's head and what is there, where the submission queue's
+ * tail is and where the controller last said its head was, whether a
+ * completion for the command is anywhere else in the queue (the head out
+ * of step), and the PCIe side's state.  The queue lock is held (I/O), or
+ * the admin queue is the caller's. */
+static void diagnose(nvme_t *n, bool admin, unsigned cid, uint64_t waited_ns)
+{
+  uint32_t  csts = rd(n, NVME_CSTS), cc = rd(n, NVME_CC);
+  unsigned  entries = admin ? NVME_ADMIN_ENTRIES : n->io_entries;
+  unsigned  head = admin ? n->acq_head : n->iocq_head;
+  bool      phase = admin ? n->acq_phase : n->iocq_phase;
+  unsigned  tail = admin ? n->asq_tail : n->iosq_tail;
+  uint8_t  *cq = page(n, admin ? PG_ACQ : PG_IOCQ);
+  volatile uint32_t *e = (volatile uint32_t *)(void *)(cq + (size_t)head * 16u);
+  uint32_t  dw2 = e[2], dw3 = e[3];
+  unsigned  wanted = 0, first_wanted = ~0u, mine = ~0u, mine_phase = 0;
+  uint64_t  now = n->p->now_ns(n->p->ctx);
+  uint8_t   op = admin ? 0 : (uint8_t)n->slot[cid].cmd[0];
+  char      link[160];
+
+  for (unsigned i = 0; i < entries; i++) {
+    volatile uint32_t *x = (volatile uint32_t *)(void *)(cq + (size_t)i * 16u);
+    uint32_t           d3 = x[3];
+    if (((d3 >> 16) & 1u) == (phase ? 1u : 0u)) {
+      wanted++;
+      if (first_wanted == ~0u)
+        first_wanted = i;
+    }
+    if ((uint16_t)d3 == cid && d3 != 0) {
+      mine = i;
+      mine_phase = (d3 >> 16) & 1u;
+    }
+  }
+  say(n, "NVMe: timeout: %s command %u (opcode &%02X, %llu sectors at %llu) waited %llu ms; "
+      "CSTS &%08X%s (RDY %u, CFS %u, SHST %u), CC &%08X",
+      admin ? "admin" : "I/O", cid, (unsigned)op,
+      admin ? 0ull : (unsigned long long)((n->slot[cid].cmd[12] & 0xFFFFu) + 1u),
+      admin ? 0ull : (unsigned long long)(n->slot[cid].cmd[10] | ((uint64_t)n->slot[cid].cmd[11] << 32)),
+      (unsigned long long)(waited_ns / 1000000u), (unsigned)csts,
+      csts == 0xFFFFFFFFu ? " (no answer: link down or no power)" : "",
+      (unsigned)(csts & 1u), (unsigned)((csts >> 1) & 1u), (unsigned)((csts >> 2) & 3u),
+      (unsigned)cc);
+  say(n, "NVMe: timeout: CQ head %u of %u wants phase %u; there dw2 &%08X dw3 &%08X "
+      "(phase %u, command %u); %u entries of that phase in the queue (first at %u); "
+      "this command's last entry %s%u (phase %u)",
+      head, entries, phase ? 1u : 0u, (unsigned)dw2, (unsigned)dw3, (unsigned)((dw3 >> 16) & 1u),
+      (unsigned)(uint16_t)dw3, wanted, first_wanted == ~0u ? 0u : first_wanted,
+      mine == ~0u ? "none, " : "at ", mine == ~0u ? 0u : mine, mine_phase);
+  if (!admin)
+    say(n, "NVMe: timeout: SQ tail %u; the controller's SQ head %u at the last completion, "
+        "%llu ms ago (0: none yet); %u in flight; %llu commands, %llu completions, %llu resets",
+        tail, (unsigned)n->last_sqhd,
+        n->last_completion_ns == 0 ? 0ull
+                                   : (unsigned long long)((now - n->last_completion_ns) / 1000000u),
+        n->in_flight, (unsigned long long)n->commands, (unsigned long long)n->completions,
+        (unsigned long long)n->resets);
+  if (n->p->link_state != NULL) {
+    link[0] = 0;
+    n->p->link_state(n->p->ctx, link, sizeof link);
+    if (link[0] != 0)
+      say(n, "NVMe: timeout: PCIe: %s", link);
+  }
+}
+
+/* Disable, the admin queue made again (empty), enable (3.5.1). */
+static const char *enable_admin(nvme_t *n)
+{
+  uint32_t cc = rd(n, NVME_CC);
+
+  if ((cc & NVME_CC_EN) != 0) {
+    wr(n, NVME_CC, cc & ~NVME_CC_EN);
+    if (!wait_ready(n, false))
+      return fail(n, "NVMe: the controller did not stop (CSTS.RDY stayed 1)");
+  }
+  memset(page(n, PG_ASQ), 0, PAGE);
+  memset(page(n, PG_ACQ), 0, PAGE);
+  memset(page(n, PG_IOSQ), 0, PAGE);
+  memset(page(n, PG_IOCQ), 0, PAGE);
+  n->asq_tail = n->acq_head = n->iosq_tail = n->iocq_head = 0;
+  wr(n, NVME_INTMS, 0xFFFFFFFFu);        /* polled: interrupts masked */
+  wr(n, NVME_AQA, ((NVME_ADMIN_ENTRIES - 1u) << 16) | (NVME_ADMIN_ENTRIES - 1u));
+  wr(n, NVME_ASQ, (uint32_t)page_phys(n, PG_ASQ));
+  wr(n, NVME_ASQ + 4u, (uint32_t)(page_phys(n, PG_ASQ) >> 32));
+  wr(n, NVME_ACQ, (uint32_t)page_phys(n, PG_ACQ));
+  wr(n, NVME_ACQ + 4u, (uint32_t)(page_phys(n, PG_ACQ) >> 32));
+  n->acq_phase = n->iocq_phase = true;
+  barrier();
+  wr(n, NVME_CC, NVME_CC_IOSQES | NVME_CC_IOCQES | NVME_CC_EN);
+  if (!wait_ready(n, true)) {
+    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0)
+      return fail(n, "NVMe: the controller failed as it started (CSTS.CFS)");
+    return fail(n, "NVMe: the controller did not become ready");
+  }
+  return NULL;
+}
+
+/* One I/O queue pair: Number of Queues (FID 7), then CQ 1, then SQ 1. */
+static const char *make_io_queues(nvme_t *n)
+{
+  sqe_t       c;
+  const char *e;
+
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_SET_FEAT;
+  c.dw[10] = 7;
+  c.dw[11] = 0;
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_CREATE_CQ;
+  c.dw[6] = (uint32_t)page_phys(n, PG_IOCQ);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_IOCQ) >> 32);
+  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
+  c.dw[11] = 1u;                        /* physically contiguous, interrupts off */
+  if ((e = submit(n, true, &c, NULL)) != NULL)
+    return e;
+  memset(&c, 0, sizeof c);
+  c.dw[0] = OP_CREATE_SQ;
+  c.dw[6] = (uint32_t)page_phys(n, PG_IOSQ);
+  c.dw[7] = (uint32_t)(page_phys(n, PG_IOSQ) >> 32);
+  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
+  c.dw[11] = (1u << 16) | 1u;           /* CQ 1, physically contiguous */
+  return submit(n, true, &c, NULL);
+}
+
+/* After a timeout or CSTS.CFS, as Linux's nvme_timeout and nvme_reset_ctrl:
+ * the controller disabled (which ends every command in it), its queues
+ * made again, and every I/O command not yet complete put in again (the
+ * same slot, identifier and PRP list page, so its waiter goes on waiting),
+ * up to NVME_RESUBMITS times a command.  The drive is dropped only if the
+ * controller does not answer, does not reset, or three resets in a row
+ * bring no completion at all.  With the queue lock held. */
+static const char *reset_controller(nvme_t *n, const char *cause)
+{
+  uint32_t    csts = rd(n, NVME_CSTS);
+  uint64_t    t0 = n->p->now_ns(n->p->ctx);
+  unsigned    again = 0, given = 0;
+  const char *e;
+
+  if (n->dead)
+    return n->why;
+  n->resets++;
+  __atomic_add_fetch(&n->generation, 1u, __ATOMIC_RELEASE);
+  if (n->resets > 1 && n->completions == n->completions_at_reset)
+    n->futile_resets++;
+  else
+    n->futile_resets = 0;
+  n->completions_at_reset = n->completions;
+  if (csts == 0xFFFFFFFFu) {
+    n->dead = true;
+    e = fail(n, "NVMe: the controller does not answer (registers read &FFFFFFFF: the PCIe "
+                "link is down or the drive lost power); the drive is no longer used");
+    say(n, "%s", e);
+    return e;
+  }
+  if (n->futile_resets >= 3u) {
+    n->dead = true;
+    e = fail(n, "NVMe: three controller resets in a row brought no completion; "
+                "the drive is no longer used");
+    say(n, "%s", e);
+    return e;
+  }
+  say(n, "NVMe: resetting the controller (%s; reset %llu)", cause,
+      (unsigned long long)n->resets);
+  n->resetting = true;
+  e = enable_admin(n);
+  if (e == NULL)
+    e = make_io_queues(n);
+  n->resetting = false;
+  if (e != NULL) {
+    char why[sizeof n->why];
+    snprintf(why, sizeof why, "%s", e);
+    n->dead = true;
+    snprintf(n->why, sizeof n->why, "NVMe: the controller reset failed (%.96s); the drive is no longer used", why);
+    say(n, "%s", n->why);
+    return n->why;
+  }
+  for (unsigned i = 0; i < n->slots; i++) {
+    nvme_slot_t *s = &n->slot[i];
+    if (!s->used || s->done)
+      continue;
+    if (s->resubmits >= NVME_RESUBMITS) {
+      s->status = NVME_STATUS_GIVEN_UP;
+      __atomic_store_n(&s->done, true, __ATOMIC_RELEASE);
+      if (n->in_flight > 0)
+        n->in_flight--;
+      given++;
+      continue;
+    }
+    s->resubmits++;
+    memcpy(page(n, PG_IOSQ) + (size_t)n->iosq_tail * 64u, s->cmd, 64);
+    n->iosq_tail = (n->iosq_tail + 1u) % n->io_entries;
+    again++;
+  }
+  if (again > 0) {
+    barrier();
+    wr(n, NVME_DOORBELL + 2u * n->dstrd, n->iosq_tail);
+  }
+  n->recovered++;
+  say(n, "NVMe: the controller is ready again after %llu ms; %u commands put in again, %u given up",
+      (unsigned long long)((n->p->now_ns(n->p->ctx) - t0) / 1000000u), again, given);
   return NULL;
 }
 
@@ -544,7 +844,6 @@ static void ident_string(char *to, const uint8_t *from, size_t n)
 const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t *m)
 {
   uint64_t cap;
-  uint32_t cc;
   sqe_t    c;
   uint8_t *id;
   unsigned mpsmin, mqes;
@@ -576,27 +875,8 @@ const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t 
   /* A queue of n entries holds n - 1 commands. */
   n->slots = n->io_entries - 1u < NVME_SLOTS ? n->io_entries - 1u : NVME_SLOTS;
 
-  /* Disable, then the admin queue, then enable (3.5.1). */
-  cc = rd(n, NVME_CC);
-  if ((cc & NVME_CC_EN) != 0) {
-    wr(n, NVME_CC, cc & ~NVME_CC_EN);
-    if (!wait_ready(n, false))
-      return fail(n, "NVMe: the controller did not stop (CSTS.RDY stayed 1)");
-  }
-  wr(n, NVME_INTMS, 0xFFFFFFFFu);        /* polled: interrupts masked */
-  wr(n, NVME_AQA, ((NVME_ADMIN_ENTRIES - 1u) << 16) | (NVME_ADMIN_ENTRIES - 1u));
-  wr(n, NVME_ASQ, (uint32_t)page_phys(n, PG_ASQ));
-  wr(n, NVME_ASQ + 4u, (uint32_t)(page_phys(n, PG_ASQ) >> 32));
-  wr(n, NVME_ACQ, (uint32_t)page_phys(n, PG_ACQ));
-  wr(n, NVME_ACQ + 4u, (uint32_t)(page_phys(n, PG_ACQ) >> 32));
-  n->acq_phase = n->iocq_phase = true;
-  barrier();
-  wr(n, NVME_CC, NVME_CC_IOSQES | NVME_CC_IOCQES | NVME_CC_EN);
-  if (!wait_ready(n, true)) {
-    if ((rd(n, NVME_CSTS) & NVME_CSTS_CFS) != 0)
-      return fail(n, "NVMe: the controller failed as it started (CSTS.CFS)");
-    return fail(n, "NVMe: the controller did not become ready");
-  }
+  if ((e = enable_admin(n)) != NULL)
+    return e;
 
   /* Identify Controller (CNS 1). */
   id = page(n, PG_DATA);
@@ -650,29 +930,9 @@ const char *nvme_start(nvme_t *n, const nvme_platform_t *p, const nvme_memory_t 
   if (n->sectors == 0)
     return fail(n, "NVMe: namespace 1 is empty (no namespace made on the drive)");
 
-  /* One I/O queue pair: Number of Queues (FID 7), then CQ 1, then SQ 1. */
-  memset(&c, 0, sizeof c);
-  c.dw[0] = OP_SET_FEAT;
-  c.dw[10] = 7;
-  c.dw[11] = 0;
-  if ((e = submit(n, true, &c, NULL)) != NULL)
+  if ((e = make_io_queues(n)) != NULL)
     return e;
-  memset(&c, 0, sizeof c);
-  c.dw[0] = OP_CREATE_CQ;
-  c.dw[6] = (uint32_t)page_phys(n, PG_IOCQ);
-  c.dw[7] = (uint32_t)(page_phys(n, PG_IOCQ) >> 32);
-  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
-  c.dw[11] = 1u;                        /* physically contiguous, interrupts off */
-  if ((e = submit(n, true, &c, NULL)) != NULL)
-    return e;
-  memset(&c, 0, sizeof c);
-  c.dw[0] = OP_CREATE_SQ;
-  c.dw[6] = (uint32_t)page_phys(n, PG_IOSQ);
-  c.dw[7] = (uint32_t)(page_phys(n, PG_IOSQ) >> 32);
-  c.dw[10] = ((n->io_entries - 1u) << 16) | 1u;
-  c.dw[11] = (1u << 16) | 1u;           /* CQ 1, physically contiguous */
-  if ((e = submit(n, true, &c, NULL)) != NULL)
-    return e;
+  n->started = true;
   return NULL;
 }
 
@@ -803,7 +1063,7 @@ const char *nvme_get_log(nvme_t *n, uint8_t lid, uint32_t bytes, void *out)
   c.dw[6] = (uint32_t)page_phys(n, PG_DATA);
   c.dw[7] = (uint32_t)(page_phys(n, PG_DATA) >> 32);
   c.dw[10] = lid | ((bytes / 4u - 1u) << 16);   /* LID, NUMDL */
-  if ((e = submit(n, true, &c, NULL)) != NULL)
+  if ((e = admin_command(n, &c, NULL)) != NULL)
     return e;
   memcpy(out, page(n, PG_DATA), bytes);
   return NULL;
@@ -819,7 +1079,7 @@ const char *nvme_self_test(nvme_t *n, uint32_t code)
   c.dw[0] = OP_SELF_TEST;
   c.dw[1] = 0xFFFFFFFFu;
   c.dw[10] = code & 0xFu;
-  return submit(n, true, &c, NULL);
+  return admin_command(n, &c, NULL);
 }
 
 void nvme_shutdown(nvme_t *n)
