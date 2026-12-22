@@ -62,6 +62,8 @@ headers:
 	$(call link_headers,$(WORK)/usbinc,$(USB))
 	$(call link_headers,$(WORK)/soundinc,$(SOUND))
 	$(call link_headers,$(WORK)/dciinc,../../Networking/DCI)
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/plugin) $(WORK)/inc/plugin.h
 
 libraries: $(LIBRARIES)
 
@@ -114,9 +116,33 @@ $(WORK)/Messages: Resources/UK/Messages Resources/UK/CmdHelp
 # by its name (Tools.resgen), with its Templates and sprites made by
 # Desktop.mkres, all in ResourceFS as Resources.!Bluetooth, which is where the
 # Apps icon shows it.
+#
+# Since 22/12/2026 !RunImage is the panel (Desktop.app, Desktop.panel), made
+# as !WiFi's is (Networking.WiFi c.app): Configure's c.plugin runs it, its
+# c.uikit and c.uipage make the panel's icons; Desktop.front, the devices
+# window, is Resources.!Bluetooth.Devices, the panel's Bluetooth settings.
+CFG      := ../../SystemRes/DesktopBoot/Configure
+APP_HDRS := Desktop/panel.h $(CFG)/h/plugin $(CFG)/h/uipage
 $(OBJ)/sdk/%.o: Desktop/%.c $(OBJ)/BluetoothHdr.h $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -IDesktop -c -o $@ $<
+$(OBJ)/sdk/app.o $(OBJ)/sdk/panel.o: $(APP_HDRS)
+$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+APP_OBJS := $(OBJ)/sdk/app.o $(OBJ)/sdk/panel.o $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o $(OBJ)/sdk/uipage.o
+
+$(WORK)/AppTask: $(APP_OBJS) $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
+
+$(WORK)/App,e1f: $(WORK)/AppTask
+	$(CROSS)strip -o $@ $<
 
 $(WORK)/FrontTask: $(OBJ)/sdk/front.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/front.o
@@ -142,7 +168,8 @@ RES_EXTRA := $(WORK)/Messages Resources.Bluetooth.Messages \
              firmware/BCM43430A1.hcd Resources.Bluetooth.BCM43430A1 \
              firmware/BCM4345C5.hcd Resources.Bluetooth.BCM4345C5 \
              firmware/LICENCE.cypress Resources.Bluetooth.Licence \
-             $(WORK)/Front,e1f Resources.!Bluetooth.!RunImage \
+             $(WORK)/App,e1f Resources.!Bluetooth.!RunImage \
+             $(WORK)/Front,e1f Resources.!Bluetooth.Devices \
              Desktop/!Run,feb Resources.!Bluetooth.!Run \
              Desktop/!Boot,feb Resources.!Bluetooth.!Boot \
              $(WORK)/Sprites,ff9 Resources.!Bluetooth.!Sprites \
