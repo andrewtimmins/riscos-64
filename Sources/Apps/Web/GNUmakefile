@@ -41,9 +41,10 @@ all: $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb 
 	@mkdir -p $(APP)
 	cp $(WORK)/res/*,ff9 $(APP)/
 
-$(WORK)/o/main.o: c/main c/menus $(SDK_LIBS)
-	@mkdir -p $(WORK)/o
-	$(CC) $(SDK_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
+$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll $(SDK_LIBS)
+	@mkdir -p $(WORK)/o $(WORK)/inc
+	@ln -sf $(abspath ../../Lib/KernelLib/h/filerbar) $(WORK)/inc/filerbar.h
+	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
 
 $(WORK)/Web: $(WORK)/o/main.o $(SDK_LIBS)
 	$(CC) $(SDK_FLAGS) -o $@ $(WORK)/o/main.o
