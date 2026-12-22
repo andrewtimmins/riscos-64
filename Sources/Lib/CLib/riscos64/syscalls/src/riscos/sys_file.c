@@ -745,7 +745,8 @@ hidden long __riscos_sys_file(long n, long a, long b, long c, long d, long e, lo
 		return d == -1 && n == SYS_pwritev2 ? rwv(a, 1, (const struct iovec *)b, c)
 		                                    : prw(a, 1, (const struct iovec *)b, c, d);
 	case SYS_lseek:
-		if (c < SEEK_SET || c > SEEK_END) return -EINVAL;
+		/* SEEK_DATA 3 and SEEK_HOLE 4 too: the kernel's (OS_Descriptor 2). */
+		if (c < SEEK_SET || c > 4) return -EINVAL;
 		if ((err = descriptor(D_SEEK, a, b, c, &made)) < 0) return err;
 		return made;
 	case SYS_close:
