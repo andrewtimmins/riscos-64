@@ -98,6 +98,13 @@ int main(void)
   rkbtrace_report();
   CHECK(strstr(logged, "last step &24, the VOP's reset") != NULL && os_reg1() == 0);
   CHECK(strcmp(rkbtrace_step_name(0x47), "started (RKBoot 0.01, which wrote no steps)") == 0);
+  /* Run 2 (22/12 20:14) stopped at &12; each power write now has its own. */
+  CHECK(strcmp(rkbtrace_step_name(0x12), "the GPIO rails on, the RK808 being read (I2C0)") == 0);
+  CHECK(strcmp(rkbtrace_step_name(0x53), "the RK808's DCDC_EN read (I2C0's first transfer)") == 0);
+  CHECK(strcmp(rkbtrace_step_name(0x5A), "LDO8's ON_VSEL (&49) read and set") == 0);
+  CHECK(strcmp(rkbtrace_step_name(0x65), "LDO8's SLP_VSEL (&4A) read and set") == 0);
+  for (unsigned st = 0x50; st <= 0x66; st++)
+    CHECK(strcmp(rkbtrace_step_name(st), "a step this HAL does not know") != 0);
 
   /* A full trace stops at its end, never past it. */
   rkbtrace_begin(false);
