@@ -7,6 +7,12 @@
  *
  *   exdirscale <image> <n> [made|make]   made: the n files are already
  *                                        there; make: only make them
+ *   exdirscale <image> <n> straight      a directory "flat" of n files,
+ *                                        then made NoFatChain, as Windows
+ *                                        and Linux make one they can
+ *   exdirscale <image> <n> flat          that directory listed, each file
+ *                                        found, then as many again added
+ *                                        (it grows past its run)
  *
  * The exFAT side of test.dirscale (22/12/2026, twimplock4). */
 #include <stdarg.h>
@@ -75,6 +81,151 @@ static bool find(const char *name, fat_entry_t *entry)
   return found;
 }
 
+/* A directory whose clusters run straight on (NoFatChain in its stream
+ * entry, nothing in the table): made here as a chained one, its chain
+ * checked to run straight on, then the table's entries for it cleared and
+ * its entry marked, which is what Windows and Linux's exfat write when
+ * they can allocate a directory in one run.  fsck.exfat checks it. */
+static int straight_test(int n, bool make)
+{
+  _kernel_oserror *e;
+  fat_entry_t      entry;
+  bool             found = false, straight = false;
+
+  if (make) {
+    uint32_t cluster, at, clusters = 0;
+    uint64_t sub, ino;
+
+    if ((e = exfat_alloc(&v, 0, &cluster)) != NULL || (e = fat_zero_cluster(&v, cluster)) != NULL ||
+        (e = exfat_dir_add(&v, v.root_cluster, 0, "flat", 0x10, cluster, v.bytes_per_cluster,
+                           false, 0, 0, &sub)) != NULL)
+      goto failed;
+    for (int i = 0; i < n; i++) {
+      char name[32];
+
+      snprintf(name, sizeof name, "flatfile_%05d", i);
+      if ((e = exfat_dir_add(&v, cluster, sub, name, 0x20, 0, 0, false, 0, 0, &ino)) != NULL)
+        goto failed;
+    }
+    for (at = cluster;; at++) {
+      uint32_t next = 0;
+      uint8_t  zero[4] = { 0 };
+
+      if ((e = exfat_next_cluster(&v, at, &next)) != NULL)
+        goto failed;
+      for (uint32_t copy = 0; copy < v.fats; copy++)
+        if (pwrite(fd, zero, 4, ((off_t)v.reserved + (off_t)copy * v.fat_sectors) * 512 +
+                                    (off_t)at * 4) != 4)
+          return 1;
+      clusters++;
+      if (next >= 0xFFFFFFF7u)
+        break;
+      if (next != at + 1) {
+        fprintf(stderr, "straight: the chain does not run straight on at %u\n", at);
+        return 1;
+      }
+    }
+    if ((e = exfat_dir_update(&v, sub, cluster, (uint64_t)clusters * v.bytes_per_cluster, true,
+                              0)) != NULL)
+      goto failed;
+    printf("straight: a directory of %d files in %u clusters, NoFatChain\n", n, clusters);
+    return 0;
+  }
+  {
+    uint64_t index = 0, sub;
+    bool     end = false;
+    int      listed = 0;
+    uint32_t cluster;
+
+    if ((e = exfat_dir_find(&v, v.root_cluster, "flat", &entry, &straight, &found)) != NULL ||
+        !found || !straight) {
+      fprintf(stderr, "flat: %s\n", e != NULL ? e->errmess : found ? "not straight" : "not found");
+      return 1;
+    }
+    sub = entry.ino;
+    cluster = entry.cluster;
+    while ((e = exfat_dir_next(&v, cluster, &index, &entry, &straight, &end)) == NULL && !end)
+      listed++;
+    if (e != NULL || listed != n) {
+      fprintf(stderr, "flat: %d listed of %d\n", listed, n);
+      return 1;
+    }
+    for (int i = 0; i < n; i++) {
+      char name[32];
+
+      snprintf(name, sizeof name, "flatfile_%05d", i);
+      if ((e = exfat_dir_find(&v, cluster, name, &entry, &straight, &found)) != NULL || !found) {
+        fprintf(stderr, "flat: %s not found\n", name);
+        return 1;
+      }
+    }
+    for (int i = n; i < 2 * n; i++) {
+      char     name[32];
+      uint64_t ino;
+
+      snprintf(name, sizeof name, "flatfile_%05d", i);
+      if ((e = exfat_dir_add(&v, cluster, sub, name, 0x20, 0, 0, false, 0, 0, &ino)) != NULL)
+        goto failed;
+    }
+    index = 0;
+    end = false;
+    listed = 0;
+    while ((e = exfat_dir_next(&v, cluster, &index, &entry, &straight, &end)) == NULL && !end)
+      listed++;
+    if (e != NULL || listed != 2 * n) {
+      fprintf(stderr, "flat: %d listed of %d after growing\n", listed, 2 * n);
+      return 1;
+    }
+    printf("flat: %d listed and found, %d more made, it grew as a chain, %d listed\n", n, n,
+           listed);
+    /* A file of five clusters, made straight the same way, then removed
+     * as the module removes one: the bitmap must give all five back. */
+    {
+      static uint8_t data[5 * 65536];
+      uint32_t       first = 0;
+      bool           ran = false;
+      uint64_t       ino, size = 5u * v.bytes_per_cluster, free_was, free_now, all;
+
+      if ((e = exfat_space(&v, &free_was, &all)) != NULL)
+        goto failed;
+      if ((e = exfat_write_chain(&v, &first, &ran, 0, 0, data, size)) != NULL ||
+          (e = exfat_dir_add(&v, cluster, sub, "straightfile", 0x20, first, size, false, 0, 0,
+                             &ino)) != NULL)
+        goto failed;
+      for (uint32_t at = first; at < first + 5; at++) {
+        uint32_t next = 0;
+        uint8_t  zero[4] = { 0 };
+
+        if ((e = exfat_next_cluster(&v, at, &next)) != NULL)
+          goto failed;
+        if (at + 1 < first + 5 && next != at + 1) {
+          fprintf(stderr, "straightfile: not one run\n");
+          return 1;
+        }
+        for (uint32_t copy = 0; copy < v.fats; copy++)
+          if (pwrite(fd, zero, 4, ((off_t)v.reserved + (off_t)copy * v.fat_sectors) * 512 +
+                                      (off_t)at * 4) != 4)
+            return 1;
+      }
+      if ((e = exfat_dir_update(&v, ino, first, size, true, 0)) != NULL ||
+          (e = exfat_free_chain(&v, first, size, true)) != NULL ||
+          (e = exfat_dir_delete(&v, ino)) != NULL ||
+          (e = exfat_space(&v, &free_now, &all)) != NULL)
+        goto failed;
+      if (free_now != free_was) {
+        fprintf(stderr, "straightfile: %llu bytes free after, %llu before\n",
+                (unsigned long long)free_now, (unsigned long long)free_was);
+        return 1;
+      }
+      printf("flat: a NoFatChain file of 5 clusters removed, all its space back\n");
+    }
+    return 0;
+  }
+failed:
+  fprintf(stderr, "straight: %s\n", e->errmess);
+  return 1;
+}
+
 int main(int argc, char **argv)
 {
   _kernel_oserror *e;
@@ -90,6 +241,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "mount: %s\n", e->errmess);
     return 1;
   }
+  if (argc == 4 && (strcmp(argv[3], "straight") == 0 || strcmp(argv[3], "flat") == 0))
+    return straight_test(n, strcmp(argv[3], "straight") == 0);
   r0 = reads;
   t0 = now_ms();
   for (int i = 0; i < n && (argc == 3 || strcmp(argv[3], "make") == 0); i++) {
