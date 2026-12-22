@@ -300,7 +300,34 @@ static void sim_link(void *ctx, char *to, size_t size)
 }
 
 static const nvme_platform_t plat = { sim_rd, sim_wr, sim_now, sim_sleep, NULL, NULL, NULL,
-                                      sim_log, sim_link };
+                                      sim_log, sim_link, NULL };
+
+/* The slot power-cycled (22/12/2026): the drive answers again, as a
+ * controller at power on (CC 0, not ready, no I/O queues), unless
+ * slot_fails; it must be called with no register read under way. */
+static nvme_t  *slot_drive;
+static unsigned slot_calls;
+static bool     slot_fails, slot_was_held;
+
+static const char *sim_slot_reset(void *ctx)
+{
+  (void)ctx;
+  slot_calls++;
+  slot_was_held = slot_drive != NULL && slot_drive->link_held && slot_drive->reg_readers == 0;
+  if (slot_fails)
+    return "no link (simulated)";
+  sim->gone = false;
+  sim->ignore_io = false;
+  sim->reg[NVME_CC / 4] = 0;
+  sim->reg[NVME_CSTS / 4] = 0;
+  sim->io_made = false;
+  sim->nheld = 0;
+  sim->hold = false;
+  return NULL;
+}
+
+static const nvme_platform_t plat_slot = { sim_rd, sim_wr, sim_now, sim_sleep, NULL, NULL, NULL,
+                                           sim_log, sim_link, sim_slot_reset };
 
 static void reset_sim(unsigned lbads, unsigned mdts, unsigned dstrd)
 {
@@ -450,7 +477,68 @@ int main(void)
   sim->ignore_io = true;
   sim->gone = true;
   CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "does not answer") != NULL);
+  CHECK(n.timeouts == 0);                /* seen gone at once, not after 30 s */
   sim->gone = false;
+
+  /* 8d. The link gone with a platform that can power-cycle the slot: the
+   * slot is cycled with no register read under way, the controller made
+   * again, the lost command put in again; the caller sees only a delay. */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
+  slot_drive = &n;
+  slot_calls = 0;
+  slot_fails = false;
+  CHECK(nvme_write(&n, 40, 1, a) == NULL);
+  sim->ignore_io = true;
+  sim->gone = true;
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 40, 1, b) == NULL && memcmp(a, b, 512) == 0);
+  CHECK(slot_calls == 1 && slot_was_held && !n.link_held);
+  CHECK(n.slot_resets == 1 && n.slot_recovered == 1 && n.resets == 1 && !n.dead);
+  CHECK(n.timeouts == 0 && n.errors == 0 && sim->io_made);
+  CHECK(nvme_write(&n, 41, 1, a + 1) == NULL && memcmp(sim->disc + 41 * 512, a + 1, 512) == 0);
+
+  /* 8e. Up to NVME_SLOT_PER_HOUR cycles in an hour, then the drive is
+   * dropped and says so; *NVMeReset (nvme_recover) takes it back. */
+  for (unsigned i = 1; i < NVME_SLOT_PER_HOUR; i++) {
+    sim->ignore_io = true;
+    sim->gone = true;
+    CHECK(nvme_read(&n, 40, 1, b) == NULL && !n.dead);
+  }
+  CHECK(n.slot_resets == NVME_SLOT_PER_HOUR && n.slot_in_hour == NVME_SLOT_PER_HOUR);
+  sim->ignore_io = true;
+  sim->gone = true;
+  CHECK(nvme_read(&n, 40, 1, b) != NULL && n.dead && strstr(n.why, "last hour") != NULL);
+  CHECK(n.slot_resets == NVME_SLOT_PER_HOUR);
+  CHECK(nvme_read(&n, 40, 1, b) != NULL);
+  CHECK(nvme_recover(&n) == NULL && !n.dead && n.slot_resets == NVME_SLOT_PER_HOUR + 1u);
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 40, 1, b) == NULL && memcmp(a, b, 512) == 0);
+  /* An hour later the count starts again. */
+  sim->now += 3601ull * 1000000000u;
+  sim->ignore_io = true;
+  sim->gone = true;
+  CHECK(nvme_read(&n, 40, 1, b) == NULL && !n.dead && n.slot_in_hour == 1);
+
+  /* 8f. Power cycles that do not bring it back: NVME_SLOT_TRIES tries,
+   * then dropped, and said why. */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
+  slot_calls = 0;
+  slot_fails = true;
+  sim->ignore_io = true;
+  sim->gone = true;
+  CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "3 slot power cycles") != NULL);
+  CHECK(slot_calls == NVME_SLOT_TRIES && n.slot_recovered == 0 && !n.link_held);
+  /* Still there but answering all ones after the cycle: the same. */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
+  slot_fails = false;
+  slot_calls = 0;
+  CHECK(nvme_recover(&n) == NULL && slot_calls == 1 && n.resets == 1);   /* asked, drive fine */
+  slot_fails = false;
+  sim->gone = false;
+  slot_drive = NULL;
 
   /* 9. A fatal controller status: reset, which clears it; the command
    * put in again completes. */
