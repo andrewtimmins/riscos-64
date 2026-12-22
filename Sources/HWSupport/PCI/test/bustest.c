@@ -214,6 +214,38 @@ int main(void)
   put32(&dev[0], 0x10, 0);
   CHECK(pci_scan(&b, &h) == 2 && (b.fn[1].bar[0].flags & PCI_BAR_PLACED) == 0);
 
+  /* 8. A slot power cycle (pci_restore, 22/12/2026): the device comes back
+   * with its configuration space at reset values and the root port's
+   * bus numbers and window gone; each is put back where the scan placed
+   * it, decoding on, bus mastering still the driver's.  A different
+   * device, or none, is refused. */
+  {
+    pci_host_t pi5 = { sim_read, sim_write, NULL, 0x80000000u, 0x80000000u, 0, 0, 251,
+                       0x1B80000000ull, 0x1000000000ull, true };
+    uint32_t   bar0, bar1, window;
+    setup();
+    CHECK(pci_scan(&b, &pi5) == 2);
+    dev[0].space[4] |= 4u;                       /* the driver turned mastering on */
+    bar0 = get32(&dev[0], 0x10);
+    bar1 = get32(&dev[0], 0x14);
+    window = get32(&root, 0x20);
+    put32(&dev[0], 0x10, 0x4u);                  /* power-on values */
+    put32(&dev[0], 0x14, 0);
+    put16(&dev[0], 4, 0);
+    put32(&root, 0x18, 0);
+    put32(&root, 0x20, 0);
+    put16(&root, 4, 0);
+    CHECK(pci_restore(&b) == NULL);
+    CHECK(get32(&dev[0], 0x10) == bar0 && get32(&dev[0], 0x14) == bar1);
+    CHECK((dev[0].space[4] & 2u) != 0 && (dev[0].space[4] & 4u) == 0);
+    CHECK(root.space[0x19] == 1 && root.space[0x1A] == 1 && get32(&root, 0x20) == window);
+    CHECK((root.space[4] & 6u) == 6u);
+    put16(&dev[0], 2, 0x1234);
+    CHECK(pci_restore(&b) != NULL && strstr(pci_restore(&b), "different") != NULL);
+    dev[0].present = false;
+    CHECK(pci_restore(&b) != NULL && strstr(pci_restore(&b), "nothing") != NULL);
+  }
+
   if (failures == 0)
     printf("bustest: all passed\n");
   return failures == 0 ? 0 : 1;

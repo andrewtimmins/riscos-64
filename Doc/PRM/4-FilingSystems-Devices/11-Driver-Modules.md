@@ -165,6 +165,21 @@ The PCI bus SWIs are **5.30**'s (`doc.PCI_API`), chunk &50380:
 `PCI_RAMAlloc` and `PCI_RAMFree` are the DMA memory allocator for
 every driver, including on the Pi, which has no PCI bus.
 
+`PCI_ResetSlot` (&50395) is **New** (22/12/2026): R0 flags (0), R3 a
+function's handle on the connector, or 0. It power-cycles the slot
+through the HAL (HAL_PCIe reason 7: PERST#, the slot's 3.3 V off for
+500 ms, then the link trained again) and puts every function back at the
+BARs the scan gave, so handles and mappings stay good; the driver turns
+bus mastering on again. For a device that has gone (its registers read
+all ones). It takes about a second; one at a time. Only the Raspberry
+Pi 5's M.2 connector can do it; elsewhere it returns an error. &50393 and
+&50394 are RISC OS One's `PCI_MSIClaim` and `PCI_MSIRelease`, left free;
+they return "not supported".
+
+`*NVMeReset` (the NVMe module, **New**) does the same on demand and
+then resets the controller; the NVMe module does it by itself when a
+drive stops answering (up to 3 tries, at most 12 times an hour).
+
 Source: `Sources/HWSupport/PCI/c/swis`, `c/memory`.
 
 ### VCHIQ (Pi)
