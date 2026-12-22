@@ -21,7 +21,7 @@
 #include "swis.h"
 
 static int           fd;
-static unsigned long reads, writes;
+static unsigned long reads, writes, ino_reads;
 static _kernel_oserror io = { 1, "image I/O failed" };
 
 _kernel_oserror *_swix(int swi, unsigned mask, ...)
@@ -96,5 +96,81 @@ int main(int argc, char **argv)
     }
   }
   printf("total %d files: %lu reads, %lu writes, %.0f ms\n", n, reads, writes, now_ms() - tall);
+  /* What a listing costs (fat_dir_next to the end, as FileSwitch reads a
+   * directory for *Count, OS_GBPB 10 and a wildcard), and then a look-up
+   * of every name in it (fat_dir_find, which each object's path costs as
+   * *Count and *Copy look at what they listed). */
+  {
+    uint64_t    index = 0;
+    bool        end = false, found = false;
+    fat_entry_t entry;
+    int         listed = 0;
+
+    r0 = reads;
+    t0 = now_ms();
+    while ((e = fat_dir_next(&v, v.root_cluster, true, &index, &entry, &end)) == NULL && !end)
+      listed++;
+    printf("listing: %d entries, %lu reads, %.1f ms\n", listed, reads - r0, now_ms() - t0);
+    /* Twice: the first finds each name by walking the directory, the
+     * second by the hint the first left (c.dir, hints). */
+    for (int pass = 0; pass < 2; pass++) {
+      r0 = reads;
+      t0 = now_ms();
+      for (int i = 0; i < n; i++) {
+        char name[32];
+
+        snprintf(name, sizeof name, "soakfile_%05d", i);
+        if ((e = fat_dir_find(&v, v.root_cluster, true, name, &entry, &found)) != NULL || !found) {
+          fprintf(stderr, "find %d: %s\n", i, e != NULL ? e->errmess : "not found");
+          return 1;
+        }
+      }
+      printf("finds%s: %d, %lu reads (%.1f each), %.1f ms\n", pass ? " again" : "", n, reads - r0,
+             (double)(reads - r0) / n, now_ms() - t0);
+    }
+    {
+      bool there = true;
+
+      if ((e = fat_dir_find(&v, v.root_cluster, true, "soakfile_none", &entry, &there)) != NULL ||
+          there) {
+        fprintf(stderr, "a name not there was found\n");
+        return 1;
+      }
+    }
+    /* And each entry read again by its ino (fat_entry_at, a get_attr),
+     * which must give the same name. */
+    for (int i = 0; i < n; i++) {
+      char        name[32];
+      fat_entry_t again;
+
+      snprintf(name, sizeof name, "soakfile_%05d", i);
+      if (fat_dir_find(&v, v.root_cluster, true, name, &entry, &found) != NULL || !found)
+        return 1;
+      r0 = reads;                         /* the find's reads not counted */
+      if ((e = fat_entry_at(&v, entry.ino, &again)) != NULL || strcmp(again.name, entry.name) != 0) {
+        fprintf(stderr, "entry_at %d: %s\n", i, e != NULL ? e->errmess : again.name);
+        return 1;
+      }
+      ino_reads += reads - r0;
+    }
+    printf("entries by ino: %d, %lu reads (%.1f each), names the same\n", n, ino_reads,
+           (double)ino_reads / n);
+    /* Two names of the most slots a name has (255 units: twenty pieces),
+     * one after the other, each read back by its ino. */
+    for (int k = 0; k < 2; k++) {
+      char        name[256];
+      uint64_t    ino;
+      fat_entry_t again;
+
+      memset(name, 'a' + k, 255);
+      name[255] = 0;
+      if ((e = fat_dir_add(&v, v.root_cluster, true, name, 0x20, 0, 0, 0x5A8C, 0, &ino)) != NULL ||
+          (e = fat_entry_at(&v, ino, &again)) != NULL || strcmp(again.name, name) != 0) {
+        fprintf(stderr, "long name %d by ino: %s\n", k, e != NULL ? e->errmess : again.name);
+        return 1;
+      }
+    }
+    printf("two 255-character names read back by ino\n");
+  }
   return 0;
 }
