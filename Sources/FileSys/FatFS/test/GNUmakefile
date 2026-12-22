@@ -1,6 +1,7 @@
 # FatFS host test: directory scaling (dirscale.c).  "gmake check" builds
-# it from ../c, fills a FAT32 image with N long-named files, then checks
-# the image with fsck.fat and the listing with mtools (all N, all unique).
+# it from ../c, fills a FAT32 image with N long-named files and two of
+# 255 characters, then checks the image with fsck.fat and the listing with
+# mtools (all N + 2, all unique).
 N      ?= 10000
 IMG    ?= /dev/shm/fatfs-dirscale.img
 SRC    := ../c/dir ../c/fat ../c/name ../c/time
@@ -30,8 +31,8 @@ check: dirscale
 	mkfs.vfat -F 32 -n SCALE $(IMG) >/dev/null
 	./dirscale $(IMG) $(N)
 	fsck.fat -n $(IMG)
-	test "$$(mdir -b -i $(IMG) ::/ | wc -l)" = $(N)
-	test "$$(mdir -b -i $(IMG) ::/ | sort -u | wc -l)" = $(N)
+	test "$$(mdir -b -i $(IMG) ::/ | wc -l)" = $$(($(N) + 2))
+	test "$$(mdir -b -i $(IMG) ::/ | sort -u | wc -l)" = $$(($(N) + 2))
 	truncate -s 0 $(IMG)
 	@echo "dirscale: $(N) files, image clean"
 
