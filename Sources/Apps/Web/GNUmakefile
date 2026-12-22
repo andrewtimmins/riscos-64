@@ -37,11 +37,11 @@ THEMES := ../../SystemRes/DesktopBoot/Themes/mkicons
 .PHONY: all preview clean
 .SECONDARY:
 
-all: $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
+all: $(APP)/Messages,fff $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
 	@mkdir -p $(APP)
 	cp $(WORK)/res/*,ff9 $(APP)/
 
-$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll $(SDK_LIBS)
+$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll c/lists c/choices c/help $(SDK_LIBS)
 	@mkdir -p $(WORK)/o $(WORK)/inc
 	@ln -sf $(abspath ../../Lib/KernelLib/h/filerbar) $(WORK)/inc/filerbar.h
 	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
@@ -58,6 +58,10 @@ $(APP)/Templates,fec: mktemplates
 	python3 -I mktemplates $@
 
 $(APP)/%: Resources/%
+	@mkdir -p $(APP)
+	cp $< $@
+
+$(APP)/Messages,fff: Resources/Messages
 	@mkdir -p $(APP)
 	cp $< $@
 
