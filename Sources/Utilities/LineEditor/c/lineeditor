@@ -1,0 +1,632 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* lineeditor.c: OS_ReadLine with a cursor that moves in the line and the
+ * lines read before it to go back to (ReadMe).
+ *
+ * The mechanism is RISC OS's LineEditor module's, ported from RISC OS
+ * 10's (Reference riscos-one next, Sources.Utilities.LineEditor
+ * c.lineeditor): it claims ReadLineV and reads the line itself with
+ * OS_ReadC, so the * prompt, ShellCLI, a task window's prompt and every
+ * program that reads a line have it.  Here a line is read on the reader's
+ * own terminal (Kernel h.terminal): the console, or a task window's
+ * pseudo-terminal, which OS_ReadC and OS_WriteC already go to.
+ *
+ * Each terminal has a history of its own: the console one, and each task
+ * window one, from the window's first line until it closes (OS_Terminal
+ * 9's R1 tells a new window from an old one that had the same id).  The
+ * original keeps one history for every line read.  Nothing is kept
+ * after a restart, as the original keeps nothing.
+ *
+ * The keys.  While the console's line is read the cursor keys return
+ * their codes (OS_Byte 4,1; put back afterwards); a task window sends
+ * them as those codes, &87 to &8B, in a RISC OS window and as an
+ * xterm's escape sequences in an ANSI one, and the serial line's are
+ * made into the keyboard's by the kernel (c.console).  Read as a null and
+ * a code, as the desktop's key settings give them, they are taken too.
+ *
+ *   Left, Right            move a character
+ *   Home, Ctrl-A           to the line's start
+ *   Copy (End), Ctrl-E     to its end
+ *   Up, Down               back and forward through the lines read
+ *                          before; Down past the newest gives back the
+ *                          line being typed
+ *   Backspace, Delete      the character before the cursor, as the
+ *                          kernel's and the Terminal module's own line
+ *                          reading take both (the original's Delete takes
+ *                          the one at the cursor, which a serial or xterm
+ *                          Backspace, DEL, would then do); an xterm's
+ *                          Delete (ESC [ 3 ~) takes the one at it
+ *   Ctrl-U                 the whole line
+ *   Ctrl-K                 from the cursor to the end
+ *   Return                 ends the line wherever the cursor is; a line
+ *                          that is not empty and not the same as the last
+ *                          is remembered
+ *   Escape                 ends the read with the escape condition, as
+ *                          OS_ReadLine does
+ *   Ctrl-D                 on an empty line, the end of the input (a
+ *                          terminal's VEOF; Kernel h.input, INPUT_LINE_END)
+ *
+ * The original's Tab completion is not here.  LineEditor$History says how
+ * many lines a history keeps: 32 unless set, at most 256, 0 for none, as
+ * the original's.
+ *
+ * Left to the terminal (passed on): a line read with its characters
+ * echoed as another (R4 bit 30, a password), and a terminal not in its
+ * cooked mode or not echoing (tcsetattr), whose reads are the Terminal
+ * module's.  A line read with no echo for rejected characters (R4 bit
+ * 31) is edited but not remembered.
+ *
+ * SMP: lines are read on many threads at once, the console's and each
+ * window's.  The histories are under one lock, held only while a line is
+ * copied in or out; never while the screen is written, a key waited for
+ * or memory claimed. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "alphabet.h"
+#include "kernel.h"
+#include "string.h"
+#include "swis.h"
+
+#include "LineEditorHdr.h"
+#include "linecalc.h"
+
+#define READLINE_ECHO_WITH 0x40000000u
+#define READLINE_QUIET     0x80000000u
+
+#define KEY_START     1               /* Ctrl-A */
+#define KEY_EOF       4               /* Ctrl-D */
+#define KEY_END       5               /* Ctrl-E */
+#define KEY_BELL      7
+#define KEY_BACKSPACE 8
+#define KEY_LINE_FEED 10
+#define KEY_KILL_END  11              /* Ctrl-K */
+#define KEY_RETURN    13
+#define KEY_KILL_LINE 21              /* Ctrl-U */
+#define KEY_ESC       27
+#define KEY_HOME      30
+#define KEY_DELETE    127
+#define KEY_COPY      0x87u           /* OS_Byte 4,1's codes */
+#define KEY_LEFT      0x88u
+#define KEY_RIGHT     0x89u
+#define KEY_DOWN      0x8Au
+#define KEY_UP        0x8Bu
+#define KEY_DELETE_HERE 0x200u        /* this file's own: an xterm's Delete */
+#define KEY_IGNORE      0x201u        /* a sequence that means nothing here */
+
+#define VECTOR_READLINE 0x0Eu
+#define CARRY           (1u << 29)
+
+/* termios's c_lflag (Utilities.Terminal h.terminal). */
+#define TERMIOS_LFLAG 12
+#define LFLAG_ICANON  0x2u
+#define LFLAG_ECHO    0x8u
+
+#define HISTORY_MAX     256u
+#define HISTORY_DEFAULT 32u
+#define TERMINALS       16u           /* Kernel h.terminal */
+
+typedef struct {
+  uint32_t serial;                    /* the opening it is for (OS_Terminal 9 R1) */
+  uint32_t first, count;
+  uint8_t *line[HISTORY_MAX];
+  uint32_t size[HISTORY_MAX];
+} history_t;
+
+static history_t    histories[TERMINALS];
+static volatile int held;
+static void        *private_word;
+
+static void lock(void)
+{
+  while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE) != 0)
+    ;
+}
+
+static void unlock(void)
+{
+  __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+}
+
+static void *claim(uint32_t size)
+{
+  void *block = NULL;
+
+  if (_swix(OS_Module, _INR(0, 3) | _OUT(2), 6L, 0L, 0L, (long)size, &block) != NULL)
+    return NULL;
+  return block;
+}
+
+static void release(void *block)
+{
+  if (block != NULL)
+    (void)_swix(OS_Module, _INR(0, 2), 7L, 0L, block);
+}
+
+/* --- the histories ------------------------------------------------------- */
+
+/* LineEditor$History, or the default, at most HISTORY_MAX. */
+static uint32_t history_limit(void)
+{
+  char     value[16];
+  long     used = 0;
+  uint32_t n = 0;
+
+  if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "LineEditor$History", value,
+            (long)sizeof value - 1, 0L, 3L, &used) != NULL ||
+      used <= 0 || used >= (long)sizeof value)
+    return HISTORY_DEFAULT;
+  for (long i = 0; i < used; i++) {
+    if (value[i] < '0' || value[i] > '9')
+      return HISTORY_DEFAULT;
+    n = n * 10 + (uint32_t)(value[i] - '0');
+    if (n > HISTORY_MAX)
+      return HISTORY_MAX;
+  }
+  return n;
+}
+
+/* With the lock held: the oldest line taken out, for freeing after. */
+static uint8_t *take_oldest(history_t *h)
+{
+  uint8_t *gone = h->line[h->first];
+
+  h->line[h->first] = NULL;
+  h->first = (h->first + 1) % HISTORY_MAX;
+  h->count--;
+  return gone;
+}
+
+/* Terminal `id''s history made the one for opening `serial' (a window
+ * closed and another made with its id starts empty) and cut to `limit'
+ * lines, the lines that go freed outside the lock. */
+static void history_ready(unsigned id, uint32_t serial, uint32_t limit)
+{
+  history_t *h = &histories[id];
+
+  for (;;) {
+    uint8_t *gone = NULL;
+
+    lock();
+    if (h->serial != serial) {
+      if (h->count == 0)
+        h->serial = serial;
+      else
+        gone = take_oldest(h);
+    } else if (h->count > limit) {
+      gone = take_oldest(h);
+    }
+    unlock();
+    if (gone == NULL)
+      return;
+    release(gone);
+  }
+}
+
+/* The line `back' lines before the newest (0 the newest) copied into the
+ * line's buffer, as much as fits: false where there is none. */
+static bool history_get(unsigned id, uint32_t back, le_line_t *l)
+{
+  history_t *h = &histories[id];
+  bool       got = false;
+
+  lock();
+  if (back < h->count) {
+    uint32_t at = (h->first + h->count - 1 - back) % HISTORY_MAX;
+    uint32_t n = le_fit(l, h->line[at], h->size[at]);
+
+    memcpy(l->buffer, h->line[at], n);
+    l->length = n;
+    got = true;
+  }
+  unlock();
+  return got;
+}
+
+/* A line remembered, unless it is empty or the same as the newest. */
+static void history_add(unsigned id, uint32_t serial, uint32_t limit, const uint8_t *text,
+                        uint32_t n)
+{
+  history_t *h = &histories[id];
+  uint8_t   *copy, *gone = NULL;
+
+  if (n == 0 || limit == 0 || (copy = claim(n)) == NULL)
+    return;
+  memcpy(copy, text, n);
+  lock();
+  if (h->serial == serial && h->count > 0) {
+    uint32_t at = (h->first + h->count - 1) % HISTORY_MAX;
+
+    if (h->size[at] == n && memcmp(h->line[at], text, n) == 0) {
+      unlock();
+      release(copy);
+      return;
+    }
+  }
+  if (h->serial != serial || h->count >= limit) {
+    /* Changed since history_ready: the line is not kept rather than
+     * waited for. */
+    if (h->serial != serial || h->count == 0) {
+      unlock();
+      release(copy);
+      return;
+    }
+    gone = take_oldest(h);
+  }
+  {
+    uint32_t at = (h->first + h->count) % HISTORY_MAX;
+
+    h->line[at] = copy;
+    h->size[at] = n;
+    h->count++;
+  }
+  unlock();
+  release(gone);
+}
+
+static void history_free_all(void)
+{
+  for (unsigned id = 0; id < TERMINALS; id++)
+    for (;;) {
+      uint8_t *gone = NULL;
+
+      lock();
+      if (histories[id].count > 0)
+        gone = take_oldest(&histories[id]);
+      unlock();
+      if (gone == NULL)
+        break;
+      release(gone);
+    }
+}
+
+/* --- the keys ------------------------------------------------------------ */
+
+typedef struct {
+  unsigned id;                        /* the reader's terminal */
+  int      back;                      /* a key given back, or -1 */
+  bool     escaped;
+  _kernel_oserror *error;             /* OS_ReadC's: the terminal has gone */
+} keys_t;
+
+/* A key, waiting for it: false on an error, which is kept to be given to
+ * the reader (a task window's terminal whose window has gone: its command
+ * line ends at an error from OS_ReadLine, Desktop.TaskWindow c.cli). */
+static bool read_c(keys_t *k, int *c)
+{
+  long r0 = 0, flags = 0;
+
+  if (k->error != NULL)
+    return false;
+  if (k->back >= 0) {
+    *c = k->back;
+    k->back = -1;
+    return true;
+  }
+  if ((k->error = _swix(OS_ReadC, _OUT(0) | _OUT(_FLAGS), &r0, &flags)) != NULL)
+    return false;
+  if ((flags & CARRY) != 0) {
+    k->escaped = true;
+    *c = KEY_ESC;
+    return true;
+  }
+  *c = (int)(r0 & 0xFF);
+  return true;
+}
+
+/* Whether a key is waiting at the reader's terminal: the rest of a
+ * sequence is, since a terminal sends one all at once. */
+static bool waiting(const keys_t *k)
+{
+  long ready = 0;
+
+  if (k->back >= 0)
+    return true;
+  return _swix(OS_Terminal, _INR(0, 1) | _OUT(0), 6L, (long)k->id, &ready) == NULL &&
+         ready != 0;
+}
+
+/* After ESC (not the escape condition): an xterm's key (ESC [ or ESC O,
+ * numbers and semicolons, and a final letter or ~), as one of the codes
+ * above; or the ESC alone, with what came after it given back. */
+static int escape_sequence(keys_t *k)
+{
+  int c = 0, number = 0;
+
+  if (!waiting(k) || !read_c(k, &c) || k->escaped)
+    return KEY_ESC;
+  if (c != '[' && c != 'O') {
+    k->back = c;
+    return KEY_ESC;
+  }
+  for (unsigned i = 0; i < 8; i++) {
+    if (!waiting(k) || !read_c(k, &c) || k->escaped)
+      return KEY_IGNORE;
+    if (c >= '0' && c <= '9') {
+      number = number * 10 + (c - '0');
+      continue;
+    }
+    if (c == ';') {
+      number = 0;                     /* a modifier follows: the key is the first */
+      continue;
+    }
+    break;
+  }
+  switch (c) {
+  case 'A': return KEY_UP;
+  case 'B': return KEY_DOWN;
+  case 'C': return KEY_RIGHT;
+  case 'D': return KEY_LEFT;
+  case 'H': return KEY_HOME;
+  case 'F': return KEY_COPY;
+  case '~':
+    if (number == 1 || number == 7)
+      return KEY_HOME;
+    if (number == 4 || number == 8)
+      return KEY_COPY;
+    if (number == 3)
+      return KEY_DELETE_HERE;
+    return KEY_IGNORE;
+  default:
+    return KEY_IGNORE;
+  }
+}
+
+/* After a null: the cursor keys and Copy as a null and the key's own code
+ * (&8B to &8F, with Shift or Ctrl &9B to &AF), which is how they are read
+ * while the desktop's *FX 4,2 and 221 to 228,2 are in force (Desktop.Wimp
+ * c.keys) should the Wimp put them in while the line is read; anything
+ * else is the null, with what came after it given back. */
+static int null_then(keys_t *k)
+{
+  static const int key[5] = { KEY_COPY, KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_UP };
+  int              c = 0;
+
+  /* The kernel puts the pair in together (Kernel c.keyboard), and the
+   * second half may be in its soft key buffer, which is not looked at for
+   * a key waiting: so it is read without asking. */
+  if (!read_c(k, &c) || k->escaped)
+    return 0;
+  if (c >= 0x80 && (c & 0x40) == 0 && (c & 0x0F) >= 0x0B)
+    return key[(c & 0x0F) - 0x0B];
+  k->back = c;
+  return 0;
+}
+
+/* --- the line ------------------------------------------------------------ */
+
+static void write_vdu(void *cookie, uint8_t c)
+{
+  (void)cookie;
+  (void)_swix(OS_WriteC, _IN(0), (long)c);
+}
+
+/* Whether the reader's terminal reads a line, echoing it: its modes, as a
+ * program's tcgetattr reads them (OS_Descriptor 16); cooked and echoing
+ * where it cannot say, as the kernel's own terminal is. */
+static bool cooked_and_echoing(void)
+{
+  uint8_t  modes[36];
+  uint32_t lflag;
+
+  if (_swix(OS_Descriptor, _INR(0, 3), 16L, 0L, 0L, modes) != NULL)
+    return true;
+  memcpy(&lflag, modes + TERMIOS_LFLAG, 4);
+  return (lflag & LFLAG_ICANON) != 0 && (lflag & LFLAG_ECHO) != 0;
+}
+
+/* Up and Down: the line `to' lines before the newest, -1 the one being
+ * typed (kept in draft while the history is looked through). */
+static void recall(unsigned id, le_line_t *l, int *back, int to, uint8_t *draft,
+                   uint32_t *draft_n)
+{
+  uint32_t was;
+
+  if (to < -1 || draft == NULL)
+    return;
+  if (to >= 0) {
+    /* Looked for before anything is drawn: past the oldest, nothing moves. */
+    bool there;
+
+    lock();
+    there = (uint32_t)to < histories[id].count;
+    unlock();
+    if (!there)
+      return;
+  }
+  if (*back == -1) {
+    memcpy(draft, l->buffer, l->length);
+    *draft_n = l->length;
+  }
+  was = le_replace_begin(l);
+  if (to < 0 || !history_get(id, (uint32_t)to, l)) {
+    memcpy(l->buffer, draft, *draft_n);
+    l->length = *draft_n;
+  }
+  le_replace_end(l, was);
+  *back = to;
+}
+
+int le_readline(_kernel_swi_regs *r, void *pw)
+{
+  uint8_t  *buffer = (uint8_t *)(uintptr_t)r->r[0];
+  uint32_t  room = (uint32_t)r->r[1];
+  uint32_t  lowest = (uint32_t)r->r[2] & 0xFF, highest = (uint32_t)r->r[3] & 0xFF;
+  uint32_t  options = (uint32_t)r->r[4];
+  long      id = 0, serial = 0, keys_were = 0;
+  uint32_t  limit, draft_n = 0;
+  uint8_t  *draft;
+  int       back = -1;
+  bool      ended = false, end_of_input = false;
+  keys_t    k = { 0, -1, false, NULL };
+  le_line_t l;
+
+  (void)pw;
+  if ((options & READLINE_ECHO_WITH) != 0 || buffer == NULL || r->r[1] < 0 ||
+      (unsigned long)r->r[1] > 0xFFFFFFFEul || !cooked_and_echoing())
+    return VECTOR_PASSON;
+  if (_swix(OS_Terminal, _IN(0) | _OUTR(0, 1), 9L, &id, &serial) != NULL || id < 0 ||
+      (unsigned long)id >= TERMINALS)
+    return VECTOR_PASSON;
+  k.id = (unsigned)id;
+  limit = history_limit();
+  history_ready(k.id, (uint32_t)serial, limit);
+  /* With no draft the history is not looked through. */
+  draft = claim(room + 1);
+  le_line_start(&l, buffer, room, alphabet_utf8(), write_vdu, NULL);
+  /* The console's cursor keys return their codes while the line is read;
+   * a window's come as codes already. */
+  if (k.id == 0)
+    (void)_swix(OS_Byte, _INR(0, 1) | _OUT(1), 4L, 1L, &keys_were);
+  while (!ended) {
+    int c = 0;
+
+    if (!read_c(&k, &c) || k.escaped)
+      break;
+    if (c == KEY_ESC)
+      c = escape_sequence(&k);
+    else if (c == 0)
+      c = null_then(&k);
+    if (k.escaped || k.error != NULL)
+      break;
+    switch (c) {
+    case KEY_RETURN:
+    case KEY_LINE_FEED:
+      le_end(&l);
+      buffer[l.length] = KEY_RETURN;
+      if ((options & READLINE_QUIET) == 0)
+        history_add(k.id, (uint32_t)serial, limit, buffer, l.length);
+      (void)_swix(OS_NewLine, 0);
+      ended = true;
+      continue;
+    case KEY_EOF:
+      if (l.length == 0 && (KEY_EOF < lowest || KEY_EOF > highest)) {
+        buffer[0] = KEY_RETURN;
+        end_of_input = ended = true;
+        continue;
+      }
+      break;
+    case KEY_LEFT:
+      le_left(&l);
+      continue;
+    case KEY_RIGHT:
+      le_right(&l);
+      continue;
+    case KEY_UP:
+      recall(k.id, &l, &back, back + 1, draft, &draft_n);
+      continue;
+    case KEY_DOWN:
+      recall(k.id, &l, &back, back - 1, draft, &draft_n);
+      continue;
+    case KEY_HOME:
+    case KEY_START:
+      le_home(&l);
+      continue;
+    case KEY_COPY:
+    case KEY_END:
+      le_end(&l);
+      continue;
+    case KEY_BACKSPACE:
+    case KEY_DELETE:
+      le_delete_left(&l);
+      continue;
+    case KEY_DELETE_HERE:
+      le_delete_here(&l);
+      continue;
+    case KEY_KILL_LINE:
+      le_kill_line(&l);
+      continue;
+    case KEY_KILL_END:
+      le_kill_end(&l);
+      continue;
+    case KEY_IGNORE:
+      continue;
+    default:
+      break;
+    }
+    {
+      uint8_t  unit[4];
+      uint32_t n = 1;
+      bool     in_range;
+
+      unit[0] = (uint8_t)c;
+      /* A UTF-8 character's lead byte: the rest of it with it, so the line
+       * never holds half of one. */
+      if (l.utf8 && c >= 0xC2 && c <= 0xF4) {
+        uint32_t want = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+
+        while (n < want) {
+          int more = 0;
+
+          if (!read_c(&k, &more) || k.escaped)
+            break;
+          if ((more & 0xC0) != 0x80) {
+            k.back = more;
+            break;
+          }
+          unit[n++] = (uint8_t)more;
+        }
+        if (k.escaped || k.error != NULL)
+          break;
+      }
+      in_range = true;
+      for (uint32_t i = 0; i < n; i++)
+        if (unit[i] < lowest || unit[i] > highest)
+          in_range = false;
+      if (in_range) {
+        if (!le_insert(&l, unit, n))
+          (void)_swix(OS_WriteC, _IN(0), (long)KEY_BELL);
+      } else if ((options & READLINE_QUIET) == 0 && l.cursor == l.length && c != KEY_ESC &&
+                 c < 0x80) {
+        /* Echoed as the OS's own line reading echoes it. */
+        for (uint32_t i = 0; i < n; i++)
+          (void)_swix(OS_WriteC, _IN(0), (long)unit[i]);
+      }
+    }
+  }
+  if (k.id == 0)
+    (void)_swix(OS_Byte, _INR(0, 1), 4L, keys_were);
+  release(draft);
+  if (k.error != NULL) {
+    r->r[0] = (long)(uintptr_t)k.error;
+    return VECTOR_CLAIM_FLAGS(1u << 28);   /* V: OS_ReadLine's error */
+  }
+  r->r[1] = end_of_input ? -1L : (long)l.length;
+  return VECTOR_CLAIM_FLAGS(k.escaped ? CARRY : 0u);
+}
+
+/* --- the module ---------------------------------------------------------- */
+
+_kernel_oserror *le_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  private_word = pw;
+  memset(histories, 0, sizeof histories);
+  return _swix(OS_Claim, _INR(0, 2), (long)VECTOR_READLINE, le_readline_entry, pw);
+}
+
+_kernel_oserror *le_final(int fatal, int podule_base, void *pw)
+{
+  (void)fatal;
+  (void)podule_base;
+  (void)_swix(OS_Release, _INR(0, 2), (long)VECTOR_READLINE, le_readline_entry, pw);
+  history_free_all();
+  return NULL;
+}

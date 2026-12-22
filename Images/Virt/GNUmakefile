@@ -54,7 +54,8 @@ MODS := \
   Desktop/TaskWindow:TaskWindow Desktop/Filer:Filer Desktop/FilerSWIs:FilerSWIs Desktop/FilerAct:FilerAct Desktop/Bin:Bin \
   FileSys/ResFiler:ResFiler Desktop/Switcher:Switcher Desktop/Pinboard:Pinboard Desktop/WindowScroll:WindowScroll \
   Desktop/ShellCLI:ShellCLI Video/UserI/Display:Display Video/UserI/Picker:ColourPicker Desktop/Notify:Notify Desktop/AI:AI \
-  Desktop/Desktop:Desktop Kernel/test:TestLegacy Kernel/test:TestSMP Desktop/CrashRep:CrashReports
+  Desktop/Desktop:Desktop Kernel/test:TestLegacy Kernel/test:TestSMP Desktop/CrashRep:CrashReports \
+  Utilities/LineEditor:LineEditor
 
 MODDIRS  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m))))
 MODULES  := $(foreach m,$(MODS),$(S)/$(word 1,$(subst :, ,$(m)))/$(WORK)/$(word 2,$(subst :, ,$(m))))
