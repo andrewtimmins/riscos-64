@@ -204,10 +204,10 @@ static void machine(ns_model_t *m)
   m->wifi_channel = 36;
   m->wifi_rate = 720;
   m->nnets = 4;
-  m->nets[0] = (ns_net_t){ "Timmins-5G", -48, 36, "WPA2", false, true, true };
-  m->nets[1] = (ns_net_t){ "Timmins", -60, 6, "WPA2", false, true, false };
-  m->nets[2] = (ns_net_t){ "BTWi-fi", -70, 11, "Open", true, false, false };
-  m->nets[3] = (ns_net_t){ "Neighbour-2G", -82, 1, "WPA2", false, false, false };
+  m->nets[0] = (ns_net_t){ "Timmins-5G", -48, 36, "WPA2", false, true, true, true, true };
+  m->nets[1] = (ns_net_t){ "Timmins", -60, 6, "WPA2", false, true, false, false, true };
+  m->nets[2] = (ns_net_t){ "BTWi-fi", -70, 11, "Open", true, false, false, false, true };
+  m->nets[3] = (ns_net_t){ "Neighbour-2G", -82, 1, "WPA2", false, false, false, false, true };
   m->net_selected = -1;
   m->nknown = 2;
   m->known[0] = (ns_known_t){ "Timmins-5G", 1000, 1, "andy" };
