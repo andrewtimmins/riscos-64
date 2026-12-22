@@ -24,11 +24,12 @@
  * module's chunk, the filters sorted as the Internet module expects.
  *
  * The controller is HAL_NetControllerInfo's (entry 150: HAL_BCM2712 c.rp1),
- * which also gives the board's address from the firmware.  Nothing is
- * interrupt driven yet: a ticker every centisecond, in the kernel's timer
- * thread, takes received frames from the ring (512 of them, so up to
- * 51,200 frames a second) and reclaims sent ones; every half second it
- * looks at the PHY.  News (the link coming and going) is logged from a
+ * which also gives the board's address from the firmware.  Frames come
+ * in by RP1 line 6 where the HAL routes it (512 in the ring); a ticker in
+ * the kernel's timer thread polls the ring as well, every centisecond
+ * until that interrupt has been seen (or once it stops) and while frames
+ * are being sent, every tenth of a second otherwise (retick); every 50
+ * polls it looks at the PHY.  News (the link coming and going) is logged from a
  * callback. */
 
 #include <stdarg.h>
@@ -82,6 +83,12 @@ static bool          started, ticking, reporting, announced;
  * each poll finds are told to the kernel (OS_Interrupts 0, h.irqwork),
  * which says once in the log that the interrupt never came. */
 #define HAL_DEVICE_NONE 0xFFFFFFFFu
+/* Claimed SMP-safe (Doc.Interface.Interrupts, 22/12/2026): the handler
+ * runs in its CPU's device interrupt thread without the RISC OS lock, as
+ * the ticker's drain already did.  Claimed without it, each frame's
+ * interrupt took the RISC OS lock in the legacy interrupt thread: 500 a
+ * second on the Pi 5 under rd traffic, against everything legacy. */
+#define CDV_SMP         (1L << 30)
 static long          irq_device = -1;
 static bool          irq_claimed;
 static uint32_t      irq_count, tick_count, irq_bits;
@@ -89,6 +96,18 @@ static uint32_t      irq_passed, irq_empty, irq_again, fallbacks;
 static uint32_t      tick_irqs;          /* irq_count at the ticker's last poll */
 static uint32_t      tick_found;         /* frames the ticker found with interrupts working */
 static bool          fallback;           /* interrupts stopped: polled every centisecond */
+/* The ticker's period (22/12/2026): every centisecond while it is needed
+ * that often (no interrupt seen yet, fallen back to polling, or frames
+ * sent in the last second, for gem_hw_tx_tick's net under a burst), and
+ * every tenth otherwise, when the tenth's poll is all it did anyway.  At
+ * 1 cs on an idle Pi 5 it woke CPU 0's timer thread 100 times a second
+ * for one register read with nothing queued. */
+#define TICK_FAST_CS   1L
+#define TICK_SLOW_CS   10L
+#define QUIET_TICKS    100u              /* fast ticks without a frame sent, then slow */
+static long          tick_cs;            /* the period it has now, 0 when not ticking */
+static uint32_t      tick_tx_seen, quiet_ticks;
+static uint32_t      slowdowns;          /* times it went to every tenth */
 static volatile int  poll_busy, poll_again;
 
 /* One drain at a time: the interrupt and the ticker may be on different
@@ -249,13 +268,43 @@ _kernel_oserror *gem_report(_kernel_swi_regs *r, void *pw)
   return NULL;
 }
 
+/* The ticker's period for what it has to do now, from the ticker itself
+ * (OS_RemoveTickerEvent lets a routine remove itself, Kernel c.ticker;
+ * the new one counts from this one's time, h.tickerdue). */
+static void retick(void *pw)
+{
+  uint32_t sent = hw.stats.st_tx_frames;
+  bool     fast_needed = !irq_claimed || irq_count == 0 || fallback;
+  long     want;
+
+  if (sent != tick_tx_seen || hw.tx_queued != 0) {
+    tick_tx_seen = sent;
+    quiet_ticks = 0;
+  } else if (quiet_ticks < QUIET_TICKS)
+    quiet_ticks++;
+  want = fast_needed || quiet_ticks < QUIET_TICKS ? TICK_FAST_CS : TICK_SLOW_CS;
+  if (want == tick_cs || !ticking)
+    return;
+  (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), gem_tick_entry, pw);
+  if (_swix(OS_CallEvery, _INR(0, 2), want - 1L, gem_tick_entry, pw) == NULL) {
+    if (want == TICK_SLOW_CS)
+      slowdowns++;
+    tick_cs = want;
+  } else if (_swix(OS_CallEvery, _INR(0, 2), tick_cs - 1L, gem_tick_entry, pw) != NULL) {
+    ticking = false;
+    tick_cs = 0;
+  }
+}
+
 _kernel_oserror *gem_tick(_kernel_swi_regs *r, void *pw);
 _kernel_oserror *gem_tick(_kernel_swi_regs *r, void *pw)
 {
   (void)r;
   tick_count++;
-  if (irq_claimed && irq_count != 0 && !fallback && tick_count % 10u != 0) {
+  if (tick_cs == TICK_FAST_CS && irq_claimed && irq_count != 0 && !fallback &&
+      tick_count % 10u != 0) {
     gem_hw_tx_tick(&hw);
+    retick(pw);
     return NULL;
   }
   {
@@ -291,6 +340,7 @@ _kernel_oserror *gem_tick(_kernel_swi_regs *r, void *pw)
       reporting = _swix(OS_AddCallBack, _INR(0, 1), gem_report_entry, pw) == NULL;
     }
   }
+  retick(pw);
   return NULL;
 }
 
@@ -458,6 +508,8 @@ _kernel_oserror *gem_command(const char *arg, int argc, int cmd_no, void *pw)
           "%u times, by the ticker %u; frames received found by the ticker %u",
           (unsigned)hw.tx_armed, (unsigned)hw.tx_irq_starts, (unsigned)hw.tx_tick_starts,
           (unsigned)tick_found);
+  gem_say("ge0: ticker every %ld cs now (%u ticks; every tenth after a quiet second, %u times)",
+          tick_cs, (unsigned)tick_count, (unsigned)slowdowns);
   return NULL;
 }
 
@@ -514,10 +566,13 @@ _kernel_oserror *gem_init(const char *tail, int podule, void *pw)
   dib.dib_inquire = INQ_MULTICAST | INQ_HWADDRVALID | INQ_HASSTATS;
   started = true;
   announced = false;
-  if (_swix(OS_CallEvery, _INR(0, 2), 0L, gem_tick_entry, pw) == NULL)
+  if (_swix(OS_CallEvery, _INR(0, 2), TICK_FAST_CS - 1L, gem_tick_entry, pw) == NULL) {
     ticking = true;
+    tick_cs = TICK_FAST_CS;
+  }
   if (info.device != HAL_DEVICE_NONE &&
-      _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.device, gem_irq_entry, pw) == NULL) {
+      _swix(OS_ClaimDeviceVector, _INR(0, 2), (long)info.device | CDV_SMP, gem_irq_entry,
+            pw) == NULL) {
     irq_device = (long)info.device;
     irq_claimed = true;
     (void)irq_work((unsigned)irq_device, 0, "EtherGEM");   /* named for *Interrupts */
@@ -542,12 +597,13 @@ _kernel_oserror *gem_final(int fatal, int podule, void *pw)
   if (irq_claimed) {
     gem_hw_irq(&hw, false);
     (void)_swix(OS_Hardware, _IN(0) | _INR(8, 9), irq_device, 0L, 2L);     /* HAL_IRQDisable */
-    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), irq_device, gem_irq_entry, pw);
+    (void)_swix(OS_ReleaseDeviceVector, _INR(0, 2), irq_device | CDV_SMP, gem_irq_entry, pw);
     irq_claimed = false;
   }
   if (ticking)
     (void)_swix(OS_RemoveTickerEvent, _INR(0, 1), gem_tick_entry, pw);
   ticking = false;
+  tick_cs = 0;
   if (reporting)
     (void)_swix(OS_RemoveCallBack, _INR(0, 1), gem_report_entry, pw);
   reporting = false;
