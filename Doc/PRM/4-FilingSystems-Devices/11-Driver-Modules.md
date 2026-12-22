@@ -178,7 +178,7 @@ they return "not supported".
 
 `*NVMeReset` (the NVMe module, **New**) does the same on demand and
 then resets the controller; the NVMe module does it by itself when a
-drive stops answering (up to 3 tries, at most 4 times an hour).
+drive stops answering (up to 3 tries, at most 12 times an hour).
 
 Source: `Sources/HWSupport/PCI/c/swis`, `c/memory`.
 
