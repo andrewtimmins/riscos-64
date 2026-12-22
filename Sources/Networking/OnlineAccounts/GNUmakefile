@@ -30,7 +30,7 @@ WEBDAV    := ../WebDAV
 CLOUDFS   := ../CloudFS
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module providers oauth signin store tokens
+SOURCES   := module providers oauth signin store tokens ask
 OBJECTS   := $(OBJ)/OnlineAccountsHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \
              $(OBJ)/dav_http.o $(OBJ)/cloud_json.o $(OBJ)/resources.s.o
 
@@ -41,7 +41,7 @@ CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(MBEDTLS)/riscos64 -
 LIBRARIES := $(MBEDTLS)/$(WORK)/libmbedtls.a $(KERNELLIB)/$(WORK)/libkernellib.a
 HEADERS   := $(OBJ)/OnlineAccountsHdr.h h/oa $(WEBDAV)/h/dav $(CLOUDFS)/h/cloud
 
-.PHONY: all headers libraries tools clean test oaswis FORCE
+.PHONY: all headers libraries tools clean test oaswis tests FORCE
 .SECONDARY:
 
 all: $(WORK)/OnlineAccounts
@@ -81,8 +81,21 @@ $(OBJ)/dav_%.o: $(WEBDAV)/c/% $(HEADERS) | libraries headers
 $(OBJ)/cloud_%.o: $(CLOUDFS)/c/% $(HEADERS) | libraries headers
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# The desktop task (c.task): a program on CLib in the module's ResourceFS,
+# started with each desktop (*Desktop_OnlineAccounts), as AcornURI's is.
+$(OBJ)/sdk/task.o: c/task $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/OATask.elf: $(OBJ)/sdk/task.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $<
+
+$(WORK)/OATask,e1f: $(WORK)/OATask.elf
+	$(CROSS)strip -o $@ $<
+
 RES_NAME  := OnlineAccounts
 RES_FILES := Messages
+RES_EXTRA := $(WORK)/OATask,e1f Resources.OnlineAccounts.OATask
 include $(TOOLS)/mk/resources.mk
 
 $(WORK)/OnlineAccounts.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
@@ -102,6 +115,18 @@ $(OBJ)/sdk/oaswis.o: test/c/oaswis $(SDK_LIBS)
 $(WORK)/oaswis,e1f: $(OBJ)/sdk/oaswis.o $(SDK_LIBS)
 	$(CC) $(SDK_LDFLAGS) -o $(WORK)/oaswis.elf $<
 	$(CROSS)strip -o $@ $(WORK)/oaswis.elf
+
+# oaapp (a third-party program on <oauth.h>) and fakebrowser (a stand-in
+# browser for AcornURI's http:), test/c, for QEMU and boards; not in the ROM.
+tests: oaswis $(WORK)/oaapp,e1f $(WORK)/fakebrowser,e1f
+
+$(OBJ)/sdk/%.o: test/c/% $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/%,e1f: $(OBJ)/sdk/%.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $(WORK)/$*.elf $<
+	$(CROSS)strip -o $@ $(WORK)/$*.elf
 
 -include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 

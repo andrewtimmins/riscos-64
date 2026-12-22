@@ -1,0 +1,421 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* ask.c: the module's side of its desktop task (c.task; Doc.Plans.
+ * OnlineAccounts 3.3, 3.8): the consent box, the device code window and
+ * Message_OnlineAccounts, as AcornURI's module and task share the work.
+ *
+ * A request goes on a list for one desktop session (the person whose
+ * account it is, when they have a desktop with the task in it, else the
+ * desktop on the screen, desktopoffer_route_session); that session's task
+ * is woken through its poll word (one word per session, in the RMA, so
+ * the task can read it); the task takes it with OnlineAccounts_Task 1 and
+ * answers with 2.  A consent waits for the answer on the caller's thread
+ * (two minutes at most), which then writes the keyring (it is the
+ * caller's); nothing of the keyring passes to the task.  No task in any
+ * desktop: the caller is told at once (error 3, as before the box).
+ *
+ * OnlineAccounts_Task (&835FF, private):
+ *   0 hello: -> R0 the session's poll word (the task is counted)
+ *   1 next: R1 buffer, R2 size -> R0 request (0 none), R1 kind, R3 the
+ *     window to close (ASK_CLOSE) or the reason (ASK_MESSAGE), R4 the
+ *     account, R5 the uid; the buffer four strings, each zero-ended
+ *     (consent: program, provider, account, what for; device code:
+ *     provider, address, code)
+ *   2 answer: R1 request, R2 ASK_ALLOW | ASK_REMEMBER, or ASK_CANCELLED
+ *   3 goodbye: the task is ending; its requests are answered "no desktop"
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "desktopoffer.h"
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "swis.h"
+#include "threads.h"
+#include "time.h"
+
+#define OA_MODULE
+#include "oa.h"
+
+#define REQS       24
+#define TEXTS      4
+#define TEXT       320
+#define WAIT_S     120
+
+typedef struct {
+  uint32_t id;                        /* 0 a free slot */
+  int      kind;
+  uint32_t session;
+  bool     taken, answered;
+  unsigned answer;
+  uint32_t window;                    /* ASK_CLOSE: the device request it closes */
+  int      reason;                    /* ASK_MESSAGE */
+  uint32_t account, uid;
+  unsigned long made;                 /* a consent's waiter may be killed: freed after WAIT_S */
+  char     text[TEXTS][TEXT];
+} req_t;
+
+typedef struct {
+  bool     alive;
+  uint32_t session, uid;
+} task_t;
+
+static req_t              reqs[REQS];
+static task_t             tasks[DESKTOPOFFER_SESSIONS];
+static desktopoffer_t     offer;
+static volatile uint32_t *pollwords;   /* RMA, a word a session slot */
+static uint32_t           next_id = 1;
+static mtx_t              lock;
+static cnd_t              answered;
+static bool               made;
+
+static const char start_command[] = "Desktop_OnlineAccounts";
+
+void ask_init(void)
+{
+  void *w = NULL;
+
+  mtx_init(&lock, mtx_plain);
+  cnd_init(&answered);
+  made = true;
+  if (_swix(OS_Module, _IN(0) | _IN(3) | _OUT(2), 6L, (long)(4 * DESKTOPOFFER_SESSIONS), &w) == NULL &&
+      w != NULL) {
+    pollwords = w;
+    memset(w, 0, 4 * DESKTOPOFFER_SESSIONS);
+  }
+}
+
+void ask_final(void)
+{
+  if (!made)
+    return;
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < REQS; i++)
+    if (reqs[i].id != 0 && reqs[i].kind == ASK_CONSENT && !reqs[i].answered) {
+      reqs[i].answered = true;
+      reqs[i].answer = 0;
+    }
+  cnd_broadcast(&answered);
+  mtx_unlock(&lock);
+  /* The poll words are left in the RMA (32 bytes): a task still polling
+   * one must not read freed memory.  ASK_GONE in each tells the task the
+   * module has gone, and it quits (c.task). */
+  if (pollwords != NULL)
+    for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+      __atomic_store_n(&pollwords[i], ASK_GONE, __ATOMIC_RELEASE);
+  pollwords = NULL;
+}
+
+/* With the lock: the slot of a session's poll word. */
+static unsigned slot_of(uint32_t session)
+{
+  return (unsigned)(desktopoffer_slot(&offer, session) - offer.state);
+}
+
+static void wake(uint32_t session)
+{
+  if (pollwords != NULL)
+    __atomic_store_n(&pollwords[slot_of(session)], 1u, __ATOMIC_RELEASE);
+}
+
+/* With the lock: the session to show something of uid's in, or false:
+ * the person's own desktop with the task, else the one on the screen. */
+static bool session_for(uint32_t uid, uint32_t *session)
+{
+  uint32_t route = desktopoffer_route_session();
+
+  for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+    if (tasks[i].alive && tasks[i].uid == uid) {
+      *session = tasks[i].session;
+      return true;
+    }
+  for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+    if (tasks[i].alive && tasks[i].session == route) {
+      *session = route;
+      return true;
+    }
+  return false;
+}
+
+/* With the lock: a free request, made, or NULL. */
+static req_t *new_req(int kind, uint32_t session)
+{
+  for (unsigned i = 0; i < REQS; i++)
+    if (reqs[i].id != 0 && reqs[i].kind == ASK_CONSENT && oa_now_cs() - reqs[i].made > (WAIT_S + 10) * 100ul)
+      reqs[i].id = 0;                    /* nobody waits for it now */
+  for (unsigned i = 0; i < REQS; i++)
+    if (reqs[i].id == 0) {
+      req_t *q = &reqs[i];
+      memset(q, 0, sizeof *q);
+      q->id = next_id++;
+      if (next_id == 0)
+        next_id = 1;
+      q->kind = kind;
+      q->session = session;
+      q->made = oa_now_cs();
+      return q;
+    }
+  return NULL;
+}
+
+static req_t *find_req(uint32_t id)
+{
+  for (unsigned i = 0; i < REQS; i++)
+    if (reqs[i].id == id && id != 0)
+      return &reqs[i];
+  return NULL;
+}
+
+static void texts(req_t *q, const char *a, const char *b, const char *c, const char *d)
+{
+  const char *t[TEXTS] = { a, b, c, d };
+
+  for (int i = 0; i < TEXTS; i++)
+    snprintf(q->text[i], TEXT, "%s", t[i] != NULL ? t[i] : "");
+}
+
+bool ask_consent(const char *app, const char *provider, const char *address, const char *what, unsigned *answer)
+{
+  req_t          *q;
+  uint32_t        session = 0, id;
+  struct timespec until;
+  bool            got = false;
+
+  if (!made)
+    return false;
+  (void)timespec_get(&until, TIME_UTC);
+  until.tv_sec += WAIT_S;
+  mtx_lock(&lock);
+  if (!session_for(oa_caller_uid(), &session) || (q = new_req(ASK_CONSENT, session)) == NULL) {
+    mtx_unlock(&lock);
+    return false;
+  }
+  texts(q, app, provider, address, what);
+  id = q->id;
+  wake(session);
+  oa_log("OnlineAccounts: asking whether %s may use %s (%s) for %s", app, provider, address, what);
+  for (;;) {
+    q = find_req(id);
+    if (q == NULL || q->answered)
+      break;
+    /* timed out, or ended (a *Kill wakes the wait with an error) */
+    if (cnd_timedwait(&answered, &lock, &until) != thrd_success)
+      break;
+  }
+  q = find_req(id);
+  if (q != NULL) {
+    if (q->answered && q->answer != ~0u) {
+      *answer = q->answer;
+      got = true;
+    } else if (q->taken) {
+      /* no answer in time: the box is put away */
+      req_t *c = new_req(ASK_CLOSE, q->session);
+      if (c != NULL) {
+        c->window = id;
+        wake(c->session);
+      }
+    }
+    q->id = 0;
+  }
+  mtx_unlock(&lock);
+  if (!got)
+    oa_log("OnlineAccounts: no answer about %s", app);
+  return got;
+}
+
+uint32_t ask_device(const char *provider, const char *url, const char *code)
+{
+  req_t   *q;
+  uint32_t session = 0, id = 0;
+
+  if (!made)
+    return 0;
+  mtx_lock(&lock);
+  if (session_for(oa_caller_uid(), &session) && (q = new_req(ASK_DEVICE, session)) != NULL) {
+    texts(q, provider, url, code, "");
+    id = q->id;
+    wake(session);
+  }
+  mtx_unlock(&lock);
+  return id;
+}
+
+void ask_close(uint32_t window)
+{
+  req_t *q, *c;
+
+  if (!made || window == 0)
+    return;
+  mtx_lock(&lock);
+  if ((q = find_req(window)) != NULL) {
+    if (q->taken && (c = new_req(ASK_CLOSE, q->session)) != NULL) {
+      c->window = window;
+      wake(c->session);
+    }
+    q->id = 0;
+  }
+  mtx_unlock(&lock);
+}
+
+void ask_broadcast(int reason, uint32_t id, uint32_t uid)
+{
+  if (!made)
+    return;
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+    if (tasks[i].alive) {
+      req_t *q = new_req(ASK_MESSAGE, tasks[i].session);
+      if (q == NULL)
+        break;
+      q->reason = reason;
+      q->account = id;
+      q->uid = uid;
+      wake(q->session);
+    }
+  mtx_unlock(&lock);
+}
+
+/* With the lock: a session's task gone, and what it was showing. */
+static void gone(uint32_t session)
+{
+  for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+    if (tasks[i].alive && tasks[i].session == session)
+      tasks[i].alive = false;
+  for (unsigned i = 0; i < REQS; i++)
+    if (reqs[i].id != 0 && reqs[i].session == session) {
+      if (reqs[i].kind == ASK_CONSENT) {
+        reqs[i].answered = true;
+        reqs[i].answer = ~0u;            /* no answer: "consent needed" */
+      } else if (reqs[i].kind == ASK_DEVICE && reqs[i].taken)
+        reqs[i].taken = false;           /* nobody shows it now */
+      else if (reqs[i].kind != ASK_DEVICE)
+        reqs[i].id = 0;
+    }
+  cnd_broadcast(&answered);
+}
+
+_kernel_oserror *ask_swi(_kernel_swi_regs *r)
+{
+  uint32_t session = desktopoffer_caller_session();
+
+  if (!made)
+    return oa_error(OA_E_PROVIDER, "OAReason:Unknown reason code", NULL);
+  switch (r->r[0]) {
+  case 0: {
+    unsigned at = DESKTOPOFFER_SESSIONS;
+    mtx_lock(&lock);
+    for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS; i++)
+      if (tasks[i].alive && tasks[i].session == session)
+        at = i;
+    for (unsigned i = 0; i < DESKTOPOFFER_SESSIONS && at == DESKTOPOFFER_SESSIONS; i++)
+      if (!tasks[i].alive)
+        at = i;
+    if (at < DESKTOPOFFER_SESSIONS) {
+      tasks[at].alive = true;
+      tasks[at].session = session;
+      tasks[at].uid = oa_caller_uid();
+    }
+    r->r[0] = pollwords != NULL ? (long)(uintptr_t)&pollwords[slot_of(session)] : 0;
+    mtx_unlock(&lock);
+    oa_log("OnlineAccounts: the desktop task of session %u is ready", (unsigned)session);
+    return NULL;
+  }
+  case 1: {
+    char  *buf = (char *)r->r[1];
+    size_t size = (size_t)r->r[2], n = 0;
+    r->r[0] = 0;
+    mtx_lock(&lock);
+    for (unsigned i = 0; i < REQS; i++) {
+      req_t *q = &reqs[i];
+      if (q->id == 0 || q->taken || q->session != session)
+        continue;
+      if (buf != NULL)
+        for (int t = 0; t < TEXTS; t++) {
+          size_t k = strlen(q->text[t]) + 1;
+          if (n + k <= size) {
+            memcpy(buf + n, q->text[t], k);
+            n += k;
+          }
+        }
+      r->r[0] = (long)q->id;
+      r->r[1] = q->kind;
+      r->r[3] = q->kind == ASK_CLOSE ? (long)q->window : (long)q->reason;
+      r->r[4] = (long)q->account;
+      r->r[5] = (long)q->uid;
+      if (q->kind == ASK_CLOSE || q->kind == ASK_MESSAGE)
+        q->id = 0;                      /* nothing comes back for these */
+      else
+        q->taken = true;
+      break;
+    }
+    mtx_unlock(&lock);
+    return NULL;
+  }
+  case 2: {
+    req_t   *q;
+    uint32_t cancelled = 0;
+    mtx_lock(&lock);
+    if ((q = find_req((uint32_t)r->r[1])) != NULL && q->session == session) {
+      if (q->kind == ASK_CONSENT) {
+        q->answered = true;
+        q->answer = (unsigned)r->r[2] & (ASK_ALLOW | ASK_REMEMBER);
+      } else if (q->kind == ASK_DEVICE && ((unsigned)r->r[2] & ASK_CANCELLED) != 0) {
+        cancelled = q->id;
+        q->id = 0;
+      }
+    }
+    cnd_broadcast(&answered);
+    mtx_unlock(&lock);
+    if (cancelled != 0)
+      signin_refuse(cancelled);
+    return NULL;
+  }
+  case 3:
+    mtx_lock(&lock);
+    gone(session);
+    mtx_unlock(&lock);
+    return NULL;
+  }
+  return oa_error(OA_E_PROVIDER, "OAReason:Unknown reason code", NULL);
+}
+
+void ask_service(int service, _kernel_swi_regs *r)
+{
+  desktopoffer_service(&offer, service, r);
+  if (service == Service_StartWimp && desktopoffer_claim(&offer)) {
+    r->r[0] = (long)(uintptr_t)start_command;
+    r->r[1] = 0;
+  }
+}
+
+/* The task, as its !Run would start it, in the background (AcornURI's
+ * and WiFi's way). */
+_kernel_oserror *ask_start_task(void)
+{
+  struct {
+    uint32_t flags, group;
+    uint64_t mask, signals;
+  } attributes;
+
+  memset(&attributes, 0, sizeof attributes);
+  attributes.flags = 16u;
+  return _swix(OS_Process, _INR(0, 4), 1L, "Resources:$.Resources.OnlineAccounts.OATask", 2L, 0L, &attributes);
+}
