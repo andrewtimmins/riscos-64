@@ -60,6 +60,20 @@ $(OBJ)/%.o: c/% $(OBJ)/PerfTestHdr.h | libraries
 	@mkdir -p $(OBJ)
 	$(CC) $(CFLAGS) -x c -c -o $@ $<
 
+# *PerfTest Rows (c.rows) times the VDU's NEON rows, built from the VDU's
+# own source with SIMD_CFLAGS, against the C they replace.
+VDU := ../../Video/Render/VDU
+
+$(OBJ)/inc/rowsv.h: $(VDU)/h/rowsv
+	@mkdir -p $(OBJ)/inc
+	cp $< $@
+
+$(OBJ)/rows.o: c/rows $(OBJ)/inc/rowsv.h $(OBJ)/PerfTestHdr.h | libraries
+	$(CC) $(CFLAGS) -I$(OBJ)/inc -x c -c -o $@ $<
+
+$(OBJ)/rowsv.o: $(VDU)/c/rowsv $(OBJ)/inc/rowsv.h | libraries
+	$(CC) $(SIMD_CFLAGS) -I$(OBJ)/inc -I$(KERNELLIB)/$(WORK)/inc -x c -c -o $@ $<
+
 # The programs, on CLib (Tools.mk.sdk/mk).
 $(OBJ)/sdk/%.o: c/% $(OBJ)/PerfTestHdr.h $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
@@ -76,10 +90,10 @@ RES_FILES :=
 RES_EXTRA := $(WORK)/EditTask,e1f Resources.PerfTest.EditTask
 include $(TOOLS)/mk/resources.mk
 
-$(WORK)/PerfTest.elf: $(OBJ)/PerfTestHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o \
+$(WORK)/PerfTest.elf: $(OBJ)/PerfTestHdr.o $(OBJ)/module.o $(OBJ)/rows.o $(OBJ)/rowsv.o $(OBJ)/resources.s.o \
                    $(TOOLS)/mk/module.ld $(LIBRARIES)
 	$(LD) -pie --no-dynamic-linker -T $(TOOLS)/mk/module.ld -o $@ \
-	      $(OBJ)/PerfTestHdr.o $(OBJ)/module.o $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
+	      $(OBJ)/PerfTestHdr.o $(OBJ)/module.o $(OBJ)/rows.o $(OBJ)/rowsv.o $(OBJ)/resources.s.o $(LIBRARIES) $(LIBGCC)
 
 $(WORK)/PerfTest: $(WORK)/PerfTest.elf | tools
 	$(BIN)/modlink -o $@ $<
