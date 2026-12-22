@@ -39,20 +39,31 @@
 #include "security.h"
 
 #define CDV_SHARED  (1u << 31)
+#define CDV_SMP     (1u << 30)            /* the handler needs no RISC OS lock (Doc.Interface.Interrupts) */
+#define CDV_FLAGS   ((uint64_t)CDV_SHARED | CDV_SMP)
 #define MAX_DEVICES IRQ_DEVICES_MAX
 
 /* Hdr:NewErrors. */
 #define ErrorNumber_NaffDevNo    0x1A2
 #define ErrorNumber_BadDevVecRel 0x1A3
+#define ErrorNumber_DevVecNotSMP 0x594    /* RiscOS-64's own (Doc.Interface.Interrupts) */
+#define ErrorNumber_DevVecMixed  0x595
 
 typedef struct claimant {
   struct claimant *next;          /* the next older claim */
   uint64_t         handler, r12;
   bool             shared;
+  bool             smp;           /* called without the RISC OS lock (CDV_SMP) */
+  bool             gone;          /* released while a call was in progress */
+  uint32_t         busy;          /* calls of an SMP-safe handler in progress */
 } claimant_t;
 
-/* Guarded by the RISC OS lock: claims, releases and calls all hold it. */
+/* Claims and releases hold the RISC OS lock, and change the lists under
+ * claims_lock as well; legacy calls hold the RISC OS lock, SMP-safe calls
+ * claims_lock while they walk a list (never while a handler runs: a
+ * claimant's busy count keeps it from being freed meanwhile). */
 static claimant_t *claims[MAX_DEVICES];
+static spinlock_t  claims_lock = SPINLOCK_INIT;
 
 /* Each CPU's devices waiting for its legacy thread. */
 typedef struct {
@@ -64,11 +75,31 @@ typedef struct {
 } legacy_t;
 
 static legacy_t legacy[CPU_MAX];
+static legacy_t smp_cpus[CPU_MAX];        /* the same, for SMP-safe handlers */
 
 /* In the interrupt: mask the device, and hand it to this CPU's thread. */
 static int legacy_irq(int device, void *arg)
 {
   legacy_t *l = &legacy[cpu_self()->number];
+  uint64_t  state;
+  (void)arg;
+
+  hal_irq_disable(device);
+  state = spinlock_acquire(&l->lock);
+  l->pending[device / 64] |= 1ull << (device % 64);
+  if (l->waiting && l->thread != NULL) {
+    l->waiting = false;
+    sched_wake(l->thread);
+  }
+  spinlock_release(&l->lock, state);
+  return 1;
+}
+
+/* In the interrupt, for a device whose claims are SMP-safe: masked, and
+ * handed to this CPU's device interrupt thread. */
+static int smp_irq(int device, void *arg)
+{
+  legacy_t *l = &smp_cpus[cpu_self()->number];
   uint64_t  state;
   (void)arg;
 
@@ -145,6 +176,79 @@ static void legacy_thread(void *arg)
   }
 }
 
+/* A device's SMP-safe handlers, newest first, without the RISC OS lock
+ * and with interrupts on; whether one dealt with it. */
+static bool call_smp_handlers(int device)
+{
+  uint64_t    state = spinlock_acquire(&claims_lock);
+  claimant_t *c = claims[device];
+  bool        done = false;
+
+  while (c != NULL && c->smp && !done) {
+    uint64_t regs[10] = { 0 };
+    int      claimed;
+
+    c->busy++;
+    spinlock_release(&claims_lock, state);
+    regs[0] = (uint64_t)device;
+    claimed = claimant_entry(c->handler, c->r12, regs);
+    state = spinlock_acquire(&claims_lock);
+    c->busy--;
+    if (claimed || !c->shared)
+      done = true;
+    else
+      c = c->gone ? NULL : c->next;
+  }
+  spinlock_release(&claims_lock, state);
+  return done;
+}
+
+static void smp_thread(void *arg)
+{
+  legacy_t *l = arg;
+
+  thread_self()->no_wait = true;
+  for (;;) {
+    uint64_t daif, state;
+    int      device = -1;
+
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #0x3" : "=r"(daif) : : "memory");
+    state = spinlock_acquire(&l->lock);
+    for (unsigned w = 0; w < MAX_DEVICES / 64 && device < 0; w++)
+      if (l->pending[w] != 0) {
+        device = (int)(w * 64 + (unsigned)__builtin_ctzll(l->pending[w]));
+        l->pending[w] &= ~(1ull << (device % 64));
+      }
+    if (device < 0) {
+      thread_self()->state = THREAD_BLOCKED;
+      l->waiting = true;
+      spinlock_release(&l->lock, state);
+      sched_block();
+      __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+      continue;
+    }
+    spinlock_release(&l->lock, state);
+    __asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+    if (call_smp_handlers(device)) {
+      hal_irq_enable(device);
+      l->handled++;
+    } else {
+      klog("interrupts: no SMP-safe handler dealt with device %d on CPU %u; it stays masked",
+           device, cpu_self()->number);
+    }
+  }
+}
+
+bool devices_claim_is_smp(int device)
+{
+  return device >= 0 && device < MAX_DEVICES && claims[device] != NULL && claims[device]->smp;
+}
+
+uint64_t devices_smp_calls(unsigned n)
+{
+  return n < CPU_MAX ? __atomic_load_n(&smp_cpus[n].handled, __ATOMIC_RELAXED) : 0;
+}
+
 uint64_t devices_legacy_calls(unsigned n)
 {
   return n < CPU_MAX ? __atomic_load_n(&legacy[n].handled, __ATOMIC_RELAXED) : 0;
@@ -161,17 +265,20 @@ void devices_start(void)
     snprintf(name, sizeof name, "legacy interrupts %u", c);
     legacy[c].thread = thread_create(name, legacy_thread, &legacy[c], THREAD_PRIORITIES - 1,
                                      (int)c);
+    snprintf(name, sizeof name, "device interrupts %u", c);
+    smp_cpus[c].thread = thread_create(name, smp_thread, &smp_cpus[c], THREAD_PRIORITIES - 1,
+                                       (int)c);
     n++;
   }
   klog("interrupts: %u legacy interrupt threads, one on each CPU at the highest priority, "
        "for handlers claimed with OS_ClaimDeviceVector; each runs them holding the RISC OS "
-       "lock, with interrupts off", n);
+       "lock, with interrupts off; and %u device interrupt threads for handlers claimed "
+       "SMP-safe (R0 bit 30), which run them without it, with interrupts on", n, n);
 }
 
 static bool bad_device(uint64_t r0)
 {
-  return (r0 & ~(uint64_t)CDV_SHARED) >= (uint64_t)irq_max() ||
-         (r0 & ~(uint64_t)CDV_SHARED) >= MAX_DEVICES;
+  return (r0 & ~CDV_FLAGS) >= (uint64_t)irq_max() || (r0 & ~CDV_FLAGS) >= MAX_DEVICES;
 }
 
 /* A device's handler runs at EL1 with interrupts off, so only a module
@@ -198,37 +305,53 @@ static void note_owner(int device)
   irq_claim_title(device, title);
 }
 
-/* OS_ClaimDeviceVector: R0 device (bit 31: shared), R1 handler, R2 its
- * R12 (Kernel s.NewIRQs:285 to 320).  UNSAFE: under the RISC OS lock. */
+/* OS_ClaimDeviceVector: R0 device (bit 31: shared; bit 30: SMP-safe,
+ * Doc.Interface.Interrupts), R1 handler, R2 its R12 (Kernel
+ * s.NewIRQs:285 to 320).  UNSAFE: under the RISC OS lock. */
 const os_error_t *swi_claim_device_vector(swi_t *s)
 {
   claimant_t *c;
-  int         device = (int)(s->r[0] & ~(uint64_t)CDV_SHARED);
+  int         device = (int)(s->r[0] & ~CDV_FLAGS);
+  bool        smp = (s->r[0] & CDV_SMP) != 0;
+  uint64_t    state;
   const os_error_t *e = not_for_programs(s);
 
   if (e != NULL)
     return e;
   if (bad_device(s->r[0]))
     return kernel_error(ErrorNumber_NaffDevNo, "NaffDevNo:Bad device number");
+  if (smp && !module_code_is_smp_safe(s->r[1]))
+    return kernel_error(ErrorNumber_DevVecNotSMP,
+                        "DevVecNotSMP:Only a module declared SMP-safe may claim a device "
+                        "vector without the RISC OS lock");
+  if (claims[device] != NULL && claims[device]->smp != smp)
+    return kernel_error(ErrorNumber_DevVecMixed,
+                        "DevVecMixed:A device's handlers must all be SMP-safe, or none");
   c = system_heap_claim(sizeof *c);
   if (c == NULL)
     return kernel_error(0x1E3, "SysHeapFull:The area of memory reserved for the system heap is full");
   c->handler = s->r[1];
   c->r12 = s->r[2];
   c->shared = (s->r[0] & CDV_SHARED) != 0;
+  c->smp = smp;
+  c->gone = false;
+  c->busy = 0;
+  state = spinlock_acquire(&claims_lock);
   c->next = claims[device];
   claims[device] = c;
-  irq_set_handler(device, legacy_irq, NULL);
+  spinlock_release(&claims_lock, state);
+  irq_set_handler(device, smp ? smp_irq : legacy_irq, NULL);
   note_owner(device);
-  klog("interrupts: device %d claimed by a legacy handler at &%lX (R12 &%lX)%s", device,
-       (unsigned long)c->handler, (unsigned long)c->r12, c->shared ? ", shared" : "");
+  klog("interrupts: device %d claimed by %s handler at &%lX (R12 &%lX)%s", device,
+       smp ? "an SMP-safe" : "a legacy", (unsigned long)c->handler, (unsigned long)c->r12,
+       c->shared ? ", shared" : "");
   return NULL;
 }
 
 /* OS_ReleaseDeviceVector: the same R0 to R2 (Kernel s.NewIRQs:335 to 402). */
 const os_error_t *swi_release_device_vector(swi_t *s)
 {
-  int device = (int)(s->r[0] & ~(uint64_t)CDV_SHARED);
+  int device = (int)(s->r[0] & ~CDV_FLAGS);
   const os_error_t *e = not_for_programs(s);
 
   if (e != NULL)
@@ -238,7 +361,15 @@ const os_error_t *swi_release_device_vector(swi_t *s)
   for (claimant_t **p = &claims[device]; *p != NULL; p = &(*p)->next)
     if ((*p)->handler == s->r[1] && (*p)->r12 == s->r[2]) {
       claimant_t *gone = *p;
+      uint64_t    state = spinlock_acquire(&claims_lock);
+
       *p = gone->next;
+      gone->gone = true;
+      spinlock_release(&claims_lock, state);
+      /* An SMP-safe handler still running on another CPU finishes
+       * first, so that its module may free its workspace after this. */
+      while (__atomic_load_n(&gone->busy, __ATOMIC_ACQUIRE) != 0)
+        thread_yield();
       system_heap_free(gone);
       note_owner(device);
       klog("interrupts: device %d released by the legacy handler at &%lX", device,
