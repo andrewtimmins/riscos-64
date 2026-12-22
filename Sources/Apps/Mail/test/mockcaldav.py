@@ -96,7 +96,9 @@ class H(BaseHTTPRequestHandler):
 
     def authed(self):
         a = self.headers.get('Authorization', '')
-        if a == 'Basic ' + base64.b64encode(b'andy:secret').decode():
+        # andy for c.caldav's tests; test for c.calevent's (QEMU)
+        if a in ('Basic ' + base64.b64encode(b'andy:secret').decode(),
+                 'Basic ' + base64.b64encode(b'test:secret').decode()):
             return True
         self.body()
         self.send(401, 'no', 'text/plain', [('WWW-Authenticate', 'Basic realm="mock"')])
@@ -185,6 +187,9 @@ class H(BaseHTTPRequestHandler):
         etag = '"e%d"' % (serial[0] + 1)
         objs[p] = (etag, d)
         change(p)
+        m = re.search(r'^SUMMARY[^:]*:(.*)$', d, re.M)
+        print('PUT %s If-Match=%s If-None-Match=%s -> %d %s SUMMARY=%s' % (p, im, self.headers.get('If-None-Match'),
+              201 if new else 204, etag, m.group(1).strip() if m else ''), flush=True)
         self.send(201 if new else 204, '', headers=[('ETag', etag)])
 
     def do_DELETE(self):
@@ -198,6 +203,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(412, 'changed', 'text/plain')
         del objs[p]
         change(p)
+        print('DELETE %s If-Match=%s -> 204' % (p, im), flush=True)
         self.send(204)
 
 
