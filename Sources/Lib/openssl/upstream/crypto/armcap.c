@@ -104,6 +104,18 @@ static unsigned long getauxval(unsigned long key)
 #endif
 
 /*
+ * RiscOS-64 (riscos64/50-riscos64.conf defines OPENSSL_SYS_RISCOS64): the
+ * kernel gives AT_HWCAP and AT_HWCAP2 in the auxv, Linux's bits, and the
+ * CLib has getauxval.  Without this every program using libcrypto probed
+ * with SIGILL (eor3, SVE, xar, cntb, rndr), an undefined instruction
+ * logged by the kernel each time a process starts.
+ */
+#if defined(OPENSSL_SYS_RISCOS64)
+#include <sys/auxv.h>
+#define OSSL_IMPLEMENT_GETAUXVAL
+#endif
+
+/*
  * Android: according to https://developer.android.com/ndk/guides/cpu-features,
  * getauxval is supported starting with API level 18
  */
