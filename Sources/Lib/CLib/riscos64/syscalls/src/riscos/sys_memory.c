@@ -240,53 +240,31 @@ static long dont_need(unsigned long at, unsigned long length)
 
 /* memfd_create: a file in /dev/shm (RAMFS, in memory), made, unlinked and
  * given back, as shared anonymous memory is above: an object nobody can
- * name, as Linux's is.  MFD_CLOEXEC is honoured; MFD_ALLOW_SEALING is
- * honoured as far as recording seals (below) goes. */
-/* Seals (F_ADD_SEALS, F_GET_SEALS), kept here per descriptor of a memfd:
- * recorded and given back, as Linux does, not enforced by the kernel.
- * Clients seal their own buffers before passing them to a compositor;
- * foot treats a refused seal as fatal ("failed to seal SHM backing
- * memory file: Invalid argument", and Neovim's window went with it,
- * 23/11/2026).  A memfd made without MFD_ALLOW_SEALING has F_SEAL_SEAL,
- * as on Linux; any other file takes no seals (EINVAL). */
-#define SEALED_MAX 64
-static struct { int fd; unsigned seals; } sealed[SEALED_MAX];
-static volatile int sealed_lock;
-
-static void seal_note(long fd, unsigned seals)
+ * name, as Linux's is.  MFD_CLOEXEC is honoured, and so is
+ * MFD_ALLOW_SEALING: the kernel keeps the seals on the file and enforces
+ * them (OS_Descriptor 5, reasons 8 to 10; Kernel c.vfsfile), so every
+ * task with it open sees the same seals, as on Linux.  Without
+ * MFD_ALLOW_SEALING it starts with F_SEAL_SEAL. */
+static long seal_control(long fd, long how, long value, long *out)
 {
-	int free_at = -1;
+	long r[10], e;
 
-	while (__atomic_exchange_n(&sealed_lock, 1, __ATOMIC_ACQUIRE)) ;
-	for (int i = 0; i < SEALED_MAX; i++) {
-		if (sealed[i].fd == (int)fd + 1) { free_at = i; break; }
-		if (free_at < 0 && sealed[i].fd == 0) free_at = i;
-	}
-	if (free_at >= 0) { sealed[free_at].fd = (int)fd + 1; sealed[free_at].seals = seals; }
-	__atomic_store_n(&sealed_lock, 0, __ATOMIC_RELEASE);
+	__riscos_regs(r);
+	r[0] = 5; r[1] = fd; r[2] = how; r[3] = value;    /* OS_Descriptor 5, Control */
+	if ((e = __riscos_call(OS_Descriptor, r)) < 0) return e;
+	if (out) *out = r[0];
+	return 0;
 }
 
 hidden long __riscos_seals(long fd, long command, long argument)
 {
-	long answer = -EINVAL;
+	long seals = 0, e;
 
-	while (__atomic_exchange_n(&sealed_lock, 1, __ATOMIC_ACQUIRE)) ;
-	for (int i = 0; i < SEALED_MAX; i++)
-		if (sealed[i].fd == (int)fd + 1) {
-			if (command == F_GET_SEALS)
-				answer = (long)sealed[i].seals;
-			else if (sealed[i].seals & F_SEAL_SEAL)
-				answer = -EPERM;
-			else {
-				sealed[i].seals |= (unsigned)argument &
-				                   (F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE |
-				                    F_SEAL_FUTURE_WRITE);
-				answer = 0;
-			}
-			break;
-		}
-	__atomic_store_n(&sealed_lock, 0, __ATOMIC_RELEASE);
-	return answer;
+	if (command == F_GET_SEALS) {
+		if ((e = seal_control(fd, 8, 0, &seals)) < 0) return e;
+		return seals;
+	}
+	return seal_control(fd, 9, (long)(unsigned)argument, NULL);
 }
 
 static long memfd(const char *what, unsigned flags)
@@ -311,7 +289,13 @@ static long memfd(const char *what, unsigned flags)
 		if (fd != -EEXIST || tries == 16) return fd == -EEXIST ? -ENOMEM : fd;
 	}
 	(void)__riscos_sys_dir(SYS_unlinkat, AT_FDCWD, (long)name, 0, 0, 0, 0);
-	seal_note(fd, (flags & MFD_ALLOW_SEALING) ? 0u : (unsigned)F_SEAL_SEAL);
+	{
+		long e = seal_control(fd, 10, (flags & MFD_ALLOW_SEALING) ? 1 : 0, NULL);
+		if (e < 0) {
+			(void)__riscos_sys_file(SYS_close, fd, 0, 0, 0, 0, 0);
+			return e;
+		}
+	}
 	return fd;
 }
 
