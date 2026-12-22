@@ -20,6 +20,7 @@
 # module.  test/mockoauth.py is a stand-in provider for QEMU and boards.
 
 include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
 
 TOOLS     := ../../../Tools
 BIN       := $(TOOLS)/work/bin
@@ -40,7 +41,7 @@ CFLAGS    := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(MBEDTLS)/riscos64 -
 LIBRARIES := $(MBEDTLS)/$(WORK)/libmbedtls.a $(KERNELLIB)/$(WORK)/libkernellib.a
 HEADERS   := $(OBJ)/OnlineAccountsHdr.h h/oa $(WEBDAV)/h/dav $(CLOUDFS)/h/cloud
 
-.PHONY: all headers libraries tools clean test FORCE
+.PHONY: all headers libraries tools clean test oaswis FORCE
 .SECONDARY:
 
 all: $(WORK)/OnlineAccounts
@@ -90,7 +91,19 @@ $(WORK)/OnlineAccounts.elf: $(OBJECTS) $(TOOLS)/mk/module.ld $(LIBRARIES)
 $(WORK)/OnlineAccounts: $(WORK)/OnlineAccounts.elf | tools
 	$(BIN)/modlink -o $@ $<
 
--include $(wildcard $(OBJ)/*.d)
+# oaswis (test/c/oaswis): a program on CLib calling the SWIs, for QEMU and
+# boards; not in the ROM.
+oaswis: $(WORK)/oaswis,e1f
+
+$(OBJ)/sdk/oaswis.o: test/c/oaswis $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -x c -c -o $@ $<
+
+$(WORK)/oaswis,e1f: $(OBJ)/sdk/oaswis.o $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $(WORK)/oaswis.elf $<
+	$(CROSS)strip -o $@ $(WORK)/oaswis.elf
+
+-include $(wildcard $(OBJ)/*.d $(OBJ)/sdk/*.d)
 
 clean:
 	rm -rf $(WORK)
