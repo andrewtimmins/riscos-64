@@ -36,6 +36,10 @@
  *     Bluetooth_Pending: connecting, the six digits to compare (No, Yes)
  *     or to type, then Paired or why not; a pairing the device asks for
  *     opens the panel, as the pairing dialogue opened;
+ *   - a paired device's row has Connect (Bluetooth_Connect) or, connected,
+ *     Disconnect (Bluetooth_Disconnect), and says how that is going from
+ *     Bluetooth_Connect 1 (22/12/2026): Connecting..., Connected, or
+ *     Could not connect: why; Disconnecting..., Disconnected;
  *   - a file dropped on a device is sent to it (Bluetooth_OBEX 2), and a
  *     device coming into use is announced (Notify_Send), as before.
  *
@@ -47,7 +51,11 @@
  * Forget do nothing; Bluetooth$PretendOpen <n> opens device n at once;
  * Bluetooth$PretendStep "connecting", "compare", "type", "paired" or
  * "failed" shows that step of a pairing of the opened device (or of the
- * first device nearby, in a card of its own, if none is opened). */
+ * first device nearby, in a card of its own, if none is opened);
+ * Bluetooth$PretendLink "connecting", "connected", "failed",
+ * "disconnecting", "disconnected" or "dfailed" shows that step of a
+ * connection or disconnection of the opened device; Connect and
+ * Disconnect do nothing. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -74,6 +82,8 @@
 #define Bluetooth_Watch    0x81DC9
 #define Bluetooth_Roles    0x81DCD
 #define Bluetooth_Audio    0x81DCE
+#define Bluetooth_Connect  0x81DD3
+#define Bluetooth_Disconnect 0x81DD4
 #define Bluetooth_OBEX     0x81DD0
 #define Notify_Send        0x82800
 
@@ -113,6 +123,10 @@ static bool     have_open;
 static bool     ours;
 static uint8_t  ours_addr[6];
 static time_t   ended_at;
+/* A connection or disconnection asked for here: its device, when it ended. */
+static bool     link_ours;
+static uint8_t  link_addr[6];
+static time_t   link_ended;
 static char     pretend[16];
 
 static const char *text_of(const char *token) { return plugin_message(token); }
@@ -442,6 +456,46 @@ static void read_pairing(void)
     m.step = job == 2 ? BS_PAIRED : BS_FAILED;
 }
 
+/* How a connection or disconnection asked for here is going:
+ * Bluetooth_Connect 1 (or Bluetooth$PretendLink). */
+static void read_link(void)
+{
+  long        job = 0, addr = 0, kind = 0;
+  const char *why = NULL;
+  char        pl[16];
+
+  m.link = BL_NONE;
+  m.link_why[0] = 0;
+  if (pretending()) {
+    if (m.open < 0 || !read_var("Bluetooth$PretendLink", pl, sizeof pl))
+      return;
+    memcpy(m.link_target, m.devs[m.open].addr, 6);
+    m.link = strcmp(pl, "connecting") == 0 ? BL_CONNECTING : strcmp(pl, "connected") == 0 ? BL_CONNECTED :
+             strcmp(pl, "disconnecting") == 0 ? BL_DISCONNECTING : strcmp(pl, "disconnected") == 0 ? BL_DISCONNECTED :
+             strcmp(pl, "dfailed") == 0 ? BL_DFAILED : BL_FAILED;
+    if (m.link == BL_FAILED)
+      snprintf(m.link_why, sizeof m.link_why, "%s", "it did not answer: is it switched on and in range?");
+    if (m.link == BL_DFAILED)
+      snprintf(m.link_why, sizeof m.link_why, "%s", "it did not answer");
+    return;
+  }
+  if (!link_ours ||
+      _swix(Bluetooth_Connect, _IN(0) | _OUTR(0, 3), 1L, &job, &addr, &why, &kind) != NULL || job == 0 ||
+      addr == 0 || memcmp((const void *)(uintptr_t)addr, link_addr, 6) != 0)
+    return;
+  memcpy(m.link_target, link_addr, 6);
+  if (job != 1 && link_ended == 0)
+    link_ended = time(NULL);
+  if (why != NULL && job == 3)
+    snprintf(m.link_why, sizeof m.link_why, "%s", why);
+  if (job == 1)
+    m.link = kind ? BL_DISCONNECTING : BL_CONNECTING;
+  else if (job == 2)
+    m.link = kind ? BL_DISCONNECTED : BL_CONNECTED;
+  else
+    m.link = kind ? BL_DFAILED : BL_FAILED;
+}
+
 static void model(void)
 {
   long state = 0, power = 0;
@@ -480,6 +534,7 @@ static void model(void)
   if (m.open < 0)
     have_open = false;
   read_pairing();
+  read_link();
 }
 
 /* --- the icon bar --------------------------------------------------------------- */
@@ -659,6 +714,8 @@ static void close_row(void)
   m.open = -1;
   if (ours && ended_at != 0)
     ours = false;
+  if (link_ours && link_ended != 0)
+    link_ours = false;
 }
 
 static void open_row(int i)
@@ -686,6 +743,24 @@ static void pair(void)
   ended_at = 0;
   memcpy(ours_addr, d->addr, 6);
   report(_swix(Bluetooth_Pair, _IN(0), d->addr));
+}
+
+/* Connect or Disconnect the opened paired device (Bluetooth_Connect,
+ * Bluetooth_Disconnect: the module's worker does it; Bluetooth_Watch's
+ * word says how it goes). */
+static void link_device(bool on)
+{
+  const bp_dev_t *d;
+
+  if (m.open < 0 || m.devs[m.open].where == BP_NEARBY)
+    return;
+  d = &m.devs[m.open];
+  if (pretending())
+    return;
+  link_ours = true;
+  link_ended = 0;
+  memcpy(link_addr, d->addr, 6);
+  report(on ? _swix(Bluetooth_Connect, _INR(0, 1), 0L, d->addr) : _swix(Bluetooth_Disconnect, _INR(0, 1), 0L, d->addr));
 }
 
 static void forget(void)
@@ -761,7 +836,9 @@ static bool click(long window, long icon, long buttons)
   }
   if (buttons & 2 || window != panel)
     return false;
-  role = icon == PLUGIN_RETURN ? BR_PAIR : up_find(window, icon, &index);
+  role = icon == PLUGIN_RETURN ? (m.open >= 0 && m.devs[m.open].where == BP_MINE && !m.devs[m.open].lost
+                                     ? BR_CONNECT : BR_PAIR)
+                                : up_find(window, icon, &index);
   switch (role) {
   case BR_ON:       power(); return false;
   case BR_ROW:
@@ -776,6 +853,8 @@ static bool click(long window, long icon, long buttons)
     break;
   case BR_PAIR:     pair(); break;
   case BR_FORGET:   forget(); break;
+  case BR_CONNECT:  link_device(true); break;
+  case BR_DISCONNECT: link_device(false); break;
   case BR_YES:      (void)_swix(Bluetooth_Confirm, _IN(0), 1L); break;
   case BR_NO:       (void)_swix(Bluetooth_Confirm, _IN(0), 0L); break;
   case BR_SCAN:     scan(); break;
@@ -829,7 +908,7 @@ static void idle(void)
 {
   static time_t at;
   time_t        now = time(NULL);
-  bool          busy = m.scanning || m.step != BS_NONE || pretending();
+  bool          busy = m.scanning || m.step != BS_NONE || m.link != BL_NONE || pretending();
 
   if (busy || now - at >= 10) {
     at = now;
@@ -838,6 +917,10 @@ static void idle(void)
   if (m.step == BS_PAIRED && ended_at != 0 && now - ended_at > 8) {
     ours = false;
     close_row();
+    refresh();
+  }
+  if ((m.link == BL_CONNECTED || m.link == BL_DISCONNECTED) && link_ended != 0 && now - link_ended > 8) {
+    link_ours = false;
     refresh();
   }
 }
@@ -854,6 +937,8 @@ static const char *help(long window, long icon)
     case BR_ROW:      return text_of("HPRow");
     case BR_PAIR:     return text_of("HPPair");
     case BR_FORGET:   return text_of("HPForget");
+    case BR_CONNECT:  return text_of("HPConnect");
+    case BR_DISCONNECT: return text_of("HPDisconnect");
     case BR_YES:      return text_of("HPYes");
     case BR_NO:       return text_of("HPNo");
     case BR_CANCEL:   return text_of("HPCancel");
