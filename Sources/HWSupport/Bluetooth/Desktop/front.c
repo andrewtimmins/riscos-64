@@ -39,7 +39,15 @@
  * no null events, as a RISC OS task waits for a poll word; the module
  * posts Pollword_NonZero when it sets the word (c.watch), and then the
  * front end reads the module with its SWIs once.  Until 16/11/2026 it
- * read them on a null event every quarter of a second. */
+ * read them on a null event every quarter of a second.
+ *
+ * Since 22/12/2026 the icon bar's !Bluetooth is the panel (Desktop.app,
+ * made as !WiFi's); this program is its Bluetooth settings, run by it as
+ * "Devices -devices" (and so by Configure's Bluetooth entry): a task of
+ * its own, "Bluetooth devices", with no icon of its own and no
+ * notifications (the panel gives them), its devices window opened at the
+ * start with a scan, and the task ended when the window is closed.
+ * Without -devices it is what it was. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -116,6 +124,7 @@ static messages_t messages = MESSAGES_INIT(DIR ".Messages");
 static int32_t task, devices_window, list_window, pair_window, info_window, bar_icon = -1;
 static int32_t block[64];
 static bool    going = true, devices_open, pair_open;
+static bool    devices_only;            /* -devices: the panel's Bluetooth settings */
 static int     selected = -1;
 /* The chosen device, by its address: the rows are paired devices first,
  * then what the last scan found, so a device moves to another row when it
@@ -493,6 +502,8 @@ static void notify_connections(void)
   uint8_t        now[ROWS][6];
   int            n = 0;
 
+  if (devices_only)
+    return;                                 /* the panel announces them */
   for (int i = 0; i < ROWS; i++) {
     bool before = false;
 
@@ -534,7 +545,7 @@ static void refresh_state(void)
   notify_connections();
   {
     const char *want = state != 2 ? "Sbt_off" : connected ? "Sbt_conn" : "Sbt_on";
-    if (strcmp(icon_valid, want) != 0) {
+    if (strcmp(icon_valid, want) != 0 && bar_icon >= 0) {
       int32_t s[4] = { ICON_BAR, bar_icon, 0, 0 };
       snprintf(icon_valid, sizeof icon_valid, "%s", want);
       (void)_swix(Wimp_SetIconState, _IN(1), s);
@@ -891,7 +902,7 @@ static void put_on_bar(void)
   (void)_swix(Wimp_Extend, _INR(0, 2), 67L, out, 20L);
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
   _kernel_oserror *e;
   long             watched = 0;           /* Bluetooth_Watch's word */
@@ -901,7 +912,11 @@ int main(void)
   char             name[32];
 
   (void)_swix(OS_CLI, _IN(0), "IconSprites " DIR ".!Sprites");
-  text("Task:Bluetooth", name, sizeof name, NULL);
+  devices_only = argc > 1 && strcmp(argv[1], "-devices") == 0;
+  if (devices_only)
+    text("TaskDev:Bluetooth devices", name, sizeof name, NULL);
+  else
+    text("Task:Bluetooth", name, sizeof name, NULL);
   e = _swix(Wimp_Initialise, _INR(0, 3) | _OUTR(0, 1), 380L, TASK_WORD, name, wanted, &version,
             &handle);
   if (e != NULL)
@@ -917,12 +932,19 @@ int main(void)
   (void)_swix(Wimp_CloseTemplate, 0);
   make_rows();
   make_menu();
-  put_on_bar();
+  if (!devices_only)
+    put_on_bar();
   if ((e = _swix(Bluetooth_Watch, _INR(0, 1) | _OUT(0), 0L, (long)task, &watched)) != NULL)
     give_up("Bluetooth_Watch", e);
   if (watched == 0)
     give_up("Bluetooth_Watch", NULL);
   refresh_state();
+  if (devices_only) {
+    open_front(devices_window);
+    devices_open = true;
+    refresh_state();
+    scan();
+  }
 
   while (going) {
     long reason = 0;
@@ -951,6 +973,8 @@ int main(void)
         int32_t c[1] = { list_window };
         devices_open = false;
         (void)_swix(Wimp_CloseWindow, _IN(1), c);
+        if (devices_only)
+          going = false;                    /* the settings closed: the task ends */
       }
       if (block[0] == pair_window) {
         pair_open = false;
