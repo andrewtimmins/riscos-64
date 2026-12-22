@@ -1,0 +1,304 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* RKBoot: the loader that replaces U-Boot proper on the Pinebook Pro
+ * (Doc.Plans.PinebookBoot).  U-Boot's SPL and TF-A's BL31 run before it,
+ * from the card's sector 64 and the FIT at sector 16384; BL31 enters it
+ * at EL2, MMU and caches off.  It also runs when today's U-Boot boots it
+ * by booti as Image.try (the test before any boot sector is written):
+ * s.entry copies it to where it was linked either way.
+ *
+ * In order, each step on the serial line with the time since power-on:
+ *  1. the TryBoot word read and cleared, the power button read;
+ *  2. the panel's 3.3 V on, vdd_log to 950 mV, the always-on regulators
+ *     on (all as U-Boot proper set them);
+ *  3. the display from reset, the RISC OS cogwheel centred on black;
+ *  4. the SD card from nothing, 4 bits, high speed, DMA;
+ *  5. riscos.txt, CMOS, then the image: Image.try once if TryBoot asked,
+ *     else Image, else ImageOld; U-Boot proper (in the same FIT) if none
+ *     loads or the power button was held;
+ *  6. a device tree for the HAL, then the image entered as booti would. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "edp.h"
+#include "log.h"
+#include "panel.h"
+#include "rk3399.h"
+#include "rkboot.h"
+#include "rkio.h"
+#include "splashlook.h"
+#include "uart.h"
+
+#define RKBOOT_VERSION  "RKBoot 0.01"
+#define IMAGE_ADDRESS   0x02080000u        /* Images.RK3399 BASE */
+#define IMAGE_MAX       (0x0B000000u - IMAGE_ADDRESS)
+#define CMOS_ADDRESS    0x0207E000u        /* HAL_RK3399 h.cmos CMOS_UBOOT_ADDRESS */
+#define CMOS_MAX        0x2000u
+#define LOGO_FB         0x0C000000u        /* the cogwheel's picture, freed when the HAL takes over */
+#define DT_ADDRESS      0x0A000000u        /* the HAL's device tree */
+#define DT_ROOM         0x4000u
+#define UBOOT_PROPER    0x00200000u        /* the FIT's u-boot image: CONFIG_TEXT_BASE */
+#define RAM_TOP_MAX     0xF8000000u        /* U-Boot's cap: the RK3399's peripherals above */
+#define BL31_RESERVE    0x00200000u        /* 0 to 2 MB, as U-Boot's tree left it */
+#define TRYBOOT_WORD    0x54525942u        /* "TRYB" (Programmer.TryBoot c.rk3399) */
+#define PIN_POWER_KEY   RK_PIN(0, RK_A, 5) /* rk3399-pinebook-pro.dts gpio-key-power, active low */
+#define PIN_LED_GREEN   RK_PIN(0, RK_B, 3)
+#define PIN_LED_RED     RK_PIN(0, RK_A, 2)
+
+/* The HAL's drivers address the peripherals through this (h.rk3399); the
+ * MMU is off here, so it is the physical base. */
+uintptr_t rk_peripherals = RK_PERIPHERALS;
+
+extern char _start[], __rkboot_end[];
+void rkboot_main(unsigned el, uint64_t x0, uintptr_t loaded_at) __attribute__((noreturn));
+void rkboot_jump(uint64_t entry, uint64_t x0) __attribute__((noreturn));
+
+static uint8_t sector[512] __attribute__((aligned(64)));
+static char    text[2048] __attribute__((aligned(64)));
+static char    args[512];
+
+static uint64_t ms_now(void)
+{
+  uint64_t t, f;
+  __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(t));
+  __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return t / ((f != 0 ? f : 24000000u) / 1000u);
+}
+
+static void append(char *to, size_t room, const char *s)
+{
+  size_t n = 0;
+  while (to[n] != 0)
+    n++;
+  if (n > 0 && n + 1u < room && s[0] != 0)
+    to[n++] = ' ';
+  while (*s != 0 && n + 1u < room)
+    to[n++] = *s++;
+  to[n] = 0;
+}
+
+/* The cogwheel (mksplash's, the boot splash's own) over black, as words of
+ * &00BBGGRR (the VOP's 32-bit format with its R/B swap, c.vop). */
+static void draw_logo(uint32_t *fb)
+{
+  for (uint32_t i = 0; i < (uint32_t)splash_logo_width * splash_logo_height; i++) {
+    uint32_t p = splash_logo[i], a = p >> 24;
+    uint32_t r = ((p >> 16) & 0xFFu) * a / 255u, g = ((p >> 8) & 0xFFu) * a / 255u,
+             b = (p & 0xFFu) * a / 255u;
+    fb[i] = b << 16 | g << 8 | r;
+  }
+}
+
+static bool load(fat_t *f, const char *name, uint32_t at, uint32_t max, uint32_t *got)
+{
+  fat_file_t file;
+  uint64_t   t0 = ms_now();
+  int64_t    n;
+
+  if (!fat_find(f, name, &file)) {
+    hlog("%s: not on the card", name);
+    return false;
+  }
+  if (file.size > max) {
+    hlog("%s: %u bytes, more than the %u there is room for: not loaded", name,
+         (unsigned)file.size, (unsigned)max);
+    return false;
+  }
+  n = fat_read(f, &file, (void *)(uintptr_t)at, max);
+  if (n < 0 || (uint32_t)n != file.size) {
+    hlog("%s: the read failed", name);
+    return false;
+  }
+  {
+    uint64_t ms = ms_now() - t0;
+    hlog("%s: %u bytes to &%08X in %lu ms (%lu KB/s)", name, (unsigned)n, (unsigned)at,
+         (unsigned long)ms, (unsigned long)(ms != 0 ? (uint64_t)n / ms : 0u));
+  }
+  *got = (uint32_t)n;
+  return true;
+}
+
+static bool by_spl;                     /* started from the FIT (else by booti) */
+
+static void to_uboot(const char *why) __attribute__((noreturn));
+static void to_uboot(const char *why)
+{
+  const uint8_t *u = (const uint8_t *)(uintptr_t)UBOOT_PROPER;
+
+  hlog("%s: to U-Boot proper at &%08X (the FIT's fallback; boot.scr from there as before)", why,
+       (unsigned)UBOOT_PROPER);
+  /* U-Boot proper's first word is a branch (its arm64 head); not there when
+   * RKBoot was itself started by U-Boot (booti), so stop rather than jump
+   * into nothing. */
+  if (!by_spl || (u[3] & 0xFCu) != 0x14u) {
+    hlog("NOTICE: no U-Boot proper at &%08X (RKBoot was not started from the FIT): stopped; "
+         "power off and on to boot again", (unsigned)UBOOT_PROPER);
+    for (;;)
+      __asm__ volatile("wfe");
+  }
+  rkboot_jump(UBOOT_PROPER, 0);
+}
+
+void rkboot_main(unsigned el, uint64_t x0, uintptr_t loaded_at)
+{
+  uint32_t      baud = 0, try_word, reg2, reg3, mb, got = 0, dt_size;
+  bool          key, from_spl, lit;
+  choice_t      c;
+  fat_t         fat;
+  const char   *why, *spl_dev = NULL, *booted = NULL;
+  const void   *in_dt = NULL;
+  panel_mode_t  mode;
+  uint64_t      powered, ram_top, t_logo = 0;
+  fdtw_t        dt;
+
+  uart_start(&baud);
+  log_start();
+  hlog(RKBOOT_VERSION ": started at EL%u, loaded at &%08lX, X0 &%lX; serial at %u baud", el,
+       (unsigned long)loaded_at, (unsigned long)x0, (unsigned)baud);
+
+  /* 1. TryBoot, once: the word cleared before anything can fail. */
+  try_word = rk_read(RK_PMUGRF + RK_PMUGRF_OS_REG1);
+  if (try_word == TRYBOOT_WORD)
+    rk_write(RK_PMUGRF + RK_PMUGRF_OS_REG1, 0);
+  rk_gpio_input(PIN_POWER_KEY);
+  key = !rk_gpio_level(PIN_POWER_KEY);
+  /* Started by BL31 (X0 its MPIDR's low bits) with SPL's tree after the
+   * image, or by U-Boot's booti (X0 a device tree). */
+  from_spl = x0 < 0x10000u;
+  by_spl = from_spl;
+  if (from_spl) {
+    const uint32_t *p = (const uint32_t *)(uintptr_t)(((uintptr_t)__rkboot_end + 7u) & ~7u);
+    if (*p == 0xEDFE0DD0u)                         /* FDT magic, big-endian */
+      in_dt = p;
+  } else if (*(const uint32_t *)(uintptr_t)x0 == 0xEDFE0DD0u) {
+    in_dt = (const void *)(uintptr_t)x0;
+  }
+  if (in_dt != NULL)
+    spl_dev = fdt_chosen(in_dt, "u-boot,spl-boot-device");
+  hlog("TryBoot word (PMUGRF_OS_REG1) &%08X%s; power button %s; started by %s%s%s",
+       (unsigned)try_word, try_word == TRYBOOT_WORD ? " (\"TRYB\": cleared, Image.try once)" : "",
+       key ? "HELD" : "not held", from_spl ? "TF-A from U-Boot SPL" : "U-Boot (booti)",
+       spl_dev != NULL ? ", SPL booted from " : "", spl_dev != NULL ? spl_dev : "");
+  rk_gpio_output(PIN_LED_GREEN, true);
+
+  /* 2. Power: the panel's ramp starts now; vdd_log as U-Boot proper set it. */
+  powered = panel_power_on();
+  panel_vdd_log(950);
+  power_regulators();
+
+  /* 3. The display, and the cogwheel on it. */
+  lit = false;
+  if (panel_prepare(powered, &mode)) {
+    draw_logo((uint32_t *)(uintptr_t)LOGO_FB);
+    lit = panel_show(&mode, LOGO_FB, splash_logo_width, splash_logo_height,
+                     splash_logo_width * 4u, 100);
+  }
+  if (lit) {
+    t_logo = ms_now();
+    hlog("the cogwheel is on the panel (%u x %u, centred on black) at %lu ms", splash_logo_width,
+         splash_logo_height, (unsigned long)t_logo);
+  } else {
+    hlog("NOTICE: the panel is not lit; booting on regardless (the HAL tries again)");
+  }
+
+  choose(try_word == TRYBOOT_WORD, key, &c);
+  /* The test before any boot sector is written (Doc.Plans.PinebookBoot 6):
+   * started by today's U-Boot as Image.try, RKBoot boots Image.rkb if the
+   * card has one (a ROM to try with it), else Image as usual. */
+  if (!from_spl && !c.uboot_first) {
+    for (unsigned i = CHOOSE_NAMES - 1u; i > 0; i--)
+      c.order[i] = c.order[i - 1u];
+    c.order[0] = "Image.rkb";
+  }
+  if (c.uboot_first)
+    to_uboot("the power button was held at power-on");
+
+  /* 4. The card. */
+  why = sd_start();
+  if (why != NULL) {
+    hlog("NOTICE: SD card: %s", why);
+    to_uboot("no card to boot from");
+  }
+  why = fat_mount(&fat, sd_read, sector);
+  if (why != NULL) {
+    hlog("NOTICE: SD card: %s", why);
+    to_uboot("no boot partition");
+  }
+  hlog("SD card: boot partition \"%s\" at sector %lu, FAT%s, %u sectors a cluster",
+       fat.label, (unsigned long)fat.start, fat.fat32 ? "32" : "16", (unsigned)fat.sectors_cluster);
+
+  /* 5. riscos.txt, CMOS, the image. */
+  args[0] = 0;
+  if (load(&fat, "riscos.txt", (uint32_t)(uintptr_t)text, sizeof text - 1u, &got)) {
+    text[got] = 0;
+    if (rbootargs(text, got, args, sizeof args) != 0)
+      hlog("riscos.txt: rbootargs \"%s\"", args);
+  }
+  for (volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)CMOS_ADDRESS;
+       p < (volatile uint32_t *)(uintptr_t)(CMOS_ADDRESS + CMOS_MAX); p++)
+    *p = 0;
+  if (!load(&fat, "CMOS", CMOS_ADDRESS, CMOS_MAX, &got) &&
+      !load(&fat, "CMOS,FF2", CMOS_ADDRESS, CMOS_MAX, &got))
+    hlog("no CMOS file: the HAL starts with the defaults");
+  for (unsigned i = 0; i < CHOOSE_NAMES && c.order[i] != NULL && booted == NULL; i++) {
+    const uint8_t *h = (const uint8_t *)(uintptr_t)IMAGE_ADDRESS;
+    if (!load(&fat, c.order[i], IMAGE_ADDRESS, IMAGE_MAX, &got))
+      continue;
+    /* An arm64 Image: "ARM\x64" at 56 (the kernel's booting.rst header,
+     * as HAL_RK3399 s.start has it). */
+    if (got < 64u || h[56] != 'A' || h[57] != 'R' || h[58] != 'M' || h[59] != 0x64) {
+      hlog("%s: not an arm64 Image (no \"ARM\\x64\" at byte 56): not booted", c.order[i]);
+      continue;
+    }
+    booted = c.order[i];
+  }
+  if (booted == NULL)
+    to_uboot("no image loaded");
+  if (c.tryboot && booted == c.order[0])
+    append(args, sizeof args, "tryboot");
+  append(args, sizeof args, "bootdev=mmc1");
+  if (!lit)
+    append(args, sizeof args, "freshvideo");
+
+  /* 6. The device tree, then the image. */
+  reg2 = rk_read(RK_PMUGRF + 0x308u);
+  reg3 = rk_read(RK_PMUGRF + 0x30Cu);
+  mb = dram_mb(reg2, reg3);
+  ram_top = (uint64_t)mb << 20;
+  if (ram_top == 0 || ram_top > RAM_TOP_MAX)
+    ram_top = mb == 0 ? 0x80000000u : RAM_TOP_MAX;
+  dt.model = "Pine64 Pinebook Pro";
+  dt.compatible = "pine64,pinebook-pro";
+  dt.bootargs = args;
+  dt.firmware = RKBOOT_VERSION;
+  dt.mem_start = 0;
+  dt.mem_size = ram_top;
+  dt.reserve_start = 0;
+  dt.reserve_size = BL31_RESERVE;
+  dt_size = fdtw_build(&dt, (void *)(uintptr_t)DT_ADDRESS, DT_ROOM);
+  hlog("DRAM %u MB (PMUGRF_OS_REG2 &%08X, REG3 &%08X): memory &0 to &%09lX, &0 to &%X kept "
+       "for TF-A; device tree of %u bytes at &%08X; bootargs \"%s\"", (unsigned)mb,
+       (unsigned)reg2, (unsigned)reg3, (unsigned long)ram_top, (unsigned)BL31_RESERVE,
+       (unsigned)dt_size, (unsigned)DT_ADDRESS, args);
+  if (dt_size == 0)
+    to_uboot("the device tree did not fit");
+  hlog("entering %s at &%08X (%lu ms since power-on; the cogwheel up at %lu ms)", booted,
+       (unsigned)IMAGE_ADDRESS, (unsigned long)ms_now(), (unsigned long)t_logo);
+  rkboot_jump(IMAGE_ADDRESS, DT_ADDRESS);
+}

@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev vcodec
+C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp panel suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev vcodec
 SHARED    := log cmos
 S_SOURCES := start entries
 
@@ -91,3 +91,68 @@ test:
 clean:
 	rm -rf $(WORK)
 	@$(MAKE) -s -C test clean
+
+# --- RKBoot: the loader that replaces U-Boot proper (Doc.Plans.PinebookBoot) --
+#
+#   gmake rkboot   build work/rkboot/rkboot.bin (and .elf), a raw image
+#                  linked at &1000000 with an arm64 Image header, for the
+#                  FIT Tools.rk3399.mkboot makes, or for booti as Image.try
+#
+# The HAL's own drivers for what both need (the UART, GPIO, I2C, the PLL
+# arithmetic, the eDP, the VOP and the panel from reset), the Pi HAL's
+# log with RKBoot's name on its lines, the SDCard module's DesignWare
+# register names, and the boot splash's cogwheel as mksplash makes it
+# (the same scale and size as the splash, so the logo does not jump).
+RKB       := $(WORK)/rkboot
+RKB_INC   := $(RKB)/inc
+RKB_OBJ   := $(RKB)/o
+VDU       := ../../Video/Render/VDU
+SDCARD    := ../../HWSupport/SDCard
+RKB_C     := main sdmmc fat fdtw choose power
+RKB_HAL   := uart rkgpio rkiic pllcalc edp vop panel
+RKB_OBJS  := $(RKB_OBJ)/entry.s.o $(addprefix $(RKB_OBJ)/,$(addsuffix .o,$(RKB_C))) \
+             $(addprefix $(RKB_OBJ)/hal_,$(addsuffix .o,$(RKB_HAL))) \
+             $(RKB_OBJ)/log.o $(RKB_OBJ)/splashlogo.o
+RKB_CFLAGS = $(CFLAGS) -I$(RKB_INC) -DHLOG_PREFIX='"RKBoot: "'
+
+.PHONY: rkboot rkboot-headers
+rkboot: $(RKB)/rkboot.bin
+
+rkboot-headers: headers
+	@mkdir -p $(RKB_INC)
+	@ln -sf $(CURDIR)/rkboot/h/rkboot $(RKB_INC)/rkboot.h
+	@ln -sf $(abspath $(SDCARD))/h/dwmmc $(RKB_INC)/dwmmc.h
+	@ln -sf $(abspath $(SDCARD))/h/sdcard $(RKB_INC)/sdcard.h
+	@ln -sf $(abspath $(VDU))/h/splashlook $(RKB_INC)/splashlook.h
+
+$(RKB)/splashlogo.c: $(VDU)/mksplash/mklogo $(VDU)/mksplash/Resources/RISCOSCog.png GNUmakefile
+	@mkdir -p $(RKB)
+	python3 $(VDU)/mksplash/mklogo $(VDU)/mksplash/Resources/RISCOSCog.png $@ 384 112
+
+$(RKB_OBJ)/%.o: rkboot/c/% | rkboot-headers libraries
+	@mkdir -p $(RKB_OBJ)
+	$(CC) $(RKB_CFLAGS) -x c -c -o $@ $<
+
+$(RKB_OBJ)/hal_%.o: c/% | rkboot-headers libraries
+	@mkdir -p $(RKB_OBJ)
+	$(CC) $(RKB_CFLAGS) -x c -c -o $@ $<
+
+$(RKB_OBJ)/log.o: $(BCM)/c/log | rkboot-headers libraries
+	@mkdir -p $(RKB_OBJ)
+	$(CC) $(RKB_CFLAGS) -x c -c -o $@ $<
+
+$(RKB_OBJ)/splashlogo.o: $(RKB)/splashlogo.c | rkboot-headers
+	@mkdir -p $(RKB_OBJ)
+	$(CC) $(RKB_CFLAGS) -c -o $@ $<
+
+$(RKB_OBJ)/entry.s.o: rkboot/s/entry | rkboot-headers
+	@mkdir -p $(RKB_OBJ)
+	$(CC) $(RKB_CFLAGS) -x assembler-with-cpp -c -o $@ $<
+
+$(RKB)/rkboot.elf: $(RKB_OBJS) rkboot/rkboot.ld $(LIBRARIES)
+	$(LD) -static -T rkboot/rkboot.ld -Map $(RKB)/rkboot.map -o $@ $(RKB_OBJS) $(LIBRARIES) $(LIBGCC)
+
+$(RKB)/rkboot.bin: $(RKB)/rkboot.elf
+	$(CROSS)objcopy -O binary $< $@
+	@python3 -c "import os,sys; n=os.path.getsize(sys.argv[1]); open(sys.argv[1],'ab').write(b'\0'*((-n)%16))" $@
+	@ls -l $@
