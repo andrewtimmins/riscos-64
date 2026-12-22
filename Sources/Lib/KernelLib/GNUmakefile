@@ -64,10 +64,18 @@ OS_SWIS  := ../../Kernel/SWIs
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC)
 
-.PHONY: all headers test clean FORCE
+.PHONY: all built headers test clean FORCE
 .SECONDARY:
 
-all: $(WORK)/libkernellib.a
+# One build of it at a time: every component's makefile asks for it
+# (FORCE), and two makes writing the same objects at once left a corrupt
+# signal.o in the archive on 22/12/2026 (no sigaltstack, so TestProg
+# would not link).  The second waits for the first, then finds it built.
+all:
+	@mkdir -p $(WORK)
+	@flock $(WORK)/.build.lock $(MAKE) --no-print-directory built
+
+built: $(WORK)/libkernellib.a
 
 headers: $(INC)/swinums_os.h
 	$(call link_headers,$(INC))
