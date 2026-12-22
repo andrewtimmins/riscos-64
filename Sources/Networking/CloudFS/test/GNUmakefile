@@ -5,7 +5,7 @@
 # operations (c.megaops) against test/mockmega.py over plain sockets:
 # "make mega" starts the mock, runs it and stops the mock.
 SRC     := ../c
-PLAIN   := json request oauthmsg onedrive gdrive dropbox pcloud box megacrypto megaops
+PLAIN   := json request onedrive gdrive dropbox pcloud box megacrypto megaops
 MBED    := ../../../Lib/mbedTLS/upstream
 MBEDLIB := work/mbedtls/libmbedcrypto.a
 MBEDSRC := $(wildcard $(MBED)/library/*.c)

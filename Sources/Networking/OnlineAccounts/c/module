@@ -1,0 +1,1042 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* module.c: the OnlineAccounts module (Doc.Plans.OnlineAccounts 3,
+ * Doc.Interface.OnlineAccounts): one place to sign in, for every program.
+ * Its SWIs (chunk &835C0), *OnlineAccounts, the client IDs, the HTTP to
+ * the providers (WebDAV's c.http, https through AcornSSL) and the service
+ * calls: Service_URI (AcornURI) brings riscos64.oauth: redirects, and
+ * Service_OnlineAccounts (&81C60) says an account changed.
+ *
+ * The SWIs (Doc.Interface.OnlineAccounts gives every register):
+ *   0 Enumerate   R1 0 or the id after which -> R1 the next id (0 the end)
+ *   1 Info        R0 what (0 provider, 1 name, 2 address, 3 services, 4
+ *                 state, 5 API host), R1 id, R2 buffer, R3 size -> R3
+ *                 length with terminator; R4 the value for 3 and 4
+ *   2 Add         R0 flags (bit 0 R3 "user\0password\0", bit 1 R3 a
+ *                 CloudFS secret to import), R1 provider, R2 name or 0, R3
+ *                 a finished sign-in's handle, R4 address or 0, R5
+ *                 services or 0 -> R1 id
+ *   3 Remove      R1 id
+ *   4 SignIn      R0 0 begin (R1 provider, R2 account to sign in again or
+ *                 0, R5 services or 0 -> R1 handle, R2 flow, R3 URL, R4 the
+ *                 code to type); 1 poll (R1 -> R2 0 waiting, 1 done; R1 the
+ *                 account when it signed one in again); 2 cancel (R1)
+ *   5 GetToken    R0 flags, R1 id, R2 service, R3 buffer, R4 size, R6 the
+ *                 program's name or 0 -> R4 length, R5 seconds (-1 lasts)
+ *   6 GetPassword R1 id, R2 service, R3 buffer, R4 size, R6 name -> R4
+ *   7 SASL        R0 0 XOAUTH2, 1 OAUTHBEARER, R1 id, R2 service, R3 host,
+ *                 R4 port, R5 buffer, R6 size, R7 name -> R6 length
+ *   8 Consent     R0 0 list (R1 id, R2 index, R3 buffer, R4 size -> R2
+ *                 next or -1, R5 service, R6 allowed), 1 revoke (R1, R3 app
+ *                 or 0, R5 service or -1), 2 set (R1, R3, R5, R6 allowed)
+ *   9 Providers   R1 index -> R1 next (-1 the end), R2 name, R3 label, R4
+ *                 flags (bit 0 client ID, 1 OAuth, 2 password, 3 device
+ *                 flow), R5 services
+ *  10 Autoconfig  R1 address, R2 buffer, R3 size -> R3 length
+ *  11 Discover    R1 issuer URL, R2 name or 0 -> R1 the provider's name
+ *  12 Client      R0 flags (bit 0 the riscos64.oauth: redirect), R1
+ *                 provider, R2 client ID, R3 secret or 0, R4 test server
+ *                 or 0
+ * Everything is per login account (the caller's effective uid; c.store).
+ * SMP-safe: the client table, the sign-ins and the tokens each behind a
+ * mutex; the keyring is the Keyring module's. */
+
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ctype.h"
+#include "kernel.h"
+#include "messages.h"
+#include "resourcefiles.h"
+#include "services.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "mbedtls_riscos64.h"
+
+#include "OnlineAccountsHdr.h"
+#include "dav.h"
+#define OA_MODULE
+#include "oa.h"
+
+#define Service_URI         0xA7
+#define Service_URI_Check   2
+#define Service_URI_Process 3
+
+void *Resources(void);
+
+static messages_t  messages = MESSAGES_INIT("Resources:$.Resources.OnlineAccounts.Messages");
+static oa_client_t clients[OA_PROVIDERS_MOST];
+static bool        client_set[OA_PROVIDERS_MOST];
+static mtx_t       clients_lock;
+
+/* --- helpers --------------------------------------------------------------------- */
+
+unsigned long oa_now_cs(void)
+{
+  unsigned long t = 0;
+
+  (void)_swix(OS_ReadMonotonicTime, _OUT(0), &t);
+  return t;
+}
+
+unsigned long dav_now_cs(void)
+{
+  return oa_now_cs();
+}
+
+_kernel_oserror *oa_error(int code, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, OA_ERROR_BASE + code, token_default, p0, NULL);
+}
+
+_kernel_oserror *dav_error(int number, const char *token_default, const char *p0)
+{
+  return messages_error(&messages, number, token_default, p0, NULL);
+}
+
+static void vlog(const char *fmt, va_list ap)
+{
+  static void (*out)(long c);
+  char        line[400];
+
+  vsnprintf(line, sizeof line, fmt, ap);
+  if (out == NULL) {
+    long r0 = 0, r1 = 0;
+    if (_swix(OS_ReadSysInfo, _IN(0) | _OUTR(0, 1), 11L, &r0, &r1) != NULL || r0 == 0)
+      return;
+    out = (void (*)(long))(uintptr_t)r0;
+  }
+  for (const char *c = line; *c != '\0'; c++)
+    out((unsigned char)*c);
+  out('\r');
+  out('\n');
+}
+
+void oa_log(const char *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
+
+void dav_log(const char *fmt, ...)
+{
+  va_list ap;
+
+  va_start(ap, fmt);
+  vlog(fmt, ap);
+  va_end(ap);
+}
+
+void dav_wake_worker(void)
+{
+}
+
+bool oa_random(void *buf, size_t n)
+{
+  return mbedtls_riscos64_random(buf, n);
+}
+
+uint32_t oa_caller_uid(void)
+{
+  uint32_t ids[6];
+
+  if (_swix(OS_Process, _INR(0, 3), 20L, 0L, ids, (long)sizeof ids) != NULL)
+    return 0xFFFFFFFFu;
+  return ids[1];
+}
+
+void oa_changed(int reason, uint32_t id)
+{
+  (void)_swix(OS_ServiceCall, _INR(0, 3), (long)reason, (long)Service_OnlineAccounts, (long)id,
+              (long)oa_caller_uid());
+}
+
+_kernel_oserror *oa_post(const oa_req_t *r, char **body, size_t *length, int *status)
+{
+  http_conn_t      k;
+  http_reply_t     reply;
+  http_body_t      b;
+  const char      *path;
+  _kernel_oserror *e;
+
+  *body = NULL;
+  *length = 0;
+  *status = 0;
+  http_init(&k);
+  if (!http_parse_url(r->url, &k))
+    return oa_error(OA_E_PROVIDER, "OAURL:A provider's address is not a URL", NULL);
+  path = strstr(r->url, "://");
+  path = path != NULL ? strchr(path + 3, '/') : NULL;
+  memset(&reply, 0, sizeof reply);
+  reply.limit = 262144;
+  memset(&b, 0, sizeof b);
+  b.data = r->body;
+  b.length = r->body_len;
+  b.type = "application/x-www-form-urlencoded";
+  e = http_request(&k, r->method, path != NULL ? path : "/", "Accept: application/json\r\n",
+                   strcmp(r->method, "GET") == 0 ? NULL : &b, &reply);
+  http_close(&k);
+  *status = k.status;
+  if (e != NULL) {
+    http_reply_free(&reply);
+    return e;
+  }
+  *body = reply.data;
+  *length = reply.length;
+  return NULL;
+}
+
+void oa_reply_free(char *body, size_t length)
+{
+  if (body != NULL) {
+    memset(body, 0, length);
+    free(body);
+  }
+}
+
+static _kernel_oserror *small(void)
+{
+  return oa_error(OA_E_SMALL, "OASmall:The buffer is too small", NULL);
+}
+
+static _kernel_oserror *nomem(void)
+{
+  return oa_error(OA_E_MEM, "OAMem:OnlineAccounts has no memory for that", NULL);
+}
+
+/* --- client IDs (Doc.Plans.OnlineAccounts 3.4) ------------------------------------- */
+
+bool oa_client_of(const oa_provider_t *p, oa_client_t *out)
+{
+  int  i = oa_provider_index(p);
+  bool ok;
+
+  if (i < 0 || i >= OA_PROVIDERS_MOST)
+    return false;
+  mtx_lock(&clients_lock);
+  ok = client_set[i];
+  if (ok)
+    *out = clients[i];
+  mtx_unlock(&clients_lock);
+  return ok;
+}
+
+_kernel_oserror *oa_client_set(const char *provider, const char *id, const char *secret, const char *test,
+                               uint32_t flags)
+{
+  const oa_provider_t *p = oa_provider_named(provider != NULL ? provider : "");
+  int                  i = p != NULL ? oa_provider_index(p) : -1;
+
+  if (i < 0 || i >= OA_PROVIDERS_MOST)
+    return oa_error(OA_E_PROVIDER, "OAProvider:OnlineAccounts does not know that provider", NULL);
+  mtx_lock(&clients_lock);
+  memset(&clients[i], 0, sizeof clients[i]);
+  snprintf(clients[i].id, sizeof clients[i].id, "%s", id != NULL ? id : "");
+  snprintf(clients[i].secret, sizeof clients[i].secret, "%s", secret != NULL ? secret : "");
+  snprintf(clients[i].test, sizeof clients[i].test, "%s", test != NULL ? test : "");
+  clients[i].flags = flags;
+  client_set[i] = clients[i].id[0] != '\0';
+  mtx_unlock(&clients_lock);
+  if (test != NULL && *test != '\0')
+    oa_log("OnlineAccounts: TEST: %s's sign-in goes to %s, not the provider", p->name, test);
+  return NULL;
+}
+
+/* --- the module -------------------------------------------------------------------- */
+
+_kernel_oserror *oa_init(const char *tail, int podule_base, void *pw)
+{
+  (void)tail;
+  (void)podule_base;
+  (void)pw;
+  mtx_init(&clients_lock, mtx_plain);
+  resourcefiles_register(Resources());
+  oa_log("OnlineAccounts: started (SWIs &%X, Service &%X)", OnlineAccounts_Enumerate,
+         Service_OnlineAccounts);
+  return NULL;
+}
+
+_kernel_oserror *oa_final(int fatal, int podule, void *pw)
+{
+  (void)fatal;
+  (void)podule;
+  (void)pw;
+  signin_final();
+  tokens_final();
+  memset(clients, 0, sizeof clients);
+  messages_close(&messages);
+  resourcefiles_deregister(Resources());
+  return NULL;
+}
+
+void oa_service(int service_number, _kernel_swi_regs *r, void *pw)
+{
+  (void)pw;
+  if (service_number == Service_URI) {
+    const char *uri = (const char *)r->r[2];
+    size_t      n = strlen(OA_SCHEME);
+    if (uri == NULL || strncasecmp(uri, OA_SCHEME, n) != 0 || uri[n] != ':')
+      return;
+    if (r->r[0] == Service_URI_Check)
+      r->r[1] = 0;
+    else if (r->r[0] == Service_URI_Process && signin_uri(uri))
+      r->r[1] = 0;
+    return;
+  }
+  resourcefiles_service(service_number, r, Resources());
+}
+
+/* --- the SWIs ------------------------------------------------------------------------- */
+
+static _kernel_oserror *copy_out(const char *s, char *buf, long size, long *length)
+{
+  size_t n = strlen(s) + 1;
+
+  *length = (long)n;
+  if (buf == NULL)
+    return NULL;
+  if (size < (long)n)
+    return small();
+  memcpy(buf, s, n);
+  return NULL;
+}
+
+static _kernel_oserror *add(_kernel_swi_regs *r)
+{
+  const oa_provider_t *p = NULL;
+  oa_account_t         a;
+  oa_token_t          *t = malloc(sizeof *t);
+  const char          *secret = NULL;
+  size_t               slen = 0;
+  uint32_t             services = (uint32_t)r->r[5], again = 0;
+  _kernel_oserror     *e = NULL;
+
+  if (t == NULL)
+    return nomem();
+  memset(&a, 0, sizeof a);
+  memset(t, 0, sizeof *t);
+  if ((r->r[0] & 1) != 0) {
+    const char *user = (const char *)r->r[3];
+    p = oa_provider_named(r->r[1] != 0 ? (const char *)r->r[1] : "");
+    if (p == NULL || user == NULL) {
+      e = oa_error(OA_E_PROVIDER, "OAProvider:OnlineAccounts does not know that provider", NULL);
+      goto out;
+    }
+    snprintf(a.user, sizeof a.user, "%s", user);
+    secret = user + strlen(user) + 1;
+    slen = strlen(secret);
+  } else if ((r->r[0] & 2) != 0) {
+    p = oa_provider_named(r->r[1] != 0 ? (const char *)r->r[1] : "");
+    if (p == NULL || r->r[3] == 0 ||
+        !oa_cloud_secret((const char *)r->r[3], t->refresh, sizeof t->refresh, t->access, sizeof t->access,
+                         t->host, sizeof t->host)) {
+      e = oa_error(OA_E_PROVIDER, "OAImport:That is not a CloudFS secret OnlineAccounts can import", NULL);
+      goto out;
+    }
+    snprintf(a.host, sizeof a.host, "%s", t->host);
+    secret = p->refresh ? t->refresh : t->access;
+    slen = strlen(secret);
+    if (services == 0)
+      services = OA_BIT(OA_FILES);
+  } else {
+    uint32_t svc = 0;
+    if (!signin_take(r->r[3], &p, t, &svc, &again)) {
+      e = oa_error(OA_E_DENIED, "OANotDone:That sign-in has not finished", NULL);
+      goto out;
+    }
+    if (services == 0)
+      services = svc;
+    snprintf(a.host, sizeof a.host, "%s", t->host);
+    snprintf(a.address, sizeof a.address, "%s", t->email);
+    secret = p->refresh ? t->refresh : t->access;
+    slen = strlen(secret);
+    if (p->refresh && slen == 0) {
+      e = oa_error(OA_E_DENIED, "OANoRefresh:%0 gave no refresh token (was offline access refused?)", p->label);
+      goto out;
+    }
+  }
+  snprintf(a.provider, sizeof a.provider, "%s", p->name);
+  snprintf(a.name, sizeof a.name, "%s", r->r[2] != 0 && *(const char *)r->r[2] != '\0' ? (const char *)r->r[2] : p->label);
+  if (r->r[4] != 0 && *(const char *)r->r[4] != '\0')
+    snprintf(a.address, sizeof a.address, "%s", (const char *)r->r[4]);
+  a.services = services != 0 ? services & p->services : p->services;
+  if (a.services == 0)
+    a.services = p->services;
+  if ((e = store_add(&a, secret, slen)) == NULL) {
+    r->r[1] = (long)a.id;
+    oa_log("OnlineAccounts: account %u added (%s, %s)", (unsigned)a.id, a.provider, a.name);
+    oa_changed(OA_CHANGE_ADDED, a.id);
+  }
+out:
+  memset(t, 0, sizeof *t);
+  free(t);
+  return e;
+}
+
+/* A finished sign-in for an account already there: its new tokens kept. */
+static _kernel_oserror *signed_again(long handle, long *id)
+{
+  const oa_provider_t *p;
+  oa_token_t          *t = malloc(sizeof *t);
+  oa_account_t         a;
+  uint32_t             svc = 0, account = 0;
+  _kernel_oserror     *e = NULL;
+
+  if (t == NULL)
+    return nomem();
+  if (signin_take(handle, &p, t, &svc, &account) &&
+      (e = store_find(account, &a)) == NULL) {
+    const char *secret = p->refresh ? t->refresh : t->access;
+    if ((e = store_set_secret(&a, secret, strlen(secret))) == NULL) {
+      a.state = 0;
+      if (t->host[0] != '\0')
+        snprintf(a.host, sizeof a.host, "%s", t->host);
+      e = store_update(&a);
+      tokens_forget(a.id);
+      *id = (long)a.id;
+      oa_changed(OA_CHANGE_SIGNIN, a.id);
+    }
+  }
+  memset(t, 0, sizeof *t);
+  free(t);
+  return e;
+}
+
+static _kernel_oserror *signin(_kernel_swi_regs *r)
+{
+  switch (r->r[0]) {
+  case 0: {
+    oa_signin_t      s;
+    long             handle = 0;
+    _kernel_oserror *e = signin_begin((const char *)r->r[1], (uint32_t)r->r[2], (uint32_t)r->r[5], &handle, &s);
+    if (e != NULL)
+      return e;
+    r->r[1] = handle;
+    r->r[2] = s.flow;
+    r->r[3] = (long)(uintptr_t)s.url;
+    r->r[4] = (long)(uintptr_t)s.code;
+    return NULL;
+  }
+  case 1: {
+    int              state = 0;
+    long             handle = r->r[1];
+    _kernel_oserror *e = signin_poll(handle, &state);
+    r->r[2] = state;
+    if (e == NULL && state == 1 && signin_account(handle) != 0) {
+      long id = 0;
+      e = signed_again(handle, &id);
+      if (id != 0)
+        r->r[1] = id;
+    }
+    return e;
+  }
+  case 2:
+    signin_cancel(r->r[1]);
+    return NULL;
+  }
+  return oa_error(OA_E_PROVIDER, "OAReason:Unknown reason code", NULL);
+}
+
+static _kernel_oserror *info(_kernel_swi_regs *r)
+{
+  oa_account_t     a;
+  char             num[16];
+  const char      *s;
+  long             len = 0;
+  _kernel_oserror *e = store_find((uint32_t)r->r[1], &a);
+
+  if (e != NULL)
+    return e;
+  switch (r->r[0]) {
+  case 0: s = a.provider; break;
+  case 1: s = a.name; break;
+  case 2: s = a.address; break;
+  case 3: snprintf(num, sizeof num, "%u", (unsigned)a.services); s = num; r->r[4] = (long)a.services; break;
+  case 4: snprintf(num, sizeof num, "%d", a.state); s = num; r->r[4] = a.state; break;
+  case 5: s = a.host; break;
+  default: return oa_error(OA_E_PROVIDER, "OAReason:Unknown reason code", NULL);
+  }
+  e = copy_out(s, (char *)r->r[2], r->r[3], &len);
+  r->r[3] = len;
+  return e;
+}
+
+static _kernel_oserror *password(uint32_t id, int service, const char *app, char *buf, long size, long *length)
+{
+  oa_account_t     a;
+  char             pw[512], name[64];
+  size_t           n = 0, u;
+  int              c;
+  _kernel_oserror *e;
+
+  if ((e = store_find(id, &a)) != NULL)
+    return e;
+  if (service < 0 || service >= OA_SERVICES || (a.services & OA_BIT(service)) == 0)
+    return oa_error(OA_E_SERVICE, "OAService:The account does not offer that service", NULL);
+  if (app == NULL || *app == '\0')
+    app = oa_task_name(name, sizeof name);
+  if ((c = store_consent(id, app, service)) != 1)
+    return c == 0 ? oa_error(OA_E_REFUSED, "OARefusedApp:%0 may not use this account", app)
+                  : oa_error(OA_E_CONSENT, "OAConsent:%0 has not been allowed to use this account (Online Accounts)", app);
+  if ((e = store_secret(&a, pw, sizeof pw, &n)) != NULL)
+    return e;
+  u = strlen(a.user);
+  *length = (long)(u + 1 + n + 1);
+  if (buf != NULL) {
+    if (size < *length)
+      e = small();
+    else {
+      memcpy(buf, a.user, u + 1);
+      memcpy(buf + u + 1, pw, n + 1);
+    }
+  }
+  memset(pw, 0, sizeof pw);
+  return e;
+}
+
+static _kernel_oserror *sasl(_kernel_swi_regs *r)
+{
+  oa_account_t     a;
+  char            *tok = malloc(4200), *out = malloc(8192);
+  size_t           n = 0;
+  long             secs = 0, len = 0;
+  _kernel_oserror *e;
+
+  if (tok == NULL || out == NULL) {
+    free(tok);
+    free(out);
+    return nomem();
+  }
+  if ((e = store_find((uint32_t)r->r[1], &a)) == NULL &&
+      (e = tokens_get((uint32_t)r->r[1], (int)r->r[2], (const char *)r->r[7], 0, tok, 4200, &n, &secs)) == NULL) {
+    const char *user = a.address[0] != '\0' ? a.address : a.user;
+    if (user[0] == '\0')
+      e = oa_error(OA_E_NOADDRESS, "OANoAddress:The account has no address to sign in as", NULL);
+    else if (!oa_sasl((int)r->r[0], user, (const char *)r->r[3], (unsigned)r->r[4], tok, out, 8192))
+      e = small();
+    else {
+      e = copy_out(out, (char *)r->r[5], r->r[6], &len);
+      r->r[6] = len;
+    }
+  }
+  memset(tok, 0, 4200);
+  memset(out, 0, 8192);
+  free(tok);
+  free(out);
+  return e;
+}
+
+static _kernel_oserror *consent(_kernel_swi_regs *r)
+{
+  oa_account_t     a;
+  _kernel_oserror *e = store_find((uint32_t)r->r[1], &a);
+
+  if (e != NULL)
+    return e;
+  switch (r->r[0]) {
+  case 0: {
+    char app[128];
+    int  service = -1, allowed = 0;
+    if (!store_consent_at(a.id, (unsigned)r->r[2], app, sizeof app, &service, &allowed)) {
+      r->r[2] = -1;
+      return NULL;
+    }
+    if (r->r[3] != 0) {
+      long len = 0;
+      if ((e = copy_out(app, (char *)r->r[3], r->r[4], &len)) != NULL)
+        return e;
+    }
+    r->r[2] = r->r[2] + 1;
+    r->r[5] = service;
+    r->r[6] = allowed;
+    return NULL;
+  }
+  case 1:
+    e = store_consent_clear(a.id, r->r[3] != 0 ? (const char *)r->r[3] : NULL, (int)r->r[5]);
+    break;
+  case 2:
+    if (r->r[3] == 0 || r->r[5] < 0 || r->r[5] >= OA_SERVICES)
+      return oa_error(OA_E_SERVICE, "OAService:The account does not offer that service", NULL);
+    e = store_consent_set(a.id, (const char *)r->r[3], (int)r->r[5], r->r[6] != 0);
+    break;
+  default:
+    return oa_error(OA_E_PROVIDER, "OAReason:Unknown reason code", NULL);
+  }
+  if (e == NULL)
+    oa_changed(OA_CHANGE_CONSENT, a.id);
+  return e;
+}
+
+/* A document fetched by GET (discovery, ISPDB), malloc'd. */
+static _kernel_oserror *fetch(const char *url, char **body, size_t *length, int *status)
+{
+  oa_req_t *q = malloc(sizeof *q);
+  _kernel_oserror *e;
+
+  if (q == NULL)
+    return nomem();
+  memset(q, 0, sizeof *q);
+  strcpy(q->method, "GET");
+  snprintf(q->url, sizeof q->url, "%s", url);
+  e = oa_post(q, body, length, status);
+  free(q);
+  return e;
+}
+
+static _kernel_oserror *autoconfig(const char *address, char *buf, long size, long *length)
+{
+  char             out[512], url[400];
+  const char      *at = address != NULL ? strrchr(address, '@') : NULL;
+  bool             got;
+  _kernel_oserror *e;
+
+  if (at == NULL || at[1] == '\0')
+    return oa_error(OA_E_NOADDRESS, "OABadAddress:That is not an e-mail address", NULL);
+  got = oa_autoconfig_known(address, out, sizeof out);
+  /* Mozilla's ISPDB: the domain's own autoconfig, then Thunderbird's */
+  for (int i = 0; i < 2 && !got; i++) {
+    char  *body = NULL;
+    size_t n = 0;
+    int    status = 0;
+    if (i == 0)
+      snprintf(url, sizeof url, "https://autoconfig.%s/mail/config-v1.1.xml", at + 1);
+    else
+      snprintf(url, sizeof url, "https://autoconfig.thunderbird.net/v1.1/%s", at + 1);
+    if (fetch(url, &body, &n, &status) == NULL && status == 200 && body != NULL)
+      got = oa_autoconfig_xml(body, out, sizeof out);
+    oa_reply_free(body, n);
+  }
+  if (!got)
+    return oa_error(OA_E_PROVIDER, "OANoSettings:No mail settings are known for %0", at + 1);
+  e = copy_out(out, buf, size, length);
+  return e;
+}
+
+static _kernel_oserror *discover(const char *issuer, const char *name, const char **out)
+{
+  char                 url[400], a[300], t[300], d[300], v[300], nm[48];
+  char                *body = NULL;
+  size_t               n = 0, il;
+  int                  status = 0;
+  const oa_provider_t *p;
+  _kernel_oserror     *e;
+
+  if (issuer == NULL || (il = strlen(issuer)) == 0)
+    return oa_error(OA_E_PROVIDER, "OAURL:A provider's address is not a URL", NULL);
+  while (il > 0 && issuer[il - 1] == '/')
+    il--;
+  snprintf(url, sizeof url, "%.*s/.well-known/openid-configuration", (int)il, issuer);
+  if ((e = fetch(url, &body, &n, &status)) != NULL)
+    return e;
+  if (status != 200 || body == NULL || !oa_discovery(body, n, a, t, d, v, 300)) {
+    oa_reply_free(body, n);
+    return oa_error(OA_E_REPLY, "OAReply:%0's answer could not be read", issuer);
+  }
+  oa_reply_free(body, n);
+  if (name != NULL && *name != '\0')
+    snprintf(nm, sizeof nm, "%s", name);
+  else {
+    const char *h = strstr(issuer, "://");
+    snprintf(nm, sizeof nm, "%.*s", (int)strcspn(h != NULL ? h + 3 : issuer, "/:"), h != NULL ? h + 3 : issuer);
+  }
+  if ((p = oa_provider_add(nm, a, t, d, v)) == NULL)
+    return oa_error(OA_E_BUSY, "OAFull:No room for another provider (or that name is a built-in one)", NULL);
+  oa_log("OnlineAccounts: provider %s discovered at %.*s", p->name, (int)il, issuer);
+  *out = p->name;
+  return NULL;
+}
+
+_kernel_oserror *oa_swi(int number, _kernel_swi_regs *r, void *pw)
+{
+  _kernel_oserror *e = NULL;
+
+  (void)pw;
+  switch (number) {
+  case 0: {
+    uint32_t next = 0;
+    e = store_next((uint32_t)r->r[1], &next);
+    r->r[1] = (long)next;
+    return e;
+  }
+  case 1:
+    return info(r);
+  case 2:
+    return add(r);
+  case 3: {
+    oa_account_t a;
+    if ((e = store_find((uint32_t)r->r[1], &a)) != NULL)
+      return e;
+    (void)tokens_revoke(&a);
+    tokens_forget(a.id);
+    if ((e = store_remove(a.id)) == NULL) {
+      oa_log("OnlineAccounts: account %u removed", (unsigned)a.id);
+      oa_changed(OA_CHANGE_REMOVED, a.id);
+    }
+    return e;
+  }
+  case 4:
+    return signin(r);
+  case 5: {
+    size_t n = 0;
+    long   secs = 0;
+    e = tokens_get((uint32_t)r->r[1], (int)r->r[2], (const char *)r->r[6], (uint32_t)r->r[0],
+                   (char *)r->r[3], r->r[3] != 0 ? (size_t)r->r[4] : 0, &n, &secs);
+    r->r[4] = (long)n + 1;
+    r->r[5] = secs;
+    return e;
+  }
+  case 6: {
+    long len = 0;
+    e = password((uint32_t)r->r[1], (int)r->r[2], (const char *)r->r[6], (char *)r->r[3], r->r[4], &len);
+    r->r[4] = len;
+    return e;
+  }
+  case 7:
+    return sasl(r);
+  case 8:
+    return consent(r);
+  case 9: {
+    const oa_provider_t *p = oa_provider_at((unsigned)r->r[1]);
+    oa_client_t          c;
+    if (r->r[1] < 0 || p == NULL) {
+      r->r[1] = -1;
+      return NULL;
+    }
+    r->r[1] = r->r[1] + 1;
+    r->r[2] = (long)(uintptr_t)p->name;
+    r->r[3] = (long)(uintptr_t)p->label;
+    r->r[4] = (oa_client_of(p, &c) ? 1 : 0) | (p->password ? 4 : 2) | (p->device != NULL ? 8 : 0);
+    r->r[5] = (long)p->services;
+    return NULL;
+  }
+  case 10: {
+    long len = 0;
+    e = autoconfig((const char *)r->r[1], (char *)r->r[2], r->r[3], &len);
+    r->r[3] = len;
+    return e;
+  }
+  case 11: {
+    const char *name = NULL;
+    e = discover((const char *)r->r[1], (const char *)r->r[2], &name);
+    if (e == NULL)
+      r->r[1] = (long)(uintptr_t)name;
+    return e;
+  }
+  case 12:
+    return oa_client_set((const char *)r->r[1], (const char *)r->r[2], (const char *)r->r[3],
+                         (const char *)r->r[4], (uint32_t)r->r[0]);
+  }
+  return oa_error(OA_E_PROVIDER, "OABadSWI:Unknown OnlineAccounts SWI", NULL);
+}
+
+/* --- *OnlineAccounts ------------------------------------------------------------------- */
+
+static void sleep_cs(unsigned cs)
+{
+  struct timespec ts = { (time_t)(cs / 100), (long)(cs % 100) * 10000000L };
+  (void)thrd_sleep(&ts, NULL);
+}
+
+static bool escape(void)
+{
+  long c = 0;
+  (void)_swix(OS_ReadEscapeState, _OUT(_FLAGS), &c);
+  return (c & 2) != 0;
+}
+
+static void services_text(uint32_t bits, char *out, size_t size)
+{
+  size_t n = 0;
+
+  out[0] = '\0';
+  for (int s = 0; s < OA_SERVICES; s++)
+    if ((bits & OA_BIT(s)) != 0 && n + 12 < size)
+      n += (size_t)snprintf(out + n, size - n, "%s%s", n > 0 ? "," : "", oa_service_name(s));
+}
+
+static uint32_t services_of(const char *s)
+{
+  uint32_t bits = 0;
+  char     w[16];
+
+  while (s != NULL && *s != '\0') {
+    size_t k = strcspn(s, ",");
+    int    v;
+    snprintf(w, sizeof w, "%.*s", (int)(k < 15 ? k : 15), s);
+    if ((v = oa_service_of(w)) >= 0)
+      bits |= OA_BIT(v);
+    s += k;
+    if (*s == ',')
+      s++;
+  }
+  return bits;
+}
+
+static _kernel_oserror *list(void)
+{
+  uint32_t         id = 0;
+  bool             any = false;
+  _kernel_oserror *e;
+
+  while ((e = store_next(id, &id)) == NULL && id != 0) {
+    oa_account_t a;
+    char         svc[64];
+    if ((e = store_find(id, &a)) != NULL)
+      return e;
+    services_text(a.services, svc, sizeof svc);
+    printf("%3u  %-10s %-24s %-28s %s%s\r\n", (unsigned)a.id, a.provider, a.name,
+           a.address[0] != '\0' ? a.address : a.user[0] != '\0' ? a.user : "-", svc,
+           a.state != 0 ? "  (sign in again)" : "");
+    any = true;
+  }
+  if (e == NULL && !any)
+    printf("No online accounts\r\n");
+  return e;
+}
+
+/* SignIn <provider> [<name>] [-Services a,b] [-NoWait]: the code or
+ * address shown, then waited for (Escape stops) and the account added;
+ * -NoWait gives the handle for *OnlineAccounts Poll instead. */
+static _kernel_oserror *signin_command(char **w, int n)
+{
+  const char      *name = NULL;
+  uint32_t         services = 0;
+  bool             nowait = false;
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+  long             handle;
+
+  for (int i = 2; i < n; i++) {
+    if (strcasecmp(w[i], "-Services") == 0 && i + 1 < n)
+      services = services_of(w[++i]);
+    else if (strcasecmp(w[i], "-NoWait") == 0)
+      nowait = true;
+    else
+      name = w[i];
+  }
+  memset(&r, 0, sizeof r);
+  r.r[0] = 0;
+  r.r[1] = (long)(uintptr_t)w[1];
+  r.r[5] = (long)services;
+  if ((e = signin(&r)) != NULL)
+    return e;
+  handle = r.r[1];
+  if (r.r[2] == 0)
+    printf("Go to %s and enter the code %s\r\n", (const char *)r.r[3], (const char *)r.r[4]);
+  else
+    printf("Open this address in a browser on this computer and sign in:\r\n%s\r\n", (const char *)r.r[3]);
+  if (nowait) {
+    printf("Sign-in %ld under way: *OnlineAccounts Poll %ld%s%s\r\n", handle, handle, name != NULL ? " " : "",
+           name != NULL ? name : "");
+    return NULL;
+  }
+  printf("Waiting (Escape stops)...\r\n");
+  for (unsigned i = 0; i < 3000; i++) {
+    if (escape()) {
+      signin_cancel(handle);
+      (void)_swix(OS_Byte, _IN(0), 124L);
+      return oa_error(OA_E_DENIED, "Escape:Escape", NULL);
+    }
+    memset(&r, 0, sizeof r);
+    r.r[0] = 1;
+    r.r[1] = handle;
+    if ((e = signin(&r)) != NULL)
+      return e;
+    if (r.r[2] == 1) {
+      memset(&r, 0, sizeof r);
+      r.r[1] = (long)(uintptr_t)w[1];
+      r.r[2] = (long)(uintptr_t)name;
+      r.r[3] = handle;
+      if ((e = add(&r)) == NULL)
+        printf("Signed in: account %ld\r\n", r.r[1]);
+      return e;
+    }
+    sleep_cs(100);
+  }
+  signin_cancel(handle);
+  return oa_error(OA_E_DENIED, "OADenied:Signing in to %0 did not work: refused or too late", w[1]);
+}
+
+static _kernel_oserror *poll_command(char **w, int n)
+{
+  _kernel_swi_regs r;
+  _kernel_oserror *e;
+  long             handle = strtol(w[1], NULL, 10);
+
+  memset(&r, 0, sizeof r);
+  r.r[0] = 1;
+  r.r[1] = handle;
+  if ((e = signin(&r)) != NULL)
+    return e;
+  if (r.r[2] == 0) {
+    printf("Sign-in %ld: still waiting\r\n", handle);
+    return NULL;
+  }
+  if (r.r[1] != handle) {
+    printf("Signed in again: account %ld\r\n", r.r[1]);
+    return NULL;
+  }
+  memset(&r, 0, sizeof r);
+  r.r[1] = (long)(uintptr_t)"";
+  r.r[2] = (long)(uintptr_t)(n >= 3 ? w[2] : NULL);
+  r.r[3] = handle;
+  if ((e = add(&r)) == NULL)
+    printf("Signed in: account %ld\r\n", r.r[1]);
+  return e;
+}
+
+static _kernel_oserror *token_command(char **w, int n)
+{
+  size_t           len = 0;
+  long             secs = 0;
+  int              s = oa_service_of(w[2]);
+  _kernel_oserror *e;
+
+  if (s < 0)
+    return oa_error(OA_E_SERVICE, "OAService:The account does not offer that service", NULL);
+  e = tokens_get((uint32_t)strtoul(w[1], NULL, 10), s, n >= 4 ? w[3] : NULL, 0, NULL, 0, &len, &secs);
+  if (e == NULL)
+    printf("Account %s %s: a token of %u bytes, %s%ld seconds left (never shown)\r\n", w[1], w[2],
+           (unsigned)len, secs < 0 ? "lasting, " : "", secs < 0 ? 0L : secs);
+  return e;
+}
+
+_kernel_oserror *oa_command(const char *arg_string, int argc, int cmd_no, void *pw)
+{
+  char  args[1024], *w[12];
+  int   n = 0;
+  char *p = args;
+
+  (void)argc;
+  (void)cmd_no;
+  (void)pw;
+  snprintf(args, sizeof args, "%s", arg_string);
+  for (char *c = args; *c != '\0'; c++)
+    if (*c < ' ') {
+      *c = '\0';
+      break;
+    }
+  while (n < 12) {
+    while (*p == ' ')
+      p++;
+    if (*p < ' ')
+      break;
+    if (*p == '"') {
+      w[n++] = ++p;
+      while (*p != '\0' && *p != '"')
+        p++;
+    } else {
+      w[n++] = p;
+      while (*p > ' ')
+        p++;
+    }
+    if (*p != '\0')
+      *p++ = '\0';
+  }
+  if (n == 0 || strcasecmp(w[0], "List") == 0)
+    return list();
+  if (strcasecmp(w[0], "Providers") == 0) {
+    const oa_provider_t *q;
+    for (unsigned i = 0; (q = oa_provider_at(i)) != NULL; i++) {
+      oa_client_t c;
+      char        svc[64];
+      bool        set = oa_client_of(q, &c);
+      services_text(q->services, svc, sizeof svc);
+      printf("%-10s %-40s %-28s %s%s\r\n", q->name, q->label, svc,
+             q->password ? "password" : set ? "client ID set" : "no client ID",
+             set && c.test[0] != '\0' ? " (TEST server)" : "");
+    }
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Client") == 0 && n >= 3) {
+    const char *secret = NULL, *test = NULL;
+    uint32_t    flags = 0;
+    for (int i = 3; i < n; i++) {
+      if (strcasecmp(w[i], "-Test") == 0 && i + 1 < n)
+        test = w[++i];
+      else if (strcasecmp(w[i], "-Scheme") == 0)
+        flags |= OA_CLIENT_SCHEME;
+      else
+        secret = w[i];
+    }
+    return oa_client_set(w[1], w[2], secret, test, flags);
+  }
+  if (strcasecmp(w[0], "SignIn") == 0 && n >= 2)
+    return signin_command(w, n);
+  if (strcasecmp(w[0], "Poll") == 0 && n >= 2)
+    return poll_command(w, n);
+  if (strcasecmp(w[0], "Remove") == 0 && n >= 2) {
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[1] = strtol(w[1], NULL, 10);
+    return oa_swi(3, &r, pw);
+  }
+  if (strcasecmp(w[0], "Token") == 0 && n >= 3)
+    return token_command(w, n);
+  if ((strcasecmp(w[0], "Allow") == 0 || strcasecmp(w[0], "Deny") == 0) && n >= 4) {
+    _kernel_swi_regs r;
+    memset(&r, 0, sizeof r);
+    r.r[0] = 2;
+    r.r[1] = strtol(w[1], NULL, 10);
+    r.r[3] = (long)(uintptr_t)w[2];
+    r.r[5] = oa_service_of(w[3]);
+    r.r[6] = tolower((unsigned char)w[0][0]) == 'a';
+    return consent(&r);
+  }
+  if (strcasecmp(w[0], "Consent") == 0 && n >= 2) {
+    char app[128];
+    int  s = 0, allowed = 0;
+    unsigned i;
+    for (i = 0; store_consent_at((uint32_t)strtoul(w[1], NULL, 10), i, app, sizeof app, &s, &allowed); i++)
+      printf("%-24s %-10s %s\r\n", app, oa_service_name(s), allowed ? "allowed" : "refused");
+    if (i == 0)
+      printf("No program has asked to use account %s\r\n", w[1]);
+    return NULL;
+  }
+  if (strcasecmp(w[0], "Discover") == 0 && n >= 2) {
+    const char      *name = NULL;
+    _kernel_oserror *e = discover(w[1], n >= 3 ? w[2] : NULL, &name);
+    if (e == NULL)
+      printf("Provider %s added\r\n", name);
+    return e;
+  }
+  if (strcasecmp(w[0], "Autoconfig") == 0 && n >= 2) {
+    char             out[512];
+    long             len = 0;
+    _kernel_oserror *e = autoconfig(w[1], out, sizeof out, &len);
+    if (e == NULL)
+      for (char *l = out; *l != '\0';) {
+        size_t k = strcspn(l, "\n");
+        printf("%.*s\r\n", (int)k, l);
+        l += k;
+        if (*l == '\n')
+          l++;
+      }
+    return e;
+  }
+  return oa_error(OA_E_PROVIDER, "OASyntax:Syntax: *OnlineAccounts [List | Providers | Client <provider> <id> [<secret>] [-Test <url>] [-Scheme] | SignIn <provider> [<name>] [-Services <list>] [-NoWait] | Poll <handle> [<name>] | Remove <id> | Token <id> <service> [<program>] | Allow|Deny <id> <program> <service> | Consent <id> | Discover <issuer> [<name>] | Autoconfig <address>]", NULL);
+}

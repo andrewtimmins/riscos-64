@@ -28,7 +28,7 @@ MBEDTLS   := ../../Lib/mbedTLS
 WEBDAV    := ../WebDAV
 WORK      := work
 OBJ       := $(WORK)/o
-SOURCES   := module engine signin free json request oauthmsg onedrive gdrive dropbox pcloud box \
+SOURCES   := module engine free json request onedrive gdrive dropbox pcloud box \
              megacrypto megaops mega
 SHARED    := http xml davfs
 OBJECTS   := $(OBJ)/CloudFSHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) \

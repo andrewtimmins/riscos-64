@@ -34,6 +34,16 @@
 # do).  GET /mock/expire makes every access token refused once (a 401),
 # to prove renewal; GET /mock/stats says what happened.  OneDrive listings
 # are paged five at a time (@odata.nextLink), downloads redirected (302).
+#
+# For OnlineAccounts (Doc.Plans.OnlineAccounts 3): the authorisation code
+# flow too.  GET on any service's authorize path answers 302 to the
+# redirect_uri with a code and the state (as if the person had signed in
+# and allowed it); the code is good once, for that redirect_uri and, with
+# PKCE, only with the verifier whose S256 is the challenge.  A refresh's
+# scope is recorded (/mock/stats "last_scope", Microsoft's per-resource
+# tokens); the token reply carries an unsigned id_token with
+# mock@example.com.  /.well-known/openid-configuration describes this
+# server (OIDC discovery); the revoke paths forget a refresh token.
 
 import email.utils
 import hashlib
@@ -52,10 +62,11 @@ LOCK = threading.Lock()
 ACCESS = {}          # token -> expiry time
 REFRESH = set()      # refresh tokens still good
 DEVICE = {}          # device_code -> polls so far
+CODES = {}           # authorisation code -> (redirect_uri, code_challenge)
 DOWNLOADS = {}       # one-time download id -> local path
 GIDS = {}            # google id -> local path
 BUSY = [0]          # the next requests answered 429 (GET /mock/busy?n=)
-STATS = {"busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0,
+STATS = {"codes": 0, "pkce_ok": 0, "pkce_bad": 0, "revoked": 0, "last_scope": "", "busy": 0, "renewals": 0, "refused_refresh": 0, "401": 0, "redirects": 0, "requests": 0,
          "sessions": 0, "pieces": 0, "drops": 0, "conflicts": 0, "exports": 0}
 DROP = [0]           # the next upload pieces dropped unanswered (GET /mock/drop?n=)
 SESS = {}            # upload session id -> {"path", "length", "data", "parts", ...}
@@ -66,13 +77,19 @@ def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+def b64u(b):
+    import base64
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
 def new_tokens():
     a = "AT-" + secrets.token_hex(8)
     r = "RT-" + secrets.token_hex(8)
     ACCESS[a] = time.time() + 130
     REFRESH.add(r)
+    idt = b64u(b'{"alg":"none"}') + "." + b64u(b'{"email":"mock@example.com","sub":"1"}') + "."
     return {"token_type": "Bearer", "access_token": a, "refresh_token": r, "expires_in": 130,
-            "scope": "x"}
+            "scope": "x", "id_token": idt}
 
 
 def gid_of(path):
@@ -177,6 +194,7 @@ class H(BaseHTTPRequestHandler):
                 del DEVICE[dc]
                 return self.send(200, new_tokens())
             if g == "refresh_token":
+                STATS["last_scope"] = form.get("scope", [""])[0]
                 rt = form.get("refresh_token", [""])[0]
                 if rt not in REFRESH:
                     STATS["refused_refresh"] += 1
@@ -185,6 +203,18 @@ class H(BaseHTTPRequestHandler):
                 STATS["renewals"] += 1
                 return self.send(200, new_tokens())
             if g == "authorization_code":
+                c = form.get("code", [""])[0]
+                if c not in CODES:
+                    return self.send(400, {"error": "invalid_grant"})
+                red, ch = CODES.pop(c)
+                if red and form.get("redirect_uri", [""])[0] != red:
+                    return self.send(400, {"error": "invalid_grant", "error_description": "redirect_uri"})
+                if ch:
+                    v = form.get("code_verifier", [""])[0]
+                    if b64u(hashlib.sha256(v.encode()).digest()) != ch:
+                        STATS["pkce_bad"] += 1
+                        return self.send(400, {"error": "invalid_grant", "error_description": "PKCE"})
+                    STATS["pkce_ok"] += 1
                 return self.send(200, new_tokens())
         return self.send(400, {"error": "unsupported_grant_type"})
 
@@ -194,6 +224,13 @@ class H(BaseHTTPRequestHandler):
         data = self.body()
         if u.path in ("/common/oauth2/v2.0/token", "/oauth2/token", "/token"):
             return self.token(urllib.parse.parse_qs(data.decode()))
+        if u.path in ("/revoke", "/oauth2/revoke", "/2/auth/token/revoke"):
+            t = urllib.parse.parse_qs(data.decode()).get("token", [""])[0]
+            with LOCK:
+                REFRESH.discard(t)
+                ACCESS.pop(t, None)
+                STATS["revoked"] += 1
+            return self.send(200, {})
         if u.path == "/common/oauth2/v2.0/devicecode":
             dc = secrets.token_hex(8)
             with LOCK:
@@ -229,6 +266,24 @@ class H(BaseHTTPRequestHandler):
                 return self.send(200, new_tokens())
         if u.path == "/mock/stats":
             return self.send(200, STATS)
+        if u.path in ("/o/oauth2/v2/auth", "/common/oauth2/v2.0/authorize", "/oauth2/authorize",
+                      "/api/oauth2/authorize", "/authorize"):
+            q = urllib.parse.parse_qs(u.query)
+            red = q.get("redirect_uri", [""])[0]
+            if not red:
+                return self.send(400, {"error": "invalid_request"})
+            c = "CODE-" + secrets.token_hex(8)
+            with LOCK:
+                CODES[c] = (red, q.get("code_challenge", [""])[0])
+                STATS["codes"] += 1
+            sep = "&" if "?" in red else "?"
+            loc = red + sep + urllib.parse.urlencode({"code": c, "state": q.get("state", [""])[0]})
+            return self.send(302, b"", extra={"Location": loc})
+        if u.path == "/.well-known/openid-configuration":
+            me = "http://" + self.headers.get("Host", "127.0.0.1")
+            return self.send(200, {"issuer": me, "authorization_endpoint": me + "/authorize",
+                                   "token_endpoint": me + "/token", "revocation_endpoint": me + "/revoke",
+                                   "device_authorization_endpoint": me + "/common/oauth2/v2.0/devicecode"})
         if u.path == "/mock/drop":
             with LOCK:
                 DROP[0] = int(urllib.parse.parse_qs(u.query).get("n", ["1"])[0])

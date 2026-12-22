@@ -1,0 +1,549 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* signin.c: signing in to a provider (Doc.Plans.OnlineAccounts 3.1
+ * OnlineAccounts_SignIn; moved from CloudFS's c.signin, 22/12/2026).
+ *
+ *   0 Device code (RFC 8628) where the provider offers it (Microsoft):
+ *     the code and address are given back to show, and each poll asks the
+ *     token endpoint, no faster than the interval the provider set (and
+ *     slower when it says slow_down).
+ *   1 The browser and a loopback redirect (RFC 8252 7.3) with PKCE
+ *     (RFC 7636): a socket on 127.0.0.1 at a port the stack chooses; each
+ *     poll looks for the browser's one request (non-blocking), checks the
+ *     state, answers with a page saying it is done, and exchanges the code.
+ *   2 The browser and a private-use scheme redirect (RFC 8252 7.1),
+ *     riscos64.oauth:/callback, which the browser hands to AcornURI
+ *     (URI_Dispatch) and AcornURI to this module (Service_URI 3,
+ *     signin_uri): chosen by the client's flag (OnlineAccounts_Client R0
+ *     bit 0), for providers that take no loopback address.
+ * Five minutes at most.  A finished sign-in keeps its tokens until
+ * OnlineAccounts_Add (or the account it signed in again) takes them.
+ * Nothing here is logged but what flow was used and whether it worked. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "simd.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#include "mbedtls/sha256.h"
+
+#define OA_MODULE
+#include "oa.h"
+
+#define Socket_Creat       0x41200
+#define Socket_Bind        0x41201
+#define Socket_Listen      0x41202
+#define Socket_Accept      0x41203
+#define Socket_Recv        0x41205
+#define Socket_Send        0x41208
+#define Socket_Setsockopt  0x4120C
+#define Socket_Getsockname 0x4120F
+#define Socket_Close       0x41210
+#define Socket_Ioctl       0x41212
+#define FIONBIO            0x8004667EL
+#define SOL_SOCKET         0xFFFFL
+#define SO_RCVTIMEO        0x1006L
+#define SO_SNDTIMEO        0x1005L
+#define SESSIONS           8
+#define LIFE_CS            30000ul
+
+typedef struct {
+  bool                 used, done;
+  long                 handle;
+  uint32_t             uid, account, services;
+  const oa_provider_t *p;
+  oa_client_t          client;
+  int                  flow;
+  unsigned long        started, next_at, interval_cs;
+  oa_device_t          dev;
+  long                 listener;
+  unsigned             port;
+  char                 verifier[64], state[40], redirect[64];
+  char                 url[2048];
+  char                 code[1500];      /* flow 2: the code AcornURI brought */
+  bool                 have_code, refused;
+  oa_token_t          *token;           /* when done */
+} session_t;
+
+static session_t sessions[SESSIONS];
+static long      next_handle = 1;
+static mtx_t     lock;
+static bool      lock_made;
+
+static void lock_init(void)
+{
+  if (!lock_made) {
+    mtx_init(&lock, mtx_plain);
+    lock_made = true;
+  }
+}
+
+static _kernel_oserror *mem(void)
+{
+  return oa_error(OA_E_MEM, "OAMem:OnlineAccounts has no memory for that", NULL);
+}
+
+static _kernel_oserror *refused(const session_t *s)
+{
+  return oa_error(OA_E_DENIED, "OADenied:Signing in to %0 did not work: refused or too late", s->p->label);
+}
+
+static session_t *find(long handle)
+{
+  uint32_t uid = oa_caller_uid();
+
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used && sessions[i].handle == handle && sessions[i].uid == uid)
+      return &sessions[i];
+  return NULL;
+}
+
+static void end(session_t *s)
+{
+  if (s->listener >= 0)
+    (void)_swix(Socket_Close, _IN(0), s->listener);
+  if (s->token != NULL) {
+    memset(s->token, 0, sizeof *s->token);
+    free(s->token);
+  }
+  memset(s, 0, sizeof *s);
+  s->listener = -1;
+}
+
+static _kernel_oserror *listen_loopback(session_t *s)
+{
+  uint8_t          sa[16];
+  long             one = 1, len = 16;
+  _kernel_oserror *e;
+
+  if ((e = _swix(Socket_Creat, _INR(0, 2) | _OUT(0), 2L, 1L, 0L, &s->listener)) != NULL)
+    return e;
+  memset(sa, 0, sizeof sa);
+  sa[0] = 16;
+  sa[1] = 2;
+  sa[4] = 127;
+  sa[7] = 1;
+  if ((e = _swix(Socket_Bind, _INR(0, 2), s->listener, sa, 16L)) != NULL ||
+      (e = _swix(Socket_Listen, _INR(0, 1), s->listener, 1L)) != NULL ||
+      (e = _swix(Socket_Ioctl, _INR(0, 2), s->listener, FIONBIO, &one)) != NULL ||
+      (e = _swix(Socket_Getsockname, _INR(0, 2), s->listener, sa, &len)) != NULL)
+    return e;
+  s->port = (unsigned)sa[2] << 8 | sa[3];
+  snprintf(s->redirect, sizeof s->redirect, "http://127.0.0.1:%u/", s->port);
+  return NULL;
+}
+
+/* A token request; the reply read into t. */
+static _kernel_oserror *ask(const oa_req_t *r, oa_token_t *t, bool *ok)
+{
+  char            *body = NULL;
+  size_t           n = 0;
+  int              status = 0;
+  _kernel_oserror *e = oa_post(r, &body, &n, &status);
+
+  *ok = false;
+  if (e != NULL)
+    return e;
+  *ok = oa_token_reply(body != NULL ? body : "", n, t);
+  if (!*ok && t->error[0] == '\0')
+    snprintf(t->error, sizeof t->error, "status %d", status);
+  oa_reply_free(body, n);
+  return NULL;
+}
+
+_kernel_oserror *signin_begin(const char *provider, uint32_t account, uint32_t services, long *handle,
+                              oa_signin_t *out)
+{
+  const oa_provider_t *p = oa_provider_named(provider != NULL ? provider : "");
+  session_t           *s = NULL;
+  oa_req_t            *r = NULL;
+  char                 scope[1200];
+  _kernel_oserror     *e = NULL;
+
+  lock_init();
+  memset(out, 0, sizeof *out);
+  if (p == NULL)
+    return oa_error(OA_E_PROVIDER, "OAProvider:OnlineAccounts does not know that provider", NULL);
+  if (p->password)
+    return oa_error(OA_E_PROVIDER, "OAPassword:%0 signs in with a user name and password (OnlineAccounts_Add)",
+                    p->label);
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < SESSIONS && s == NULL; i++)
+    if (!sessions[i].used || oa_now_cs() - sessions[i].started > LIFE_CS) {
+      if (sessions[i].used)
+        end(&sessions[i]);
+      s = &sessions[i];
+      memset(s, 0, sizeof *s);
+      s->used = true;
+      s->listener = -1;
+      s->handle = next_handle++;
+    }
+  mtx_unlock(&lock);
+  if (s == NULL)
+    return oa_error(OA_E_BUSY, "OABusy:Too many sign-ins at once", NULL);
+  s->p = p;
+  s->uid = oa_caller_uid();
+  s->account = account;
+  s->services = services != 0 ? services & p->services : p->services;
+  s->started = oa_now_cs();
+  if (!oa_client_of(p, &s->client)) {
+    e = oa_error(OA_E_NOCLIENT, "OANoClient:This computer has no %0 client ID (*OnlineAccounts Client)",
+                 p->label);
+    goto fail;
+  }
+  if (!oa_scope(p, s->services, scope, sizeof scope) || (r = malloc(sizeof *r)) == NULL) {
+    e = mem();
+    goto fail;
+  }
+  if (p->device != NULL && (s->client.flags & OA_CLIENT_SCHEME) == 0) {
+    char  *body = NULL;
+    size_t n = 0;
+    int    status = 0;
+    s->flow = 0;
+    if (!oa_device_request(p, s->client.test, s->client.id, scope, r))
+      e = mem();
+    if (e == NULL)
+      e = oa_post(r, &body, &n, &status);
+    if (e == NULL && !oa_device_reply(body != NULL ? body : "", n, &s->dev))
+      e = oa_error(OA_E_DENIED, "OARefused:%0 would not start signing in", p->label);
+    oa_reply_free(body, n);
+    if (e == NULL) {
+      s->interval_cs = (unsigned long)s->dev.interval * 100;
+      s->next_at = oa_now_cs() + s->interval_cs;
+      snprintf(s->url, sizeof s->url, "%s", s->dev.verify_url);
+    }
+  } else {
+    uint8_t rnd[32], h[32];
+    char    challenge[48];
+    s->flow = (s->client.flags & OA_CLIENT_SCHEME) != 0 ? 2 : 1;
+    if (!oa_random(rnd, sizeof rnd))
+      e = oa_error(OA_E_MEM, "OANoRandom:No random numbers", NULL);
+    if (e == NULL) {
+      oa_b64url(rnd, 32, s->verifier);
+      if (!oa_random(rnd, 16))
+        e = oa_error(OA_E_MEM, "OANoRandom:No random numbers", NULL);
+      oa_b64url(rnd, 16, s->state);
+    }
+    if (e == NULL) {
+      if (_kernel_simd_begin() != 0)
+        e = oa_error(OA_E_MEM, "OANoRandom:No random numbers", NULL);
+      else {
+        mbedtls_sha256((const unsigned char *)s->verifier, strlen(s->verifier), h, 0);
+        _kernel_simd_end();
+        oa_b64url(h, 32, challenge);
+      }
+    }
+    if (e == NULL) {
+      if (s->flow == 1)
+        e = listen_loopback(s);
+      else
+        snprintf(s->redirect, sizeof s->redirect, "%s:/callback", OA_SCHEME);
+    }
+    if (e == NULL && !oa_authorize_url(p, s->client.test, s->client.id, s->redirect, s->state, challenge,
+                                       scope, s->url, sizeof s->url))
+      e = mem();
+  }
+  free(r);
+  if (e != NULL)
+    goto fail;
+  out->flow = s->flow;
+  out->url = s->url;
+  out->code = s->dev.user_code;
+  *handle = s->handle;
+  oa_log("OnlineAccounts: signing in to %s by %s", p->name,
+         s->flow == 0 ? "device code" : s->flow == 1 ? "browser (loopback)" : "browser (riscos64.oauth:)");
+  return NULL;
+fail:
+  {
+    static _kernel_oserror copy;
+    copy = *e;
+    mtx_lock(&lock);
+    end(s);
+    mtx_unlock(&lock);
+    return &copy;
+  }
+}
+
+/* A token reply: done, still waiting, or refused. */
+static _kernel_oserror *finish(session_t *s, oa_token_t *t, bool ok, int *state)
+{
+  if (ok) {
+    s->token = t;
+    s->done = true;
+    *state = 1;
+    oa_log("OnlineAccounts: signed in to %s", s->p->name);
+    return NULL;
+  }
+  *state = 0;
+  if (strcmp(t->error, "authorization_pending") == 0 || strcmp(t->error, "slow_down") == 0) {
+    if (t->error[0] == 's')
+      s->interval_cs += 500;
+    memset(t, 0, sizeof *t);
+    free(t);
+    return NULL;
+  }
+  oa_log("OnlineAccounts: signing in to %s failed (%s)", s->p->name, t->error);
+  memset(t, 0, sizeof *t);
+  free(t);
+  return refused(s);
+}
+
+static _kernel_oserror *exchange(session_t *s, const char *code, int *state)
+{
+  oa_req_t        *r = malloc(sizeof *r);
+  oa_token_t      *t = malloc(sizeof *t);
+  bool             ok = false;
+  _kernel_oserror *e;
+
+  if (r == NULL || t == NULL) {
+    free(r);
+    free(t);
+    return mem();
+  }
+  if (!oa_code_request(s->p, s->client.test, s->client.id, s->client.secret, code, s->verifier,
+                       s->redirect, r))
+    e = mem();
+  else
+    e = ask(r, t, &ok);
+  memset(r, 0, sizeof *r);
+  free(r);
+  if (e != NULL) {
+    free(t);
+    return e;
+  }
+  e = finish(s, t, ok, state);
+  if (e == NULL && *state == 0)
+    e = refused(s);
+  return e;
+}
+
+/* The browser's request, if it has come: the code, or an error. */
+static _kernel_oserror *loopback(session_t *s, int *state)
+{
+  uint8_t          sa[16];
+  long             len = 16, c = -1, got = 0, zero = 0;
+  char             req[2048], code[1500], st[64];
+  size_t           n = 0;
+  bool             ok;
+  _kernel_oserror *e;
+  static const char page_ok[] =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+    "<!doctype html><title>Signed in</title><body style=\"font-family:sans-serif\">"
+    "<h1>Signed in</h1><p>RiscOS-64 has your permission. You can close this window.</p>";
+  static const char page_bad[] =
+    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n"
+    "<!doctype html><title>Not signed in</title><body style=\"font-family:sans-serif\">"
+    "<h1>Not signed in</h1><p>Signing in did not finish. Try again from Online Accounts.</p>";
+
+  *state = 0;
+  memset(sa, 0, sizeof sa);
+  if (_swix(Socket_Accept, _INR(0, 2) | _OUT(0), s->listener, sa, &len, &c) != NULL || c < 0)
+    return NULL;                      /* nobody yet */
+  {
+    long tv[2] = { 5, 0 };
+    (void)_swix(Socket_Ioctl, _INR(0, 2), c, FIONBIO, &zero);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), c, SOL_SOCKET, SO_RCVTIMEO, tv, 16L);
+    (void)_swix(Socket_Setsockopt, _INR(0, 4), c, SOL_SOCKET, SO_SNDTIMEO, tv, 16L);
+  }
+  while (n + 1 < sizeof req && memchr(req, '\n', n) == NULL) {
+    if (_swix(Socket_Recv, _INR(0, 3) | _OUT(0), c, req + n, (long)(sizeof req - 1 - n), 0L, &got) != NULL ||
+        got <= 0)
+      break;
+    n += (size_t)got;
+  }
+  req[n] = '\0';
+  {
+    char *sp = strchr(req, '\n');
+    if (sp != NULL)
+      *sp = '\0';
+  }
+  ok = strncmp(req, "GET ", 4) == 0 && oa_redirect_query(req, code, sizeof code, st, sizeof st) &&
+       strcmp(st, s->state) == 0;
+  (void)_swix(Socket_Send, _INR(0, 3), c, ok ? page_ok : page_bad,
+              (long)(ok ? sizeof page_ok : sizeof page_bad) - 1, 0L);
+  (void)_swix(Socket_Close, _IN(0), c);
+  memset(req, 0, sizeof req);
+  if (!ok) {
+    /* a stray request (a favicon) is not the end; a refusal is */
+    if (code[0] != '\0' || st[0] != '\0') {
+      oa_log("OnlineAccounts: signing in to %s failed in the browser (%s)", s->p->name,
+             code[0] != '\0' ? "refused" : "wrong state");
+      return refused(s);
+    }
+    return NULL;
+  }
+  e = exchange(s, code, state);
+  memset(code, 0, sizeof code);
+  return e;
+}
+
+_kernel_oserror *signin_poll(long handle, int *state)
+{
+  session_t       *s;
+  _kernel_oserror *e = NULL;
+
+  lock_init();
+  *state = 0;
+  mtx_lock(&lock);
+  s = find(handle);
+  mtx_unlock(&lock);
+  if (s == NULL)
+    return oa_error(OA_E_DENIED, "OANoSignIn:That sign-in has finished", NULL);
+  if (s->done) {
+    *state = 1;
+    return NULL;
+  }
+  if (oa_now_cs() - s->started > LIFE_CS ||
+      (s->flow == 0 && oa_now_cs() - s->started > (unsigned long)s->dev.expires_in * 100))
+    e = refused(s);
+  else if (s->flow == 0) {
+    if ((long)(oa_now_cs() - s->next_at) >= 0) {
+      oa_req_t   *r = malloc(sizeof *r);
+      oa_token_t *t = malloc(sizeof *t);
+      bool        ok = false;
+      if (r == NULL || t == NULL) {
+        free(r);
+        free(t);
+        return mem();
+      }
+      if (!oa_device_poll(s->p, s->client.test, s->client.id, s->dev.device_code, r))
+        e = mem();
+      else
+        e = ask(r, t, &ok);
+      free(r);
+      if (e == NULL)
+        e = finish(s, t, ok, state);
+      else
+        free(t);
+      s->next_at = oa_now_cs() + s->interval_cs;
+    }
+  } else if (s->flow == 1)
+    e = loopback(s, state);
+  else if (s->refused)
+    e = refused(s);
+  else if (s->have_code) {
+    char code[1500];
+    mtx_lock(&lock);
+    snprintf(code, sizeof code, "%s", s->code);
+    memset(s->code, 0, sizeof s->code);
+    s->have_code = false;
+    mtx_unlock(&lock);
+    e = exchange(s, code, state);
+    memset(code, 0, sizeof code);
+  }
+  if (e != NULL) {
+    static _kernel_oserror copy;
+    copy = *e;
+    mtx_lock(&lock);
+    end(s);
+    mtx_unlock(&lock);
+    return &copy;
+  }
+  return NULL;
+}
+
+bool signin_take(long handle, const oa_provider_t **p, oa_token_t *t, uint32_t *services,
+                 uint32_t *account)
+{
+  session_t *s;
+  bool       got = false;
+
+  lock_init();
+  mtx_lock(&lock);
+  if ((s = find(handle)) != NULL && s->done && s->token != NULL) {
+    *p = s->p;
+    *t = *s->token;
+    *services = s->services;
+    *account = s->account;
+    end(s);
+    got = true;
+  }
+  mtx_unlock(&lock);
+  return got;
+}
+
+uint32_t signin_account(long handle)
+{
+  session_t *s;
+  uint32_t   a = 0;
+
+  lock_init();
+  mtx_lock(&lock);
+  if ((s = find(handle)) != NULL)
+    a = s->account;
+  mtx_unlock(&lock);
+  return a;
+}
+
+bool signin_uri(const char *uri)
+{
+  size_t n = strlen(OA_SCHEME);
+  char   code[1500], st[64];
+  bool   ok, mine = false;
+
+  if (strncasecmp(uri, OA_SCHEME, n) != 0 || uri[n] != ':')
+    return false;
+  lock_init();
+  ok = oa_redirect_query(uri, code, sizeof code, st, sizeof st);
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < SESSIONS; i++) {
+    session_t *s = &sessions[i];
+    if (s->used && s->flow == 2 && !s->done && strcmp(s->state, st) == 0) {
+      if (ok) {
+        snprintf(s->code, sizeof s->code, "%s", code);
+        s->have_code = true;
+      } else
+        s->refused = true;
+      mine = true;
+    }
+  }
+  mtx_unlock(&lock);
+  memset(code, 0, sizeof code);
+  oa_log("OnlineAccounts: %s:/callback %s", OA_SCHEME,
+         !mine ? "for no sign-in under way (ignored)" : ok ? "brought a code" : "brought a refusal");
+  return true;                        /* the scheme is ours, whoever it was for */
+}
+
+void signin_cancel(long handle)
+{
+  session_t *s;
+
+  lock_init();
+  mtx_lock(&lock);
+  if ((s = find(handle)) != NULL)
+    end(s);
+  mtx_unlock(&lock);
+}
+
+void signin_final(void)
+{
+  if (!lock_made)
+    return;
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < SESSIONS; i++)
+    if (sessions[i].used)
+      end(&sessions[i]);
+  mtx_unlock(&lock);
+}
