@@ -26,10 +26,10 @@
 #   gmake          build and run
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
-HEADERS := uaudio dwc2 smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer mbcodec mobile
+HEADERS := usbclient uaudio dwc2 smsc95xx r8152 ehci ohci usb usbdi usbhc hcd hidcons hidtouch inputmerge xhci hub usbpointer mbcodec mobile
 HCFLAGS := $(CFLAGS) -DUSB_HC_TEST -Wno-unused-function -I.
 
-all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest work/dwc2test work/mbcodectest
+all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconstest work/hidtouchtest work/inputtest work/xhcitest work/hubtest work/ethertest work/uaudiotest work/uaudiodrvtest work/dwc2test work/mbcodectest work/clienttest
 
 	./work/smsc95xxtest
 	./work/r8152test
@@ -45,6 +45,7 @@ all: work/smsc95xxtest work/r8152test work/ehcitest work/ohcitest work/hidconste
 	./work/uaudiodrvtest
 	./work/dwc2test
 	./work/mbcodectest
+	./work/clienttest
 # The headers' links, made again whenever this file changes (a work/inc
 # made before a header was added had no link to it, 23/11/2026).
 work/inc: work/inc/.links
@@ -93,3 +94,8 @@ work/inputtest: inputtest.c ../c/inputmerge ../h/inputmerge | work/inc
 	$(CC) $(CFLAGS) -o $@ inputtest.c -x c ../c/inputmerge -x none
 clean:
 	rm -rf work
+
+# c.client's class driver registry (clienttest.c): registrations kept while
+# the client lock is held, against its own kernel.h and swis.h.
+work/clienttest: clienttest.c ../c/client ../h/usbclient ../h/usbdi | work/inc
+	$(CC) -Istub/client $(CFLAGS) -Wno-unused-parameter -o $@ clienttest.c -x c ../c/client -x none
