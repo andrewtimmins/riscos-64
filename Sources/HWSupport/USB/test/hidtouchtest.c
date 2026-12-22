@@ -1020,6 +1020,38 @@ static void modern(void)
     pair(600, 400, false, 620, 600, false, ms);
   }
 
+  /* --- two fingers as the pad sends them over USB (22/12/2026): a
+   * report every 7 ms, one finger each (hybrid), the host taking the
+   * latest at each 8 ms poll, so that one report of a frame in so many
+   * is never seen and a frame's first report can follow another's.
+   * Scrolling must survive the frames lost so. --- */
+  {
+    static const unsigned polls[] = { 7, 8, 10, 12, 16 };
+    for (unsigned pi = 0; pi < sizeof polls / sizeof polls[0]; pi++) {
+      unsigned poll = polls[pi], seen = 0, last_k = ~0u;
+      shipped();
+      ms = 20000 + pi * 2000;
+      for (unsigned t = 0; t < 800; t += poll) {
+        unsigned k = t / 7, f = k / 2;          /* the latest report made, and its frame */
+        int      y = 200 + (int)f * 6;          /* 6 units (0.4 mm) a frame: 23 mm in all */
+        if (k == last_k)
+          continue;                             /* nothing new: the poll is NAKed */
+        last_k = k;
+        if (k % 2 == 0)
+          pfeed(600, y, true, 0, 2, false, ms + t);
+        else
+          pfeed(850, y + 20, true, 1, 0, false, ms + t);
+        tick(ms + t + 1);
+        seen++;
+      }
+      snprintf(what, sizeof what, "two fingers down the pad, a report every 7 ms, polled every %u ms "
+               "(%u reports seen): the wheel (%d), the pointer still (%d, %d)", poll, seen,
+               sum_wheel, sum_dx, sum_dy);
+      check(sum_wheel >= 3 && sum_dx == 0 && sum_dy == 0, what);
+      pair(600, 600, false, 850, 620, false, ms + 900);
+    }
+  }
+
   /* A two-finger tap is Menu, pressed and let go at once. */
   shipped();
   ms = 16000;
