@@ -69,9 +69,16 @@
 
 ## Left
 - Window height is fixed (ROWS = 30 rows): it cannot grow taller.
-- No file type for messages, so no file-type icon (none invented).
+- Saved messages: &AF4 EMail (5.30's hdr.FileTypes FileType_EMail, not
+  invented). Save in a message's own window (the Name dialogue asks for a
+  full name; no drag-to-Filer save box yet); file_af4/small_af4 in !Sprites
+  and in the Modern/ModernDark packs (mkpaper "mail" glyph); a double click
+  (DataOpen, or Alias$@RunType_AF4 when !Mail is not running) shows it in a
+  window of its own. Seen in QEMU 22/12 (scratchpad j4g/j4i/j4k).
 - Toolbar glyphs unchanged (mktoolbar's; they look right beside the Filer's).
-- Classic theme screenshots not taken; Oak tools, OAuth, calendar not started.
+- Classic theme checked 22/12: !Mail's icon bottoms within 2 px of !Network,
+  !Mirror, !Camera, !Maestro in the Filer and of the bar's neighbours; no
+  change needed. Oak tools, OAuth, calendar not started.
 - Reading pane has no menu of its own (Menu there gives the message menu).
 - After an rd put of a theme pack: *WimpTheme -Icons <dir>.Icons (not IconsSVG).
 - mockimap: a MOVE into a folder made after start-up crashed it (fixed, setdefault).
