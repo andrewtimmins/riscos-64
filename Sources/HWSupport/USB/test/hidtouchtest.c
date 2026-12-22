@@ -118,7 +118,7 @@ static size_t make(uint8_t *r, const f_t *f, unsigned nf, unsigned count, bool b
 
 /* Feeds a report; the engine's output summed into *o (events kept). */
 static hidtouch_out_t last;
-static int            sum_dx, sum_dy, sum_wheel;
+static int            sum_dx, sum_dy, sum_wheel, sum_pan;
 static unsigned       presses[8], releases;
 
 /* What the engine said, added up: movement, the wheel, and each change
@@ -132,6 +132,7 @@ static void account(void)
     sum_dx += last.e[i].dx;
     sum_dy += last.e[i].dy;
     sum_wheel += last.e[i].wheel;
+    sum_pan += last.e[i].pan;
     if (last.e[i].buttons != prev_buttons) {
       if (last.e[i].buttons != 0)
         presses[last.e[i].buttons & 7]++;
@@ -176,7 +177,7 @@ static void reset(void)
   nofilt(&s);
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
-  sum_dx = sum_dy = sum_wheel = 0;
+  sum_dx = sum_dy = sum_wheel = sum_pan = 0;
   memset(presses, 0, sizeof presses);
   memset(&last, 0, sizeof last);
   releases = 0;
@@ -432,7 +433,7 @@ static void reset_filtered(void)
   hidtouch_settings_t s = base();
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
-  sum_dx = sum_dy = sum_wheel = 0;
+  sum_dx = sum_dy = sum_wheel = sum_pan = 0;
   memset(presses, 0, sizeof presses);
   releases = 0;
   prev_buttons = 0;
@@ -635,7 +636,7 @@ static void shipped(void)
 
   hidtouch_gather_init(&G);
   hidtouch_engine_init(&E, &s);
-  sum_dx = sum_dy = sum_wheel = 0;
+  sum_dx = sum_dy = sum_wheel = sum_pan = 0;
   memset(presses, 0, sizeof presses);
   memset(&last, 0, sizeof last);
   releases = 0;
@@ -957,6 +958,8 @@ static void modern(void)
   snprintf(what, sizeof what, "two fingers 20 mm down the pad: the wheel 4 notches (%d), the pointer still (%d, %d)",
            sum_wheel, sum_dx, sum_dy);
   check(sum_wheel >= 3 && sum_wheel <= 5 && sum_dx == 0 && sum_dy == 0, what);
+  snprintf(what, sizeof what, "and turns the sideways wheel not at all (%d)", sum_pan);
+  check(sum_pan == 0, what);
   /* One lifts first, and the other trails 1 mm as it follows: nothing. */
   pair(600, 500, true, 850, 520, false, ms);
   ms += 8;
@@ -965,6 +968,57 @@ static void modern(void)
   lift(x, y, &ms, 300);
   snprintf(what, sizeof what, "the finger left after a scroll does not move the pointer (%d) or tap", sum_dy);
   check(sum_dy == 0 && presses[HIDTOUCH_SELECT] == 0 && presses[HIDTOUCH_MENU] == 0, what);
+
+  /* --- two fingers across the pad: the sideways wheel (AC Pan), the
+   * same WheelChange as a tilt wheel's (22/12/2026) --- */
+  shipped();
+  ms = 15600;
+  for (unsigned i = 0; i < 50; i++, ms += 8)
+    pair(300 + (int)i * 6, 400, true, 320 + (int)i * 6, 600, true, ms);
+  snprintf(what, sizeof what,
+           "two fingers 20 mm right across the pad: the sideways wheel 4 right (%d), the wheel %d, "
+           "the pointer still (%d, %d)", sum_pan, sum_wheel, sum_dx, sum_dy);
+  check(sum_pan >= 3 && sum_pan <= 5 && sum_wheel == 0 && sum_dx == 0 && sum_dy == 0, what);
+  pair(600, 400, false, 620, 600, false, ms);
+  ms += 400;
+
+  /* Left, with a little drift down: still only the sideways wheel. */
+  shipped();
+  ms = 16400;
+  for (unsigned i = 0; i < 50; i++, ms += 8)
+    pair(900 - (int)i * 6, 300 + (int)i, true, 920 - (int)i * 6, 500 + (int)i, true, ms);
+  snprintf(what, sizeof what, "two fingers left with a drift down: the sideways wheel left (%d), "
+           "the wheel still (%d)", sum_pan, sum_wheel);
+  check(sum_pan <= -3 && sum_wheel == 0, what);
+  pair(600, 350, false, 620, 550, false, ms);
+  ms += 400;
+
+  /* Diagonally, down and right together: both wheels. */
+  shipped();
+  ms = 17200;
+  for (unsigned i = 0; i < 50; i++, ms += 8)
+    pair(300 + (int)i * 5, 200 + (int)i * 5, true, 320 + (int)i * 5, 400 + (int)i * 5, true, ms);
+  snprintf(what, sizeof what, "two fingers diagonally down and right: both wheels (%d, %d)",
+           sum_wheel, sum_pan);
+  check(sum_wheel >= 2 && sum_pan >= 2, what);
+  pair(550, 450, false, 570, 650, false, ms);
+  ms += 400;
+
+  /* Natural scrolling turns the sideways wheel the other way too. */
+  {
+    hidtouch_settings_t ns = HIDTOUCH_SETTINGS_DEFAULT;
+
+    shipped();
+    ns.natural = true;
+    E.set = ns;
+    ms = 18000;
+    for (unsigned i = 0; i < 50; i++, ms += 8)
+      pair(300 + (int)i * 6, 400, true, 320 + (int)i * 6, 600, true, ms);
+    snprintf(what, sizeof what, "natural scrolling: two fingers right turn the sideways wheel left (%d)",
+             sum_pan);
+    check(sum_pan <= -3, what);
+    pair(600, 400, false, 620, 600, false, ms);
+  }
 
   /* A two-finger tap is Menu, pressed and let go at once. */
   shipped();

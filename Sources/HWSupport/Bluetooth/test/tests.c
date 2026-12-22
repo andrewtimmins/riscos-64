@@ -275,6 +275,23 @@ static void test_hidparse(void)
     CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && dx == -2048 && dy == 0x800 - 0x1000 + 0 &&
           dz == 1, "HID parse: 12-bit extremes; the wheel");
   }
+  CHECK(l.pan.offset == 48 && l.pan.size == 8 && l.pan.sign,
+        "HID parse: the sideways wheel (Consumer AC Pan) at bit 48, 8 bits, signed");
+  {
+    const uint8_t r[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF };   /* pan -1: left */
+    const uint8_t q[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02 };   /* wheel 1, pan 2 */
+    const uint8_t o[] = { 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05 };   /* another report */
+    CHECK(hid_pan_from(&l, r, sizeof r) == -1 && hid_pan_from(&l, q, sizeof q) == 2 &&
+          hid_mouse_from(&l, q, sizeof q, &b, &dx, &dy, &dz) && dz == 1 &&
+          hid_pan_from(&l, o, sizeof o) == 0,
+          "HID parse: AC Pan read from the pointer's report only, beside the wheel");
+  }
+  {
+    hid_layout_t c;
+    const uint8_t r[] = { 0x02, 0x00, 0x00, 0x00, 0x05 };
+    CHECK(hid_parse(desc_combo, sizeof desc_combo, &c) && c.pan.size == 0 &&
+          hid_pan_from(&c, r, sizeof r) == 0, "HID parse: a mouse with no AC Pan turns no sideways wheel");
+  }
   {
     const uint8_t r[] = { 0x02, 0x00, 0x00, 0x01 };                     /* short: the rest is 0 */
     CHECK(hid_mouse_from(&l, r, sizeof r, &b, &dx, &dy, &dz) && dx == 1 && dy == 0 && dz == 0,
