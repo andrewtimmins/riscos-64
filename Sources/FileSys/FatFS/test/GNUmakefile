@@ -37,7 +37,14 @@ excheck: exdirscale
 	./exdirscale $(IMG) $(N)
 	fsck.exfat -n $(IMG)
 	truncate -s 0 $(IMG)
-	@echo "exdirscale: $(N) files, image clean"
+	truncate -s 64M $(IMG)
+	mkfs.exfat -L FLAT $(IMG) >/dev/null
+	./exdirscale $(IMG) 150 straight
+	fsck.exfat -n $(IMG)
+	./exdirscale $(IMG) 150 flat
+	fsck.exfat -n $(IMG)
+	truncate -s 0 $(IMG)
+	@echo "exdirscale: $(N) files, and a NoFatChain directory grown; images clean"
 
 check: dirscale
 	truncate -s 0 $(IMG)
