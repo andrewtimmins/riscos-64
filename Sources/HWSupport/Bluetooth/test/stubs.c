@@ -47,6 +47,8 @@ void bt_lock(bt_lock_t *l) { (void)l; }
 bool bt_trylock(bt_lock_t *l) { (void)l; return true; }
 void bt_unlock(bt_lock_t *l) { (void)l; }
 void bt_wake(void) {}
+/* c.connect's hold (connecttest.c tests it): nothing is held here. */
+bool connect_held(const bdaddr_t *a) { (void)a; return false; }
 
 void bt_addr_text(const bdaddr_t *a, char out[BDADDR_TEXT])
 {
