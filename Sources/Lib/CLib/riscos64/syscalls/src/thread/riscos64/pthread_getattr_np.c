@@ -9,7 +9,15 @@
  * R1, under which the kernel puts the auxiliary vector, Kernel c.elf)
  * down MAIN_STACK bytes, the room CLib's application space heap leaves
  * it (riscos64 c.appspace, STACK_ROOM).  And the attribute is cleared only
- * as far as musl's size for it, as pthread_attr_init.c says. */
+ * as far as musl's size for it, as pthread_attr_init.c says.
+ *
+ * A task linked over the 32-bit area has its stack at the top of its upper
+ * range instead, with that whole range its own below it and no heap there
+ * (Kernel h.process, c.elf): its stack is UPPER_STACK, the 8 MB a Linux
+ * main thread has, as far as the program's end allows.  Reported as 1 MB,
+ * LibJS (Ladybird's render process, 115 MB linked from &8000) refused
+ * every event, timer and promise callback ("Call stack size limit
+ * exceeded"), 22/12/2026; recursion 8 MB deep there was measured to work. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <string.h>
@@ -18,6 +26,9 @@
 #include "../../riscos/riscos.h"
 
 #define MAIN_STACK (1ul << 20)        /* c.appspace's STACK_ROOM */
+#define UPPER_STACK (8ul << 20)       /* at the top of the upper range */
+
+extern char _end[] __attribute__((visibility("hidden")));   /* the program's end (riscos64.ld) */
 
 int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 {
@@ -37,6 +48,7 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 		 * (the program's name and AT_RANDOM's bytes). */
 		long r[10];
 		uintptr_t top, at = (uintptr_t)libc.auxv;
+		size_t size = MAIN_STACK;
 		__riscos_regs(r);
 		if (__riscos_call(OS_GetEnv, r) >= 0 && at < (uintptr_t)r[1]
 		    && at >= (uintptr_t)r[1] - MAIN_STACK)
@@ -49,9 +61,11 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t *a)
 				if (end > at) at = end;
 			}
 			top = (at + PAGE_SIZE - 1) & -(uintptr_t)PAGE_SIZE;
+			size = UPPER_STACK;
+			if (top - size < (uintptr_t)_end) size = MAIN_STACK;
 		}
 		a->_a_stackaddr = top;
-		a->_a_stacksize = MAIN_STACK;
+		a->_a_stacksize = size;
 	}
 	return 0;
 }
