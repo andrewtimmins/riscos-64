@@ -384,7 +384,7 @@ accepts a mode string through OS_ScreenMode 13). Changed and new:
 | *WimpDrag [Solid\|Outline] | New | Solid or outline window drags |
 | *WimpTheme | New | See [chapter 2](02-Themes.md) |
 | *WimpEffects | New | See [chapter 2](02-Themes.md) |
-| *WimpCompose [CPU\|Auto] [Check ...] [Windows ...] [Engine Mali\|Default] [Frame ...] [Present ...] | New | How the desktop is composited: CPU only, or with the GPU's 2D engine where exact. The boot argument `nogpucomp` starts at CPU |
+| *WimpCompose [CPU\|Auto] [Check ...] [Windows ...] [Engine Mali\|Default] [Frame ...] [Present ...] [Pace On\|Off] | New | How the desktop is composited: CPU only, or with the GPU's 2D engine where exact. Pace (on at the start): at most one frame each frame interval where no vblank paces them, the first change after a still screen at once. The boot argument `nogpucomp` starts at CPU |
 | *WimpPlanes | New | Windows shown as hardware planes by the display's scaler: On, Off, Verify, Probe, Check, Surfaces, Covering, Measure |
 | *WimpSurfaces | New | Surface switches: Viewports, Translucent, Check, YUV, YUVPlane |
 | *WimpDesktops, *WimpDesktop | New | See [chapter 3](03-Desktops.md) |
