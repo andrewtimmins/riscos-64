@@ -1,0 +1,338 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* tokens.c: access tokens for programs (OnlineAccounts_GetToken, _SASL;
+ * Doc.Plans.OnlineAccounts 3.1, 3.3).
+ *
+ *   - Consent first: the program's name (R6, or the calling task's name)
+ *     must have been allowed this account's service (OnlineAccounts_Consent
+ *     2, *OnlineAccounts Allow); refused is error 2, never asked error 3.
+ *     The box that asks is not built yet (NOTES-toa): until it is, a
+ *     program without consent gets error 3 whatever bit 0 says.
+ *   - Access tokens are kept here a little short of their expiry, one per
+ *     account and service for each login account; refresh tokens never
+ *     leave the module.  A refresh that the provider refuses marks the
+ *     account "sign in again" (Info 4 = 1) and says so
+ *     (Service_OnlineAccounts 2).  A refresh token the provider rotates
+ *     is written back to the keyring at once.
+ *   - Microsoft's tokens are per resource: the refresh names the service's
+ *     scope (per_resource).  pCloud's lasting token is the secret itself. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "kernel.h"
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "strings.h"
+#include "swis.h"
+#include "threads.h"
+
+#define OA_MODULE
+#include "oa.h"
+
+#define CACHE      16
+#define EARLY_CS   6000ul             /* renewed this long before expiry */
+
+typedef struct {
+  bool          used;
+  uint32_t      uid, id;
+  int           service;
+  char         *token;
+  size_t        length;
+  unsigned long until;                /* 0: lasts */
+  unsigned long at;                   /* when it was made, for the oldest */
+} entry_t;
+
+static entry_t cache[CACHE];
+static mtx_t   lock;
+static bool    lock_made;
+
+static void lock_init(void)
+{
+  if (!lock_made) {
+    mtx_init(&lock, mtx_plain);
+    lock_made = true;
+  }
+}
+
+static void drop(entry_t *c)
+{
+  if (c->token != NULL) {
+    memset(c->token, 0, c->length);
+    free(c->token);
+  }
+  memset(c, 0, sizeof *c);
+}
+
+const char *oa_task_name(char *buf, size_t size)
+{
+  long task = 0;
+
+  buf[0] = '\0';
+  if (_swix(Wimp_ReadSysInfo, _IN(0) | _OUT(0), 5L, &task) != NULL || task == 0 ||
+      _swix(TaskManager_TaskNameFromHandle, _INR(0, 2), task, buf, (long)size) != NULL)
+    buf[0] = '\0';
+  if (buf[0] == '\0')
+    snprintf(buf, size, "Unknown program");
+  return buf;
+}
+
+/* With the lock: the cached token, copied out; false if none or due. */
+static bool cached(uint32_t uid, uint32_t id, int service, char *out, size_t size, size_t *length,
+                   long *seconds)
+{
+  for (unsigned i = 0; i < CACHE; i++) {
+    entry_t *c = &cache[i];
+    if (!c->used || c->uid != uid || c->id != id || c->service != service)
+      continue;
+    if (c->until != 0 && (long)(oa_now_cs() - c->until) >= 0) {
+      drop(c);
+      return false;
+    }
+    *length = c->length;
+    *seconds = c->until == 0 ? -1 : (long)(c->until - oa_now_cs()) / 100;
+    if (out != NULL && size > c->length)
+      memcpy(out, c->token, c->length + 1);
+    return true;
+  }
+  return false;
+}
+
+static void keep(uint32_t uid, uint32_t id, int service, const char *token, unsigned long until)
+{
+  entry_t *c = NULL;
+  size_t   n = strlen(token);
+
+  for (unsigned i = 0; i < CACHE && c == NULL; i++)
+    if (cache[i].used && cache[i].uid == uid && cache[i].id == id && cache[i].service == service)
+      c = &cache[i];
+  for (unsigned i = 0; i < CACHE && c == NULL; i++)
+    if (!cache[i].used)
+      c = &cache[i];
+  if (c == NULL) {
+    c = &cache[0];
+    for (unsigned i = 1; i < CACHE; i++)
+      if (cache[i].at < c->at)
+        c = &cache[i];
+  }
+  drop(c);
+  if ((c->token = malloc(n + 1)) == NULL)
+    return;
+  memcpy(c->token, token, n + 1);
+  c->length = n;
+  c->used = true;
+  c->uid = uid;
+  c->id = id;
+  c->service = service;
+  c->until = until;
+  c->at = oa_now_cs();
+}
+
+void tokens_forget(uint32_t id)
+{
+  uint32_t uid = oa_caller_uid();
+
+  lock_init();
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < CACHE; i++)
+    if (cache[i].used && cache[i].uid == uid && (id == 0 || cache[i].id == id))
+      drop(&cache[i]);
+  mtx_unlock(&lock);
+}
+
+static _kernel_oserror *sign_in_again(oa_account_t *a, const oa_provider_t *p)
+{
+  if (a->state != 1) {
+    a->state = 1;
+    (void)store_update(a);
+    oa_changed(OA_CHANGE_SIGNIN, a->id);
+  }
+  return oa_error(OA_E_SIGNIN, "OASignIn:%0 needs you to sign in again (Online Accounts)", p->label);
+}
+
+/* A new access token for the account's service, from its refresh token. */
+static _kernel_oserror *renew(oa_account_t *a, const oa_provider_t *p, int service, oa_token_t *t)
+{
+  oa_client_t      cl;
+  oa_req_t        *r = malloc(sizeof *r);
+  char            *secret = malloc(4200), *body = NULL, scope[1200];
+  size_t           n = 0, blen = 0;
+  int              status = 0;
+  _kernel_oserror *e;
+
+  if (r == NULL || secret == NULL) {
+    free(r);
+    free(secret);
+    return oa_error(OA_E_MEM, "OAMem:OnlineAccounts has no memory for that", NULL);
+  }
+  if (!oa_client_of(p, &cl)) {
+    e = oa_error(OA_E_NOCLIENT, "OANoClient:This computer has no %0 client ID (*OnlineAccounts Client)",
+                 p->label);
+    goto out;
+  }
+  if ((e = store_secret(a, secret, 4200, &n)) != NULL)
+    goto out;
+  if (p->per_resource && !oa_scope(p, OA_BIT(service), scope, sizeof scope))
+    scope[0] = '\0';
+  if (!oa_refresh_request(p, cl.test, cl.id, cl.secret, secret, p->per_resource ? scope : NULL, r)) {
+    e = sign_in_again(a, p);
+    goto out;
+  }
+  if ((e = oa_post(r, &body, &blen, &status)) != NULL)
+    goto out;
+  if (!oa_token_reply(body != NULL ? body : "", blen, t)) {
+    oa_log("OnlineAccounts: %s refused to renew account %u's token (%s)", p->name, (unsigned)a->id,
+           t->error[0] != '\0' ? t->error : "no reason");
+    /* invalid_grant: the refresh token is dead; anything else may pass */
+    e = status == 400 || status == 401 ? sign_in_again(a, p)
+                                       : oa_error(OA_E_REPLY, "OAReply:%0's answer could not be read", p->label);
+    goto out;
+  }
+  if (t->refresh[0] != '\0' && strcmp(t->refresh, secret) != 0) {
+    /* rotated (Microsoft, Box): the old one is refused from now on */
+    if ((e = store_set_secret(a, t->refresh, strlen(t->refresh))) != NULL)
+      goto out;
+  }
+  if (a->state != 0) {
+    a->state = 0;
+    (void)store_update(a);
+  }
+out:
+  oa_reply_free(body, blen);
+  memset(r, 0, sizeof *r);
+  memset(secret, 0, 4200);
+  free(r);
+  free(secret);
+  return e;
+}
+
+static _kernel_oserror *consented(const oa_account_t *a, const oa_provider_t *p, int service, const char *app)
+{
+  int c = store_consent(a->id, app, service);
+
+  (void)p;
+  if (c == 1)
+    return NULL;
+  if (c == 0)
+    return oa_error(OA_E_REFUSED, "OARefusedApp:%0 may not use this account", app);
+  return oa_error(OA_E_CONSENT, "OAConsent:%0 has not been allowed to use this account (Online Accounts)", app);
+}
+
+_kernel_oserror *tokens_get(uint32_t id, int service, const char *app, uint32_t flags, char *out,
+                            size_t size, size_t *length, long *seconds)
+{
+  oa_account_t         a;
+  const oa_provider_t *p;
+  oa_token_t          *t;
+  uint32_t             uid = oa_caller_uid();
+  char                 name[64];
+  _kernel_oserror     *e;
+  bool                 hit;
+
+  (void)flags;
+  lock_init();
+  *length = 0;
+  *seconds = 0;
+  if (service < 0 || service >= OA_SERVICES)
+    return oa_error(OA_E_SERVICE, "OAService:The account does not offer that service", NULL);
+  if ((e = store_find(id, &a)) != NULL)
+    return e;
+  if ((p = oa_provider_named(a.provider)) == NULL)
+    return oa_error(OA_E_PROVIDER, "OAProvider:OnlineAccounts does not know that provider", NULL);
+  if ((a.services & OA_BIT(service)) == 0)
+    return oa_error(OA_E_SERVICE, "OAService:The account does not offer that service", NULL);
+  if (p->password)
+    return oa_error(OA_E_SERVICE, "OANoToken:A password account has no tokens (OnlineAccounts_GetPassword)",
+                    NULL);
+  if (app == NULL || app[0] == '\0')
+    app = oa_task_name(name, sizeof name);
+  if ((e = consented(&a, p, service, app)) != NULL)
+    return e;
+  mtx_lock(&lock);
+  hit = cached(uid, id, service, out, size, length, seconds);
+  mtx_unlock(&lock);
+  if (hit)
+    return out != NULL && size <= *length ? oa_error(OA_E_SMALL, "OASmall:The buffer is too small", NULL) : NULL;
+  if ((t = malloc(sizeof *t)) == NULL)
+    return oa_error(OA_E_MEM, "OAMem:OnlineAccounts has no memory for that", NULL);
+  memset(t, 0, sizeof *t);
+  if (!p->refresh) {
+    size_t n = 0;
+    e = store_secret(&a, t->access, sizeof t->access, &n);
+    t->expires_in = 0;
+  } else
+    e = renew(&a, p, service, t);
+  if (e == NULL) {
+    unsigned long until = 0;
+    if (p->refresh)
+      until = oa_now_cs() + (t->expires_in > 120 ? (unsigned long)t->expires_in * 100 - EARLY_CS : 3000ul);
+    mtx_lock(&lock);
+    keep(uid, id, service, t->access, until);
+    mtx_unlock(&lock);
+    *length = strlen(t->access);
+    *seconds = until == 0 ? -1 : (long)(until - oa_now_cs()) / 100;
+    if (out != NULL) {
+      if (size <= *length)
+        e = oa_error(OA_E_SMALL, "OASmall:The buffer is too small", NULL);
+      else
+        memcpy(out, t->access, *length + 1);
+    }
+    oa_log("OnlineAccounts: a %s token for account %u (%s) given to %s", oa_service_name(service),
+           (unsigned)id, p->name, app);
+  }
+  memset(t, 0, sizeof *t);
+  free(t);
+  return e;
+}
+
+_kernel_oserror *tokens_revoke(const oa_account_t *a)
+{
+  const oa_provider_t *p = oa_provider_named(a->provider);
+  oa_client_t          cl;
+  oa_req_t            *r;
+  char                *secret, *body = NULL;
+  size_t               n = 0, blen = 0;
+  int                  status = 0;
+
+  if (p == NULL || p->revoke == NULL || p->password || !oa_client_of(p, &cl))
+    return NULL;
+  r = malloc(sizeof *r);
+  secret = malloc(4200);
+  if (r != NULL && secret != NULL && store_secret(a, secret, 4200, &n) == NULL &&
+      oa_revoke_request(p, cl.test, cl.id, secret, r) && oa_post(r, &body, &blen, &status) == NULL)
+    oa_log("OnlineAccounts: account %u's token revoked at %s (%d)", (unsigned)a->id, p->name, status);
+  oa_reply_free(body, blen);
+  if (r != NULL)
+    memset(r, 0, sizeof *r);
+  if (secret != NULL)
+    memset(secret, 0, 4200);
+  free(r);
+  free(secret);
+  return NULL;
+}
+
+void tokens_final(void)
+{
+  if (!lock_made)
+    return;
+  mtx_lock(&lock);
+  for (unsigned i = 0; i < CACHE; i++)
+    drop(&cache[i]);
+  mtx_unlock(&lock);
+}
