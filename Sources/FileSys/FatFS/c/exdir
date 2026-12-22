@@ -39,9 +39,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "dindex.h"
 #include "exfat.h"
 #include "fsnames.h"
 #include "fat.h"
+#include "threads.h"
 #include "kernel.h"
 #include "string.h"
 #include "swis.h"
@@ -108,14 +110,82 @@ static uint64_t when_of(uint32_t stamp)
  * clusters are chained through the table: the format allows one that is
  * not, but nothing writes one, because such a directory could not be
  * grown without being moved. */
-static _kernel_oserror *slot_of(const fat_volume_t *v, uint32_t dir_cluster,
-                                uint64_t slot, uint64_t *sector,
-                                unsigned *within, bool *past)
+/* What a walk of a directory keeps from slot to slot: the sector it
+ * read last, so that the sixteen slots in it are one read, and where in
+ * the chain it is, so that the next slot's cluster is found from there.
+ * Without them each slot of a walk was a read of its sector and of the
+ * table from the directory's first cluster on (22/12/2026: a look-up in
+ * a root of 300 files, test.exdirscale).  Only for a walk that writes
+ * nothing between its reads. */
+typedef struct {
+  uint64_t at;
+  bool     valid;
+  uint8_t  data[SECTOR_MAX];
+  uint32_t chain_dir, chain_index, chain_cluster;
+  bool     chain_valid;
+} scan_t;
+
+/* Where directories' chains were last walked to, by volume and first
+ * cluster: a slot read or written alone (a set read by its ino, each
+ * slot of a create) starts from there, not from the first cluster.  A
+ * directory's chain only grows while it is a directory, and a hint is
+ * believed only while the volume's chain_gen is what it was, which every
+ * free moves on (c.exfat, exfat_free_chain), so a cluster given to
+ * something else is never followed.  Read and written under their own
+ * lock: a torn hint would be a wrong cluster. */
+#define CHAIN_HINTS 64u
+
+static struct {
+  uint32_t gen, dir, index, cluster, chain_gen;
+} chain_hints[CHAIN_HINTS];
+static mtx_t chain_hints_held;
+
+static unsigned chain_hint_of(uint32_t gen, uint32_t dir)
 {
+  return (unsigned)(((dir * 2654435761u) ^ gen) % CHAIN_HINTS);
+}
+
+static bool chain_hint_get(const fat_volume_t *v, uint32_t dir, uint64_t index,
+                           uint32_t *at_index, uint32_t *cluster)
+{
+  unsigned i = chain_hint_of(v->index_gen, dir);
+  bool     got;
+
+  (void)mtx_lock(&chain_hints_held);
+  got = chain_hints[i].gen == v->index_gen && v->index_gen != 0 && chain_hints[i].dir == dir &&
+        chain_hints[i].chain_gen == __atomic_load_n(&v->chain_gen, __ATOMIC_ACQUIRE) &&
+        chain_hints[i].index <= index;
+  if (got) {
+    *at_index = chain_hints[i].index;
+    *cluster = chain_hints[i].cluster;
+  }
+  (void)mtx_unlock(&chain_hints_held);
+  return got;
+}
+
+static void chain_hint_put(const fat_volume_t *v, uint32_t dir, uint32_t index,
+                           uint32_t cluster, uint32_t chain_gen)
+{
+  unsigned i = chain_hint_of(v->index_gen, dir);
+
+  (void)mtx_lock(&chain_hints_held);
+  chain_hints[i].gen = v->index_gen;
+  chain_hints[i].dir = dir;
+  chain_hints[i].index = index;
+  chain_hints[i].cluster = cluster;
+  chain_hints[i].chain_gen = chain_gen;
+  (void)mtx_unlock(&chain_hints_held);
+}
+
+static _kernel_oserror *slot_of_in(const fat_volume_t *v, uint32_t dir_cluster,
+                                   uint64_t slot, uint64_t *sector,
+                                   unsigned *within, bool *past, scan_t *scan)
+{
+  uint32_t chain_gen = __atomic_load_n(&v->chain_gen, __ATOMIC_ACQUIRE), hinted = 0;
   unsigned per_sector = v->bytes_per_sector / ENTRY_SIZE;
   uint64_t which = slot / per_sector;
   uint32_t cluster = dir_cluster;
-  uint64_t skip = which / v->sectors_per_cluster;
+  uint64_t index = which / v->sectors_per_cluster, skip = index;
 
   *past = false;
   *within = (unsigned)(slot % per_sector) * ENTRY_SIZE;
@@ -123,6 +193,15 @@ static _kernel_oserror *slot_of(const fat_volume_t *v, uint32_t dir_cluster,
     *past = true;
     return NULL;
   }
+  if (scan != NULL && scan->chain_valid && scan->chain_dir == dir_cluster &&
+      scan->chain_index <= index) {
+    cluster = scan->chain_cluster;
+    skip = index - scan->chain_index;
+  } else if (index != 0 && chain_hint_get(v, dir_cluster, index, &hinted, &cluster)) {
+    skip = index - hinted;
+  }
+  if (skip != 0)
+    hinted = 1;                           /* walked: worth a hint */
   while (skip != 0) {
     uint32_t         next;
     _kernel_oserror *e = exfat_next_cluster(v, cluster, &next);
@@ -136,7 +215,43 @@ static _kernel_oserror *slot_of(const fat_volume_t *v, uint32_t dir_cluster,
     cluster = next;
     skip--;
   }
+  if (scan != NULL) {
+    scan->chain_dir = dir_cluster;
+    scan->chain_index = (uint32_t)index;
+    scan->chain_cluster = cluster;
+    scan->chain_valid = true;
+  }
+  if (hinted != 0)
+    chain_hint_put(v, dir_cluster, (uint32_t)index, cluster, chain_gen);
   *sector = fat_cluster_sector(v, cluster) + which % v->sectors_per_cluster;
+  return NULL;
+}
+
+static _kernel_oserror *slot_of(const fat_volume_t *v, uint32_t dir_cluster,
+                                uint64_t slot, uint64_t *sector,
+                                unsigned *within, bool *past)
+{
+  return slot_of_in(v, dir_cluster, slot, sector, within, past, NULL);
+}
+
+/* A slot read through a walk's scan. */
+static _kernel_oserror *slot_read_in(const fat_volume_t *v, uint32_t dir_cluster,
+                                     uint64_t slot, uint8_t *raw, bool *past, scan_t *scan)
+{
+  uint64_t         at = 0;
+  unsigned         within = 0;
+  _kernel_oserror *e = slot_of_in(v, dir_cluster, slot, &at, &within, past, scan);
+
+  if (e != NULL || *past)
+    return e;
+  if (!scan->valid || scan->at != at) {
+    scan->valid = false;
+    if ((e = fat_sector_read(v, at, 1, scan->data)) != NULL)
+      return e;
+    scan->at = at;
+    scan->valid = true;
+  }
+  memcpy(raw, scan->data + within, ENTRY_SIZE);
   return NULL;
 }
 
@@ -197,12 +312,12 @@ static void name_of(const uint8_t *set, unsigned names, unsigned length, char *o
 
 /* One set, read from a slot: how many entries it has, and whether it
  * holds together.  Anything that is not a file is passed over. */
-static _kernel_oserror *set_read(const fat_volume_t *v, uint32_t dir_cluster,
-                                 uint64_t slot, uint8_t *set,
-                                 unsigned *count, bool *is_file, bool *end)
+static _kernel_oserror *set_read_in(const fat_volume_t *v, uint32_t dir_cluster,
+                                    uint64_t slot, uint8_t *set,
+                                    unsigned *count, bool *is_file, bool *end, scan_t *scan)
 {
   bool             past = false;
-  _kernel_oserror *e = slot_read(v, dir_cluster, slot, set, &past);
+  _kernel_oserror *e = slot_read_in(v, dir_cluster, slot, set, &past, scan);
 
   *count = 1;
   *is_file = false;
@@ -220,8 +335,8 @@ static _kernel_oserror *set_read(const fat_volume_t *v, uint32_t dir_cluster,
   if (*count < 3 || *count > SET_MAX)
     return NULL;                          /* a set that cannot be right */
   for (unsigned i = 1; i < *count; i++) {
-    if ((e = slot_read(v, dir_cluster, slot + i, set + i * ENTRY_SIZE,
-                       &past)) != NULL)
+    if ((e = slot_read_in(v, dir_cluster, slot + i, set + i * ENTRY_SIZE,
+                          &past, scan)) != NULL)
       return e;
     if (past) {
       *end = true;
@@ -236,9 +351,23 @@ static _kernel_oserror *set_read(const fat_volume_t *v, uint32_t dir_cluster,
   return NULL;
 }
 
-_kernel_oserror *exfat_dir_next(const fat_volume_t *v, uint32_t dir_cluster,
-                                uint64_t *index, fat_entry_t *entry,
-                                bool *straight, bool *end)
+static _kernel_oserror *set_read(const fat_volume_t *v, uint32_t dir_cluster,
+                                 uint64_t slot, uint8_t *set,
+                                 unsigned *count, bool *is_file, bool *end)
+{
+  scan_t scan;
+
+  scan.valid = false;
+  scan.chain_valid = false;
+  return set_read_in(v, dir_cluster, slot, set, count, is_file, end, &scan);
+}
+
+/* The next file from slot *index on, through a walk's scan; with feed,
+ * every slot passed told to an index being built (h.dindex), in use or
+ * not (the caller tells it the names). */
+static _kernel_oserror *dir_next_in(const fat_volume_t *v, uint32_t dir_cluster,
+                                    uint64_t *index, fat_entry_t *entry,
+                                    bool *straight, bool *end, scan_t *scan, dindex_t *feed)
 {
   uint8_t set[SET_MAX * ENTRY_SIZE];
 
@@ -246,15 +375,20 @@ _kernel_oserror *exfat_dir_next(const fat_volume_t *v, uint32_t dir_cluster,
   for (;;) {
     unsigned         count = 1;
     bool             is_file = false;
-    _kernel_oserror *e = set_read(v, dir_cluster, *index, set, &count,
-                                  &is_file, end);
+    _kernel_oserror *e = set_read_in(v, dir_cluster, *index, set, &count,
+                                     &is_file, end, scan);
 
     if (e != NULL || *end)
       return e;
     if (!is_file) {
+      if (feed != NULL)
+        dindex_feed_slot(feed, *index, (set[0] & EX_IN_USE) != 0);
       (*index)++;
       continue;
     }
+    if (feed != NULL)
+      for (unsigned i = 0; i < count; i++)
+        dindex_feed_slot(feed, *index + i, true);
 
     memset(entry, 0, sizeof *entry);
     name_of(set, count - 2u, set[ENTRY_SIZE + 3], entry->name);
@@ -283,48 +417,146 @@ _kernel_oserror *exfat_dir_next(const fat_volume_t *v, uint32_t dir_cluster,
   }
 }
 
+_kernel_oserror *exfat_dir_next(const fat_volume_t *v, uint32_t dir_cluster,
+                                uint64_t *index, fat_entry_t *entry,
+                                bool *straight, bool *end)
+{
+  scan_t scan;
+
+  scan.valid = false;
+  scan.chain_valid = false;
+  return dir_next_in(v, dir_cluster, index, entry, straight, end, &scan, NULL);
+}
+
+/* A name's hash as exfat_name_same compares it (h.dindex): its UTF-16,
+ * up-cased by the volume's table.  False for a name that is not UTF-8,
+ * which exfat_name_same compares another way: looked for by a walk. */
+static bool name_hash(const fat_volume_t *v, const char *name, uint32_t *hash)
+{
+  uint16_t wide[EX_NAME_MAX];
+  size_t   n = fsname_utf8_to_utf16(name, wide, EX_NAME_MAX);
+  uint32_t h = 2166136261u;
+
+  if (n == (size_t)-1)
+    return false;
+  for (size_t i = 0; i < n; i++) {
+    uint16_t c = exfat_upcase(v, wide[i]);
+
+    h = (h ^ (uint8_t)c) * 16777619u;
+    h = (h ^ (uint8_t)(c >> 8)) * 16777619u;
+  }
+  *hash = h;
+  return true;
+}
+
+#define CANDIDATES 8u                   /* more is a walk: hashes the same */
+
+static bool find_among(const fat_volume_t *v, uint32_t dir_cluster, const char *name,
+                       const uint64_t *slots, unsigned count, fat_entry_t *entry,
+                       bool *straight)
+{
+  for (unsigned i = 0; i < count; i++)
+    if (exfat_entry_at(v, FAT_INO(dir_cluster, slots[i]), entry, straight) == NULL &&
+        exfat_name_same(v, entry->name, name))
+      return true;
+  return false;
+}
+
+/* By name: from a big directory's index if it has one (no hash, no
+ * name; else the few entries with its hash read), else walked, and a
+ * walk that passes DINDEX_MIN slots without finding it starts again and
+ * goes through to the end, building the index (as c.dir does). */
 _kernel_oserror *exfat_dir_find(const fat_volume_t *v, uint32_t dir_cluster,
                                 const char *name, fat_entry_t *entry,
                                 bool *straight, bool *found)
 {
-  uint64_t index = 0;
-  bool     end = false;
+  uint64_t  index = 0, slots[CANDIDATES];
+  unsigned  count = 0;
+  bool      end = false, hashed;
+  uint32_t  hash = 0;
+  scan_t    scan;
+  dindex_t *build = NULL;
 
   *found = false;
-  for (;;) {
-    _kernel_oserror *e = exfat_dir_next(v, dir_cluster, &index, entry, straight, &end);
+  hashed = name_hash(v, name, &hash);
+  if (hashed && dindex_names(v, dir_cluster, hash, slots, CANDIDATES, &count) &&
+      count <= CANDIDATES) {
+    *found = find_among(v, dir_cluster, name, slots, count, entry, straight);
+    return NULL;
+  }
+  scan.valid = false;
+  scan.chain_valid = false;
+  for (bool tried = false;;) {
+    _kernel_oserror *e = dir_next_in(v, dir_cluster, &index, entry, straight, &end, &scan,
+                                     build);
+    uint32_t         h;
 
-    if (e != NULL)
+    if (e != NULL) {
+      dindex_done(build);
       return e;
+    }
     if (end)
-      return NULL;
+      break;
+    if (build != NULL) {
+      if (name_hash(v, entry->name, &h))
+        dindex_feed_name(build, h, FAT_INO_SLOT(entry->ino));
+      else
+        dindex_feed_slot(build, DINDEX_SLOTS, false);   /* cannot be indexed */
+      continue;
+    }
     if (exfat_name_same(v, entry->name, name)) {
       *found = true;
       return NULL;
     }
+    if (!tried && index >= DINDEX_MIN) {
+      tried = true;
+      if ((build = dindex_begin(v, dir_cluster, dindex_changes(v))) != NULL)
+        index = 0;
+    }
   }
+  if (build == NULL)
+    return NULL;
+  if (dindex_finish(build, hash, slots, hashed ? CANDIDATES : 0u, &count) && hashed &&
+      count <= CANDIDATES) {
+    *found = find_among(v, dir_cluster, name, slots, count, entry, straight);
+  } else {
+    index = 0;
+    end = false;
+    for (;;) {
+      _kernel_oserror *e = dir_next_in(v, dir_cluster, &index, entry, straight, &end, &scan,
+                                       NULL);
+
+      if (e != NULL || end)
+        return e;
+      if (exfat_name_same(v, entry->name, name)) {
+        *found = true;
+        break;
+      }
+    }
+  }
+  return NULL;
 }
 
+/* By ino, which is where its set starts: read there.  Walked from the
+ * directory's start, every read of an entry by its number (a get_attr,
+ * and the dir_of every call in a directory makes) was a read of the
+ * directory up to it (22/12/2026). */
 _kernel_oserror *exfat_entry_at(const fat_volume_t *v, uint64_t ino,
                                 fat_entry_t *entry, bool *straight)
 {
-  uint32_t cluster = FAT_INO_CLUSTER(ino);
-  uint64_t want = FAT_INO_SLOT(ino);
-  uint64_t index = 0;
-  bool     end = false;
+  uint32_t         cluster = FAT_INO_CLUSTER(ino);
+  uint64_t         want = FAT_INO_SLOT(ino), index = want;
+  bool             end = false;
+  scan_t           scan;
+  _kernel_oserror *e;
 
-  for (;;) {
-    _kernel_oserror *e = exfat_dir_next(v, cluster, &index, entry, straight, &end);
-
-    if (e != NULL)
-      return e;
-    if (end)
-      return &bad_disc;                   /* the entry has gone */
-    if (FAT_INO_SLOT(entry->ino) == want)
-      return NULL;
-    if (index > want)
-      return &bad_disc;
-  }
+  scan.valid = false;
+  scan.chain_valid = false;
+  if ((e = dir_next_in(v, cluster, &index, entry, straight, &end, &scan, NULL)) != NULL)
+    return e;
+  if (end || FAT_INO_SLOT(entry->ino) != want)
+    return &bad_disc;                     /* the entry has gone */
+  return NULL;
 }
 
 _kernel_oserror *exfat_dir_made(const fat_volume_t *v, uint64_t ino, uint64_t *made,
@@ -354,13 +586,65 @@ _kernel_oserror *exfat_dir_made(const fat_volume_t *v, uint64_t ino, uint64_t *m
  * is a file, so this is the same work as growing any other, except that
  * the new cluster is filled with zeros so that every slot in it reads as
  * the end. */
-static _kernel_oserror *dir_grow(fat_volume_t *v, uint32_t dir_cluster)
+/* A directory's length in its entry (the stream's valid length and
+ * length) moved on by a cluster, as it grows: other systems read a
+ * directory only as far as its entry says, and fsck.exfat calls a chain
+ * longer than that corrupt (22/12/2026: the 42nd file in a new
+ * directory and every one after were out of Windows' and Linux's
+ * sight).  The root has no entry: its chain is its length. */
+static _kernel_oserror *grown(fat_volume_t *v, uint32_t dir_cluster, uint64_t dir_ino)
+{
+  uint8_t          set[SET_MAX * ENTRY_SIZE];
+  unsigned         count = 1;
+  bool             is_file = false, end = false;
+  uint64_t         length;
+  _kernel_oserror *e;
+
+  if (dir_cluster == v->root_cluster)
+    return NULL;
+  if ((e = set_read(v, FAT_INO_CLUSTER(dir_ino), FAT_INO_SLOT(dir_ino), set, &count, &is_file,
+                    &end)) != NULL)
+    return e;
+  if (!is_file || le32(set + ENTRY_SIZE + 20) != dir_cluster)
+    return &bad_disc;
+  length = le64(set + ENTRY_SIZE + 24) + v->bytes_per_cluster;
+  put64(set + ENTRY_SIZE + 8, length);
+  put64(set + ENTRY_SIZE + 24, length);
+  put16(set + 2, exfat_set_checksum(set, count));
+  for (unsigned i = 0; i < count; i++)
+    if ((e = slot_write(v, FAT_INO_CLUSTER(dir_ino), FAT_INO_SLOT(dir_ino) + i,
+                        set + i * ENTRY_SIZE)) != NULL)
+      return e;
+  return NULL;
+}
+
+static _kernel_oserror *dir_grow(fat_volume_t *v, uint32_t dir_cluster, uint64_t dir_ino,
+                                 uint64_t beyond)
 {
   uint32_t         cluster = dir_cluster, got;
+  uint32_t         index = (uint32_t)(beyond / (v->bytes_per_cluster / ENTRY_SIZE));
   _kernel_oserror *e;
 
   if (cluster < FAT_FIRST_CLUSTER)
     return &dir_full;
+  /* From the last cluster the hints reach (beyond is a slot past the
+   * end), not walked from the first every time. */
+  while (index != 0) {
+    uint64_t sector;
+    unsigned within;
+    bool     past = false;
+    uint32_t at = 0;
+
+    if ((e = slot_of(v, dir_cluster, (uint64_t)(index - 1u) * (v->bytes_per_cluster / ENTRY_SIZE),
+                     &sector, &within, &past)) != NULL)
+      return e;
+    if (!past && chain_hint_get(v, dir_cluster, index - 1u, &at, &cluster) && at == index - 1u)
+      break;
+    cluster = dir_cluster;
+    if (!past)
+      break;                              /* no hint kept: from the start */
+    index--;
+  }
   for (uint32_t moved = 0; moved <= v->clusters; moved++) {
     uint32_t next;
 
@@ -372,49 +656,70 @@ static _kernel_oserror *dir_grow(fat_volume_t *v, uint32_t dir_cluster)
   }
   if ((e = exfat_alloc_held(v, cluster, &got)) != NULL)   /* under the caller's lock */
     return e;
-  return fat_zero_cluster(v, got);
+  if ((e = fat_zero_cluster(v, got)) != NULL)
+    return e;
+  return grown(v, dir_cluster, dir_ino);
 }
 
 /* Where a run of "need" slots that nothing is using starts.  A slot is
  * free if its entry has been deleted or if it is past everything that
  * has ever been used; the directory is grown until there is a run long
  * enough. */
-static _kernel_oserror *free_run(fat_volume_t *v, uint32_t dir_cluster,
-                                 unsigned need, uint64_t *where)
+static _kernel_oserror *free_run(fat_volume_t *v, uint32_t dir_cluster, uint64_t dir_ino,
+                                 unsigned need, uint64_t *where, uint64_t *end_was)
 {
-  uint64_t slot = 0, run_from = 0;
-  unsigned run = 0;
+  uint64_t         slot = 0, run_from = 0;
+  unsigned         run = 0;
+  scan_t           scan;
+  _kernel_oserror *e;
 
-  for (;;) {
-    uint8_t          raw[ENTRY_SIZE];
-    bool             past = false;
-    _kernel_oserror *e = slot_read(v, dir_cluster, slot, raw, &past);
+  *end_was = UINT64_MAX;
+  if (!dindex_free_run(v, dir_cluster, need, &run_from, end_was)) {
+    scan.valid = false;
+    scan.chain_valid = false;
+    for (;;) {
+      uint8_t raw[ENTRY_SIZE];
+      bool    past = false;
 
-    if (e != NULL)
-      return e;
-    if (past || raw[0] == 0) {
-      if (run == 0)
-        run_from = slot;
-      if (past) {
-        if ((e = dir_grow(v, dir_cluster)) != NULL)
-          return e;
-        continue;
+      if ((e = slot_read_in(v, dir_cluster, slot, raw, &past, &scan)) != NULL)
+        return e;
+      if (past || raw[0] == 0) {
+        if (run == 0)
+          run_from = slot;
+        break;
       }
-      *where = run_from;
-      return NULL;
-    }
-    if ((raw[0] & EX_IN_USE) == 0) {      /* deleted */
-      if (run == 0)
-        run_from = slot;
-      if (++run >= need) {
-        *where = run_from;
-        return NULL;
+      if ((raw[0] & EX_IN_USE) == 0) {    /* deleted */
+        if (run == 0)
+          run_from = slot;
+        if (++run >= need) {
+          *where = run_from;
+          return NULL;
+        }
+      } else {
+        run = 0;
       }
-    } else {
-      run = 0;
+      slot++;
     }
-    slot++;
   }
+  /* The rest is unused, but the directory may not go on far enough for
+   * the whole run: grown until it does.  Without this a set that began in
+   * the last slots of the last cluster was written in part and the rest
+   * refused (22/12/2026: the 42nd file in a new root, "There is no room
+   * left in that directory", and fsck.exfat found a set with a wrong
+   * checksum: c.dir has had the same since 12/11/2026). */
+  for (;;) {
+    uint8_t tail[ENTRY_SIZE];
+    bool    beyond = false;
+
+    if ((e = slot_read(v, dir_cluster, run_from + need - 1, tail, &beyond)) != NULL)
+      return e;
+    if (!beyond)
+      break;
+    if ((e = dir_grow(v, dir_cluster, dir_ino, run_from + need - 1)) != NULL)
+      return e;
+  }
+  *where = run_from;
+  return NULL;
 }
 
 /* The set for a file, built in memory: the entry that says what it is,
@@ -475,14 +780,82 @@ static unsigned set_build(const fat_volume_t *v, const char *name, uint16_t attr
   return count;
 }
 
-_kernel_oserror *exfat_dir_add(fat_volume_t *v, uint32_t dir_cluster,
+/* The directory's index made, if it has none and is big enough, under
+ * the volume's lock (as c.dir's index_locked). */
+static void index_locked(fat_volume_t *v, uint32_t dir_cluster)
+{
+  uint64_t    index = 0;
+  bool        end = false, straight = false;
+  scan_t      scan;
+  fat_entry_t entry;
+  dindex_t   *build;
+
+  if (dindex_has(v, dir_cluster) ||
+      (build = dindex_begin(v, dir_cluster, dindex_changes(v))) == NULL)
+    return;
+  scan.valid = false;
+  scan.chain_valid = false;
+  for (;;) {
+    uint32_t h;
+
+    if (dir_next_in(v, dir_cluster, &index, &entry, &straight, &end, &scan, build) != NULL) {
+      dindex_done(build);
+      return;
+    }
+    if (end)
+      break;
+    if (name_hash(v, entry.name, &h))
+      dindex_feed_name(build, h, FAT_INO_SLOT(entry.ino));
+    else
+      dindex_feed_slot(build, DINDEX_SLOTS, false);     /* cannot be indexed */
+  }
+  (void)dindex_finish(build, 0, NULL, 0, NULL);
+}
+
+/* After a set of count entries was written at slot: the index told,
+ * with the name as a walk reads it back. */
+static void index_made(fat_volume_t *v, uint32_t dir_cluster, uint64_t slot, unsigned count,
+                       uint64_t end_was)
+{
+  fat_entry_t made;
+  bool        straight = false, past = false;
+  uint8_t     raw[ENTRY_SIZE];
+  uint32_t    h;
+
+  dindex_changed(v, dir_cluster, slot + count, false);
+  if (!dindex_has(v, dir_cluster))
+    return;
+  dindex_slots(v, dir_cluster, slot, count, true);
+  if (exfat_entry_at(v, FAT_INO(dir_cluster, slot), &made, &straight) != NULL ||
+      !name_hash(v, made.name, &h)) {
+    dindex_drop(v, dir_cluster);
+    return;
+  }
+  dindex_name(v, dir_cluster, h, slot, true);
+  /* Made at the end: what follows must be the end too (c.dir). */
+  if (slot + count > end_was &&
+      (slot_read(v, dir_cluster, slot + count, raw, &past) != NULL || (!past && raw[0] != 0)))
+    dindex_drop(v, dir_cluster);
+}
+
+/* The hash the index has for the set at ino, read while it is there. */
+static bool index_name_of(const fat_volume_t *v, uint64_t ino, uint32_t *hash)
+{
+  fat_entry_t was;
+  bool        straight = false;
+
+  return dindex_has(v, FAT_INO_CLUSTER(ino)) &&
+         exfat_entry_at(v, ino, &was, &straight) == NULL && name_hash(v, was.name, hash);
+}
+
+_kernel_oserror *exfat_dir_add(fat_volume_t *v, uint32_t dir_cluster, uint64_t dir_ino,
                                const char *name, uint16_t attributes, uint32_t cluster,
                                uint64_t size, bool straight, uint64_t when,
                                uint64_t made, uint64_t *ino)
 {
   uint8_t          set[SET_MAX * ENTRY_SIZE];
   unsigned         count;
-  uint64_t         at = 0;
+  uint64_t         at = 0, end_was = UINT64_MAX;
   _kernel_oserror *e;
 
   if (name[0] == 0 || fsname_utf16_length(name) > EX_NAME_MAX)
@@ -491,14 +864,20 @@ _kernel_oserror *exfat_dir_add(fat_volume_t *v, uint32_t dir_cluster,
 
   fat_lock(v);
   exfat_dirty(v, true);
-  if ((e = free_run(v, dir_cluster, count, &at)) == NULL)
+  index_locked(v, dir_cluster);
+  if ((e = free_run(v, dir_cluster, dir_ino, count, &at, &end_was)) == NULL)
     for (unsigned i = 0; i < count; i++)
       if ((e = slot_write(v, dir_cluster, at + i,
                           set + i * ENTRY_SIZE)) != NULL)
         break;
-  fat_unlock(v);
-  if (e == NULL)
+  if (e == NULL) {
     *ino = FAT_INO(dir_cluster, at);
+    index_made(v, dir_cluster, at, count, end_was);
+  } else if (dindex_has(v, dir_cluster)) {
+    dindex_changed(v, dir_cluster, 0, true);
+    dindex_drop(v, dir_cluster);
+  }
+  fat_unlock(v);
   return e;
 }
 
@@ -507,12 +886,14 @@ _kernel_oserror *exfat_dir_delete(fat_volume_t *v, uint64_t ino)
   uint32_t         dir_cluster = FAT_INO_CLUSTER(ino);
   uint64_t         slot = FAT_INO_SLOT(ino);
   uint8_t          raw[ENTRY_SIZE];
-  unsigned         count;
-  bool             past = false;
+  unsigned         count, cleared = 0;
+  bool             past = false, named;
+  uint32_t         hash = 0;
   _kernel_oserror *e;
 
   fat_lock(v);
   exfat_dirty(v, true);
+  named = index_name_of(v, ino, &hash);
   if ((e = slot_read(v, dir_cluster, slot, raw, &past)) != NULL || past) {
     fat_unlock(v);
     return e != NULL ? e : &bad_disc;
@@ -528,6 +909,15 @@ _kernel_oserror *exfat_dir_delete(fat_volume_t *v, uint64_t ino)
     raw[0] &= (uint8_t)~EX_IN_USE;
     if ((e = slot_write(v, dir_cluster, slot + i, raw)) != NULL)
       break;
+    cleared++;
+  }
+  dindex_changed(v, dir_cluster, 0, true);
+  if (e != NULL) {
+    dindex_drop(v, dir_cluster);
+  } else {
+    dindex_slots(v, dir_cluster, slot, cleared, false);
+    if (named)
+      dindex_name(v, dir_cluster, hash, slot, false);
   }
   fat_unlock(v);
   return e;
@@ -615,7 +1005,8 @@ _kernel_oserror *exfat_dir_rename_at(fat_volume_t *v, uint64_t ino, const char *
   uint64_t         slot = FAT_INO_SLOT(ino);
   uint8_t          set[SET_MAX * ENTRY_SIZE], fresh[SET_MAX * ENTRY_SIZE];
   unsigned         count = 1, now;
-  bool             is_file = false, end = false;
+  bool             is_file = false, end = false, named;
+  uint32_t         hash = 0;
   _kernel_oserror *e;
 
   if (name[0] == 0 || fsname_utf16_length(name) > EX_NAME_MAX)
@@ -623,6 +1014,7 @@ _kernel_oserror *exfat_dir_rename_at(fat_volume_t *v, uint64_t ino, const char *
 
   fat_lock(v);
   exfat_dirty(v, true);
+  named = index_name_of(v, ino, &hash);
   if ((e = set_read(v, dir_cluster, slot, set, &count, &is_file, &end)) != NULL ||
       !is_file) {
     fat_unlock(v);
@@ -651,6 +1043,23 @@ _kernel_oserror *exfat_dir_rename_at(fat_volume_t *v, uint64_t ino, const char *
       break;
     raw[0] &= (uint8_t)~EX_IN_USE;
     e = slot_write(v, dir_cluster, slot + i, raw);
+  }
+  /* The index: the slots the shorter name no longer needs, and the name. */
+  dindex_changed(v, dir_cluster, 0, true);
+  if (e != NULL) {
+    dindex_drop(v, dir_cluster);
+  } else if (dindex_has(v, dir_cluster)) {
+    fat_entry_t renamed;
+    bool        straight = false;
+    uint32_t    h;
+
+    dindex_slots(v, dir_cluster, slot + now, count - now, false);
+    if (named)
+      dindex_name(v, dir_cluster, hash, slot, false);
+    if (exfat_entry_at(v, ino, &renamed, &straight) == NULL && name_hash(v, renamed.name, &h))
+      dindex_name(v, dir_cluster, h, slot, true);
+    else
+      dindex_drop(v, dir_cluster);
   }
   fat_unlock(v);
   return e;

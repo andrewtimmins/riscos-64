@@ -4,12 +4,12 @@
 # mtools (all N + 2, all unique).
 N      ?= 10000
 IMG    ?= /dev/shm/fatfs-dirscale.img
-SRC    := ../c/dir ../c/fat ../c/name ../c/time
+SRC    := ../c/dir ../c/dindex ../c/fat ../c/name ../c/time
 CFLAGS := -O2 -std=gnu11 -Istub -Iinc -include stdint.h
 KLIB   := ../../../Lib/KernelLib
-NSRC   := ../c/dir ../c/fat ../c/name ../c/time ../c/exdir ../c/exfat ../c/exname $(KLIB)/c/fsnames
+NSRC   := ../c/dir ../c/dindex ../c/fat ../c/name ../c/time ../c/exdir ../c/exfat ../c/exname $(KLIB)/c/fsnames
 
-inc/.made: ../h/fat ../h/exfat $(KLIB)/h/fsnames
+inc/.made: ../h/fat ../h/exfat ../h/dindex $(KLIB)/h/fsnames
 	mkdir -p inc
 	for f in ../h/*; do ln -sf ../$$f inc/$$(basename $$f).h; done
 	ln -sf ../$(KLIB)/h/fsnames inc/fsnames.h
@@ -25,6 +25,20 @@ names: names.c $(NSRC) stub/swis.h inc/.made
 names-check: names
 	./namescheck
 
+# exFAT's directory scaling (exdirscale.c): N files on an exFAT image,
+# then fsck.exfat.
+exdirscale: exdirscale.c $(NSRC) stub/swis.h inc/.made
+	cc $(CFLAGS) -Wall -DFSNAMES_HOST -o $@ exdirscale.c $(foreach f,$(NSRC),-x c $(f)) -x none
+
+excheck: exdirscale
+	truncate -s 0 $(IMG)
+	truncate -s 64M $(IMG)
+	mkfs.exfat -L SCALE $(IMG) >/dev/null
+	./exdirscale $(IMG) $(N)
+	fsck.exfat -n $(IMG)
+	truncate -s 0 $(IMG)
+	@echo "exdirscale: $(N) files, image clean"
+
 check: dirscale
 	truncate -s 0 $(IMG)
 	truncate -s 64M $(IMG)
@@ -36,4 +50,4 @@ check: dirscale
 	truncate -s 0 $(IMG)
 	@echo "dirscale: $(N) files, image clean"
 
-.PHONY: check names-check
+.PHONY: check names-check excheck
