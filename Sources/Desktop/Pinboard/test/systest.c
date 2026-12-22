@@ -242,8 +242,62 @@ static void shots(void)
   }
 }
 
+/* The battery's state over a run of readings (sc_battery_state). */
+static void battery_states(void)
+{
+  sc_battery_track_t t;
+  const long present = 1L << 6, mains = 1L << 7, charging = 1L << 8;
+
+  /* Andy's Pinebook, 22/12/2026: charging, charger in, flags &1E2, the
+   * gauge stepping back from 87 to 85: charging throughout. */
+  memset(&t, 0, sizeof t);
+  CHECK(sc_battery_state(&t, 0x1E2, 87, -1) == SCB_CHARGING);
+  CHECK(sc_battery_state(&t, 0x1E2, 86, -1) == SCB_CHARGING);
+  CHECK(sc_battery_state(&t, 0x1E2, 85, -1) == SCB_CHARGING);
+  CHECK(sc_battery_state(&t, 0x1E2, 85, -1) == SCB_CHARGING);
+  /* Charger in, not charging, falling: plugged in, not charging. */
+  memset(&t, 0, sizeof t);
+  CHECK(sc_battery_state(&t, present | mains, 90, -1) == SCB_ADAPTER);
+  CHECK(sc_battery_state(&t, present | mains, 90, -1) == SCB_ADAPTER);
+  CHECK(sc_battery_state(&t, present | mains, 89, -1) == SCB_ADAPTER);
+  CHECK(sc_battery_state(&t, present | mains, 88, -1) == SCB_PLUGGED);
+  CHECK(strcmp(sc_battery_words(SCB_PLUGGED), "Plugged in, not charging") == 0);
+  /* It rises: the highest starts again from there. */
+  CHECK(sc_battery_state(&t, present | mains, 89, -1) == SCB_ADAPTER);
+  CHECK(sc_battery_state(&t, present | mains, 88, -1) == SCB_ADAPTER);
+  CHECK(sc_battery_state(&t, present | mains, 87, -1) == SCB_PLUGGED);
+  /* Charging reported: the highest starts again. */
+  CHECK(sc_battery_state(&t, present | mains | charging, 87, -1) == SCB_CHARGING);
+  CHECK(sc_battery_state(&t, present | mains, 86, -1) == SCB_ADAPTER);
+  /* The charger out, then in again. */
+  CHECK(sc_battery_state(&t, present, 86, -1) == SCB_ON_BATTERY);
+  CHECK(sc_battery_state(&t, present, 80, -1) == SCB_ON_BATTERY);
+  CHECK(sc_battery_state(&t, present | mains, 80, -1) == SCB_ADAPTER);
+  /* Full, and the battery powering USB-C. */
+  CHECK(sc_battery_state(&t, present | mains | charging, 100, -1) == SCB_FULL);
+  CHECK(sc_battery_state(&t, present | mains, 99, -1) == SCB_FULL);
+  CHECK(sc_battery_state(&t, present, 70, 2) == SCB_POWERING);
+  /* With the charger in, never "On battery", whatever the readings do. */
+  memset(&t, 0, sizeof t);
+  {
+    unsigned x = 12345u;
+    bool     never = true;
+
+    for (int i = 0; i < 10000; i++) {
+      long f = present | mains | ((x >> 7) & 1u ? charging : 0);
+      long pc = 40 + (long)(x % 61u);
+
+      x = x * 1103515245u + 12345u;
+      if (sc_battery_state(&t, f, pc, -1) == SCB_ON_BATTERY)
+        never = false;
+    }
+    CHECK(never);
+  }
+}
+
 int main(void)
 {
+  battery_states();
   sums();
   shots();
   printf("systest: %d checks, %d failed\n", checks, failed);
