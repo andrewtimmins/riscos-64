@@ -162,6 +162,50 @@ static bool is_target(const bp_model_t *m, const bp_dev_t *d)
   return m->step != BS_NONE && memcmp(m->target, d->addr, 6) == 0;
 }
 
+static bool is_link_target(const bp_model_t *m, const bp_dev_t *d)
+{
+  return m->link != BL_NONE && memcmp(m->link_target, d->addr, 6) == 0;
+}
+
+/* How a connection or disconnection is going, as steps() says a pairing's:
+ * a line, a tick before what is done.  Returns the height. */
+static int link_steps(const bp_model_t *m, int x0, int x1, int top, unsigned bg)
+{
+  char t[160];
+  int  y = top;
+
+  switch (m->link) {
+  case BL_CONNECTING:
+    label(x0, y - 36, x1, y, msg("LkConnecting"), 5, bg), y -= 36;
+    break;
+  case BL_DISCONNECTING:
+    label(x0, y - 36, x1, y, msg("LkDisconnecting"), 5, bg), y -= 36;
+    break;
+  case BL_CONNECTED:
+  case BL_DISCONNECTED:
+    ui_icon(UI_SPRITE, x0, y - 36, x0 + 32, y, "", 7, bg, false, false, 0, "\x80", UK_NONE, 0);
+    label(x0 + 36, y - 36, x1, y, msg(m->link == BL_CONNECTED ? "LkConnected" : "LkDisconnected"), 7, bg);
+    y -= 36;
+    break;
+  case BL_FAILED:
+  case BL_DFAILED:
+    snprintf(t, sizeof t, msg(m->link == BL_FAILED ? "LkFailed" : "LkDFailed"),
+             m->link_why[0] != 0 ? m->link_why : msg("LkNoWhy"));
+    if (tw(t) <= x1 - x0) {
+      label(x0, y - 36, x1, y, t, 11, bg), y -= 36;
+      break;
+    }
+    /* too long for the line: the words, then why under them */
+    snprintf(t, sizeof t, msg(m->link == BL_FAILED ? "LkFailed" : "LkDFailed"), "");
+    label(x0, y - 36, x1, y, t, 11, bg), y -= 36;
+    label(x0, y - 36, x1, y, m->link_why[0] != 0 ? m->link_why : msg("LkNoWhy"), 5, bg), y -= 36;
+    break;
+  default:
+    break;
+  }
+  return top - y;
+}
+
 /* The open device's controls, from top down, x0 to x1; returns the height. */
 static int opened(const bp_model_t *m, const bp_dev_t *d, int x0, int x1, int top, unsigned bg)
 {
@@ -174,19 +218,23 @@ static int opened(const bp_model_t *m, const bp_dev_t *d, int x0, int x1, int to
   }
   if (d->where == BP_CONNECTED) {
     label(x0, y - 40, x1, y, msg("DropToSend"), 5, bg), y -= 44;
-    y = foot(x1, y, msg("BCancel"), BR_CANCEL, msg("BForget"), BR_FORGET, false, false);
+    y = foot(x1, y, msg("BForget"), BR_FORGET, msg("BDisconnect"), BR_DISCONNECT, false,
+             is_link_target(m, d) && m->link == BL_DISCONNECTING);
   } else if (d->where == BP_MINE && d->lost) {
     label(x0, y - 40, x1, y, msg("LostB"), 5, bg), y -= 44;
     y = foot(x1, y, msg("BForget"), BR_FORGET, msg("BPairAgain"), BR_PAIR, true, false);
   } else if (d->where == BP_MINE) {
     label(x0, y - 40, x1, y, msg("MineB"), 5, bg), y -= 44;
-    y = foot(x1, y, msg("BCancel"), BR_CANCEL, msg("BForget"), BR_FORGET, false, false);
+    y = foot(x1, y, msg("BForget"), BR_FORGET, msg("BConnect"), BR_CONNECT, true,
+             is_link_target(m, d) && m->link == BL_CONNECTING);
   } else {
     label(x0, y - 40, x1, y, msg("NearbyB"), 5, bg), y -= 44;
     y = foot(x1, y, msg("BCancel"), BR_CANCEL, msg("BPair"), BR_PAIR, true, m->step == BS_CONNECTING);
   }
   if (is_target(m, d))
     y -= steps(m, x0, x1, y, bg) + 8;
+  if (is_link_target(m, d) && d->where != BP_NEARBY)
+    y -= link_steps(m, x0, x1, y, bg) + 8;
   return top - y;
 }
 

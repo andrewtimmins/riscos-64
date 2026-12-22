@@ -13,7 +13,7 @@ LDACINC := -I$(LDAC)/inc -I$(LDAC)/src -I$(LDAC)/abr/inc
 LDACOBJ := work/ldac/ldaclib.o work/ldac/ldacBT.o work/ldac/ldacBT_abr.o
 LC3     := ../../../Lib/liblc3/upstream
 LC3OBJ  := $(addprefix work/lc3/,$(addsuffix .o,attdet bits bwdet energy lc3 ltpf mdct plc sns spec tables tns))
-all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/codectest work/aptxtest
+all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/codectest work/aptxtest work/connecttest
 	@if [ -f /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst ] && command -v zstd >/dev/null; then zstd -dqf /lib/firmware/rtl_bt/rtl8761bu_fw.bin.zst -o work/rtl8761bu_fw.bin; fi
 	./work/bttest
 	./work/codectest
@@ -22,6 +22,7 @@ all: work/bttest work/kbdtest work/uartdwtest work/hcitest work/voicetest work/c
 	./work/hcitest
 	./work/kbdtest
 	./work/uartdwtest
+	./work/connecttest
 .PHONY: work/inc
 work/inc:
 	@mkdir -p work/inc
@@ -62,6 +63,10 @@ work/kbdtest: kbdtest.c ../c/keyboard ../../USB/c/keymap kbdinc/swis.h | work/in
 # c.uartdw (the HAL-described 16550/DesignWare UART) against a register model.
 work/hcitest: hcitest.c ../c/hci | work/inc
 	$(CC) $(CFLAGS) -Ikbdinc -D_kernel_swi_regs=void -DHCI_TEST -o $@ hcitest.c -x c ../c/hci -x none
+
+# Bluetooth_Connect and Bluetooth_Disconnect (c.connect) on a scripted stack.
+work/connecttest: connecttest.c ../c/connect | work/inc
+	$(CC) $(CFLAGS) -Ikbdinc -o $@ connecttest.c
 
 work/uartdwtest: uartdwtest.c ../c/uartdw | work/inc
 	$(CC) $(CFLAGS) -Ikbdinc -DUARTDW_TEST -o $@ uartdwtest.c -x c ../c/uartdw -x none

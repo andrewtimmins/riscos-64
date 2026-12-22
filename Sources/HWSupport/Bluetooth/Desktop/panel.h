@@ -26,6 +26,9 @@
  *   - a device clicked opens in place: Forget, or Pair (the default), and
  *     how a pairing is going, step by step, from Bluetooth_Pending: the
  *     six digits to compare (No, Yes) or to type, then Paired or why not;
+ *     a paired device, Connect (the default) or, connected, Disconnect,
+ *     and how that is going from Bluetooth_Connect 1: Connecting...,
+ *     Connected, or Could not connect: why (22/12/2026);
  *   - Look again (a scan) and Bluetooth settings....
  *
  * Every word is the program's Messages' (bp_msg). */
@@ -45,7 +48,7 @@
 /* Roles (h.uipage UK_ROLES on). */
 enum {
   BR_ON = UK_ROLES, BR_ROW, BR_CANCEL, BR_PAIR, BR_FORGET, BR_YES, BR_NO, BR_SCAN, BR_SETTINGS,
-  BR_ROLES
+  BR_CONNECT, BR_DISCONNECT, BR_ROLES
 };
 
 /* Where a device is shown. */
@@ -60,6 +63,18 @@ typedef enum {
   BS_PAIRED,                           /* done */
   BS_FAILED                            /* failed: why */
 } bp_step_t;
+
+/* How a connection or disconnection asked for here is going (Desktop.app,
+ * from Bluetooth_Connect 1, or Bluetooth$PretendLink). */
+typedef enum {
+  BL_NONE,
+  BL_CONNECTING,
+  BL_CONNECTED,
+  BL_FAILED,                           /* could not connect: why */
+  BL_DISCONNECTING,
+  BL_DISCONNECTED,
+  BL_DFAILED                           /* could not disconnect: why */
+} bp_link_t;
 
 typedef struct {
   uint8_t  addr[6];
@@ -84,6 +99,10 @@ typedef struct {
   bp_step_t step;
   char      digits[8];                 /* "123456" */
   char      why[96];                   /* what it is doing (BS_CONNECTING), or why it failed */
+  /* a connection or disconnection: its device, how it is going */
+  uint8_t   link_target[6];
+  bp_link_t link;
+  char      link_why[96];              /* why it failed */
 } bp_model_t;
 
 /* The text of a message token, the program's Messages (Desktop.app). */

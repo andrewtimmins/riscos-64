@@ -1,0 +1,521 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* connect.c: Bluetooth_Connect and Bluetooth_Disconnect (22/12/2026,
+ * Doc.Interface.Bluetooth), on the module's own connection paths.
+ *
+ * Connect, as bluetoothd's Device1.Connect (src/device.c
+ * device_connect_profiles) for a device already paired:
+ *
+ *   - BR/EDR: the link (c.conn conn_connect, as the host's reconnections
+ *     of c.hid and c.a2dp make it), secured with the stored key
+ *     (conn_secure: Authentication Requested, the Link Key Request
+ *     answered from Choices by c.pair, then encryption), then each
+ *     profile the device is known to offer: its HID channels (control,
+ *     then interrupt, as c.hid's own reconnection opens them), its audio
+ *     stream (AVDTP; AVRCP follows as c.a2dp does it), its calls (HFP,
+ *     as c.voice opens them), and PAN if it is PAN's device (c.pan).  It
+ *     is done when every one asked for is up, or 20 s on with at least
+ *     one; failed if none came;
+ *   - LE: a bonded device is connected by c.le's background wait when it
+ *     advertises (c.hog); Connect lifts a hold and connects to it at
+ *     once if its address is a fixed one, then waits for HOG to be ready.
+ *
+ * Disconnect, as Device1.Disconnect: each profile closed (HFP's RFCOMM
+ * and its audio, the AVDTP stream, the HID channels interrupt first, the
+ * BNEP channel), then the link (&13, as hci_disconnect is called) when
+ * its channels have gone or 2 s on; and nothing from this side
+ * reconnects it until Connect ("disable connections through passive
+ * scanning until Device1.Connect is called", dev_disconnect).  The
+ * device may still connect itself: that is accepted, and lifts the hold.
+ * Keys are kept: Forget is what removes them. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "a2dp.h"
+#include "avdtp.h"
+#include "bcm.h"
+#include "bt.h"
+#include "conn.h"
+#include "connect.h"
+#include "hfp.h"
+#include "hid.h"
+#include "hog.h"
+#include "kernel.h"
+#include "l2cap.h"
+#include "le.h"
+#include "pair.h"
+#include "pan.h"
+#include "stdio.h"
+#include "store.h"
+#include "string.h"
+
+#define LINK_TIMEOUT_US     30000000u       /* the link, or an LE device's advertising */
+#define PROFILES_TIMEOUT_US 20000000u
+#define CLOSE_GRACE_US      2000000u        /* profiles' channels, before the link goes */
+#define CLOSE_TIMEOUT_US    10000000u
+#define LE_RETRY_US         5000000u
+
+enum { S_LINK, S_SECURE, S_PROFILES, S_CLOSING };
+enum { P_HID = 1u, P_AUDIO = 2u, P_VOICE = 4u, P_PAN = 8u };
+
+static struct {
+  int      state;                           /* JOB_* (h.pair) */
+  bool     disconnecting;
+  bool     le;
+  bdaddr_t addr;
+  int      step;
+  unsigned wanted;
+  uint64_t until, grace, retry;
+  char     message[96];
+} job;
+
+#define HELD_MAX 8
+static struct {
+  bool     used;
+  bdaddr_t addr;
+} held[HELD_MAX];
+
+static _kernel_oserror e_unpaired = { 0x81DD3, "Pair the device first: it is not paired with this computer" };
+static _kernel_oserror e_busy     = { 0x81DD3, "Bluetooth is busy connecting another device" };
+static _kernel_oserror e_room     = { 0x81DD3, "There is no room for another Bluetooth connection" };
+static _kernel_oserror e_ready    = { 0x81DD3, "Bluetooth is not ready" };
+static _kernel_oserror e_flags    = { 0x81DD3, "Bad Bluetooth_Connect flags" };
+static _kernel_oserror e_dflags   = { 0x81DD4, "Bad Bluetooth_Disconnect flags" };
+
+/* --- the hold ------------------------------------------------------------- */
+
+bool connect_held(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < HELD_MAX; i++)
+    if (held[i].used && bt_addr_equal(&held[i].addr, a))
+      return true;
+  return false;
+}
+
+void connect_release(const bdaddr_t *a)
+{
+  for (unsigned i = 0; i < HELD_MAX; i++)
+    if (held[i].used && bt_addr_equal(&held[i].addr, a))
+      held[i].used = false;
+}
+
+static void hold(const bdaddr_t *a)
+{
+  if (connect_held(a))
+    return;
+  for (unsigned i = 0; i < HELD_MAX; i++)
+    if (!held[i].used) {
+      held[i].used = true;
+      held[i].addr = *a;
+      return;
+    }
+}
+
+/* --- the job -------------------------------------------------------------- */
+
+int connect_job(bdaddr_t *a, char *message, size_t size, bool *disconnecting)
+{
+  if (a != NULL)
+    *a = job.addr;
+  if (message != NULL && size > 0)
+    snprintf(message, size, "%s", job.message);
+  if (disconnecting != NULL)
+    *disconnecting = job.disconnecting;
+  return job.state;
+}
+
+static bool ours(const bdaddr_t *a)
+{
+  return job.state == JOB_RUNNING && bt_addr_equal(&job.addr, a);
+}
+
+static void say(const char *m)
+{
+  snprintf(job.message, sizeof job.message, "%s", m);
+  bt_wake();
+}
+
+static void finish(int state, const char *m)
+{
+  char t[BDADDR_TEXT];
+
+  bt_addr_text(&job.addr, t);
+  job.state = state;
+  say(m);
+  bt_log("%s %s: %s", job.disconnecting ? "disconnecting" : "connecting", t, m);
+}
+
+const char *connect_why(uint8_t status)
+{
+  switch (status) {
+  case 0x04: return "it did not answer: is it switched on and in range?";   /* Page Timeout */
+  case 0x05:                                                                 /* Authentication Failure */
+  case 0x06: return "it no longer has the pairing: pair it again";           /* PIN or Key Missing */
+  case 0x08:                                                                 /* Connection Timeout */
+  case 0x10:                                                                 /* Connection Accept Timeout Exceeded */
+  case 0x22: return "the connection timed out";                              /* LL Response Timeout */
+  case 0x07:
+  case 0x09:
+  case 0x0A: return "there is no room for another connection";
+  case 0x0B: return "it is already connected";
+  case 0x0D:
+  case 0x0E:
+  case 0x0F: return "it refused the connection";
+  case 0x13: return "the device ended the connection";
+  case 0x15: return "the device was switched off";
+  default: {
+    static char m[40];
+    snprintf(m, sizeof m, "Bluetooth error &%02X", status);
+    return m;
+  }
+  }
+}
+
+/* --- connecting ----------------------------------------------------------- */
+
+static bool hid_like(const paired_t *p, const conn_t *c)
+{
+  return (p->cod[1] & 0x1Fu) == 5u || (c != NULL && (c->cod[1] & 0x1Fu) == 5u) ||
+         (p->hid & (HID_RECONNECT_INITIATE | HID_NORMALLY_CONNECTABLE)) != 0;
+}
+
+static bool audio_like(const paired_t *p, const conn_t *c)
+{
+  return (p->hid & HID_A2DP_SINK) != 0 || (p->cod[1] & 0x1Fu) == 4u ||
+         (c != NULL && (c->cod[1] & 0x1Fu) == 4u);
+}
+
+static bool voice_up(const bdaddr_t *a)
+{
+  hfp_link_t *l;
+
+  for (unsigned i = 0; (l = hfp_index(i)) != NULL; i++)
+    if (l->used && l->slc && bt_addr_equal(&l->addr, a))
+      return true;
+  return false;
+}
+
+static bool audio_up(const bdaddr_t *a)
+{
+  int s = avdtp_state(a);
+  return s == AVDTP_OPEN || s == AVDTP_STREAMING;
+}
+
+static unsigned up_now(const bdaddr_t *a)
+{
+  return (hid_kinds(a) != 0 ? P_HID : 0u) | (audio_up(a) ? P_AUDIO : 0u) | (voice_up(a) ? P_VOICE : 0u) |
+         (pan_up(a) ? P_PAN : 0u);
+}
+
+/* The link is secured: every profile the device is known to offer. */
+static void open_profiles(conn_t *c)
+{
+  paired_t   *p = store_find(&c->addr);
+  const char *first = NULL;
+
+  job.wanted = 0;
+  job.step = S_PROFILES;
+  job.until = bt_now_us() + PROFILES_TIMEOUT_US;
+  if (p == NULL) {
+    finish(JOB_FAILED, "it is no longer paired");
+    conn_disconnect(c);
+    return;
+  }
+  if (hid_like(p, c)) {
+    if (hid_kinds(&c->addr) != 0 || hid_open(c)) {
+      job.wanted |= P_HID;
+      first = "opening its keyboard or pointer";
+    }
+  }
+  if (audio_like(p, c)) {
+    if (avdtp_state(&c->addr) != AVDTP_IDLE || a2dp_connect(c)) {
+      job.wanted |= P_AUDIO;
+      if (first == NULL)
+        first = "connecting its audio";
+    }
+  }
+  if ((p->hid & HID_VOICE_HEADSET) != 0 ? (voice_up(&c->addr) || hfp_connect_headset(c))
+      : (p->hid & HID_VOICE_PHONE) != 0 ? (voice_up(&c->addr) || hfp_connect_phone(c)) : false) {
+    job.wanted |= P_VOICE;
+    if (first == NULL)
+      first = "connecting its calls";
+  }
+  if (pan_connect_now(&c->addr)) {
+    job.wanted |= P_PAN;
+    if (first == NULL)
+      first = "connecting its network";
+  }
+  if (job.wanted == 0) {
+    finish(JOB_FAILED, "it offers nothing this computer uses");
+    conn_disconnect(c);
+    return;
+  }
+  say(first);
+}
+
+static void secure(conn_t *c)
+{
+  job.step = S_SECURE;
+  say("securing the link");
+  conn_secure(c);                           /* may call connect_secured at once */
+}
+
+void connect_link_up(conn_t *c)
+{
+  if (!c->outgoing)
+    connect_release(&c->addr);              /* the device connected itself */
+  if (!ours(&c->addr) || job.disconnecting || job.step != S_LINK)
+    return;
+  secure(c);
+}
+
+void connect_link_failed(const bdaddr_t *a, uint8_t status)
+{
+  if (!ours(a) || job.disconnecting || job.le || job.step != S_LINK)
+    return;
+  finish(JOB_FAILED, connect_why(status));
+}
+
+void connect_secured(conn_t *c, bool ok)
+{
+  if (!ours(&c->addr) || job.disconnecting || job.step != S_SECURE)
+    return;
+  if (!ok) {
+    finish(JOB_FAILED, connect_why(0x05));
+    conn_disconnect(c);
+    return;
+  }
+  open_profiles(c);
+}
+
+void connect_link_gone(conn_t *c, uint8_t reason)
+{
+  if (!ours(&c->addr) || job.le)
+    return;
+  if (job.disconnecting)
+    finish(JOB_DONE, "disconnected");
+  else
+    finish(JOB_FAILED, connect_why(reason));
+}
+
+static void start(const bdaddr_t *a, bool disconnecting, bool le)
+{
+  memset(&job, 0, sizeof job);
+  job.state = JOB_RUNNING;
+  job.addr = *a;
+  job.disconnecting = disconnecting;
+  job.le = le;
+  job.until = bt_now_us() + (disconnecting ? CLOSE_TIMEOUT_US : LINK_TIMEOUT_US);
+}
+
+static bool le_try(const lebond_t *b)
+{
+  leaddr_t la;
+
+  if (b->has_irk && b->addr_type != LE_ADDR_PUBLIC)
+    return false;                           /* known only by its private addresses: c.le's wait finds it */
+  la.addr = b->addr;
+  la.type = b->addr_type;
+  return le_connect_as(&la, NULL);
+}
+
+_kernel_oserror *connect_swi(_kernel_swi_regs *r)
+{
+  bdaddr_t        a;
+  paired_t       *p;
+  const lebond_t *b;
+  conn_t         *c;
+
+  if (r->r[0] == 1) {                       /* read the job */
+    static bdaddr_t ja;
+    static char     m[96];
+    bool            d = false;
+    r->r[0] = connect_job(&ja, m, sizeof m, &d);
+    r->r[1] = (long)(uintptr_t)ja.b;
+    r->r[2] = (long)(uintptr_t)m;
+    r->r[3] = d ? 1 : 0;
+    return NULL;
+  }
+  if (r->r[0] != 0)
+    return &e_flags;
+  if (bcm.state != BT_READY)
+    return &e_ready;
+  memcpy(a.b, (const void *)(uintptr_t)r->r[1], 6);
+  p = store_find(&a);
+  b = store_le_find(&a);
+  if (p == NULL && b == NULL)
+    return &e_unpaired;
+  if (job.state == JOB_RUNNING && !job.disconnecting && !bt_addr_equal(&job.addr, &a))
+    return &e_busy;
+  if (ours(&a) && !job.disconnecting)
+    return NULL;                            /* on its way already */
+  connect_release(&a);
+  if (p == NULL) {                          /* LE */
+    start(&a, false, true);
+    if (hog_row_state(&a) == ROW_READY) {
+      finish(JOB_DONE, "connected");
+      return NULL;
+    }
+    if (hog_bond_lost(&a)) {
+      finish(JOB_FAILED, connect_why(0x06));
+      return NULL;
+    }
+    if (le_by_addr(&a) == NULL && !le_try(b))
+      say(b->has_irk ? "waiting for it: press a key on it, or switch it on" : "connecting");
+    else
+      say("connecting");
+    job.retry = bt_now_us() + LE_RETRY_US;
+    return NULL;
+  }
+  start(&a, false, false);
+  c = conn_by_addr(&a);
+  if (c != NULL && c->state == CONN_UP) {
+    if (up_now(&a) != 0) {                /* in use already */
+      finish(JOB_DONE, "connected");
+      return NULL;
+    }
+    secure(c);
+    return NULL;
+  }
+  if (c != NULL && c->state == CONN_CONNECTING) {
+    job.step = S_LINK;
+    say("connecting");
+    return NULL;
+  }
+  if (c != NULL || !conn_connect(&a)) {
+    job.state = JOB_NONE;
+    return &e_room;
+  }
+  job.step = S_LINK;
+  say("connecting");
+  return NULL;
+}
+
+/* --- disconnecting -------------------------------------------------------- */
+
+_kernel_oserror *disconnect_swi(_kernel_swi_regs *r)
+{
+  bdaddr_t  a;
+  conn_t   *c;
+  leconn_t *l;
+
+  if (r->r[0] != 0)
+    return &e_dflags;
+  memcpy(a.b, (const void *)(uintptr_t)r->r[1], 6);
+  if (store_find(&a) != NULL || store_le_find(&a) != NULL)
+    hold(&a);
+  if ((l = le_by_addr(&a)) != NULL) {
+    start(&a, true, true);
+    job.step = S_CLOSING;
+    say("disconnecting");
+    le_disconnect(l, 0x13);
+    return NULL;
+  }
+  c = conn_by_addr(&a);
+  start(&a, true, false);
+  job.step = S_CLOSING;
+  if (c == NULL || c->state == CONN_FREE) {
+    finish(JOB_DONE, "disconnected");
+    return NULL;
+  }
+  say("disconnecting");
+  /* its profiles first, each as its own side ends it */
+  hfp_disconnect(&a);
+  if (avdtp_state(&a) != AVDTP_IDLE)
+    avdtp_stream_close(&a);
+  hid_close(&a);
+  pan_drop(&a);
+  job.grace = bt_now_us() + CLOSE_GRACE_US;
+  return NULL;
+}
+
+/* --- after each pump ------------------------------------------------------ */
+
+void connect_after_pump(void)
+{
+  uint64_t now = bt_now_us();
+  conn_t  *c;
+
+  if (job.state != JOB_RUNNING)
+    return;
+  if (job.disconnecting) {
+    if (job.le) {
+      if (le_by_addr(&job.addr) == NULL)
+        finish(JOB_DONE, "disconnected");
+      else if (now > job.until)
+        finish(JOB_FAILED, "it did not answer");
+      return;
+    }
+    c = conn_by_addr(&job.addr);
+    if (c == NULL || c->state == CONN_FREE) {
+      finish(JOB_DONE, "disconnected");
+      return;
+    }
+    if (c->state == CONN_UP && (l2cap_channels(c) == 0 || now >= job.grace))
+      conn_disconnect(c);                   /* the link, now its profiles have gone */
+    if (now > job.until)
+      finish(JOB_FAILED, "it did not answer");
+    return;
+  }
+  if (job.le) {
+    int s = hog_row_state(&job.addr);
+    if (s == ROW_READY)
+      finish(JOB_DONE, "connected");
+    else if (s == ROW_LOST)
+      finish(JOB_FAILED, connect_why(0x06));
+    else if (now > job.until)
+      finish(JOB_FAILED, connect_why(0x04));
+    else if (le_by_addr(&job.addr) == NULL && now >= job.retry) {
+      const lebond_t *b = store_le_find(&job.addr);
+      job.retry = now + LE_RETRY_US;
+      if (b != NULL)
+        (void)le_try(b);
+    } else if (le_by_addr(&job.addr) != NULL && s != ROW_CONNECTING && strcmp(job.message, "connecting") == 0)
+      say("securing the link");
+    return;
+  }
+  switch (job.step) {
+  case S_LINK:
+  case S_SECURE:
+    if (now > job.until) {
+      finish(JOB_FAILED, connect_why(0x04));
+      if ((c = conn_by_addr(&job.addr)) != NULL)
+        conn_disconnect(c);
+    }
+    return;
+  case S_PROFILES: {
+    unsigned up = up_now(&job.addr) & job.wanted;
+    if (up == job.wanted)
+      finish(JOB_DONE, "connected");
+    else if (now > job.until && up != 0)
+      finish(JOB_DONE, "connected");      /* some of what it offers: as Device1.Connect */
+    else if (now > job.until) {
+      finish(JOB_FAILED, (job.wanted & P_HID) ? "its keyboard or pointer channels did not open"
+                         : (job.wanted & P_AUDIO) ? "its audio did not connect"
+                         : (job.wanted & P_VOICE) ? "its calls did not connect"
+                                                  : "its network did not connect (is its Bluetooth tethering on?)");
+      if ((c = conn_by_addr(&job.addr)) != NULL)
+        conn_disconnect(c);
+    }
+    return;
+  }
+  default:
+    return;
+  }
+}
