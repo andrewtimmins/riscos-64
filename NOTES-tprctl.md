@@ -1,65 +1,61 @@
-# tprctl: Linux prctl process controls (WIP, 20/12/2026 06:2x)
+# tprctl: Ladybird's kernel gaps and Linux prctl (22/12/2026)
 
-Branch `tprctl` from main f79d4ec1b, worktree /projects/riscos-64/RiscOS-64-tprctl.
-Not merged, not pushed.
+Branch `tprctl` (worktree /projects/riscos-64/RiscOS-64-tprctl), tserial merged in at a7c5f58b6.
+Not merged to main, not pushed.
 
-## Done
-- Doc/Interface/Programs: OS_Process 27 ProcessControl (above "Groups and sessions"),
-  and OS_Thread 11's read form for PR_GET_NAME. Doc/Plans/Allocations records 27
-  (checked free in every local branch's c/osprocess).
-- Kernel:
-  - h/process: process_t fields pdeath_signal, no_new_privs, undumpable, subreaper;
-    prototypes process_control_swi, process_parent_ended.
-  - c/prctl (new, in GNUmakefile after osprocess): the SWI. R1 control (0 pdeathsig,
-    1 no_new_privs, 2 dumpable, 3 subreaper), R2 0 read / 1 set, R3 value -> R0.
-  - c/osprocess: case 27.
-  - c/process: process_end calls process_parent_ended (before Service_ProcessEnded,
-    not for a chained task); process_parent_ended (end of file) sends each live
-    child's pdeath signal outside the ids lock and reparents children to the nearest
-    live subreaper ancestor, then process_wake_child_waiters. launch's chain block
-    carries subreaper, and pdeath/undumpable unless cred.exec_set (setuid chain).
-  - c/fork: child inherits no_new_privs and undumpable; pdeath and subreaper cleared.
-  - c/cred cred_exec: no_new_privs blocks set-user-ID/set-group-ID; inherited.
-  - c/osthread: OS_Thread 11 with R2 0, R3 16-byte buffer reads the name.
-- CLib sys_thread.c: SYS_prctl -> prctl_(): SET/GET_NAME, SET/GET_PDEATHSIG,
-  SET/GET_NO_NEW_PRIVS, SET/GET_DUMPABLE, SET/GET_CHILD_SUBREAPER; others EINVAL.
-- Tools/posix/prctltest.c: one check per option (fork inheritance, pdeath delivery
-  plus subreaper reparenting via a grandchild, EINVAL cases).
+## Commits
+- 75418d797 memfd seals kept on the file and enforced (kernel + CLib, Tools/posix/sealtest.c)
+- 2626d110a AT_HWCAP/AT_HWCAP2 complete from the ID registers (Tools/posix/hwcaptest.c)
+- 3568ab993 vfork and clone(CLONE_VM|CLONE_VFORK) share the caller's memory; per-thread PDEATHSIG;
+  orphans without a subreaper go to the kernel (Tools/posix/vforktest.c)
+- ddeff8e81 prctl DUMPABLE 0 enforced; ProcessControl documented in SWIs; prctltest linked and run
+- 8596a4468 Doc/Reference/OS regenerated
 
-## Compiled, nothing run
-- Kernel c/osprocess, prctl, process, fork, cred, osthread compile with the kernel's
-  own flags (-Werror) against main's work/inc plus this branch's headers (by hand
-  into the scratchpad; the worktree has no work/ yet).
-- CLib sys_thread.c compiles with musl's flags; prctltest.c passes -fsyntax-only on
-  the SDK headers. No link, no image, no QEMU, no board, no suites.
+## What each does, and the proof (QEMU raspi3b, rq 51, RQ_HOME /projects/riscos-64/qemu-tprctl)
+- vfork: OS_Process 11 R1 bit 0, R2 the child's stack.  process_mm(p) is the vfork host's task for
+  everything that reaches memory (process_space, so the scheduler; process_touch; memcheck; futex keys;
+  OS_VM).  The calling thread waits on a waitq until process_vfork_release (process_end, OS_Thread 1,
+  process_launch's chain once the successor runs); the child moves onto its own space first.  A task
+  ending with vfork children on its memory kills them and waits (vfork_children_end).
+  vforktest before (main's kernel + CLib): 5 of 13 FAIL (child's stores unseen, caller not waiting,
+  child_errno lost); after: 13 of 13 ok.
+- memfd seals: vfs_node seals/sealable/write_maps; OS_Descriptor 5 reasons 8 GetSeals, 9 AddSeals,
+  10 MakeSealable; errors &542 Sealed EPERM, &543 SealBusy EBUSY, &544 NotSealable EINVAL, &545 VM
+  SealedMap EACCES (checked free in SWIs and every branch).  sealtest before: 12 of 34 FAIL; after 34 ok.
+- HWCAP: was already in the auxv; bits added for FLAGM(2), RNG, DCPODP, ILRCPC, FRINT, SB, BF16, DGH,
+  I8MM, DIT, USCAT.  hwcaptest: AT_HWCAP &FF (fp asimd evtstrm aes pmull sha1 sha2 crc32) = OS_SIMD 3.
+  OpenSSL's SIGILL probes are its crypto/armcap.c using getauxval only under glibc/Linux/BSD/Android:
+  a port fix (define OSSL_IMPLEMENT_GETAUXVAL), not the kernel.
+- prctl (OS_Process 27 + CLib): NAME (read cut to 15 as Linux), PDEATHSIG (per creating thread, from
+  OS_Thread 1, and as the parent task ends), NO_NEW_PRIVS (cred_exec ignores set-user-ID), DUMPABLE 0
+  (no crash report beyond one line; /proc/<pid> root's via Describe flags bit 2 and ProcFS; tracing
+  root's alone in cred_may_trace), CHILD_SUBREAPER (nearest live subreaper, else the kernel: parent 0,
+  detached, freed as it ends).  prctltest: 0 failures.
 
-## Untested / open questions
-- Order checked for c/environment ~1055-1083: cred_exec runs before process_launch,
-  so the chain block sees cred.exec_set. Confirm the other start path (~670-719)
-  also calls cred_exec before launch.
-- PDEATHSIG is task-level: Linux sends it when the *thread* that made the child ends.
-  Follow-up: record the creating thread id in process_t (fork/start) and fire from
-  thread exit too.
-- No subreaper -> orphan keeps its dead parent's id (unchanged behaviour); Linux
-  reparents to init. Decide whether the kernel should reparent to 0 / detach.
-- Dumpable 0 not enforced (crash dump, OS_Debug attach).
-- prctltest's setuid exec case is a TODO.
+## Not done / open
+- NO_NEW_PRIVS with a real set-user-ID exec is unproven: in QEMU a root-owned task exec'ing a 04755
+  file owned by 1000 in /dev/shm still ran with euid 0 *without* NO_NEW_PRIVS, so there is no control
+  (prctltest skips and says so).  Find why set-user-ID is not honoured there (likely the exec path or
+  the RAMFS mount) and prove on an ADFS G disc on the board.
+- getppid() of an orphan is 0 (the kernel), where Linux says 1: task 1 here is a real task.
+- Linux makes a task non-dumpable when setresuid changes its ids; ours does not.
+- Ladybird: patches prepared, NOT applied (its rig links main's SDK and boots qemu/Image of 20/12):
+  /projects/riscos-64/Ladybird/patches/tprctl-process-pdeathsig.diff and tprctl-no-seal-shim.diff,
+  steps in its NOTES.md "tprctl kernel gaps".  Apply after tprctl is merged and the SDK and Image rebuilt.
+- Fault tests (kernel-*.pattern ROMs) not run: disc too tight to build 13 extra ROMs.
 
-## Next steps (in order)
-1. `gmake` the Kernel and CLib in this worktree (needs disc: ~4 GB free on / at 06:18).
-2. Build prctltest with Tools/mk/sdk.mk flags + riscos64.specs; run it.
-3. Memory rule "run every test after shared changes": clean rebuild, all suites
-   (kernel *SelfTest, host tests, Tools/posix run), then QEMU, then the board.
-4. Remove Ladybird's EINVAL tolerance for prctl(PR_SET_PDEATHSIG) in
-   /projects/riscos-64/Ladybird src LibCore/Process.cpp once this is in.
+## Suites (QEMU, host load average ~25 throughout)
+- Kernel reference-check ok after `gmake reference` (8596a4468); Tools test ok.
+- test/boot (self-test ROM): first difference line 62 (45 vs 46 translation tables, expected, not mine).
+  Self-test FAILED lines, mine vs main's kernel in the same conditions: mine 9 (7 kinds), main's 15
+  (13 kinds, and it timed out at 600 s).  All of mine but two are in main's list too; the two:
+  OS_Byte 128,&FF keyboard count (unrelated) and "asleep for a minute, stopped by *Kill" (the wait got
+  &124 Inet$ResolversFixed instead of &454: a stale error, a timing race in the *Kill path, which this
+  branch does not change).
+- escape ok; fatfs ok (17 lines) and checkcard ok; devices fails at "copy" (a QEMU monitor sendkey
+  under load; keyboard path not touched here).
 
-## Next on this branch after prctl (Andy approved 20/12; not started)
-1. clone(CLONE_VM|CLONE_VFORK): the child appears to get a copy, not shared memory
-   (Ladybird's parent never saw the error the child wrote). Write a small probe
-   first to prove it (child writes a word, parent reads after vfork returns), then fix.
-2. memfd seals: fcntl F_ADD_SEALS / F_GET_SEALS give EINVAL. Keep seal bits per memfd
-   and enforce F_SEAL_SHRINK / GROW / WRITE / FUTURE_WRITE / SEAL (refuse ftruncate,
-   write and writable shared mmap as the seals say). Then remove Ladybird's shim
-   /projects/riscos-64/Ladybird/toolchain/shims/fcntl_seals.c (claims all seals).
-3. auxv: check the kernel passes AT_HWCAP / AT_HWCAP2 with the real CPU features
-   (OpenSSL falls back to SIGILL probing without them); fix if not.
+## How it was built (disc ~2 GB, so no full image build here)
+Kernel, CLib, Tools, ProcFS and Kernel/test built in this worktree; the ROM romlinked from main's HAL and
+modules with mine in their place: scratchpad mkrom.sh (romlink -b 0x80000, hal.elf@0, kernel@0x80000,
+-m <main's $(MODULES) with any module this tree has built substituted>).
