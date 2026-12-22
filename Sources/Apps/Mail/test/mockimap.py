@@ -252,7 +252,7 @@ def serve(conn):
                     continue
                 for n, item in enumerate(box, 1):
                     if item[0] == int(uid_s):
-                        BOXES[dest].append([NEXT[dest], item[1], set(item[2]) - {"\\Deleted"}])
+                        BOXES[dest].append([NEXT.setdefault(dest, 200), item[1], set(item[2]) - {"\\Deleted"}])
                         NEXT[dest] += 1
                         if cmd == "UID MOVE":
                             del box[n - 1]
