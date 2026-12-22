@@ -111,7 +111,7 @@ SMP-safe. Programs may call all of them. An **administrator** is root
 | `*WiFiOn [-v]` | Power the chip, load firmware, bring the chip up |
 | `*WiFiInfo` | Chip, firmware, CLM, MAC, whether the firmware has a supplicant, the current network |
 | `*WiFiScan [-v]` | Networks in range |
-| `*WiFiJoin <name> [<passphrase>]` | Join (WPA2-PSK with a passphrase, open without) |
+| `*WiFiJoin <name> [<passphrase>]` | Join (WPA2-PSK with a passphrase, open without); a network joined with a passphrase is remembered (WiFi_Networks 1, joined automatically), as !WiFi's panel remembers it |
 | `*WiFiLeave` | Leave the network |
 | `*WiFiHotspot [On <name> [<passphrase>\|- [<channel>]] \| Off \| Status]` | Access point |
 | `*WiFiTest [-drop]` | Self-tests |
