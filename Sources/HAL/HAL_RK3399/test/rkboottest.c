@@ -67,6 +67,8 @@ static void test_choose(void)
   choose(RKBOOT_WORD, false, true, &c);
   CHECK(c.unfinished && c.uboot_first && !c.tryboot && c.order[0] == NULL);
   CHECK(c.why != NULL && strstr(c.why, "did not finish") != NULL);
+  choose(0x524B4224u, false, true, &c);    /* "RKB" and a step: stopped in the VOP reset */
+  CHECK(c.unfinished && c.uboot_first && c.order[0] == NULL);
   choose(0x12345678u, false, true, &c);    /* any other word: an ordinary boot */
   CHECK(!c.uboot_first && !c.try_flag && !c.unfinished && str_is(c.order[0], "Image"));
 

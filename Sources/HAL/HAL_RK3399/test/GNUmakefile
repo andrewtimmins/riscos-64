@@ -21,7 +21,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 KINC    := $(abspath ../../../Kernel/h)
 
-TESTS   := voptest typectest pdtest rkboottest wdtest
+TESTS   := voptest typectest pdtest rkboottest wdtest tracetest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do if [ $$t = rkboottest ]; then ./work/$$t work/fat.img work/fatfiles || exit 1; else ./work/$$t || exit 1; fi; done
@@ -61,6 +61,10 @@ work/wdtest: wdtest.c ../c/watchdog ../h/watchdog stub-rkio.h stub-timer.h stub-
 	@ln -sf $(KINC)/halapi work/wdinc/halapi.h
 	@ln -sf $(HALINC)/watchdog work/wdinc/watchdog.h
 	$(CC) $(filter-out -Iwork/inc,$(CFLAGS)) -Iwork/wdinc -o $@ wdtest.c -x c ../c/watchdog -x none
+
+work/tracetest: tracetest.c ../c/rkbtrace ../h/rkbtrace ../h/rk3399 | work/inc
+	@ln -sf $(HALINC)/rkbtrace work/inc/rkbtrace.h
+	$(CC) $(CFLAGS) -o $@ tracetest.c -x c ../c/rkbtrace -x none
 
 work/fat.img:
 	@mkdir -p work/fatfiles

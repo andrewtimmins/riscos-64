@@ -31,7 +31,7 @@ BCM      := ../HAL_BCM2837
 WORK     := work
 INC      := $(WORK)/inc
 
-C_SOURCES := watchdog boot init fdt uart serial entries exception gic timer smp vop video edp panel suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev vcodec
+C_SOURCES := watchdog rkbtrace boot init fdt uart serial entries exception gic timer smp vop video edp panel suspend storage rkgpio rkiic pbp typec usbpd tcphy pllcalc cpuperf rga gpu random sduhs bootdev vcodec
 SHARED    := log cmos
 S_SOURCES := start entries
 
@@ -109,7 +109,7 @@ RKB_OBJ   := $(RKB)/o
 VDU       := ../../Video/Render/VDU
 SDCARD    := ../../HWSupport/SDCard
 RKB_C     := main sdmmc fat fdtw choose power
-RKB_HAL   := uart rkgpio rkiic pllcalc edp vop panel watchdog
+RKB_HAL   := uart rkgpio rkiic pllcalc edp vop panel watchdog rkbtrace
 RKB_OBJS  := $(RKB_OBJ)/entry.s.o $(addprefix $(RKB_OBJ)/,$(addsuffix .o,$(RKB_C))) \
              $(addprefix $(RKB_OBJ)/hal_,$(addsuffix .o,$(RKB_HAL))) \
              $(RKB_OBJ)/log.o $(RKB_OBJ)/splashlogo.o
