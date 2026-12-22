@@ -41,7 +41,7 @@ all: $(APP)/Choices,e1f $(APP)/Messages,fff $(APP)/Templates,fec $(APP)/!RunImag
 	@mkdir -p $(APP)
 	cp $(WORK)/res/*,ff9 $(APP)/
 
-$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll c/lists c/choices c/help c/downloads $(SDK_LIBS)
+$(WORK)/o/main.o: c/main c/menus c/bars c/engine c/save c/find c/scroll c/lists c/choices c/territory c/help c/downloads $(SDK_LIBS)
 	@mkdir -p $(WORK)/o $(WORK)/inc
 	@ln -sf $(abspath ../../Lib/KernelLib/h/filerbar) $(WORK)/inc/filerbar.h
 	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
@@ -60,7 +60,7 @@ $(WORK)/inc/.cfg:
 	@ln -sf $(abspath $(CFG)/h/plugin) $(WORK)/inc/plugin.h
 	@ln -sf $(abspath $(CFG)/h/uipage) $(WORK)/inc/uipage.h
 	@touch $@
-$(WORK)/o/wchoices.o: c/wchoices $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) $(WORK)/inc/.cfg
+$(WORK)/o/wchoices.o: c/wchoices c/territory $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) $(WORK)/inc/.cfg
 	@mkdir -p $(WORK)/o
 	$(CC) $(SDK_FLAGS) -I$(WORK)/inc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -x c -c -o $@ $<
 $(WORK)/o/cfg_%.o: $(CFG)/c/% $(CFG)/h/plugin $(CFG)/h/uipage $(SDK_LIBS) $(WORK)/inc/.cfg
