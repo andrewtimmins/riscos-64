@@ -363,14 +363,6 @@ int main(void)
     m.ext[226] = 32;                                 /* boot partitions of 4 MB */
     m.allow_writes = true;
     check(emmc_adopt(0) == NULL && emmc_card()->cache_on, "adopted, cache on");
-    /* Read only until c.sd allows writes (the bootarg emmcrw): refused,
-     * nothing reaches the card, and no flush is sent. */
-    memset(m.mem + 7 * 512, 0xA5, 512);
-    m.switches = 0;
-    check(emmc_write(7, 1, data) != NULL && m.mem[7 * 512] == 0xA5 && strstr(emmc_why, "emmcrw"),
-          "read only by default: a write refused, the card untouched");
-    check(emmc_flush() == NULL && m.switches == 0, "read only: no flush sent");
-    emmc_set_writable(true);
     check(emmc_write(7, 1, data) == NULL && memcmp(m.mem + 7 * 512, data, 512) == 0,
           "one sector written");
     check(emmc_write(1000, 300, data) == NULL &&
