@@ -9,10 +9,14 @@
 - Two accounts at once (Home on mock port 1143 "/" delimiter, Work on 1144
   "." delimiter), folder tree nested by the server's own delimiter:
   /projects/riscos-64/MailShots/modern-11-two-accounts-tree.png
-- Connection made on an OS_Thread per account (connect/TLS handshake); the
-  IMAP conversation after that is stepped on null events (each receive waits
-  at most 1 cs), not on its own thread (c.imap uses malloc; CLib's malloc is
-  not safe on an OS_Thread).
+- Each account's connection has its own OS_Thread (c.imap worker) that does
+  the whole conversation: connect/TLS handshake and every job, malloc and all
+  (22/12, tfollow: tmerge2212 made osthread_create a musl thread, so the old
+  "no malloc on an OS_Thread" workaround of stepping IMAP on null events is
+  gone). One lock: c.main holds it except inside Wimp_PollIdle; the worker
+  yields it between steps when c.main is waiting, and lets it go while it
+  connects. Seen in QEMU 22/12: both accounts listed, Bob's long message
+  fetched and shown (scratchpad j1d/j1f).
 
 - 06:20 seen on screen with the padded-lists build (fbbb52122):
   Work's Inbox chosen, its two messages listed; Acme collapsed to "+ Acme";
