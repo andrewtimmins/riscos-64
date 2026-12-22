@@ -485,7 +485,7 @@ static void exports(const char *dir)
   check(ical_method(o) == ITIP_REQUEST, "outlook.ics is a REQUEST");
   {
     ical_comp_t *ev = ical_comp_next(o, "VEVENT", NULL);
-    check_str(ical_partstat(ev, "ANDY@example.org"), "NEEDS-ACTION", "Andy has not answered");
+    check_str(ical_partstat(ev, "TEST@example.org"), "NEEDS-ACTION", "Test has not answered");
     check(ical_partstat(ev, "nobody@example.org") == NULL, "nobody is not invited");
     check_str(ical_param_get(ical_prop_nth(ev, "ATTENDEE", 2), "CN"), "Lee, Chris", "quoted CN with a comma");
   }
@@ -570,7 +570,7 @@ static void itip(const char *dir)
 
   if (req == NULL)
     return;
-  reply = ical_itip_reply(req, "mailto:andy@example.org", "ACCEPTED", "See you there", now);
+  reply = ical_itip_reply(req, "mailto:test@example.org", "ACCEPTED", "See you there", now);
   check(reply != NULL && ical_method(reply) == ITIP_REPLY, "a REPLY made");
   if (reply == NULL)
     return;
@@ -578,7 +578,7 @@ static void itip(const char *dir)
   check(strstr(w, "METHOD:REPLY\r\n") != NULL, "METHOD:REPLY written");
   {
     ical_comp_t *ev = ical_comp_next(reply, "VEVENT", NULL);
-    check_str(ical_partstat(ev, "andy@example.org"), "ACCEPTED", "the attendee ACCEPTED");
+    check_str(ical_partstat(ev, "test@example.org"), "ACCEPTED", "the attendee ACCEPTED");
     check(ical_param_get(ical_prop_get(ev, "ATTENDEE"), "RSVP") == NULL, "RSVP gone from the REPLY");
   }
   check(strstr(w, "jo@example.net") == NULL, "only the one answering is in the REPLY");
@@ -593,8 +593,8 @@ static void itip(const char *dir)
   store = ical_comp_copy(req);
   ical_prop_remove(store, "METHOD");
   check(ical_itip_apply(store, reply, NULL) == ITIP_APPLIED, "the REPLY applied");
-  check_str(ical_partstat(ical_comp_next(store, "VEVENT", NULL), "andy@example.org"), "ACCEPTED",
-            "the organiser sees Andy accepted");
+  check_str(ical_partstat(ical_comp_next(store, "VEVENT", NULL), "test@example.org"), "ACCEPTED",
+            "the organiser sees Test accepted");
   check_str(ical_partstat(ical_comp_next(store, "VEVENT", NULL), "jo@example.net"), "NEEDS-ACTION", "Jo unchanged");
 
   /* one occurrence cancelled: an EXDATE */

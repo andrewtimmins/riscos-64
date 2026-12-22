@@ -18,7 +18,7 @@
  * the calendars found and a month's events printed.
  *
  *   calfetch <url> <user> <password> <YYYY-MM>
- *   e.g. calfetch http://10.0.2.2:18443/ andy secret 2026-12   (QEMU, test.mockcaldav on the host) */
+ *   e.g. calfetch http://10.0.2.2:18443/ test secret 2026-12   (QEMU, test.mockcaldav on the host) */
 
 #include <stdio.h>
 #include <stdlib.h>

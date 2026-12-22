@@ -16,9 +16,9 @@
 
   mockcaldav.py PORT [ICSDIR]
 
-User andy, password secret.  /.well-known/caldav redirects to /dav/;
-/dav/ names the principal /dav/principals/andy/, whose home is
-/dav/calendars/andy/ with three calendars: personal (google.ics),
+User test, password secret.  /.well-known/caldav redirects to /dav/;
+/dav/ names the principal /dav/principals/test/, whose home is
+/dav/calendars/test/ with three calendars: personal (google.ics),
 work (outlook.ics) and holidays (read only, empty).  PROPFIND, REPORT
 (calendar-query: everything; sync-collection with tokens; multiget),
 GET, PUT (If-Match, If-None-Match) and DELETE; keep-alive; REPORT
@@ -30,7 +30,7 @@ from xml.sax.saxutils import escape
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ICS = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, 'ics')
-HOME = '/dav/calendars/andy/'
+HOME = '/dav/calendars/test/'
 CALS = {
     'personal': {'name': 'Personal', 'colour': '#1F5FC4FF', 'ro': False},
     'work': {'name': 'Work', 'colour': '#1A7F37', 'ro': False},
@@ -96,7 +96,7 @@ class H(BaseHTTPRequestHandler):
 
     def authed(self):
         a = self.headers.get('Authorization', '')
-        if a == 'Basic ' + base64.b64encode(b'andy:secret').decode():
+        if a == 'Basic ' + base64.b64encode(b'test:secret').decode():
             return True
         self.body()
         self.send(401, 'no', 'text/plain', [('WWW-Authenticate', 'Basic realm="mock"')])
@@ -114,11 +114,11 @@ class H(BaseHTTPRequestHandler):
         if p.startswith('/.well-known/caldav'):
             return self.send(301, '', headers=[('Location', '/dav/')])
         if p == '/dav/':
-            return self.multistatus([resp(p, '<D:current-user-principal><D:href>/dav/principals/andy/</D:href></D:current-user-principal>')])
-        if p == '/dav/principals/andy/':
+            return self.multistatus([resp(p, '<D:current-user-principal><D:href>/dav/principals/test/</D:href></D:current-user-principal>')])
+        if p == '/dav/principals/test/':
             return self.multistatus([resp(p, '<C:calendar-home-set><D:href>%s</D:href></C:calendar-home-set>' % HOME)])
         if p == HOME:
-            parts = [resp(HOME, '<D:resourcetype><D:collection/></D:resourcetype><D:displayname>andy</D:displayname>')]
+            parts = [resp(HOME, '<D:resourcetype><D:collection/></D:resourcetype><D:displayname>test</D:displayname>')]
             for k, c in CALS.items():
                 priv = '<D:privilege><D:read/></D:privilege>' + ('' if c['ro'] else '<D:privilege><D:write/></D:privilege>')
                 parts.append(resp(HOME + k + '/',

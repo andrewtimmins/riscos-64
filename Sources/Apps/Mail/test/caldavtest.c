@@ -142,7 +142,7 @@ static int run(caldav_t *c)
 
 int main(int argc, char **argv)
 {
-  caldav_account_t a = { "", "andy", "secret" };
+  caldav_account_t a = { "", "test", "secret" };
   caldav_t        *c;
   unsigned         n;
   char             personal[300] = "", work[300] = "", token[300], newhref[400], etag[128];
@@ -166,7 +166,7 @@ int main(int argc, char **argv)
     if (strcmp(cals[i].name, "UK bank holidays") == 0)
       check(cals[i].read_only, "the holidays are read only");
   }
-  check(strstr(caldav_home(c), "/dav/calendars/andy/") != NULL, "the home found: %s", caldav_home(c));
+  check(strstr(caldav_home(c), "/dav/calendars/test/") != NULL, "the home found: %s", caldav_home(c));
 
   /* December 2026, both calendars, expanded */
   {
