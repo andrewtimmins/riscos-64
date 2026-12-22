@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Mock-ups for Doc.Plans.FastUserSwitching (tfus, 10/12/2026).
 
-  python3 fus_mockup.py [outdir]     default /projects/riscos-64/Backups/fus-mockups
+  python3 fus_mockup.py [outdir]     default RISCOS64_HOME/Backups/fus-mockups
+                                     (MOCKUP_DIR: the design library, default
+                                     RISCOS64_HOME/Theme-design-0412)
 
 Drawn with Theme-design-0412/mockup.py's own pieces (Paper, light; the
 focused title bar is the subtle warm tint Andy asked for on 10/12/2026:
@@ -22,7 +24,9 @@ import os
 import sys
 
 sys.dont_write_bytecode = True
-DESIGN = '/projects/riscos-64/Theme-design-0412'
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "..", "..", "Tools", "build"))
+import r64home  # noqa: E402  RISCOS64_HOME, where the design library is kept
+DESIGN = os.environ.get('MOCKUP_DIR') or os.path.join(r64home.home(), 'Theme-design-0412')
 sys.path.insert(0, DESIGN)
 from PIL import Image, ImageFilter, ImageDraw
 import mockup as M
@@ -30,7 +34,7 @@ from mockup import (L, SS, W, H, STYLES, dark_of, font, text, tw, rr, ring, shad
                     wallpaper, hexc, A, pointer, checkbox, radio, button, field, popup, group,
                     row_sep, window_frame, menu, filer, iconbar, warning_badge, draw_icon, put_icon)
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else '/projects/riscos-64/Backups/fus-mockups'
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(r64home.home(), 'Backups', 'fus-mockups')
 
 PEOPLE = [  # name, full name, colour, status
     ('andy', 'Alex Morgan', '#2F6FEB'),

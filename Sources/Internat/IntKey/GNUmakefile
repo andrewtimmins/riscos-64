@@ -32,7 +32,8 @@ WORK     := work
 OBJ      := $(WORK)/o
 SOURCES  := module layout compose
 OBJECTS  := $(OBJ)/IntKeyHdr.o $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/resources.s.o
-RISC_OS_530 ?= /projects/riscos-64/RiscOS/Sources/Internat/IntKey
+# The 32-bit tree's IntKey (RISCOS32, default RiscOS beside this tree).
+RISC_OS_530 ?= $(or $(RISCOS32),$(abspath $(TOOLS)/../..)/RiscOS)/Sources/Internat/IntKey
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(OBJ) -I$(WORK)/inc -I$(KERNELLIB)/$(WORK)/inc
 

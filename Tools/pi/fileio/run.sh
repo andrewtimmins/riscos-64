@@ -40,7 +40,6 @@ set -e
 H=$1; L=$2; MB=${3:-64}
 HERE=$(cd "$(dirname "$0")" && pwd)
 RDT=${RD_TOOL:-$HERE/../rd}
-[ -x "$RDT" ] || RDT=/projects/riscos-64/RiscOS-64/Tools/pi/rd
 RD="$RDT $H"
 [ -n "$H" ] && [ -n "$L" ] || { echo "run.sh HOST LABEL [MB]"; exit 2; }
 [ -x "$HERE/fileio" ] || sh "$HERE/build.sh"

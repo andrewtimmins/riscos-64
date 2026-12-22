@@ -183,8 +183,21 @@ $(OBJ)/%.s.o: s/% | headers
 # AArch64 gives the kernel its exception vectors and reports; KernelLib its
 # formatter and string functions, and the SWI calls the self-test makes,
 # as a module would.
-$(BUILD)/kernel.elf: $(OBJECTS) ../../Tools/mk/image.ld $(LIBRARIES)
-	$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBRARIES) $(LIBGCC)
+# The build's identity, Sys$Build (c.sysvarboot; Doc.Plans.SystemUpdate):
+# the commit, "-dirty" if the tree had changes, and when this kernel was
+# linked (UTC), made again whenever the kernel is relinked.  It is in the
+# image as "SysBuild:<id>", which Tools.card.mkupdate reads, so that the
+# System page can tell after a *TryBoot which kernel is running.
+BUILDID_OBJ := $(OBJ)/buildid.o
+
+$(BUILDID_OBJ): $(OBJECTS) ../../Tools/mk/image.ld $(LIBRARIES)
+	@mkdir -p $(GEN)
+	@id="$$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)$$(git diff --quiet HEAD 2>/dev/null || echo -dirty)-$$(date -u +%Y%m%d%H%M%S)"; \
+	  printf 'const char kernel_build_id[] = "SysBuild:%s";\n' "$$id" > $(GEN)/buildid.c; echo "kernel build $$id"
+	$(CC) $(CFLAGS) -x c -c -o $@ $(GEN)/buildid.c
+
+$(BUILD)/kernel.elf: $(OBJECTS) $(BUILDID_OBJ) ../../Tools/mk/image.ld $(LIBRARIES)
+	$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(BUILDID_OBJ) $(LIBRARIES) $(LIBGCC)
 
 include $(TOOLS)/mk/resources.mk
 

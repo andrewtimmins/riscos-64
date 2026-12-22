@@ -80,6 +80,7 @@ int main(int argc, char **argv)
       fflush(stdout);
       if (filename_to_posix(out, posix, sizeof posix) < 0) snprintf(posix, sizeof posix, "%s", out);
       if (freopen(posix, "w", stdout) == NULL && freopen(out, "w", stdout) == NULL) return 1;
+      (void)_kernel_setenv("AIRun$Out", out);    /* the desktop tools write here themselves (Engine.aidesk) */
       rc = aitool_main(argc - 4, argv + 4);
       fflush(stdout);
       e = rc != 0 ? &tool_failed : NULL;

@@ -1,7 +1,7 @@
 # Licences of OSLib, DeskLib and RISC_OSLib: what each allows
 
 Settled 09/12/2026 from the licence texts themselves, which are in RISC OS
-Open's source tree (a copy of it is at /projects/riscos-64/RiscOS, the
+Open's source tree (the 32-bit tree, kept beside this one; the
 repositories at https://gitlab.riscosopen.org/RiscOS/Sources/Lib/). This is a
 reading for engineering, not legal advice; have a solicitor confirm before a
 release. It replaces the provisional note of the same date, which was read

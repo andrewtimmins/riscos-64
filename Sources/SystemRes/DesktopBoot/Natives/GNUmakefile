@@ -39,7 +39,7 @@ $(OBJ)/%.o: c/% $(WORK)/inc/common.h $(SDK_LIBS)
 	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
 
 # setchoices also does what c.retireapps says.
-EXTRA_setchoices := $(OBJ)/retireapps.o
+EXTRA_setchoices := $(OBJ)/retireapps.o $(OBJ)/repairchoices.o
 
 define program
 $(WORK)/$(1).elf: $(OBJ)/$(2).o $(OBJ)/common.o $(EXTRA_$(2)) $(SDK_LIBS)

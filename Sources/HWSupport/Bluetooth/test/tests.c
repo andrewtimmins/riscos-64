@@ -161,6 +161,74 @@ static const uint8_t desc_bitmap[] = {
   0xC0,
 };
 
+/* QEMU's usb-mouse, as it gave its descriptor on 18/12/2026 (USB serial
+ * log, device 3): five buttons, three bits of padding, X, Y and the
+ * wheel relative, no report IDs. */
+static const uint8_t desc_qemu_mouse[] = {
+  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+  0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+  0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03,
+  0x81, 0x06, 0xC0, 0xC0,
+};
+
+/* QEMU's usb-tablet, as QEMU 8.2 gave its descriptor on 18/12/2026 (USB
+ * serial log, device 4): five buttons, three bits of padding, X and Y
+ * absolute 0 to 32767 in 16 bits each, the wheel relative. */
+static const uint8_t desc_qemu_tablet[] = {
+  0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
+  0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+  0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x35, 0x00, 0x46, 0xFF, 0x7F,
+  0x75, 0x10, 0x95, 0x02, 0x81, 0x02, 0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00,
+  0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+};
+
+static void test_hidparse_qemu(void)
+{
+  hid_layout_t l;
+  unsigned     b;
+  int32_t      dx, dy, dz;
+  uint32_t     fx, fy;
+
+  CHECK(hid_parse(desc_qemu_mouse, sizeof desc_qemu_mouse, &l) && l.mouse && !l.tablet &&
+        !l.numbered && l.x.offset == 8 && l.y.offset == 16 && l.wheel.offset == 24 &&
+        l.button[0].offset == 0 && l.button[4].offset == 4, "HID parse: QEMU's usb-mouse");
+  {
+    const uint8_t press[] = { 0x01, 0x00, 0x00, 0x00 }, up[] = { 0x00, 0x00, 0x00, 0x00 };
+    const uint8_t menu[] = { 0x04, 0x00, 0x00, 0x00 };
+    CHECK(hid_mouse_from(&l, press, sizeof press, &b, &dx, &dy, &dz) && b == 1 && dx == 0 &&
+          dy == 0, "HID parse: QEMU's usb-mouse, the left button pressed alone");
+    CHECK(hid_mouse_from(&l, up, sizeof up, &b, &dx, &dy, &dz) && b == 0,
+          "HID parse: QEMU's usb-mouse, let go");
+    CHECK(hid_mouse_from(&l, menu, sizeof menu, &b, &dx, &dy, &dz) && b == 4,
+          "HID parse: QEMU's usb-mouse, the middle button");
+  }
+
+  CHECK(!hid_parse(desc_qemu_tablet, sizeof desc_qemu_tablet, &l) && !l.mouse && l.tablet &&
+        l.mouse_absolute && !l.numbered, "HID parse: QEMU's usb-tablet is an absolute pointer");
+  CHECK(l.ax.offset == 8 && l.ax.size == 16 && l.ay.offset == 24 && l.ay.size == 16 &&
+        l.ax_min == 0 && l.ax_max == 0x7FFF && l.ay_max == 0x7FFF && l.wheel.offset == 40 &&
+        l.wheel.size == 8 && l.button[0].offset == 0 && l.button[2].offset == 2 &&
+        l.button[4].offset == 4, "HID parse: the tablet's X and Y 16 bits from bit 8, the wheel at 40");
+  {
+    const uint8_t r[] = { 0x01, 0xFF, 0x7F, 0x00, 0x00, 0xFF };
+    CHECK(hid_tablet_from(&l, r, sizeof r, &b, &fx, &fy, &dz) && b == 1 && fx == 65535 &&
+          fy == 0 && dz == -1, "HID parse: the tablet at the top right, pressed, wheel -1");
+  }
+  {
+    const uint8_t r[] = { 0x02, 0x00, 0x40, 0x00, 0x20, 0x00 };
+    CHECK(hid_tablet_from(&l, r, sizeof r, &b, &fx, &fy, &dz) && b == 2 &&
+          fx == (uint32_t)(0x4000LL * 65535 / 0x7FFF) && fy == (uint32_t)(0x2000LL * 65535 / 0x7FFF) &&
+          dz == 0, "HID parse: the tablet half way across, a quarter down");
+  }
+  {
+    hid_layout_t m;
+    const uint8_t r[] = { 0x01, 0x00, 0x00, 0x00 };
+    (void)hid_parse(desc_qemu_mouse, sizeof desc_qemu_mouse, &m);
+    CHECK(!hid_tablet_from(&m, r, sizeof r, &b, &fx, &fy, &dz),
+          "HID parse: a relative mouse is no tablet");
+  }
+}
+
 static void test_hidparse(void)
 {
   hid_layout_t l;
@@ -3145,6 +3213,7 @@ int main(void)
   test_sdp_a2dp_record();
   test_h4();
   test_hidparse();
+  test_hidparse_qemu();
   test_hid_incoming();
   test_hid_no_descriptor();
   test_hid_gamepad();

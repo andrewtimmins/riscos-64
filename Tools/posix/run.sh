@@ -9,13 +9,17 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(cd "$1" && pwd); shift
 RD="timeout 120 $HERE/../pi/rd ${BOARD:-192.168.0.76}"
-LEDGER=/projects/riscos-64/.sdd/DesktopPort/progress.md
+# The board's lock and ledger (the DesktopPort rules), outside the tree:
+# SDD_DIR, default RISCOS64_HOME/.sdd/DesktopPort (Tools/build/home.sh).
+. "$HERE/../../Tools/build/home.sh"
+SDD=${SDD_DIR:-$(riscos64_home "$HERE/../..")/.sdd/DesktopPort}
+LEDGER=$SDD/progress.md
 R='FatFS::HardDisc.$.Scratch.POSIX'; P=/FatFS/HardDisc/Scratch/POSIX
 TIMEOUT=${TIMEOUT:-30}
 mkdir -p "$OUT/results"
-exec 9>/projects/riscos-64/.sdd/DesktopPort/board.lock; flock 9
+exec 9>"$SDD/board.lock"; flock 9
 t0=$(date +%s); deadline=$((t0 + ${MINUTES:-18}*60)); startlimit=$((deadline - ${TAIL:-3}*60))
-say() { echo "$(date '+%H:%M %d/%m'): tposix1: $*" >> $LEDGER; }
+say() { echo "$(date '+%H:%M %d/%m'): tposix1: $*" >> "$LEDGER"; }
 say "session started: $*"
 for d in "" .run .work; do $RD cmd "CDir $R$d" >/dev/null 2>&1; done
 $RD put "$OUT/posixrun" "$R.posixrun" E1F >/dev/null 2>&1

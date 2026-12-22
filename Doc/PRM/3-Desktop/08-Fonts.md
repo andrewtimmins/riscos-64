@@ -10,8 +10,8 @@ fonts (Outlines and IntMetrics files, encodings, `Font$Path`) work as before
 
 **New:** TrueType, OpenType, WOFF, WOFF2 and Type 1 files dropped into a
 font directory are fonts like any other; colour glyphs (emoji) are painted
-as pictures; a UTF-8 font borrows missing characters and emoji from a
-colour font. **Changed:** the desktop's own fonts are installed before the
+as pictures; a UTF-8 font, RISC OS or modern, borrows missing characters
+and emoji from fallback faces (a colour font, Noto Sans, Noto Sans CJK). **Changed:** the desktop's own fonts are installed before the
 Window Manager first looks for the desktop font.
 
 ## Overview
@@ -98,21 +98,38 @@ outline if it has one. Pictures are cached in an arena of their own (half a
 megabyte, 512 entries, up to 256 pixels a side), emptied when full or when
 any font is lost (`c/colour`, header; `ARENA`, `ENTRIES`, `MAX_SIDE`).
 
-**Fallback.** When a **UTF8-encoded, non-colour** modern face is opened,
-the first colour face in the font list (if any, and if it is not the same
-face) is attached as its fallback, provided the two glyph counts together
-fit in 65535. Then (`c/faces`, `font_face_map` and `font_face_resolve`; `c/listfonts`,
-`font_listfonts_fallback`):
+**Fallback faces.** A **UTF8-encoded** font, a RISC OS font (Outlines
+files) or a non-colour modern face, has an ordered list of fallback faces,
+set when it is found (`c/faces`, "fallback faces", `font_fallback_open`,
+`font_fallback_map`, `font_face_resolve`; `c/listfonts`,
+`font_listfonts_fallbacks`):
 
-- a character the face has no glyph for is taken from the colour font;
+1. the first colour face in the font list (emoji), if any;
+2. each font named by the system variable **Font$Fallback** (new):
+   identifiers separated by spaces, each used if it is a modern font
+   file's face, listed or hidden behind a RISC OS font of the same name.
+   If Font$Fallback is unset the list is
+   `NotoSans.Regular NotoSansCJKJP.Regular`; set to "" it adds nothing.
+
+A face the same as the font itself is skipped; a font has at most four.
+Then:
+
+- a character the font has no glyph for is taken from the first fallback
+  that has one;
 - characters U+1F000 to U+1FAFF (emoji presentation by default) are taken
-  from the colour font **even if the face has a glyph**.
+  from a colour fallback **even if the font has a glyph**.
 
-RISC OS fonts (Outlines files) have no fallback. *This tree's `!Fonts`
-(`Sources/SystemRes/DesktopBoot/Fonts`) holds Inter and NotoSans as RISC
-OS fonts and no colour font: fallback works only once a colour font file
-is in a Font$Path directory. Which colour font a release ships could not
-be confirmed from the source.*
+A fallback glyph's internal code is past the font's own (from 512 for a
+RISC OS font), given out the first time any font asks for that glyph; at
+most 16384 different fallback glyphs are given out while the module runs
+(further ones draw nothing). Fallback glyphs are not kerned. Under
+`*Configure Alphabet UTF8` every font the desktop finds is UTF8-encoded,
+so Greek, Cyrillic, Chinese, Japanese and Korean file names and text
+show in the desktop font's place from Noto Sans (the TTF in
+`!Boot.Resources.!Fonts.NotoSans`) and Noto Sans CJK
+(`!Boot.Resources.!Fonts.NotoSansCJK`) (Regular weight only; a bold
+font's CJK characters are Regular). Fonts found with the Latin 1 encoding
+have no fallback.
 
 ### The font start-up order (changed)
 
@@ -154,8 +171,9 @@ FontMax keywords are **unchanged**. *FontPaintTest is a test command.
   Font$Path (for example the `!Fonts` directory) and run *FontInstall on
   its prefix, or recache. Select it by its identifier,
   `<Family>.<Style words>`.
-- For emoji and other non-Latin text, open a modern font with the UTF8
-  encoding (`\EUTF8`) and paint UTF-8 strings.
+- For emoji and other non-Latin text, open a font with the UTF8 encoding
+  (`\EUTF8`) and paint UTF-8 strings: characters the font lacks come from
+  its fallback faces (Font$Fallback).
 - Expect colour glyphs only on 16 and 32 bpp output; printing (Draw
   output) uses the outlines.
 

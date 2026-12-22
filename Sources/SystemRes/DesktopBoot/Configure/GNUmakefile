@@ -106,7 +106,7 @@ UI_HEADERS := $(WORK)/inc/uipage.h $(WORK)/inc/jobpage.h $(WORK)/inc/raidpage.h 
               $(WORK)/inc/filerpage.h $(WORK)/inc/proppage.h $(WORK)/inc/pinpage.h $(WORK)/inc/themepage.h $(WORK)/inc/sndpage.h \
               $(WORK)/inc/prntpage.h $(WORK)/inc/printspool.h $(WORK)/inc/netprint.h \
               $(WORK)/inc/binpage.h $(WORK)/inc/vmcfgpage.h $(WORK)/inc/vmdef.h $(WORK)/inc/vmm.h $(WORK)/inc/qcow2.h $(WORK)/inc/vmcat.h $(WORK)/inc/vmget.h $(WORK)/inc/bin.h $(WORK)/inc/phonepage.h $(WORK)/inc/castpage.h $(WORK)/inc/barpage.h $(WORK)/inc/weather.h \
-              $(WORK)/inc/aipage.h $(WORK)/inc/aijson.h $(WORK)/inc/aiswi.h $(WORK)/inc/timepage.h $(WORK)/inc/kbdpage.h $(WORK)/inc/syspage.h
+              $(WORK)/inc/aipage.h $(WORK)/inc/aijson.h $(WORK)/inc/aiswi.h $(WORK)/inc/timepage.h $(WORK)/inc/kbdpage.h $(WORK)/inc/syspage.h $(WORK)/inc/sysmerge.h $(WORK)/inc/sysupdate.h $(WORK)/inc/sysinstall.h
 UI_OBJS    := $(OBJ)/uikit.o $(OBJ)/uipage.o
 
 $(WORK)/inc/kbdpage.h: h/kbdpage
@@ -159,6 +159,42 @@ $(WORK)/inc/binpage.h: h/binpage
 $(WORK)/inc/syspage.h: h/syspage
 	@mkdir -p $(WORK)/inc
 	cp $< $@
+
+$(WORK)/inc/sysmerge.h: h/sysmerge
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/sysupdate.h: h/sysupdate
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/sysinstall.h: h/sysinstall
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+# The update package's checks (c.sysupdate): SHA-256 and SHA-512 from
+# mbedTLS, Ed25519 from dropbear through the SFTPFS module's c.curve25519
+# (TweetNaCl, public domain; dropbear's MIT licence), as the host test
+# builds them; upstream code, so its own warnings are not ours.
+SY_MBEDTLS  := ../../../Lib/mbedTLS/upstream
+SY_DROPBEAR := $(abspath ../../../Networking/SSHServer/upstream/dropbear/src/curve25519.c)
+SY_UPFLAGS  := $(filter-out -Werror -Wshadow -Wstrict-prototypes -Wmissing-prototypes,$(SDK_CFLAGS)) -w \
+               -I$(SY_MBEDTLS)/include -I$(WORK)/inc -DMBEDTLS_USER_CONFIG_FILE='"sysmbedtls.h"'
+
+$(WORK)/inc/sysmbedtls.h: h/sysmbedtls
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(OBJ)/mbed_%.o: $(SY_MBEDTLS)/library/%.c $(WORK)/inc/sysmbedtls.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SY_UPFLAGS) -c -o $@ $<
+
+$(OBJ)/sy_curve25519.o: ../../../Networking/SFTPFS/c/curve25519 $(SY_DROPBEAR) $(WORK)/inc/sysmbedtls.h $(SDK_LIBS)
+	@mkdir -p $(OBJ)
+	$(CC) $(SY_UPFLAGS) -DDROPBEAR_CURVE25519_C='"$(SY_DROPBEAR)"' -x c -c -o $@ $<
+
+$(OBJ)/sysupdate.o: CFLAGS_EXTRA := -I$(SY_MBEDTLS)/include -DMBEDTLS_USER_CONFIG_FILE='"sysmbedtls.h"'
+$(OBJ)/sysupdate.o: $(WORK)/inc/sysmbedtls.h
 
 $(WORK)/inc/aipage.h: h/aipage
 	@mkdir -p $(WORK)/inc
@@ -253,6 +289,10 @@ $(WORK)/inc/kbfiles.h: h/kbfiles
 	cp $< $@
 
 $(WORK)/inc/kbfetch.h: h/kbfetch
+	@mkdir -p $(WORK)/inc
+	cp $< $@
+
+$(WORK)/inc/kbhttp.h: h/kbhttp
 	@mkdir -p $(WORK)/inc
 	cp $< $@
 
@@ -368,11 +408,11 @@ $(OBJ)/%.o: c/% $(WORK)/inc/alphabet.h $(WORK)/inc/plugin.h $(WORK)/inc/pageword
              $(WORK)/inc/mousefiles.h $(WORK)/inc/usbpointer.h $(WORK)/inc/rows.h $(WORK)/inc/discenc.h \
              $(WORK)/inc/bootcopy.h $(WORK)/inc/bootargs.h $(WORK)/inc/bootorder.h \
              $(WORK)/inc/installer.h $(WORK)/inc/parttypes.h $(WORK)/inc/adfsmap.h $(WORK)/inc/shares.h $(WORK)/inc/drives.h \
-             $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbflash.h \
+             $(WORK)/inc/winereg.h $(WORK)/inc/kbfiles.h $(WORK)/inc/kbfetch.h $(WORK)/inc/kbhttp.h $(WORK)/inc/kbflash.h \
              $(WORK)/inc/themefiles.h $(WORK)/inc/archfiles.h $(WORK)/inc/scheduler.h $(WORK)/inc/when.h \
              $(WORK)/inc/scanout.h $(UI_HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
-	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc $(CFLAGS_EXTRA) -x c -c -o $@ $<
 
 $(WORK)/res/BootLoader/Templates $(WORK)/res/UnixSetup/Templates \
 $(WORK)/res/UsersSetup/Templates $(WORK)/res/TaskWinSetup/Templates $(WORK)/res/SSHSetup/Templates \
@@ -468,7 +508,7 @@ $(eval $(call page,MemSetup,memsetup,MemSetup))
 # And the keyboard and touchpad firmware (c.kbfiles, tested here by
 # test.kbtest; c.kbfetch, HTTPS through AcornSSL) on KBFlash's SWIs, the
 # module carried in !BoardSetup and loaded when wanted.
-EXTRA_BoardSetup := $(OBJ)/installer.o $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o
+EXTRA_BoardSetup := $(OBJ)/installer.o $(OBJ)/bootcopy.o $(OBJ)/bootargs.o $(OBJ)/adfsmap.o $(OBJ)/kbfiles.o $(OBJ)/kbfetch.o $(OBJ)/kbhttp.o
 $(eval $(call page,BoardSetup,boardsetup,BoardSetup))
 
 $(KBFLASH)/$(WORK)/KBFlash: FORCE
@@ -626,9 +666,20 @@ $(eval $(call page,BinSetup,binsetup,BinSetup))
 # System (c.syssetup, c.syslayout; h.syspage), published as !SysMerge in
 # 5.30 System Merge's place on 8.00 (as the Users page takes Lock's), with
 # 5.30's own icon, co_system (copied in iconsdone): Text (UTF-8, *Configure
-# Alphabet).
-EXTRA_SystemSetup := $(OBJ)/syslayout.o $(UI_OBJS)
+# Alphabet) and System resources (c.sysmerge: 5.30's System Merge).
+EXTRA_SystemSetup := $(OBJ)/syslayout.o $(OBJ)/sysmerge.o $(OBJ)/sysupdate.o $(OBJ)/sysinstall.o \
+                     $(OBJ)/kbfetch.o $(OBJ)/kbhttp.o $(OBJ)/aijson.o $(OBJ)/mbed_sha256.o $(OBJ)/mbed_sha512.o \
+                     $(OBJ)/mbed_platform_util.o $(OBJ)/sy_curve25519.o $(UI_OBJS)
 $(eval $(call page,SystemSetup,syssetup,SysMerge))
+# The keys updates are checked with (h.sysupdate): the Ports key's public
+# half (Ports/keys), which Tools.card.mkupdate signs with by default.
+SY_KEYS := $(wildcard ../../../../Ports/keys/*.pub)
+$(WORK)/syskeys: $(SY_KEYS) $(OUT)/!SysMerge/!RunImage,e1f
+	mkdir -p $(OUT)/!SysMerge/Keys
+	for k in $(SY_KEYS); do cp "$$k" "$(OUT)/!SysMerge/Keys/$$(basename "$$k" .pub)_pub,fff" || exit 1; done
+	touch $@
+
+all: $(WORK)/syskeys
 # AI (c.aisetup, c.ailayout; Desktop.AI h.aiswi, c.aijson; Doc.Plans.AI 5.2,
 # 6): Oak's settings, the models and the tools, its icon mkicons' co_ai.
 $(OBJ)/aijson.o: ../../../Desktop/AI/c/aijson $(WORK)/inc/aijson.h $(SDK_LIBS)

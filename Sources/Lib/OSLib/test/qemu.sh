@@ -2,7 +2,7 @@
 # qemu.sh: runs OSLib's tests and the two OSLib examples in QEMU (Doc/Testing/
 # QEMU.md; the real boards stay the final proof).
 #
-#   RQ_HOME=/projects/riscos-64/qemu-oslib Sources/Lib/OSLib/test/qemu.sh [N]
+#   RQ_HOME=<a folder for the QEMU instances> Sources/Lib/OSLib/test/qemu.sh [N]
 #
 # needs: the OSLib library built (gmake -C Sources/Lib/OSLib-upstream), the
 # SDK built (Sources/Lib/CLib: gmake sdk), Images/BCM2837 built (gmake), and an

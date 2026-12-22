@@ -66,6 +66,7 @@ _kernel_oserror *_swix(int swi, unsigned mask, ...)
       memset(info, 0, sizeof *info);      /* the module names a disc by it (mount_device) */
       snprintf(info->name, sizeof info->name, "Image");
       snprintf(info->kind, sizeof info->kind, "image");
+      info->sector_size = 512;            /* ADFS mounts 512-byte devices only (c.module) */
     }
     if (r[0] == VFS_BlockFlush && write_log() != NULL) {
       fputc('B', host_log);

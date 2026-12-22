@@ -19,8 +19,7 @@
 #   riscos64_home <tree>   prints RISCOS64_HOME:
 #     $RISCOS64_HOME if it is set;
 #     else the tree's parent, if it holds ports-cache, Reference or
-#       gccbuild (the original build machine, /projects/riscos-64, keeps
-#       them there);
+#       gccbuild (the original build machine keeps them there);
 #     else ${XDG_CACHE_HOME:-~/.cache}/riscos64.
 #
 # Under it: ports-cache (PORTS_CACHE: downloads for the ports), Reference

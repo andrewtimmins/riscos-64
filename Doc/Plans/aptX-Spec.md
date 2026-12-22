@@ -729,8 +729,8 @@ for the specification writer.
 
 ### 15.3 Sources read
 
-* FFmpeg 6.1.6 release tarball (`/projects/riscos-64/ports-cache/
-  ffmpeg-6.1.6.tar.xz`), LGPL 2.1 or later: libavcodec/aptx.c,
+* FFmpeg 6.1.6 release tarball (`ffmpeg-6.1.6.tar.xz` in
+  `$PORTS_CACHE`), LGPL 2.1 or later: libavcodec/aptx.c,
   libavcodec/aptx.h, libavcodec/aptxenc.c, libavcodec/aptxdec.c, and,
   for the exact meaning of their arithmetic helpers, libavutil/common.h,
   libavutil/macros.h and libavcodec/mathops.h.

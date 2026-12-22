@@ -46,7 +46,7 @@ are not `pkg` packages: Debian applications go through `mkdebapp` and
 `!AppStore` ([Chapter 5](05-LinuxSubsystem.md)).
 
 Environment: `PORTS_CACHE` (downloads, outside the tree, default
-`/projects/riscos-64/ports-cache`), `PORTS_KEY` (the ed25519 signing
+`$RISCOS64_HOME/ports-cache`: `Tools/build/home.sh`), `PORTS_KEY` (the ed25519 signing
 key, default `~/.riscos64-pkg/repo.key`, never in the tree),
 `PORTS_JOBS`, and `PORTS_SDK_SHA256` (pins a run of builds to one SDK,
 by the sha256 of its `libc.a`; `lib/common`).

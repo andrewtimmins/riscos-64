@@ -87,8 +87,25 @@ $(OBJ)/sdkinc/fsbadge.h: $(KERNELLIB)/h/fsbadge
 $(OBJ)/sdkinc/filerbar.h: $(KERNELLIB)/h/filerbar
 	@mkdir -p $(OBJ)/sdkinc
 	cp $< $@
+# The Bin's window's list (c.binwin) is the Configure Printers page's:
+# Configure's c.uikit (uk_list) made Wimp icons by its c.uipage
+# (up_update) on its c.plugin, compiled from Configure's own sources as
+# !CrashRep, !Printers and !PhoneLink do, so there is one list and no
+# copy of it.
+CFG         := ../../SystemRes/DesktopBoot/Configure
+CFG_SOURCES := plugin uikit uipage
+$(OBJ)/sdkinc/plugin.h: $(CFG)/h/plugin
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
+$(OBJ)/sdkinc/uipage.h: $(CFG)/h/uipage
+	@mkdir -p $(OBJ)/sdkinc
+	cp $< $@
 SDKINC := $(OBJ)/sdkinc/drives.h $(OBJ)/sdkinc/fsx.h $(OBJ)/sdkinc/fsextend.h $(OBJ)/sdkinc/fsbadge.h \
-          $(OBJ)/sdkinc/filerbar.h
+          $(OBJ)/sdkinc/filerbar.h $(OBJ)/sdkinc/plugin.h $(OBJ)/sdkinc/uipage.h
+
+$(addprefix $(OBJ)/sdk/cfg_,$(addsuffix .o,$(CFG_SOURCES))): $(OBJ)/sdk/cfg_%.o: $(CFG)/c/% $(SDKINC) $(SDK_LIBS)
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(OBJ)/sdkinc -x c -c -o $@ $<
 
 $(OBJ)/sdk/fsx.o: $(KERNELLIB)/c/fsx $(SDKINC) $(SDK_LIBS)
 	@mkdir -p $(OBJ)/sdk
@@ -122,7 +139,8 @@ TASK_OBJS := $(OBJ)/sdk/filer.o $(OBJ)/sdk/dir.o $(OBJ)/sdk/clicks.o $(OBJ)/sdk/
              $(OBJ)/sdk/keys.o $(OBJ)/sdk/rename.o $(OBJ)/sdk/close.o $(OBJ)/sdk/cpm.o $(OBJ)/sdk/discmenu.o \
              $(OBJ)/sdk/thumbs.o $(OBJ)/sdk/thumbname.o \
              $(OBJ)/sdk/bin.o $(OBJ)/sdk/undo.o $(OBJ)/sdk/binwin.o $(OBJ)/sdk/binicon.o \
-             $(OBJ)/sdk/toolbar.o $(OBJ)/sdk/fsx.o $(OBJ)/sdk/safeboot.o
+             $(OBJ)/sdk/toolbar.o $(OBJ)/sdk/fsx.o $(OBJ)/sdk/safeboot.o \
+             $(addprefix $(OBJ)/sdk/cfg_,$(addsuffix .o,$(CFG_SOURCES)))
 
 $(TASK_OBJS) $(THUMB_OBJS): $(PORT_LIBS)
 

@@ -48,10 +48,14 @@ import purepy  # noqa: E402
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TREE = os.path.normpath(os.path.join(HERE, "..", "..", ".."))
-sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
-import r64home  # noqa: E402
-CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(r64home.ports_cache(TREE),
-                                                          "debian-trixie-arm64")
+# On a machine the App Store gives MKDEBAPP_CACHE and there is no tree:
+# r64home (Tools/build) is the build machine's only (a card's !AppStore
+# stopped at "import r64home", 18/12/2026).
+CACHE = os.environ.get("MKDEBAPP_CACHE")
+if not CACHE:
+    sys.path.insert(0, os.path.join(TREE, "Tools", "build"))
+    import r64home  # noqa: E402
+    CACHE = os.path.join(r64home.ports_cache(TREE), "debian-trixie-arm64")
 IDX = os.path.join(CACHE, "index")
 MIRROR = os.environ.get("DEBIAN_MIRROR", "https://deb.debian.org/debian")
 SECURITY = os.environ.get("DEBIAN_SECURITY", "https://deb.debian.org/debian-security")
@@ -521,16 +525,19 @@ def run_caches(A):
     if os.path.isdir(os.path.join(mime, "packages")):
         umd = shutil.which("update-mime-database")
         if umd is None:
-            die("update-mime-database is not here: share/mime/packages would go without its mime.cache")
-        r = subprocess.run([umd, mime], capture_output=True, text=True,
+            # On a machine (the App Store) the tool is not there: the cache
+            # only makes starts quicker, so the application goes without it.
+            note("MIME: no update-mime-database here: share/mime left without mime.cache")
+        r = None if umd is None else subprocess.run([umd, mime], capture_output=True, text=True,
                            env=dict(os.environ, PKGSYSTEM_ENABLE_FSYNC="0"))
-        if r.returncode or not os.path.exists(os.path.join(mime, "mime.cache")):
-            die("update-mime-database failed: " + r.stderr.strip()[:300])
-        for d in os.listdir(mime):
-            p = os.path.join(mime, d)
-            if d != "packages" and os.path.isdir(p):
-                shutil.rmtree(p)
-        note("MIME: mime.cache made from share/mime/packages")
+        if r is not None:
+            if r.returncode or not os.path.exists(os.path.join(mime, "mime.cache")):
+                die("update-mime-database failed: " + r.stderr.strip()[:300])
+            for d in os.listdir(mime):
+                p = os.path.join(mime, d)
+                if d != "packages" and os.path.isdir(p):
+                    shutil.rmtree(p)
+            note("MIME: mime.cache made from share/mime/packages")
     icons = os.path.join(A, "share/icons")
     if os.path.isdir(icons):
         guic = shutil.which("gtk-update-icon-cache")
@@ -539,7 +546,9 @@ def run_caches(A):
             if not os.path.isdir(d):
                 continue
             if guic is None:
-                die("gtk-update-icon-cache is not here: share/icons/%s would go without its cache" % t)
+                # As update-mime-database: a quicker start only, so skipped.
+                note("icons: no gtk-update-icon-cache here: share/icons/%s left without its cache" % t)
+                continue
             # hicolor's index.theme is !UnixGUI's, not here: GTK reads a cache
             # in each data directory's copy of a theme without its index, once
             # it has found the first of the index's directories there; until

@@ -43,7 +43,9 @@ sys.path.insert(0, MK)
 import debfile  # noqa: E402
 
 DL = sys.argv.pop(1) if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else None
-CACHE = os.environ.get("MKDEBAPP_CACHE", "/projects/riscos-64/ports-cache/debian-trixie-arm64")
+sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "..", "Tools", "build"))
+import r64home  # noqa: E402
+CACHE = os.environ.get("MKDEBAPP_CACHE") or os.path.join(r64home.ports_cache(), "debian-trixie-arm64")
 
 CONTROL = """Package: tinyapp
 Version: 1:2.0~rc1-3

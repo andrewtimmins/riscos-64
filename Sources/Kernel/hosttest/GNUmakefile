@@ -34,16 +34,21 @@
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   quiettest   h.quietwatch: the other CPUs said while CPU 0 is quiet (the 18/12 hang)
 #   tickerduetest h.tickerdue: when a ticker comes due, a re-arm from its routine
+#   blockstreamtest h.blockstream: the block cache's sequential readers of a device,
+#               one as before, eight interleaved each with its own read-ahead
 #   parttest    c.parttable, h.parttypes, c.formatdone: a table and a format on the
 #               drive when done (a power cut at once keeps them), each format's type
 #   pagekeeptest c.pagekeep: closed files kept for the next open, the list and
 #               every invalidation case against a model of the VFS core
+#   bctest      c.blockcache on POSIX threads (bcstub/), every byte checked; not in
+#               all (a minute or more): gmake work/bctest work/bctest-tsan, how to
+#               run them at the top of bctest.c
 
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest blockstreamtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -124,6 +129,29 @@ work/fsfeedtest: fsfeedtest.c ../c/fsfeed ../h/fsfeed $(KLH)/vfs | work/inc
 clean:
 	rm -rf work
 
+# c.blockcache unchanged, with stand-ins for the kernel calls (bcstub/) and
+# the real headers for the rest (work/bcinc); BCHOST_NO_ASM on c.blockcache
+# only (bcstub/thread.h).  The -tsan one under setarch -R.
+BCH     := area block blockcache clock kmessages log memmap mutex oserror output pagecache blockstream \
+           pages reclaim spinlock waitq
+BCSRC   := bctest.c bcstub/bchost.c ../c/blockcache ../h/blockcache $(wildcard bcstub/*.h)
+BCFLAGS := -std=c11 -g -Wall -Wextra -iquote bcstub -iquote work/bcinc
+BCASM   := -DBCHOST_NO_ASM -Wno-unused-variable
+
+work/bcinc:
+	@mkdir -p work/bcinc
+	@for h in $(BCH); do ln -sf $(KH)/$$h work/bcinc/$$h.h; done
+	@ln -sf $(KLH)/vfs work/bcinc/vfs.h
+
+work/bctest: $(BCSRC) | work/bcinc
+	$(CC) $(BCFLAGS) -O2 $(BCASM) -c -o work/blockcache.o -x c ../c/blockcache
+	$(CC) $(BCFLAGS) -O2 -pthread -o $@ bctest.c bcstub/bchost.c work/blockcache.o
+
+work/bctest-tsan: $(BCSRC) | work/bcinc
+	$(CC) $(BCFLAGS) -O1 -fsanitize=thread $(BCASM) -c -o work/blockcache-tsan.o -x c ../c/blockcache
+	$(CC) $(BCFLAGS) -O1 -fsanitize=thread -pthread -o $@ bctest.c bcstub/bchost.c \
+	  work/blockcache-tsan.o
+
 # c.irq with stand-ins for the kernel calls (irqs/), and the real h.irq.
 work/irqtest: irqtest.c ../c/irq ../h/irq $(wildcard irqs/*.h) | work/inc
 	@ln -sf $(KH)/irq work/inc/irq.h
@@ -144,3 +172,7 @@ work/tickerduetest: tickerduetest.c ../h/tickerdue | work/inc
 work/pagekeeptest: pagekeeptest.c ../c/pagekeep ../h/pagekeep | work/inc
 	@ln -sf $(KH)/pagekeep work/inc/pagekeep.h
 	$(CC) $(CFLAGS) -o $@ pagekeeptest.c -x c ../c/pagekeep -x none
+
+work/blockstreamtest: blockstreamtest.c ../h/blockstream | work/inc
+	@ln -sf $(KH)/blockstream work/inc/blockstream.h
+	$(CC) $(CFLAGS) -o $@ blockstreamtest.c
