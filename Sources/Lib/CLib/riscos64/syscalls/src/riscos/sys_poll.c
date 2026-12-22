@@ -157,6 +157,8 @@ hidden long __riscos_sys_poll(long n, long a, long b, long c, long d, long e, lo
 		const struct epoll_event *event = (const struct epoll_event *)d;
 		long how = b == EPOLL_CTL_ADD ? 0 : b == EPOLL_CTL_MOD ? 1 : b == EPOLL_CTL_DEL ? 2 : -1;
 		if (how < 0) return -EINVAL;
+		/* EPOLLEXCLUSIVE is ADD's alone, as Linux says. */
+		if (how == 1 && event && (event->events & EPOLLEXCLUSIVE)) return -EINVAL;
 		return descriptor(D_POLLCONTROL, a, how, c, event ? event->events : 0,
 		                  event ? (long)event->data.u64 : 0, NULL);
 	}
