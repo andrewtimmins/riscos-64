@@ -150,7 +150,8 @@ void bt_keyboard_release(void) {}
 void bt_mouse_report(const uint8_t *r, size_t n) { memcpy(last_mouse, r, n > 4 ? 4 : n); mouse_reports++; }
 void bt_mouse_release(void) {}
 unsigned moved_buttons; int32_t moved_dx, moved_dy, moved_dz; int mouse_moves;
-void bt_mouse_move(unsigned b, int32_t dx, int32_t dy, int32_t dz) { moved_buttons = b; moved_dx = dx; moved_dy = dy; moved_dz = dz; mouse_moves++; }
+int32_t moved_dw;
+void bt_mouse_move(unsigned b, int32_t dx, int32_t dy, int32_t dz, int32_t dw) { moved_buttons = b; moved_dx = dx; moved_dy = dy; moved_dz = dz; moved_dw = dw; mouse_moves++; }
 /* The Joystick module (c.os bt_joystick_*): a descriptor with a Game Pad
  * collection (Generic Desktop 5, application) is taken as id 3. */
 int joy_adds, joy_reports, joy_removes; uint8_t joy_last[64]; size_t joy_last_len;
