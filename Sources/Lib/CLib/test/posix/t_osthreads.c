@@ -2,12 +2,13 @@
  * as any thread may: N threads each run a heavy malloc/realloc/free loop
  * with its own patterns checked, printf, and errno of their own; then the
  * same with POSIX threads beside them, then 200 short threads made and
- * joined in turn.  Prints a line per part and "t_osthreads: PASS", or the
- * first fault found (stderr has a line from each thread now and then:
- * stdio from many threads at once).  -DHEAP_ONLY leaves out the errno and
- * TLS checks, to show the heap alone.
+ * joined in turn.  Prints a line per part and "t_osthreads: passed", or the
+ * first fault found.  Every thread also writes a line now and then to one
+ * shared stream (open_memstream), whose lines are counted and checked at
+ * the end: stdio's own locks from many threads at once.  -DHEAP_ONLY
+ * leaves out the errno, TLS and stream checks, to show the heap alone.
  *
- *   t_osthreads [threads] [rounds] [output]
+ *   t_osthreads [output [threads [rounds]]]
  */
 #include <errno.h>
 #include <pthread.h>
@@ -17,11 +18,14 @@
 #include <string.h>
 
 #include "osthread.h"
+#include "common.h"
 
 #define SLOTS 64
 
 static int          rounds = 20000;
 static volatile int failed;
+static FILE        *chatter;
+static int          lines_written;
 
 static _Thread_local int tls_mark;
 
@@ -93,13 +97,12 @@ static void work(int who)
 		if (slot[i] == NULL) { fail(who, "no memory", (long)n); return; }
 		size[i] = n;
 		fill(slot[i], n, mark);
-		if ((r & 4095) == 0) {
-			char line[96];
-			snprintf(line, sizeof line, "thread %d round %d %p\n", who, r, (void *)slot[i]);
-			/* stdio from many threads: its own lock must hold the line together */
-			fputs(line, stderr);
-		}
 #ifndef HEAP_ONLY
+		if ((r & 1023) == 0) {
+			/* stdio from many threads: its own lock must keep each line whole */
+			fprintf(chatter, "thread %d round %d %p\n", who, r, (void *)slot[i]);
+			__atomic_fetch_add(&lines_written, 1, __ATOMIC_RELAXED);
+		}
 		if ((r & 255) == 0) {
 			errno = who + 1000;
 			if (errno != who + 1000) fail(who, "errno", errno);
@@ -127,14 +130,17 @@ static void *px_entry(void *arg)
 
 int main(int argc, char **argv)
 {
-	int        n = argc > 1 ? atoi(argv[1]) : 8;
+	int        n = argc > 2 ? atoi(argv[2]) : 8;
 	osthread_t th[64];
 	pthread_t  px[64];
+	char      *text = NULL;
+	size_t     text_size = 0;
 
-	if (argc > 2) rounds = atoi(argv[2]);
-	if (argc > 3 && freopen(argv[3], "w", stdout) == NULL) return 2;
+	test_start(argc, argv);
+	if (argc > 3) rounds = atoi(argv[3]);
 	if (n < 1 || n > 32) n = 8;
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if ((chatter = open_memstream(&text, &text_size)) == NULL) return 2;
 
 	/* 1: native threads only */
 	for (int i = 0; i < n; i++) {
@@ -184,6 +190,28 @@ int main(int argc, char **argv)
 		rounds = saved;
 	}
 	if (failed) { printf("t_osthreads: FAIL (short)\n"); return 1; }
-	printf("t_osthreads: PASS\n");
-	return 0;
+#ifndef HEAP_ONLY
+	fclose(chatter);
+	{
+		int lines = 0, bad = 0;
+		for (char *l = text; l != NULL && *l != 0; ) {
+			char *end = strchr(l, '\n');
+			int who, round;
+			void *ptr;
+			char tail;
+			if (end == NULL) { bad++; break; }
+			*end = 0;
+			if (sscanf(l, "thread %d round %d %p%c", &who, &round, &ptr, &tail) != 3) bad++;
+			lines++;
+			l = end + 1;
+		}
+		if (lines != lines_written || bad != 0) {
+			printf("FAIL shared stream: %d lines of %d, %d broken\n", lines, lines_written, bad);
+			return 1;
+		}
+		printf("ok shared stream\n");
+	}
+	free(text);
+#endif
+	return test_end("t_osthreads");
 }
