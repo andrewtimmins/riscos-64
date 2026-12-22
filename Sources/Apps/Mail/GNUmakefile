@@ -31,12 +31,14 @@ WORK    := work
 OBJ     := $(WORK)/o
 APP     := $(WORK)/!Mail
 CFG     := ../../SystemRes/DesktopBoot/Configure
-# c.calevent is part B's event window; c.calevent_stub stands in until it is here
-CALEVENT := $(if $(wildcard c/calevent),calevent,calevent_stub)
-SOURCES := main imap mime ical caldav calnet calview $(CALEVENT)
+SOURCES := main imap mime ical caldav calnet calview calevent
 CFG_SOURCES := plugin uikit uipage
 OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(CFG_SOURCES)))
-HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/ical.h $(OBJ)/inc/caldav.h $(OBJ)/inc/calnet.h $(OBJ)/inc/calview.h $(OBJ)/inc/calevent.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
+HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/ical.h $(OBJ)/inc/caldav.h $(OBJ)/inc/calnet.h \
+           $(OBJ)/inc/calview.h $(OBJ)/inc/calevent.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
+
+# gmake CALTEST=1: c.calevent's test hook (Mail$CalTest; never in the default build)
+CALTEST_DEFS := $(if $(CALTEST),-DCALEVENT_TEST)
 
 .PHONY: all clean test mock caltest calmock
 .SECONDARY:
@@ -56,7 +58,7 @@ $(OBJ)/inc/uipage.h: $(CFG)/h/uipage
 
 $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))): $(OBJ)/%.o: c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
-	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) $(CALTEST_DEFS) -Wall -Wextra -Werror -I$(OBJ)/inc -x c -c -o $@ $<
 
 $(addprefix $(OBJ)/,$(addsuffix .o,$(CFG_SOURCES))): $(OBJ)/%.o: $(CFG)/c/% $(HEADERS) $(SDK_LIBS)
 	@mkdir -p $(OBJ)
