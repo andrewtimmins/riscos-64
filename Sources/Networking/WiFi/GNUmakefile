@@ -51,6 +51,8 @@ headers:
 	$(call link_headers,$(WORK)/inc)
 	$(call link_headers,$(WORK)/inc,../DCI)
 	$(call link_headers,$(WORK)/inc,$(SUPP))
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/uipage) $(WORK)/inc/uipage.h
+	@ln -sf $(abspath ../../SystemRes/DesktopBoot/Configure/h/plugin) $(WORK)/inc/plugin.h
 
 libraries: $(LIBRARIES)
 
@@ -84,17 +86,32 @@ $(OBJ)/supp-%.o: $(SUPP)/c/% $(wildcard $(SUPP)/h/*) $(OBJ)/WiFiHdr.h | librarie
 	      -DMBEDTLS_USER_CONFIG_FILE='"riscos64_config.h"' -x c -c -o $@ $<
 
 # The programs, on CLib (Tools.mk.sdk/mk).
-$(OBJ)/sdk/%.o: c/% h/known $(SDK_LIBS) | headers
+CFG      := ../../SystemRes/DesktopBoot/Configure
+APP_HDRS := h/known h/panel $(CFG)/h/plugin $(CFG)/h/uipage
+$(OBJ)/sdk/%.o: c/% $(APP_HDRS) $(SDK_LIBS) | headers
 	@mkdir -p $(OBJ)/sdk
-	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
+	$(CC) $(SDK_CFLAGS) -Wall -Wextra -Werror -I$(WORK)/inc -I$(OBJ) -x c -c -o $@ $<
 
-# !WiFi, the icon bar helper (c.app), in Apps as Desktop.Demo puts
-# !Example there: a program at &8000 on CLib, its Templates and !Sprites made by
-# mkapp, its Messages, !Boot and !Run.  The remembered networks are the
-# module's (c.networks, WiFi_Networks); only c.known's administrator test
-# is linked in, so the program and the module decide it the same way.
-$(WORK)/WiFiTask: $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o $(SDK_LIBS)
-	$(CC) $(SDK_LDFLAGS) -o $@ $(OBJ)/sdk/app.o $(OBJ)/sdk/known.o
+# !WiFi, the icon bar helper (c.app, its panel c.panel), made as
+# !PhoneLink is: Configure's c.plugin runs it, the Network page's c.uikit
+# and c.uipage make the panel's icons, so that it is the pages' family.
+# The remembered networks are the module's (c.networks, WiFi_Networks);
+# only c.known's administrator test is linked in, so the program and the
+# module decide it the same way.
+$(OBJ)/sdk/plugin.o: $(CFG)/c/plugin $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uikit.o: $(CFG)/c/uikit $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+$(OBJ)/sdk/uipage.o: $(CFG)/c/uipage $(APP_HDRS) $(SDK_LIBS) | headers
+	@mkdir -p $(OBJ)/sdk
+	$(CC) $(SDK_CFLAGS) -I$(WORK)/inc -x c -c -o $@ $<
+APP_OBJS := $(OBJ)/sdk/app.o $(OBJ)/sdk/panel.o $(OBJ)/sdk/known.o $(OBJ)/sdk/plugin.o $(OBJ)/sdk/uikit.o \
+            $(OBJ)/sdk/uipage.o
+
+$(WORK)/WiFiTask: $(APP_OBJS) $(SDK_LIBS)
+	$(CC) $(SDK_LDFLAGS) -o $@ $(APP_OBJS)
 
 $(WORK)/WiFiApp,e1f: $(WORK)/WiFiTask
 	$(CROSS)strip -o $@ $<
