@@ -108,7 +108,7 @@ RKB_INC   := $(RKB)/inc
 RKB_OBJ   := $(RKB)/o
 VDU       := ../../Video/Render/VDU
 SDCARD    := ../../HWSupport/SDCard
-RKB_C     := main sdmmc fat fdtw choose power
+RKB_C     := main sdmmc fat fdtw choose power clocks
 RKB_HAL   := uart rkgpio rkiic pllcalc edp vop panel watchdog rkbtrace
 RKB_OBJS  := $(RKB_OBJ)/entry.s.o $(addprefix $(RKB_OBJ)/,$(addsuffix .o,$(RKB_C))) \
              $(addprefix $(RKB_OBJ)/hal_,$(addsuffix .o,$(RKB_HAL))) \
