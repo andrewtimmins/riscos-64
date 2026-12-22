@@ -61,7 +61,10 @@ ROOT = None
 LOCK = threading.Lock()
 ACCESS = {}          # token -> expiry time
 REFRESH = set()      # refresh tokens still good
+GRANTED = {}         # refresh token -> the scope it was granted
 DEVICE = {}          # device_code -> polls so far
+DEVICE_SCOPE = {}    # device_code -> the scope asked for
+DEVICE_POLLS = [2]   # polls before the person has signed in (GET /mock/devicewait?n=)
 CODES = {}           # authorisation code -> (redirect_uri, code_challenge)
 DOWNLOADS = {}       # one-time download id -> local path
 GIDS = {}            # google id -> local path
@@ -82,14 +85,17 @@ def b64u(b):
     return base64.urlsafe_b64encode(b).decode().rstrip("=")
 
 
-def new_tokens():
+def new_tokens(scope=None):
+    # the scope granted is the scope asked for (RFC 6749 5.1); a refresh
+    # may name fewer than its token has (6), never more
     a = "AT-" + secrets.token_hex(8)
     r = "RT-" + secrets.token_hex(8)
     ACCESS[a] = time.time() + 130
     REFRESH.add(r)
+    GRANTED[r] = scope if scope is not None else "x"
     idt = b64u(b'{"alg":"none"}') + "." + b64u(b'{"email":"mock@example.com","sub":"1"}') + "."
     return {"token_type": "Bearer", "access_token": a, "refresh_token": r, "expires_in": 130,
-            "scope": "x", "id_token": idt}
+            "scope": GRANTED[r], "id_token": idt}
 
 
 def gid_of(path):
@@ -189,10 +195,11 @@ class H(BaseHTTPRequestHandler):
                 if dc not in DEVICE:
                     return self.send(400, {"error": "expired_token"})
                 DEVICE[dc] += 1
-                if DEVICE[dc] < 2:
+                if DEVICE[dc] < DEVICE_POLLS[0]:
                     return self.send(400, {"error": "authorization_pending"})
+                sc = DEVICE_SCOPE.pop(dc, None)
                 del DEVICE[dc]
-                return self.send(200, new_tokens())
+                return self.send(200, new_tokens(sc))
             if g == "refresh_token":
                 STATS["last_scope"] = form.get("scope", [""])[0]
                 rt = form.get("refresh_token", [""])[0]
@@ -200,13 +207,21 @@ class H(BaseHTTPRequestHandler):
                     STATS["refused_refresh"] += 1
                     return self.send(400, {"error": "invalid_grant"})
                 REFRESH.discard(rt)
+                had = GRANTED.pop(rt, "x")
+                want = form.get("scope", [""])[0]
+                if want and had != "x" and not set(want.split()) <= set(had.split()):
+                    STATS["refused_scope"] = STATS.get("refused_scope", 0) + 1
+                    return self.send(400, {"error": "invalid_scope"})
                 STATS["renewals"] += 1
-                return self.send(200, new_tokens())
+                t = new_tokens(had)
+                if want and had != "x":
+                    t["scope"] = want
+                return self.send(200, t)
             if g == "authorization_code":
                 c = form.get("code", [""])[0]
                 if c not in CODES:
                     return self.send(400, {"error": "invalid_grant"})
-                red, ch = CODES.pop(c)
+                red, ch, sc = CODES.pop(c)
                 if red and form.get("redirect_uri", [""])[0] != red:
                     return self.send(400, {"error": "invalid_grant", "error_description": "redirect_uri"})
                 if ch:
@@ -215,7 +230,7 @@ class H(BaseHTTPRequestHandler):
                         STATS["pkce_bad"] += 1
                         return self.send(400, {"error": "invalid_grant", "error_description": "PKCE"})
                     STATS["pkce_ok"] += 1
-                return self.send(200, new_tokens())
+                return self.send(200, new_tokens(sc))
         return self.send(400, {"error": "unsupported_grant_type"})
 
     def do_POST(self):
@@ -235,6 +250,8 @@ class H(BaseHTTPRequestHandler):
             dc = secrets.token_hex(8)
             with LOCK:
                 DEVICE[dc] = 0
+                DEVICE_SCOPE[dc] = urllib.parse.parse_qs(data.decode()).get("scope", [None])[0]
+                STATS["last_device_scope"] = DEVICE_SCOPE[dc] or ""
             return self.send(200, {"device_code": dc, "user_code": "MOCK-CODE",
                                    "verification_uri": "https://microsoft.com/devicelogin",
                                    "expires_in": 900, "interval": 1})
@@ -274,8 +291,9 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "invalid_request"})
             c = "CODE-" + secrets.token_hex(8)
             with LOCK:
-                CODES[c] = (red, q.get("code_challenge", [""])[0])
+                CODES[c] = (red, q.get("code_challenge", [""])[0], q.get("scope", [None])[0])
                 STATS["codes"] += 1
+                STATS["last_auth_scope"] = q.get("scope", [""])[0]
             sep = "&" if "?" in red else "?"
             loc = red + sep + urllib.parse.urlencode({"code": c, "state": q.get("state", [""])[0]})
             return self.send(302, b"", extra={"Location": loc})
@@ -284,6 +302,10 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"issuer": me, "authorization_endpoint": me + "/authorize",
                                    "token_endpoint": me + "/token", "revocation_endpoint": me + "/revoke",
                                    "device_authorization_endpoint": me + "/common/oauth2/v2.0/devicecode"})
+        if u.path == "/mock/devicewait":
+            with LOCK:
+                DEVICE_POLLS[0] = int(urllib.parse.parse_qs(u.query).get("n", ["2"])[0])
+            return self.send(200, {"ok": True})
         if u.path == "/mock/drop":
             with LOCK:
                 DROP[0] = int(urllib.parse.parse_qs(u.query).get("n", ["1"])[0])
