@@ -12,7 +12,7 @@ RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project an
 
 ## Contents
 
-- [Download](#download)
+- [Download](#download) and [What's new](#whats-new-in-this-release)
 - [Highlights](#highlights)
 - [Architecture](#architecture) and [Classic RISC OS compatibility](#classic-risc-os-compatibility)
 - [Screenshots](#screenshots) and [Tour](#tour)
@@ -34,17 +34,34 @@ RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project an
 
 ## Download
 
-Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/riscos-64/releases). Each release has:
+Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/riscos-64/releases). The current release is **RISC OS 8.00, `v8.00-DDMMYYYY`**: see [What's new](#whats-new-in-this-release) for what it adds. Each release has:
 
 - **A Raspberry Pi SD card image** (`.img.xz`). The same card starts the Pi 3B, the Pi 3B+ and the Pi 5.
-- **A Pinebook Pro SD card image** (`.img.xz`). It boots from the microSD slot; nothing is written to the eMMC or SPI flash.
+- **A Pinebook Pro SD card image** (`.img.xz`). It boots from the microSD slot through the Pinebook's own U-Boot and leaves the SPI flash alone. The eMMC is not needed to start it; once running, the eMMC is an ordinary disc you can read and write (see [Platforms](#platforms)).
 - **A QEMU kit**: a Pi 3 kernel and a start script that runs the Pi card image in `qemu-system-aarch64 -M raspi3b`, with a USB tablet so the pointer follows the host's.
-- **Signed update packages** (`riscos64-release.json` and its `.sig`, with a package for each board), which **Update RISC OS** on Configure's System page reads to update a running machine. The first release carries none (every machine on it is current); later releases do.
+- **Signed update packages** (`riscos64-release.json` and its `.sig`, with a package for each board), which **Update RISC OS** on Configure's System page reads to update a running machine. The first release carried none (every machine on it was current); later releases carry them.
 - **The cross toolchain** for x86-64 Linux (GCC 16.2.0 and binutils 2.47, with their source), the same one `./build toolchain` installs.
 
 Write a card image to a card of **8 GB or more** with Raspberry Pi Imager or balenaEtcher (both take the `.img.xz` as it is), or from a Linux shell with `xzcat image.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync` (check the device name first: `dd` overwrites whatever it is given). On the first start a wizard creates the first account.
 
-The cards carry RiscOS-64, its own applications, the Configure pages and the classic RISC OS 5.30 applications. They carry **no Linux or Windows applications**: the runtimes for them (`!UnixGUI` and `!Win`) are there, and `$.Apps.Linux` and `$.Apps.Windows` are empty, ready for the programs you choose to install with `!AppStore`.
+The cards carry RiscOS-64, its own applications (among them the **!Web** browser), the Configure pages and the classic RISC OS 5.30 applications. They carry **no Linux or Windows applications**: the runtimes for them (`!UnixGUI` and `!Win`) are there, and `$.Apps.Linux` and `$.Apps.Windows` are empty, ready for the programs you choose to install with `!AppStore`.
+
+---
+
+## What's new in this release
+
+Since the previous build on GitHub (19/12/2026):
+
+- **!Web, a native web browser.** A RISC OS application in front of the engine of the open-source Ladybird browser, on every card and every board. It has the familiar RISC OS menus and dialogue boxes, a toolbar, Hotlist, History, Find, Save as and a Downloads window, and its Choices are a Configure-style window: home page, search engines, privacy, cookies, a proxy (the system's by default) and more. Chinese, Japanese and Korean text draws, with the Noto CJK fonts it carries. Video plays with sound: on the Pi 5 an H.264/AAC film trailer played at 24 frames a second and a VP9/Opus clip at 60, with no dropped frames. The browser shares its picture of the page with the engine instead of copying it, so scrolling is smooth: on the Pi 5 a long test page went from 8 to 10 frames a second to 31 to 35, and the BBC News site scrolls at 28 to 47.
+- **Wi-Fi and Bluetooth in one click.** Each has a single icon on the icon bar; clicking it opens a panel. Wi-Fi shows the signal, the network you are on and the ones in range, and joins a new one with its password; Bluetooth shows the devices connected (with their battery), pairs new ones, connects and disconnects paired ones, and sends a file dropped on a device. Configure's Network page keeps the list of remembered Wi-Fi networks, in the order they are joined.
+- **Faster drawing.** Sprite plotting uses the processor's NEON vector unit where every core has it: masked sprites draw 1.3 to 2.5 times faster on the Pi 5, sprites drawn through a colour table 1.5 to 1.8 times, and translucent ones 3.5 to 4.1 times, for every program with no change to it.
+- **Faster start.** On the Pinebook Pro, module starts that waited for each other no longer do, about 2.3 seconds in all; the boot splash's first frame and the clearing of memory before the memory manager starts are faster on every board.
+- **Better FAT and exFAT discs.** Large folders are indexed in memory: making a file in a FAT32 folder of 3,000 files went from 1,154 disc reads to 9. exFAT folders written by Windows and Linux in one run are read in full (a listing used to stop at 42 files), and two faults that could leave an exFAT folder looking damaged to other systems are mended.
+- **A command line that edits.** The `*` prompt has line editing and history (LineEditor, in every board's ROM), cursor keys work from a serial terminal, the task window brings back earlier lines in an ANSI window, and Ctrl-C reaches a job in a Unix shell's task window.
+- **Steadier NVMe on the Pi 5.** A drive on the M.2 HAT that stops answering is recovered on its own (its slot is power-cycled and the drive reset) instead of being lost.
+- **Reliability.** A kernel deadlock when cancelling a thread, a hang in the kernel's I/O rings and several Wimp lock faults are fixed; Wi-Fi rejoins and DHCP renewals are more robust after a link drops.
+- **For programs being ported:** `vfork`, sealed `memfd` files, `prctl`, edge-triggered `epoll`, `SEEK_DATA` and `SEEK_HOLE`, and native threads that may use the C library freely. The browser's engine is among the programs that use them.
+- **The desktop.** Volume, Search, Printers and PhoneLink have status icons on the icon bar in both looks (Classic's drawn in the RISC OS 5.30 manner), and the wallpapers are redrawn with crisp edges.
 
 ---
 
@@ -56,6 +73,7 @@ The cards carry RiscOS-64, its own applications, the Configure pages and the cla
 - **Old programs just run.** A translator runs 26-bit (RISC OS 3 and 4) and 32-bit (RISC OS 5) applications, command-line tools and modules unchanged, on every machine.
 - **Oak, an AI assistant that runs on the machine.** Press Super+O and ask: Oak answers from a language model running on the computer's own processors, and can find and open files, start programs, change settings, set alarms and, if you allow it, work the desktop for you. Nothing you ask leaves the machine (Pi 5 and Pinebook Pro; it needs 2 GB of memory). See [Oak, the AI assistant](#oak-the-ai-assistant).
 - **Text in any alphabet, when you want it.** An optional UTF-8 mode for text and file names across the Font Manager, Wimp and Filer, with fallback fonts so Chinese, Japanese, Korean, Greek and Cyrillic draw, and 29 keyboard layouts. See [International text and UTF-8](#international-text-and-utf-8).
+- **A native web browser.** `!Web` puts RISC OS menus, windows and Choices in front of the engine of the open-source Ladybird browser: modern sites, video with sound, downloads and text in any alphabet, on every board, with no Linux runtime needed. See [What's new](#whats-new-in-this-release).
 - **Search from anywhere.** Press Ctrl-Space (or click the magnifier on the icon bar) and type: applications, Configure pages, folders, files (by name and by contents) and recent files appear as you type, with a calculator and unit converter on top. See [Search](#search).
 - **Linux programs run natively** through the LinuxSubsystem module, with our own Wayland server and Xwayland, side by side with RISC OS windows. You install the ones you want (Debian's arm64 packages, through `!AppStore`); none come on the card.
 - **Windows programs** (ARM64) run through Wine, started by a double-click on an `.exe` or `.msi`.
@@ -194,9 +212,9 @@ RISC OS has always used 8-bit alphabets (Latin-1 in the UK). RiscOS-64 keeps tha
 
 | Platform | Status |
 |---|---|
-| Raspberry Pi 5 | Supported, and the main development board. Built in `Images/BCM2712`. |
+| Raspberry Pi 5 | Supported, and the main development board, including NVMe drives on an M.2 HAT. Built in `Images/BCM2712`. |
 | Raspberry Pi 3B and 3B+ | Supported. Built in `Images/BCM2837`; the firmware and drivers (Wi-Fi, Bluetooth, wired LAN) are chosen at run time. |
-| Pinebook Pro (RK3399) | Supported. All six cores, the panel, keyboard and touchpad, USB, Wi-Fi, sound, battery, sleep on lid close, and Mali GPU. Boots from a microSD card; nothing writes to the eMMC or SPI flash. Built in `Images/RK3399`. |
+| Pinebook Pro (RK3399) | Supported. All six cores, the panel, keyboard and touchpad, USB, Wi-Fi, sound, battery, sleep on lid close, and Mali GPU. Boots from a microSD card and leaves the SPI flash alone. The eMMC is an ordinary disc, read and written like the card (the boot argument `emmcro` makes it read only, `noemmc` leaves it out). Built in `Images/RK3399`. |
 | QEMU `raspi3b` | A fast test machine for software that does not depend on the board's hardware (see [`Doc/Testing/QEMU.md`](Doc/Testing/QEMU.md)); the QEMU kit in each release uses it. |
 | QEMU `virt` | The machine RiscOS-64 runs on as a guest of the hypervisor (`Images/Virt`). |
 | Raspberry Pi 4 | Not supported: there is no Pi 4 HAL in the tree. |
@@ -248,6 +266,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **System updates.** Configure's System page merges a newer `!System` into the machine's, the RISC OS 5.30 way (System Merge), and **Update RISC OS** checks the project's GitHub releases (pre-releases included) for a signed update package. The package's signatures are checked, the new kernel is started once with `TryBoot`, and only then made the one the board starts. A read-only GitHub token can be given for a private repository. Design in [`Doc/Plans/SystemUpdate`](Doc/Plans/SystemUpdate).
 - **Crash reports.** `!CrashRep` shows a notice when a program or module stops, keeps a list of reports with their details, and its **Report...** button opens a pre-filled issue on this project's GitHub in your browser, using your own account.
 - **Security page.** Protections that are on unless an administrator turns them off: programs cannot run their own code privileged (26-bit and 32-bit programs are not affected), a native module that faults or hangs is stopped and restarted instead of stopping the computer, debuggers and drags reach only the asking person's programs, applications on plugged-in discs run only their safe start-up lines until run, a policy for unsigned modules loaded from disc, and a key that RemoteDebug clients must prove they hold. A program that needs the old behaviour can be given an exception on its own.
+- **Line editing at the `*` prompt.** LineEditor (in every board's ROM) gives `OS_ReadLine` cursor movement and history; a serial terminal's cursor keys, Home and End work as the keyboard's.
 - Debugging: a Debugger module with RISC OS commands and a GDB stub, remote debugging over the network (`RemoteDebug`), and a serial log.
 - Users, Keyring, Scheduler (scheduled jobs), `RunAs`, TryBoot (try a kernel once, then fall back) and a boot-loader Configure page.
 - Documentation: [`Doc/Kernel`](Doc/Kernel), [`Doc/Interface`](Doc/Interface) (ABI, programs, graphics, discs and more) and the programmer's reference in [`Doc/PRM`](Doc/PRM) and [`Doc/Reference`](Doc/Reference).
@@ -260,6 +279,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **Oak**, the on-device AI assistant (Super+O), with an AI page in Configure: see [Oak, the AI assistant](#oak-the-ai-assistant).
 - **Window overview.** Win+Tab, or pushing the pointer into the top left corner, shows every window (RISC OS, Linux and Windows) as a picture in a grid; type to narrow it to matching titles. Windows open, close and minimise with short animations in the Paper theme.
 - **Accessibility.** A screen magnifier that follows the pointer and the caret (Ctrl+Alt+M), a high-contrast Paper theme, Reduce motion (which also tells programs through `Wimp$ReduceMotion`), and full keyboard use of dialogues and menus (Tab, Shift+Tab, the arrow keys, Return and Escape).
+- **!Web, the web browser.** A native RISC OS front end (`Sources/Apps/Web`) on the engine of the Ladybird browser, which runs as separate tasks across all the cores: toolbar, address field, RISC OS menus, Hotlist, History, Find, Save as, a Downloads window, interactive help, and Choices for the home page, search engines, appearance, privacy and cookies, the proxy and the content it opens. The page is a Wimp surface that shares the engine's memory, so frames are not copied between the two. Video plays with its sound through SoundStream (H.264 with AAC and VP9 with Opus, tested on the Pi 5). Design in [`Doc/Plans/Browser`](Doc/Plans/Browser).
 - **Tabbed task window.** Several shells in one window: the `*` prompt, a Unix shell, BBC BASIC or Python as profiles, with copy and paste, search, a profile editor in Configure, and "open task window here" from the Filer.
 - **Filer.** Universal Filer with a Bin that remembers where things came from, with undo; sprite and image previews and thumbnails; a toolbar with a Properties window (general, permissions, sharing and details) and an optional path bar; file sharing.
 - **!Configure.** More than 40 native pages, among them: file sharing, firewall, network, online accounts, SSH server, VNC server, remote desktop, Filer, fonts, help, Pinboard, theme, windows, desktops, icon bar, Bluetooth, board, camera, controllers, discs, RAM discs, RAID, keyboard, microphone, mouse, screen, screen recording, casting, sound, phone, boot, loader, processor, memory, scheduled jobs, spelling, system, crash reports, time and date, users, accounts, printers, task window, Unix, Wayland, Wine and virtual machines. A search box finds a page.
@@ -278,7 +298,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **File change notifications.** Every change is told to the Filer and to anything listening, whoever made it: a Linux program's save appears in an open Filer window at once, as a RISC OS program's always has. Programs subscribe through FSExtend (`changed`, `created`, `deleted`, `renamed`, `info`, for one object or a whole tree, filtered by what the reader may see) or use inotify.
 - **Filing systems, each a module:**
   - **ADFS**: RISC OS's L, D, E, F, E+ and F+ formats, and **G**, RiscOS-64's own format (see [`Doc/Interface/Discs`](Doc/Interface/Discs)), which keeps creation dates, permissions and owners.
-  - **FatFS**: FAT12, FAT16, FAT32 and exFAT.
+  - **FatFS**: FAT12, FAT16, FAT32 and exFAT, with large folders indexed in memory so that look-ups and new files stay quick in folders of thousands of files.
   - **NTFS** (MultiFS-derived, Apache 2.0; no `ntfs-3g` code).
   - **ExtFS**: ext2, ext3 and ext4 read and write, with journal (jbd2) support.
   - **Btrfs**: read and write.
@@ -287,7 +307,7 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
   - **ArchiveFS**: archives as folders. **RAMFS**: RAM discs and tmpfs. **ResourceFS**: modules carry their own files. **ProcFS**, **PipeFS** and **MTPFS** (phone storage).
   - **FileIndex** for search.
 - **Software RAID** (`Sources/HWSupport/RAID`): levels 0, 1, 5 and 10, md v1.2 superblocks and write-intent bitmaps, assembly of arrays made by Linux `mdadm` and the reverse, spares, rebuild and scrub, with a RAID page under Configure.
-- **Block layer** with SD (SDHOST and SDHCI), USB mass storage and an NVMe driver for the Pinebook Pro's PCIe slot (not yet proven on hardware).
+- **Block layer** with SD (SDHOST and SDHCI), the Pinebook Pro's eMMC as an ordinary disc, USB mass storage, and NVMe drives on the Pi 5's M.2 HAT, which recover by themselves if the drive stops answering (the slot is power-cycled and the drive reset).
 - **Encrypted discs.** The Discs page encrypts a whole disc as LUKS2 (AES-256-XTS where the processor has AES instructions, Adiantum where it does not), with a passphrase and a recovery key, and unlocks it with the passphrase or from the keyring; Linux's `cryptsetup` opens the same discs. The key stays in the kernel's key store, never in a program.
 - **Quotas** per account on each disc, set from the Discs page.
 - **Disc manager** under Configure: a partition editor and disc status, and **Grow to fill the card**, which enlarges the last partition at the next start when the card is bigger than the image.
@@ -296,8 +316,8 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 ### Networking and devices
 
 - **TCP/IP:** the Internet module, with IPv4 and IPv6 (neighbour discovery, ICMPv6), DHCP, a name resolver, NAT, a proxy and a **firewall** with per-service rules managed on the Firewall page.
-- **Wi-Fi:** drivers for the Pi's and the Pinebook's Broadcom chips, with a chip-independent **host supplicant** (`Sources/Networking/Supplicant`): WPA2 and **WPA3** (SAE), and enterprise 802.1X with EAP-TLS and MSCHAPv2. Known networks are remembered and joined automatically, the supplicant follows roams between access points and group rekeys, a **hotspot** (access point) mode shares the connection, WPS and **Wi-Fi Direct** (P2P, used for casting) are included, and a Network page manages it all.
-- **Bluetooth** (`Sources/HWSupport/Bluetooth`): our own host stack on the boards' Broadcom controllers: HCI over UART, L2CAP, SDP (client and server), secure pairing (SMP and classic) with a persistent store, **Bluetooth Low Energy** and GATT, **HID** and **HID over GATT** (keyboards, mice and gamepads, several at once), **A2DP** audio to headphones and speakers (AVDTP, SBC) with **AVRCP** remote control, **hands-free and headset** profiles (HFP and HSP) and serial ports over RFCOMM. High-quality audio with **aptX**, **aptX HD** and **LDAC** as well as SBC, wideband speech for headsets, **PAN** networking, **OBEX** file transfer, **Bluetooth MIDI** instruments through the RISC OS MIDI module's SWIs (so existing MIDI software plays to them), and USB Bluetooth adapters as well as the built-in controllers. A Bluetooth Configure page and an icon-bar helper manage pairing and connection.
+- **Wi-Fi:** drivers for the Pi's and the Pinebook's Broadcom chips, with a chip-independent **host supplicant** (`Sources/Networking/Supplicant`): WPA2 and **WPA3** (SAE), and enterprise 802.1X with EAP-TLS and MSCHAPv2. Known networks are remembered and joined automatically, the supplicant follows roams between access points and group rekeys, a **hotspot** (access point) mode shares the connection, WPS and **Wi-Fi Direct** (P2P, used for casting) are included. One icon on the icon bar shows the signal and opens a panel to join, leave and turn Wi-Fi off; Configure's Network page keeps the remembered networks in the order they are joined.
+- **Bluetooth** (`Sources/HWSupport/Bluetooth`): our own host stack on the boards' Broadcom controllers: HCI over UART, L2CAP, SDP (client and server), secure pairing (SMP and classic) with a persistent store, **Bluetooth Low Energy** and GATT, **HID** and **HID over GATT** (keyboards, mice and gamepads, several at once), **A2DP** audio to headphones and speakers (AVDTP, SBC) with **AVRCP** remote control, **hands-free and headset** profiles (HFP and HSP) and serial ports over RFCOMM. High-quality audio with **aptX**, **aptX HD** and **LDAC** as well as SBC, wideband speech for headsets, **PAN** networking, **OBEX** file transfer, **Bluetooth MIDI** instruments through the RISC OS MIDI module's SWIs (so existing MIDI software plays to them), and USB Bluetooth adapters as well as the built-in controllers. One icon on the icon bar opens a panel with the connected devices and their battery, pairing, Connect and Disconnect, and a file dropped on a device is sent to it; a Bluetooth Configure page holds the rest.
 - **WireGuard** VPN (a Network page section; OpenVPN is not supported yet), a system-wide **proxy** setting, **Wake-on-LAN**, **SSH server**, **VNC server** (and an extra VNC display), an **RDP server** so Windows' Remote Desktop can sign in to the machine, and **NetTime**.
 - **Finds and is found on the local network:** Multicast DNS and DNS-SD (`Sources/Networking/DNSSD`, written from the RFCs) make the machine reachable as `<name>.local` and advertise its shared discs and printers; it can be silenced from the Network page.
 - **USB:** a full host stack with hubs, keyboards, mice, touchpads, presenters, game controllers, absolute pointers such as QEMU's USB tablet, and mass storage, several input devices at once.
@@ -320,8 +340,8 @@ RiscOS-64 targets the RISC OS 5.30 interface, so this is a comparison of what th
 - **Multiple displays.** The VDU, kernel and Wimp support a primary display plus further displays, with hot-plug, per display modes and the Display Manager for mode changes (through GraphicsV). Drivers include the Pi's VideoCore/HVS and HDMI, the RK3399's VOP and eDP/DisplayPort, **DisplayLink** USB adapters and docks, and a virtual display for casting.
 - **Casting (Miracast, sending).** The Cast module sends the screen to Miracast TVs and PCs over Wi-Fi Direct or the network (MS-MICE), with an encoder, a virtual display and a Casting Configure page. It sends only; receiving is not provided.
 - **3D acceleration.** OpenGL and OpenGL ES through Mesa 25.2: **Panfrost** on the Pinebook Pro (Mali-T860, OpenGL 3.1 and GLES 3.1), **v3d** on the Pi 5 (V3D 7.1, OpenGL 3.1 and GLES 3.1) and **vc4** on the Pi 3 (OpenGL 2.1 and GLES 2.0, the hardware's limit). Programs reach the GPU through `/dev/dri`, libdrm and EGL.
-- **GPU desktop.** A retained-buffer compositor with damage tracking, hardware planes where the picture is identical, and GPU-drawn effects. The Pi's HVS and the Pinebook's VOP planes are used; further stages are in development.
-- **Hardware video.** A VideoDecode module with a V4L2 interface: H.264 on the Pi 3's VideoCore and the RK3399 VPU. Work continues on zero-copy display of decoded frames; VideoEncode feeds casting and recording.
+- **GPU desktop.** A retained-buffer compositor with damage tracking, hardware planes where the picture is identical, and GPU-drawn effects. The Pi's HVS and the Pinebook's VOP planes are used. Sprite plotting uses NEON vector code where every core has it (masked sprites 1.3 to 2.5 times faster on the Pi 5, translucent ones 3.5 to 4.1 times).
+- **Hardware video.** A VideoDecode module with a V4L2 interface: H.264 on the Pi 3's VideoCore and the RK3399 VPU, and VP8 and VP9 on the RK3399. VideoEncode feeds casting and recording.
 - **HDMI audio** and display hot-plug, **night light** that follows the sun, and sleep with the display off.
 
 ### Audio
@@ -349,7 +369,6 @@ The small things add up. A selection, each of which has a Configure page, a menu
 - **Fonts:** TrueType, OpenType, WOFF and Type 1 font files used as RISC OS fonts, with a Fonts page; the SVG-drawn Paper theme scales cleanly.
 - **Cameras:** USB webcams (UVC) with a Camera page and application; **scanners** via a SANE-shaped interface; **game controllers** (USB and Bluetooth) with a Controllers page.
 - **Remote:** `!Remote`, a remote-desktop client, and VNC and remote desktop servers so you can reach the machine from elsewhere.
-- **Mobile broadband:** USB 4G and 5G dongles as modems (written; no hardware tried yet).
 - **A first-run wizard**, a boot splash, a RAM discs page, a Board page (GPIO and board options), a Processor page, a Loader page for choosing the kernel the board starts, and a Time and date page with network time.
 
 ---
@@ -372,13 +391,12 @@ RiscOS-64 can run programs built for other systems without recompiling them and 
 ### Windows programs (Wine)
 
 - **WindowsSubsystem** (`Sources/WindowsSubsystem`) runs **Windows ARM64 programs** through Wine (Debian's, unchanged), with the runtime `!Win` on every card. Double-clicking an `.exe` or `.msi` starts it; installed programs appear as applications in `$.Apps.Windows`. A Wine Configure page sets the Windows version and per-program settings.
-- x86 and x86-64 Windows programs are refused by name for now; they need an x86 emulation layer, which is planned.
+- x86 and x86-64 Windows programs are not supported: they are refused by name.
 
 ### Virtual machines
 
 - A **hypervisor** (`OS_Hypervisor`) runs guests at EL2, with virtio block, network, input, random and display devices. **`!VMs`** and a Virtual machines Configure page create, start, pause and stop machines. Design and status in [`Doc/Plans/Hypervisor.md`](Doc/Plans/Hypervisor.md).
 - Guests proven so far: RiscOS-64 (the `Images/Virt` build) to its `*` prompt, and Debian's arm64 installer to its first screen.
-- Planned: a **Linux VM compatibility mode** beside the native LinuxSubsystem (which stays the default), for programs that need a full Linux kernel (the design is parked in [`Doc/Plans/LinuxVM`](Doc/Plans/LinuxVM)), and RISC OS 5 or older-machine guests through emulation.
 
 ---
 
@@ -390,7 +408,7 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 - **CLib**: musl 1.2.6 with its system calls made SWIs, plus `libriscos`, the RISC OS layer. One library gives you standard C, POSIX and the whole RISC OS API.
 - **OSLib and RISC_OSLib.** The real OSLib 7.00 (GPL with a linking exception), built for AArch64 with its changes kept apart (`Sources/Lib/OSLib-upstream`); OSLib-style typed SWI headers generated by `swigen` for the SWIs new to RiscOS-64; and RISC_OSLib, ported (Apache 2.0).
 - **`swigen`, `cmhg`, `modlink`, `resgen`, `romlink`**: the module tools in [`Tools`](Tools), each a portable C program. `cmhg` reads CMHG files in the standard format and writes AArch64 module headers.
-- **`!Studio`**: an IDE for RISC OS written for RiscOS-64: project tree, editor with syntax highlighting, a visual **Designer** for windows, build and Release/Debug configurations, errors by throwback, a terminal, git and a side-by-side diff. It runs on the board. (A built-in AI coding agent for it is planned, not built.)
+- **`!Studio`**: an IDE for RISC OS written for RiscOS-64: project tree, editor with syntax highlighting, a visual **Designer** for windows, build and Release/Debug configurations, errors by throwback, a terminal, git and a side-by-side diff. It runs on the board.
 - **Desktop tools**: `!Compiler`, `!Linker` and `!Builder`, plus command-line `cc`, `c++`, `link`, `make`, `ar`, `strip`, `nm` and `objdump`.
 - **Makefile helpers**: `CUtil`, `CApp`, `CModule` and `CLibrary`.
 - **Examples** in [`Examples`](Examples): Hello, desktop applications, Window, Editor, drag and drop, files, graphics, sound, threads, POSIX, modules, networking (`Fetch`), C++, OSLib and RISC_OSLib demos, one program per chapter of the guide.
@@ -404,13 +422,15 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 
 ## Project status
 
-RiscOS-64 is under active development, and the first card images are published as releases. This README describes the `main` branch.
+RiscOS-64 is under active development, and card images are published as releases (the current one is `v8.00-DDMMYYYY`). This README describes the `main` branch as of 22/12/2026.
 
-**In the system:** the kernel and the HALs for the Pi 3, the Pi 5 and the Pinebook Pro; the module set above; the desktop with the Paper and Classic themes, the tabbed task window and the Filer toolbar; accounts, the lock screen and fast user switching; ADFS (including G), FAT, NTFS, ExtFS, Btrfs, UFS, CDFS, ArchiveFS, RAMFS, RAID and the network filing systems; compressed memory; networking, Wi-Fi and Bluetooth; PhoneLink, ADB and MTP; casting and screen recording; the LinuxSubsystem, Wayland, Xwayland and Wine; Mesa on every board; the hypervisor and `!VMs`; the System page with signed updates; the crash reporter; UTF-8 as an option; the SDK with OSLib 7.00, `!Studio` and `asmport`; and the App Store.
+**In the system:** the kernel and the HALs for the Pi 3, the Pi 5 and the Pinebook Pro; the module set above; the desktop with the Paper and Classic themes, the tabbed task window and the Filer toolbar; the `!Web` browser; the Wi-Fi and Bluetooth panels; line editing at the `*` prompt; accounts, the lock screen and fast user switching; ADFS (including G), FAT, NTFS, ExtFS, Btrfs, UFS, CDFS, ArchiveFS, RAMFS, RAID and the network filing systems; compressed memory; networking, Wi-Fi and Bluetooth; PhoneLink, ADB and MTP; casting and screen recording; the LinuxSubsystem, Wayland, Xwayland and Wine; Mesa on every board; the hypervisor and `!VMs`; the System page with signed updates; the crash reporter; UTF-8 as an option; the SDK with OSLib 7.00, `!Studio` and `asmport`; and the App Store.
 
-**In development or planned:** an x86 layer for Windows programs; RISC OS 5 and old-machine guests and a Linux VM mode in `!VMs`; further stages of the GPU compositor and zero-copy hardware video; OpenVPN; the Raspberry Pi 4.
+**In testing:** the Pinebook Pro starting without U-Boot, through our own loader, RKBoot: the RISC OS logo is on screen 1.1 s after power-on, the HAL starts at 3.8 s and the desktop is ready at about 12.6 s, against about 20 s through U-Boot; release cards still start through U-Boot until a cold start from RKBoot is proven ([`Doc/Plans/PinebookBoot`](Doc/Plans/PinebookBoot)).
 
-Known limits: the Pi 3's GPU supports OpenGL 2.1 and GLES 2.0 only; casting sends but does not receive; the NVMe driver and mobile broadband have not been tried on hardware. Compatibility with every RISC OS program is not guaranteed, and the SDK's [`Doc/SDK/15-Gaps`](Doc/SDK/15-Gaps) lists what the SDK does not have yet.
+**Not built yet:** an x86 layer for Windows programs; RISC OS 5 and old-machine guests and a Linux VM mode in `!VMs`; further stages of the GPU compositor and zero-copy hardware video; OpenVPN; the Raspberry Pi 4.
+
+Known limits: the Pi 3's GPU supports OpenGL 2.1 and GLES 2.0 only; casting sends but does not receive; the NVMe driver on the Pinebook Pro's PCIe slot and the USB 4G and 5G modem support have not been tried on hardware, so neither is offered as a feature yet. Compatibility with every RISC OS program is not guaranteed, and the SDK's [`Doc/SDK/15-Gaps`](Doc/SDK/15-Gaps) lists what the SDK does not have yet.
 
 To report a problem, open an issue on [GitHub](https://github.com/andrewtimmins/riscos-64/issues); the crash reporter's **Report...** button fills one in for you.
 

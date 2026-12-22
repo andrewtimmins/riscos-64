@@ -5,7 +5,7 @@ This page takes you from a fresh clone to a ROM, a card's `!Boot`, and a card im
 ## What you need
 
 - **Linux.** The prebuilt toolchain is for x86_64 with glibc 2.38 or later (Debian 13, Ubuntu 24.04, Fedora 39 or later); elsewhere `./build toolchain --source` builds it. macOS can build the ROMs, not the ports, the discs or the card images.
-- **About 15 GB free** for one board and its card image, **30 GB** for everything. A ROM alone needs about 2.5 GB.
+- **About 20 GB free** for one board and its card image (about 4 GB for the board, then the 16 GB that the card image step checks for), **30 GB** for everything. `./build` checks the space before each step: 2.5 GB for a ROM, 3 GB for a board, 16 GB for a card image.
 - An internet connection the first time (the toolchain, a few source releases, RISC OS Open's HardDisc4).
 
 `./build doctor` checks all of this and prints the exact install command for anything missing (Debian/Ubuntu, Fedora and macOS/Homebrew). The usual set on Debian or Ubuntu is:
@@ -52,6 +52,21 @@ The Pi 3 (`pi3`, `Images/BCM2837/work/kernel8.img`) and Pi 5 (`pi5`, `Images/BCM
 ### What a card image has without the long ports build
 
 A card made this way has the OS, its own applications, the Configure pages and the classic RISC OS 5.30 applications. The parts made by the full ports build (the complete `!Unix` tree, `!UnixGUI`, the native compiler in `$.Developer`; no card carries Linux or Windows applications, which people install themselves) are left out and listed as PENDING. To make them, run `./build ports-all` first (every port and the package repository: many hours and tens of GB) and then `./build image pinebook --full`. `Ports/ReadMe` explains the ports.
+
+### The web browser's engine
+
+`!Web` is two parts. Its front end (`Sources/Apps/Web`) is built with everything else. Its engine, Ladybird's, is built from Ladybird's own source outside this tree, and `Tools/mkdiscapps` copies the staged engine into `!Web.Engine` on the card: by default from `../Ladybird/stage/Engine` beside the tree, or from wherever `WEB_ENGINE` names. Without it the card is still built, with a warning, and `Tools/cardcheck` reports the engine missing; that card's `!Web` opens but shows no pages.
+
+### The Pinebook Pro's loader, RKBoot (in testing)
+
+Release cards start through U-Boot. RKBoot, the loader that replaces U-Boot proper, is built separately and written to a card only by hand:
+
+```
+gmake -C Sources/HAL/HAL_RK3399 rkboot          # work/rkboot/rkboot.bin
+Tools/rk3399/mkboot --rkboot Sources/HAL/HAL_RK3399/work/rkboot/rkboot.bin --out <dir>
+```
+
+`mkboot` makes the FIT for the card's sector 16384 and a `write.sh` with the exact commands to back up, write, check and restore. Its inputs from Debian's U-Boot are checked against pinned SHA-256s. Read [`Doc/Plans/PinebookBoot`](Doc/Plans/PinebookBoot) first: it says what is proven and how to go back.
 
 ## Where things go
 
