@@ -128,15 +128,22 @@ int main(int argc, char **argv)
       printf("finds%s: %d, %lu reads (%.1f each), %.1f ms\n", pass ? " again" : "", n, reads - r0,
              (double)(reads - r0) / n, now_ms() - t0);
     }
-    {
+    /* Names that are not there: what a create asks first, and what a
+     * program's loader, Run$Path and fontconfig mostly ask. */
+    r0 = reads;
+    t0 = now_ms();
+    for (int i = 0; i < n; i++) {
+      char name[32];
       bool there = true;
 
-      if ((e = fat_dir_find(&v, v.root_cluster, true, "soakfile_none", &entry, &there)) != NULL ||
-          there) {
+      snprintf(name, sizeof name, "missing_%05d", i);
+      if ((e = fat_dir_find(&v, v.root_cluster, true, name, &entry, &there)) != NULL || there) {
         fprintf(stderr, "a name not there was found\n");
         return 1;
       }
     }
+    printf("misses: %d, %lu reads (%.1f each), %.1f ms\n", n, reads - r0,
+           (double)(reads - r0) / n, now_ms() - t0);
     /* And each entry read again by its ino (fat_entry_at, a get_attr),
      * which must give the same name. */
     for (int i = 0; i < n; i++) {
@@ -171,6 +178,83 @@ int main(int argc, char **argv)
       }
     }
     printf("two 255-character names read back by ino\n");
+  }
+  /* The index kept right through removes, renames and creates into the
+   * holes (h.dindex): a third removed, a third renamed where they are,
+   * as many made again; then every name the directory lists is found at
+   * its own slot, every name removed or renamed away is not there, and
+   * the directory has not grown. */
+  {
+    int         gone = 0, made = 0, listed = 0, wrong = 0;
+    uint64_t    index = 0, end_before = 0, end_after = 0;
+    bool        end = false, found = false;
+    fat_entry_t entry;
+
+    while (fat_dir_next(&v, v.root_cluster, true, &index, &entry, &end) == NULL && !end)
+      ;
+    end_before = index;
+    r0 = reads;
+    t0 = now_ms();
+    for (int i = 0; i < n; i++) {
+      char name[32];
+
+      snprintf(name, sizeof name, "soakfile_%05d", i);
+      if ((e = fat_dir_find(&v, v.root_cluster, true, name, &entry, &found)) != NULL || !found)
+        return 1;
+      if (i % 3 == 0) {
+        if ((e = fat_dir_delete(&v, entry.ino)) != NULL) {
+          fprintf(stderr, "delete %d: %s\n", i, e->errmess);
+          return 1;
+        }
+        gone++;
+      } else if (i % 3 == 1) {
+        snprintf(name, sizeof name, "renamed_%05d", i);
+        if ((e = fat_dir_rename_at(&v, entry.ino, name)) != NULL) {
+          fprintf(stderr, "rename %d: %s\n", i, e->errmess);
+          return 1;
+        }
+      }
+    }
+    for (int i = 0; i < gone; i++) {
+      char     name[32];
+      uint64_t ino;
+
+      snprintf(name, sizeof name, "fresh_%05d", i);
+      if ((e = fat_dir_add(&v, v.root_cluster, true, name, 0x20, 0, 0, 0x5A8C, 0, &ino)) != NULL) {
+        fprintf(stderr, "add again %d: %s\n", i, e->errmess);
+        return 1;
+      }
+      made++;
+    }
+    printf("removed %d, renamed %d, made %d again: %lu reads (%.1f each), %.1f ms\n", gone,
+           n - gone - n / 3, made, reads - r0, (double)(reads - r0) / (n + made),
+           now_ms() - t0);
+    index = 0;
+    end = false;
+    while (fat_dir_next(&v, v.root_cluster, true, &index, &entry, &end) == NULL && !end) {
+      fat_entry_t again;
+
+      listed++;
+      if (fat_dir_find(&v, v.root_cluster, true, entry.name, &again, &found) != NULL || !found ||
+          again.ino != entry.ino)
+        wrong++;
+    }
+    end_after = index;
+    for (int i = 0; i < n; i++) {
+      char name[32];
+
+      snprintf(name, sizeof name, "soakfile_%05d", i);
+      if (i % 3 != 2 && (fat_dir_find(&v, v.root_cluster, true, name, &entry, &found) != NULL ||
+                         found))
+        wrong++;
+    }
+    if (wrong != 0 || listed != n + 2 || end_after > end_before) {
+      fprintf(stderr, "after the changes: %d wrong, %d listed, end %llu was %llu\n", wrong,
+              listed, (unsigned long long)end_after, (unsigned long long)end_before);
+      return 1;
+    }
+    printf("after them: %d listed, each found at its slot, the old names not there, "
+           "no growth\n", listed);
   }
   return 0;
 }

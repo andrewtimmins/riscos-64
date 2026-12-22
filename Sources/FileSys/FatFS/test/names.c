@@ -121,7 +121,7 @@ int main(int argc, char **argv)
       fprintf(stderr, "names: %s is there already\n", argv[3]);
       return 1;
     }
-    e = v.exfat ? exfat_dir_add(&v, ROOT, argv[3], 0x20, 0, 0, false, 0, 0, &ino)
+    e = v.exfat ? exfat_dir_add(&v, ROOT, 0, argv[3], 0x20, 0, 0, false, 0, 0, &ino)
                 : fat_dir_add(&v, ROOT, true, argv[3], 0x20, 0, 0, 0x5A8C, 0, &ino);
     if (e != NULL)
       fail("add", e);

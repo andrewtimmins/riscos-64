@@ -1,0 +1,639 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Big directories' indexes (h.dindex).
+ *
+ * Two open-addressed tables of each index, names (hash and slot) and
+ * short names (eleven bytes and slot), each at most half full counting
+ * the places left by removals, and grown or remade when it is not; and
+ * a bitmap of the slots in use.  Every call takes the one lock for a
+ * handful of compares: the directories' own walks and writes are done
+ * outside it. */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "dindex.h"
+#include "fsnames.h"
+#include "string.h"
+
+#define EMPTY 0u
+#define GONE  0xFFFFFFFFu                 /* a place a removal left */
+
+typedef struct {
+  uint32_t hash, slot1;                   /* slot + 1: 0 empty, GONE removed */
+} name_t;
+
+typedef struct {
+  uint8_t  name[11];
+  uint8_t  pad;
+  uint32_t slot1;
+} short_t;
+
+struct dindex {
+  uint32_t gen, cluster;
+  uint32_t changes;                       /* a builder's: the count it began at */
+  const volatile uint32_t *counter;       /* and the volume's count */
+  uint64_t use;                           /* when it was last asked */
+  uint32_t end;                           /* the first never-used slot */
+  bool     dead;                          /* a builder that cannot be used */
+  name_t  *names;
+  uint32_t name_cap, name_used;           /* used counts the removed places too */
+  short_t *shorts;
+  uint32_t short_cap, short_used;
+  bool     family_known;
+  uint8_t  family[11];
+  unsigned family_low;
+  size_t   bytes;
+  uint64_t inuse[DINDEX_SLOTS / 64u];
+};
+
+static mtx_t          lock;
+static dindex_t      *kept[DINDEX_MAX];
+static uint64_t       clock_now;
+static size_t         bytes_kept;
+static uint32_t       gen_next;
+static dindex_stats_t stats;
+
+static void locked(void)
+{
+  (void)mtx_lock(&lock);
+}
+
+static void unlocked(void)
+{
+  (void)mtx_unlock(&lock);
+}
+
+uint32_t dindex_new_gen(void)
+{
+  uint32_t g = __atomic_add_fetch(&gen_next, 1u, __ATOMIC_ACQ_REL);
+
+  return g != 0 ? g : __atomic_add_fetch(&gen_next, 1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t dindex_changes(const fat_volume_t *v)
+{
+  return __atomic_load_n(&v->dir_changes, __ATOMIC_ACQUIRE);
+}
+
+static uint32_t mix(uint32_t h)
+{
+  h ^= h >> 16;
+  h *= 0x7FEB352Du;
+  h ^= h >> 15;
+  return h;
+}
+
+static uint32_t short_hash(const uint8_t *name11)
+{
+  uint32_t h = 2166136261u;
+
+  for (unsigned i = 0; i < 11; i++)
+    h = (h ^ name11[i]) * 16777619u;
+  return mix(h);
+}
+
+uint32_t dindex_hash_fat(const char *name)
+{
+  const unsigned char *p = (const unsigned char *)name;
+  uint32_t             h = 2166136261u;
+
+  while (*p != 0) {
+    long c = fsname_fold_next(&p);
+
+    for (unsigned i = 0; i < 4; i++)
+      h = (h ^ (uint8_t)((unsigned long)c >> (8 * i))) * 16777619u;
+  }
+  return h;
+}
+
+static void index_free(dindex_t *x)
+{
+  if (x == NULL)
+    return;
+  free(x->names);
+  free(x->shorts);
+  free(x);
+}
+
+/* --- the tables ------------------------------------------------------------ */
+
+static bool names_grow(dindex_t *x)
+{
+  uint32_t cap = x->name_cap == 0 ? 256u : x->name_cap, live = 0;
+  name_t  *now, *was = x->names;
+
+  for (uint32_t i = 0; i < x->name_cap; i++)
+    if (was[i].slot1 != EMPTY && was[i].slot1 != GONE)
+      live++;
+  while (live * 2u + 2u > cap)
+    cap *= 2u;
+  if ((now = calloc(cap, sizeof *now)) == NULL)
+    return false;
+  for (uint32_t i = 0; i < x->name_cap; i++)
+    if (was[i].slot1 != EMPTY && was[i].slot1 != GONE) {
+      uint32_t at = mix(was[i].hash) & (cap - 1u);
+
+      while (now[at].slot1 != EMPTY)
+        at = (at + 1u) & (cap - 1u);
+      now[at] = was[i];
+    }
+  x->bytes += (size_t)(cap - x->name_cap) * sizeof *now;
+  free(was);
+  x->names = now;
+  x->name_cap = cap;
+  x->name_used = live;
+  return true;
+}
+
+static bool names_add(dindex_t *x, uint32_t hash, uint32_t slot)
+{
+  uint32_t at;
+
+  if ((x->name_used + 1u) * 2u > x->name_cap && !names_grow(x))
+    return false;
+  at = mix(hash) & (x->name_cap - 1u);
+  while (x->names[at].slot1 != EMPTY && x->names[at].slot1 != GONE)
+    at = (at + 1u) & (x->name_cap - 1u);
+  if (x->names[at].slot1 == EMPTY)
+    x->name_used++;
+  x->names[at].hash = hash;
+  x->names[at].slot1 = slot + 1u;
+  return true;
+}
+
+static void names_remove(dindex_t *x, uint32_t hash, uint32_t slot)
+{
+  if (x->name_cap == 0)
+    return;
+  for (uint32_t at = mix(hash) & (x->name_cap - 1u); x->names[at].slot1 != EMPTY;
+       at = (at + 1u) & (x->name_cap - 1u))
+    if (x->names[at].slot1 == slot + 1u && x->names[at].hash == hash) {
+      x->names[at].slot1 = GONE;
+      return;
+    }
+}
+
+static unsigned names_find(const dindex_t *x, uint32_t hash, uint64_t *slots, unsigned max)
+{
+  unsigned count = 0;
+
+  if (x->name_cap == 0)
+    return 0;
+  for (uint32_t at = mix(hash) & (x->name_cap - 1u); x->names[at].slot1 != EMPTY;
+       at = (at + 1u) & (x->name_cap - 1u))
+    if (x->names[at].slot1 != GONE && x->names[at].hash == hash) {
+      if (count < max)
+        slots[count] = x->names[at].slot1 - 1u;
+      count++;
+    }
+  return count;
+}
+
+static bool shorts_grow(dindex_t *x)
+{
+  uint32_t cap = x->short_cap == 0 ? 256u : x->short_cap, live = 0;
+  short_t *now, *was = x->shorts;
+
+  for (uint32_t i = 0; i < x->short_cap; i++)
+    if (was[i].slot1 != EMPTY && was[i].slot1 != GONE)
+      live++;
+  while (live * 2u + 2u > cap)
+    cap *= 2u;
+  if ((now = calloc(cap, sizeof *now)) == NULL)
+    return false;
+  for (uint32_t i = 0; i < x->short_cap; i++)
+    if (was[i].slot1 != EMPTY && was[i].slot1 != GONE) {
+      uint32_t at = short_hash(was[i].name) & (cap - 1u);
+
+      while (now[at].slot1 != EMPTY)
+        at = (at + 1u) & (cap - 1u);
+      now[at] = was[i];
+    }
+  x->bytes += (size_t)(cap - x->short_cap) * sizeof *now;
+  free(was);
+  x->shorts = now;
+  x->short_cap = cap;
+  x->short_used = live;
+  return true;
+}
+
+static bool shorts_add(dindex_t *x, const uint8_t *name11, uint32_t slot)
+{
+  uint32_t at;
+
+  if ((x->short_used + 1u) * 2u > x->short_cap && !shorts_grow(x))
+    return false;
+  at = short_hash(name11) & (x->short_cap - 1u);
+  while (x->shorts[at].slot1 != EMPTY && x->shorts[at].slot1 != GONE)
+    at = (at + 1u) & (x->short_cap - 1u);
+  if (x->shorts[at].slot1 == EMPTY)
+    x->short_used++;
+  memcpy(x->shorts[at].name, name11, 11);
+  x->shorts[at].slot1 = slot + 1u;
+  return true;
+}
+
+static void shorts_remove(dindex_t *x, const uint8_t *name11, uint32_t slot)
+{
+  if (x->short_cap == 0)
+    return;
+  for (uint32_t at = short_hash(name11) & (x->short_cap - 1u); x->shorts[at].slot1 != EMPTY;
+       at = (at + 1u) & (x->short_cap - 1u))
+    if (x->shorts[at].slot1 == slot + 1u && memcmp(x->shorts[at].name, name11, 11) == 0) {
+      x->shorts[at].slot1 = GONE;
+      return;
+    }
+}
+
+static bool shorts_taken(const dindex_t *x, const uint8_t *name11, uint64_t except)
+{
+  if (x->short_cap == 0)
+    return false;
+  for (uint32_t at = short_hash(name11) & (x->short_cap - 1u); x->shorts[at].slot1 != EMPTY;
+       at = (at + 1u) & (x->short_cap - 1u))
+    if (x->shorts[at].slot1 != GONE && x->shorts[at].slot1 - 1u != except &&
+        memcmp(x->shorts[at].name, name11, 11) == 0)
+      return true;
+  return false;
+}
+
+static void bits(dindex_t *x, uint64_t from, unsigned count, bool used)
+{
+  for (uint64_t s = from; s < from + count && s < DINDEX_SLOTS; s++) {
+    uint64_t bit = 1ull << (s % 64u);
+
+    if (used)
+      x->inuse[s / 64u] |= bit;
+    else
+      x->inuse[s / 64u] &= ~bit;
+  }
+}
+
+/* --- finding one ------------------------------------------------------------ */
+
+/* The index for a directory, under the lock; NULL if there is none. */
+static dindex_t *find(const fat_volume_t *v, uint32_t dir_cluster)
+{
+  uint32_t gen = v->index_gen;
+
+  if (gen == 0)
+    return NULL;
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL && kept[i]->gen == gen && kept[i]->cluster == dir_cluster) {
+      kept[i]->use = ++clock_now;
+      return kept[i];
+    }
+  return NULL;
+}
+
+static void drop_at(unsigned i)
+{
+  bytes_kept -= kept[i]->bytes;
+  index_free(kept[i]);
+  kept[i] = NULL;
+  stats.dropped++;
+}
+
+/* Everything kept given up: an allocation failed, so memory is short. */
+static void drop_all(void)
+{
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL)
+      drop_at(i);
+}
+
+void dindex_drop_volume(const fat_volume_t *v)
+{
+  locked();
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL && kept[i]->gen == v->index_gen)
+      drop_at(i);
+  unlocked();
+}
+
+void dindex_drop(const fat_volume_t *v, uint32_t dir_cluster)
+{
+  locked();
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL && kept[i]->gen == v->index_gen && kept[i]->cluster == dir_cluster)
+      drop_at(i);
+  unlocked();
+}
+
+/* A change the index cannot follow (no memory to grow a table): it goes,
+ * and with it the rest, memory being short. */
+static void give_up(dindex_t *x)
+{
+  (void)x;
+  drop_all();
+}
+
+/* --- building ------------------------------------------------------------- */
+
+dindex_t *dindex_begin(const fat_volume_t *v, uint32_t dir_cluster, uint32_t changes)
+{
+  dindex_t *b;
+
+  if (v->index_gen == 0 || (b = calloc(1, sizeof *b)) == NULL)
+    return NULL;
+  b->gen = v->index_gen;
+  b->cluster = dir_cluster;
+  b->changes = changes;
+  b->counter = &v->dir_changes;
+  b->bytes = sizeof *b;
+  return b;
+}
+
+void dindex_feed_slot(dindex_t *b, uint64_t slot, bool used)
+{
+  if (b->dead)
+    return;
+  if (slot >= DINDEX_SLOTS) {
+    b->dead = true;
+    return;
+  }
+  if (used)
+    b->inuse[slot / 64u] |= 1ull << (slot % 64u);
+  if (slot + 1u > b->end)
+    b->end = (uint32_t)(slot + 1u);
+}
+
+void dindex_feed_name(dindex_t *b, uint32_t hash, uint64_t slot)
+{
+  if (!b->dead && (slot >= DINDEX_SLOTS || !names_add(b, hash, (uint32_t)slot)))
+    b->dead = true;
+}
+
+void dindex_feed_short(dindex_t *b, const uint8_t *name11, uint64_t slot)
+{
+  if (!b->dead && (slot >= DINDEX_SLOTS || !shorts_add(b, name11, (uint32_t)slot)))
+    b->dead = true;
+}
+
+bool dindex_finish(dindex_t *b, uint32_t hash, uint64_t *slots, unsigned max,
+                   unsigned *count)
+{
+  unsigned  free_at = DINDEX_MAX, oldest = 0;
+  bool      answered = !b->dead;
+
+  if (answered && max != 0)
+    *count = names_find(b, hash, slots, max);
+  if (b->dead || b->end < DINDEX_MIN) {
+    index_free(b);
+    return answered;
+  }
+  locked();
+  stats.built++;
+  /* Not if another walk has kept one meanwhile, nor if any directory of
+   * the volume changed while this one walked: what it saw may be half
+   * of a change. */
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL && kept[i]->gen == b->gen && kept[i]->cluster == b->cluster)
+      free_at = i;
+  if (free_at != DINDEX_MAX ||
+      __atomic_load_n(b->counter, __ATOMIC_ACQUIRE) != b->changes) {
+    unlocked();
+    index_free(b);
+    return answered;
+  }
+  /* Room: a free place, else the least recently used given up, and
+   * more of them while the budget is spent. */
+  for (;;) {
+    free_at = DINDEX_MAX;
+    oldest = DINDEX_MAX;
+    for (unsigned i = 0; i < DINDEX_MAX; i++) {
+      if (kept[i] == NULL) {
+        if (free_at == DINDEX_MAX)
+          free_at = i;
+      } else if (oldest == DINDEX_MAX || kept[i]->use < kept[oldest]->use) {
+        oldest = i;
+      }
+    }
+    if (free_at != DINDEX_MAX && bytes_kept + b->bytes <= DINDEX_BUDGET)
+      break;
+    if (oldest == DINDEX_MAX)
+      break;                              /* nothing to give up: too big alone */
+    drop_at(oldest);
+  }
+  if (free_at != DINDEX_MAX && bytes_kept + b->bytes <= DINDEX_BUDGET) {
+    b->use = ++clock_now;
+    kept[free_at] = b;
+    bytes_kept += b->bytes;
+    stats.kept++;
+    b = NULL;
+  }
+  unlocked();
+  index_free(b);
+  return answered;
+}
+
+void dindex_done(dindex_t *b)
+{
+  index_free(b);
+}
+
+/* --- asking ----------------------------------------------------------------- */
+
+bool dindex_has(const fat_volume_t *v, uint32_t dir_cluster)
+{
+  bool has;
+
+  locked();
+  has = find(v, dir_cluster) != NULL;
+  unlocked();
+  return has;
+}
+
+bool dindex_names(const fat_volume_t *v, uint32_t dir_cluster, uint32_t hash,
+                  uint64_t *slots, unsigned max, unsigned *count)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL) {
+    *count = names_find(x, hash, slots, max);
+    stats.answered++;
+  } else {
+    stats.walked++;
+  }
+  unlocked();
+  return x != NULL;
+}
+
+bool dindex_short_taken(const fat_volume_t *v, uint32_t dir_cluster, const uint8_t *name11,
+                        uint64_t except, bool *taken)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL)
+    *taken = shorts_taken(x, name11, except);
+  unlocked();
+  return x != NULL;
+}
+
+bool dindex_free_run(const fat_volume_t *v, uint32_t dir_cluster, unsigned need,
+                     uint64_t *where, uint64_t *end)
+{
+  dindex_t *x;
+  uint64_t  run_from = 0;
+  unsigned  run = 0;
+
+  locked();
+  if ((x = find(v, dir_cluster)) == NULL) {
+    unlocked();
+    return false;
+  }
+  *end = x->end;
+  for (uint64_t s = 0; s < x->end; s++) {
+    if ((s % 64u) == 0 && x->inuse[s / 64u] == ~0ull && s + 64u <= x->end) {
+      run = 0;
+      s += 63u;                           /* a word of slots all in use */
+      continue;
+    }
+    if ((x->inuse[s / 64u] & (1ull << (s % 64u))) != 0) {
+      run = 0;
+      continue;
+    }
+    if (run == 0)
+      run_from = s;
+    if (++run >= need) {
+      *where = run_from;
+      unlocked();
+      return true;
+    }
+  }
+  /* Past the end everything is unused: the run goes on from there. */
+  *where = run == 0 ? x->end : run_from;
+  unlocked();
+  return true;
+}
+
+unsigned dindex_family_low(const fat_volume_t *v, uint32_t dir_cluster, const uint8_t *plain)
+{
+  dindex_t *x;
+  unsigned  low = 1;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL && x->family_known &&
+      memcmp(x->family, plain, 11) == 0)
+    low = x->family_low;
+  unlocked();
+  return low;
+}
+
+void dindex_family_note(const fat_volume_t *v, uint32_t dir_cluster, const uint8_t *plain,
+                        unsigned low)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL) {
+    memcpy(x->family, plain, 11);
+    x->family_low = low;
+    x->family_known = true;
+  }
+  unlocked();
+}
+
+/* --- changing ----------------------------------------------------------------- */
+
+void dindex_changed(const fat_volume_t *v, uint32_t dir_cluster, uint64_t used_to,
+                    bool removed)
+{
+  dindex_t *x;
+
+  locked();
+  __atomic_add_fetch(&((fat_volume_t *)v)->dir_changes, 1u, __ATOMIC_ACQ_REL);
+  if ((x = find(v, dir_cluster)) != NULL) {
+    if (used_to > DINDEX_SLOTS) {
+      for (unsigned i = 0; i < DINDEX_MAX; i++)
+        if (kept[i] == x)
+          drop_at(i);                     /* grown past what is indexed */
+    } else {
+      if (used_to > x->end)
+        x->end = (uint32_t)used_to;
+      if (removed)
+        x->family_known = false;
+    }
+  }
+  unlocked();
+}
+
+void dindex_slots(const fat_volume_t *v, uint32_t dir_cluster, uint64_t from, unsigned count,
+                  bool used)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL)
+    bits(x, from, count, used);
+  unlocked();
+}
+
+void dindex_name(const fat_volume_t *v, uint32_t dir_cluster, uint32_t hash, uint64_t slot,
+                 bool add)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL) {
+    size_t was = x->bytes;
+
+    if (!add)
+      names_remove(x, hash, (uint32_t)slot);
+    else if (slot >= DINDEX_SLOTS || !names_add(x, hash, (uint32_t)slot))
+      give_up(x);
+    else
+      bytes_kept += x->bytes - was;
+  }
+  unlocked();
+}
+
+void dindex_short(const fat_volume_t *v, uint32_t dir_cluster, const uint8_t *name11,
+                  uint64_t slot, bool add)
+{
+  dindex_t *x;
+
+  locked();
+  if ((x = find(v, dir_cluster)) != NULL) {
+    size_t was = x->bytes;
+
+    if (!add)
+      shorts_remove(x, name11, (uint32_t)slot);
+    else if (slot >= DINDEX_SLOTS || !shorts_add(x, name11, (uint32_t)slot))
+      give_up(x);
+    else
+      bytes_kept += x->bytes - was;
+  }
+  unlocked();
+}
+
+void dindex_stats(dindex_stats_t *s)
+{
+  locked();
+  *s = stats;
+  s->live = 0;
+  for (unsigned i = 0; i < DINDEX_MAX; i++)
+    if (kept[i] != NULL)
+      s->live++;
+  s->bytes = (uint32_t)bytes_kept;
+  unlocked();
+}
