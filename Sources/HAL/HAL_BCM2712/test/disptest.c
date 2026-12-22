@@ -402,6 +402,7 @@ static struct {
   bool     c0;
   bool     stall_720;         /* frames stop when the PV is at 720p */
   bool     never_latch;
+  bool     ddc_absent;        /* nothing answers on the DDC (no monitor) */
   /* the DDC slave */
   uint8_t  ddc_addr, ddc_ptr, segment;
   uint32_t clocks[2][4];
@@ -465,7 +466,7 @@ static uint32_t m_rd(void *ctx, uint64_t pa)
   if (pa == P0->core + 0x7C)
     return peek(pa) | (1u << 14);                  /* RECENTER_DONE */
   if (pa == P0->ddc + 0x2C)
-    return 0x02u;                                  /* done, acknowledged */
+    return M.ddc_absent ? 0x06u : 0x02u;           /* done; acknowledged, or not */
   return peek(pa);
 }
 
@@ -968,6 +969,294 @@ static void test_capture_walk(void)
   free(h);
 }
 
+
+/* --- a port the firmware lit without a desktop (Pi5Display 12.7) ----------------- */
+
+/* The monitor on the Pi 5 on 22/12/2026, as the firmware's own log gave
+ * its EDID (HDMI 1, "best-mode 2 ... 1920x1080 60 Hz"): block 0 and its
+ * CTA extension, byte for byte. */
+static const char *const edid_2212[16] = {
+  "00ffffffffffff004a8b601511111111", "2a20010380231578fe6435a5544f9e27",
+  "125054210800818081c001019500a9c0", "0101d1c08100023a801871382d403020",
+  "450062c71000001a000000fc00485331", "353650450a2020202020000000ff000a",
+  "202020202020202020202020000000fd", "00303d30c814010a2020202020200112",
+  "020340f146011f020400102309070783", "01000067030c001000384467d85dc401",
+  "448001681a00000109303de6e50f0000", "0600e305c000e200ffe6060501595949",
+  "f71b001851d02d20582c250062c71000", "001a1627001851002d40582c250062c7",
+  "1000001aa429401861842d30582c2500", "62c71000001a00000000000000000013" };
+
+static void load_edid_2212(uint8_t *out)
+{
+  for (unsigned l = 0; l < 16; l++)
+    for (unsigned i = 0; i < 16; i++) {
+      unsigned v;
+
+      sscanf(edid_2212[l] + 2 * i, "%2x", &v);
+      out[16 * l + i] = (uint8_t)v;
+    }
+}
+
+static void test_start_mode(void)
+{
+  uint8_t     e[256];
+  disp_mode_t m;
+  bool        from_edid;
+  uint8_t     sum = 0;
+
+  load_edid_2212(e);
+  for (unsigned i = 0; i < 128; i++)
+    sum = (uint8_t)(sum + e[i]);
+  EQ(sum, 0);                                        /* the log's bytes are whole */
+  /* Its preferred timing: 1920 by 1080, 148.5 MHz, totals 2200 by 1125,
+   * but a front porch of 48 and sync of 32 (not CTA 16's 88 and 44), H
+   * positive, V negative: no VIC. */
+  CHECK(disp_edid_mode(e, 256, &m), "the monitor's preferred mode");
+  EQ(m.khz, 148500u);
+  EQ(m.hdisplay, 1920u); EQ(m.hsync_start, 1968u); EQ(m.hsync_end, 2000u); EQ(m.htotal, 2200u);
+  EQ(m.vdisplay, 1080u); EQ(m.vsync_start, 1084u); EQ(m.vsync_end, 1089u); EQ(m.vtotal, 1125u);
+  CHECK(m.hsync_pos && !m.vsync_pos, "sync polarities");
+  EQ(m.vic, 0u);
+  EQ(disp_mode_centihz(&m), 6000u);
+  CHECK(disp_start_mode(e, 256, 0, false, 64u << 20, &m, &from_edid) && from_edid,
+        "started in the monitor's mode");
+  EQ(m.htotal, 2200u); EQ(m.hsync_start, 1968u);
+  /* No EDID: CTA 16, 1920 by 1080 at 60 Hz. */
+  CHECK(disp_start_mode(NULL, 0, 0, false, 64u << 20, &m, &from_edid) && !from_edid,
+        "no EDID: the fallback");
+  EQ(m.khz, 148500u); EQ(m.hdisplay, 1920u); EQ(m.vdisplay, 1080u);
+  EQ(m.hsync_start, 2008u); EQ(m.htotal, 2200u); EQ(m.vtotal, 1125u);
+  EQ(m.vic, 16u); EQ(m.aspect, 2u);
+  CHECK(m.hsync_pos && m.vsync_pos, "CTA 16's syncs are positive");
+  /* A preferred mode the encoder cannot send (4K60, 594 MHz, with no
+   * SCDC said), or an interlaced one: the fallback. */
+  {
+    uint8_t k[128];
+
+    memcpy(k, e, 128);
+    k[54] = 0x08; k[55] = 0xE8;                      /* 594.00 MHz */
+    k[56] = 0x00; k[57] = 0x30; k[58] = 0xF2;        /* 3840 active, &230 blank */
+    k[59] = 0x70; k[60] = 0x5A; k[61] = 0x80;        /* 2160 active, 90 blank */
+    CHECK(disp_edid_mode(k, 128, &m), "a 4K60 preferred mode parses");
+    EQ(m.hdisplay, 3840u); EQ(m.vdisplay, 2160u); EQ(m.khz, 594000u);
+    CHECK(disp_start_mode(k, 128, 0, false, 64u << 20, &m, &from_edid) && !from_edid,
+          "4K60 without SCDC: the fallback");
+    EQ(m.vic, 16u);
+    memcpy(k, e, 128);
+    k[71] |= 0x80;                                   /* interlaced */
+    CHECK(!disp_edid_mode(k, 128, &m), "interlaced is not a mode here");
+    CHECK(disp_start_mode(k, 128, 0, false, 64u << 20, &m, &from_edid) && !from_edid && m.vic == 16u,
+          "interlaced: the fallback");
+  }
+  CHECK(disp_mode_vic(4, &m) && m.hdisplay == 1280u && m.vic == 4u, "VIC 4");
+  CHECK(!disp_mode_vic(5, &m), "VIC 5 is interlaced");
+  CHECK(!disp_mode_vic(0, &m) && !disp_mode_vic(200, &m), "no VIC 0 or 200");
+}
+
+static void test_choose_port(void)
+{
+  disp_found_t f[2];
+  bool         own;
+  const uint64_t fw = 0x3F400000u;
+  const uint32_t all = DISP_F_NEED, no_plane = DISP_F_NEED & ~DISP_F_SIZE;
+
+  /* 22/12/2026: nothing on HDMI 0 (forced lit at 640 by 480, empty list,
+   * facts &3B), the monitor and the firmware's framestore on HDMI 1. */
+  f[0] = (disp_found_t){ true, false, no_plane, 0 };
+  f[1] = (disp_found_t){ true, true, all, fw };
+  EQ(disp_choose_port(f, fw, &own), 1); CHECK(!own, "HDMI 1 taken as it is");
+  /* 19/12/2026: a monitor on each, the framestore on HDMI 0. */
+  f[0] = (disp_found_t){ true, true, all, fw };
+  f[1] = (disp_found_t){ true, true, all, 0x3EC00000u };
+  EQ(disp_choose_port(f, fw, &own), 0); CHECK(!own, "HDMI 0 as before");
+  /* A monitor on HDMI 0 whose EDID the firmware could not read: lit,
+   * no plane, hotplug high; HDMI 1 dark.  We start HDMI 0 ourselves. */
+  f[0] = (disp_found_t){ true, true, no_plane, 0 };
+  f[1] = (disp_found_t){ false, false, 0, 0 };
+  EQ(disp_choose_port(f, fw, &own), 0); CHECK(own, "HDMI 0 started by us");
+  /* The same with nothing on HDMI 0 (hotplug low): never started. */
+  f[0].hotplug = false;
+  EQ(disp_choose_port(f, fw, &own), -1); CHECK(!own, "a phantom port is not started");
+  /* Every fact on both but neither shows the firmware's framestore: the
+   * one with a monitor. */
+  f[0] = (disp_found_t){ true, false, all, 0x30000000u };
+  f[1] = (disp_found_t){ true, true, all, 0x31000000u };
+  EQ(disp_choose_port(f, fw, &own), 1);
+  /* A port with the firmware's desktop wins over starting one. */
+  f[0] = (disp_found_t){ true, true, no_plane, 0 };
+  f[1] = (disp_found_t){ true, false, all, fw };
+  EQ(disp_choose_port(f, fw, &own), 1); CHECK(!own, "the firmware's desktop first");
+  /* A port not running (F2 missing) is not started. */
+  f[0] = (disp_found_t){ true, true, no_plane & ~DISP_F_RUNNING, 0 };
+  f[1] = (disp_found_t){ false, false, 0, 0 };
+  EQ(disp_choose_port(f, fw, &own), -1);
+}
+
+/* HDMI 0 as the firmware leaves it with hdmi_force_hotplug=1 when it
+ * cannot read an EDID: 640 by 480 at 25.2 MHz, two pixels a clock, the
+ * channel at 640 by 480 and its list empty (the board's words, 22/12/2026:
+ * CTRL0 &827F01DF, the list at &20 "20000000 B0B0B0B0 ..."). */
+static void seed_no_plane(bool c0, bool monitor)
+{
+  uint32_t div, rm, lanes[4];
+
+  seed(c0);
+  poke(P0->pv + 0x0C, 24u << 16 | 48u);              /* hbp 48, hsync 96 in clocks of two */
+  poke(P0->pv + 0x10, 8u << 16 | 320u);              /* hfp 16, 640 */
+  poke(P0->pv + 0x14, 33u << 16 | 2u);
+  poke(P0->pv + 0x18, 10u << 16 | 480u);
+  poke(chreg(0, DISP_CH_CTRL0), 0x827F01DFu);
+  poke(chreg(0, DISP_CH_LPTRS), 0x20u);
+  for (unsigned i = 0x10; i < 0x40; i++)
+    poke(DISP_HVS + 0x4000 + 4u * i, DISP_LIST_FREE);
+  poke(DISP_HVS + 0x4000 + 4u * 0x20u, 0x20000000u);
+  poke(DISP_HVS + 0x4000 + 4u * 0x40u, DISP_CTL0_END);
+  (void)disp_pll(25200, &div, &rm);
+  poke(P0->phy + 0x2C, 1u << 10 | div);
+  poke(P0->rm + 0x18, 0x80000000u | rm);
+  disp_phy_lanes(25200, lanes);
+  for (unsigned i = 0; i < 4; i++)
+    poke(P0->phy + 0x08 + 4u * i, lanes[i]);
+  poke(P0->core + 0x1C8, monitor ? 1u : 0u);
+  M.ddc_absent = !monitor;
+}
+
+static void test_start_own(bool c0)
+{
+  disp_head_t *h = calloc(1, sizeof *h);
+  disp_found_t f[2];
+  disp_mode_t  m;
+  uint8_t      e[256], block[128];
+  bool         own, from_edid;
+  uint32_t     lp;
+  unsigned     a, b;
+
+  printf("  a running port with no desktop plane, HVS %s\n", c0 ? "C0" : "D0");
+
+  /* 1. The firmware's EDID failed, ours answers: the monitor's mode. */
+  seed_no_plane(c0, true);
+  load_edid_2212(e);
+  memcpy(edid, e, sizeof edid);
+  CHECK(!disp_capture(h, P0, &io), "no plane: not every fact");
+  EQ(h->facts & DISP_F_NEED, DISP_F_NEED & ~DISP_F_SIZE);
+  CHECK(strstr(h->why, "F3") != NULL, "why: %s", h->why);
+  EQ(h->boot.width, 640u); EQ(h->boot.height, 480u); EQ(h->boot.khz, 25200u);
+  EQ(h->boot.fb, 0);
+  f[0] = (disp_found_t){ disp_port_lit(P0, &io), disp_port_hotplug(P0, &io), h->facts, 0 };
+  f[1] = (disp_found_t){ false, false, 0, 0 };
+  EQ(disp_choose_port(f, 0x3F400000u, &own), 0); CHECK(own, "started by us");
+  CHECK(disp_edid_block(&io, P0->ddc, 0, block), "our DDC read");
+  CHECK(disp_start_mode(block, 128, 0, false, 64u << 20, &m, &from_edid) && from_edid,
+        "the monitor's mode");
+  M.logn = 0;
+  M.nclocks = 0;
+  CHECK(disp_take_start(h, &io, &m, 0x30000000ull, 7680u, 64u << 20), "start: %s", h->why);
+  CHECK(h->ours && h->mode_ours, "ours, in our mode");
+  EQ(h->width, 1920u); EQ(h->height, 1080u);
+  EQ(h->slot_words, DISP_SLOT_WORDS_BIG);          /* the desktop's head: planes possible */
+  /* A blank list of ours before anything else is touched. */
+  a = find_write(0, chreg(0, DISP_CH_LPTRS), 0, true);
+  b = find_write(0, P0->pv + 0x04, 0, true);
+  CHECK(a != ~0u && b != ~0u && a < b, "our list (blank) first: LPTRS at %u, the PV at %u", a, b);
+  EQ(M.log[a].v, h->slot[0]);
+  {
+    bool valid_before = false;
+
+    for (unsigned i = 0; i < a; i++)
+      if (M.log[i].pa >= DISP_HVS + 0x4000 && M.log[i].pa < DISP_HVS + 0x8000 &&
+          (M.log[i].v & 0xC0000000u) == 0x40000000u && ((M.log[i].v >> 24) & 0x3Fu) != 0)
+        valid_before = true;
+    CHECK(!valid_before, "no plane written before the blank list was given");
+  }
+  /* 4.6's sequence at 148.5 MHz: clocks, the PHY, the PV at one pixel a
+   * clock with the monitor's porches. */
+  EQ(M.nclocks, 2u);
+  EQ(M.clocks[0][0], DISP_CLOCK_HSM);
+  EQ(peek(P0->phy + 0x2C), 1u << 10 | 7u);
+  EQ(peek(P0->pv + 0x10), 48u << 16 | 1920u);
+  EQ(peek(P0->pv + 0x04) & (1u << 29), 1u << 29);
+  EQ(peek(chreg(0, DISP_CH_CTRL0)) & 0x1FFF1FFFu, 1919u << 16 | 1079u);
+  lp = peek(chreg(0, DISP_CH_LPTRS));
+  CHECK(lp >= DISP_LIST_FROM, "our list at &%X", lp);
+  EQ(list_at(lp + 0) & 0x4000001Fu, 0x40000007u);   /* VALID, RGBA8888 */
+  EQ((list_at(lp + 0) >> 13) & 3u, DISP_ORDER_OWN);
+  EQ(list_at(lp + 3), 1079u << 16 | 1919u);
+  EQ(list_at(lp + 6), 0x30000000u);
+  EQ(list_at(lp + 7), 7680u);
+  EQ(list_at(lp + 8), DISP_CTL0_END);
+  EQ(disp_tmds_khz(h), 148500u);
+
+  /* 2. No monitor answers our DDC either: the fallback, CTA 16. */
+  seed_no_plane(c0, true);
+  M.ddc_absent = true;
+  CHECK(!disp_capture(h, P0, &io), "no plane");
+  CHECK(!disp_edid_block(&io, P0->ddc, 0, block), "no EDID");
+  CHECK(disp_start_mode(NULL, 0, 0, false, 64u << 20, &m, &from_edid) && !from_edid,
+        "the fallback");
+  CHECK(disp_take_start(h, &io, &m, 0x30000000ull, 7680u, 64u << 20), "start: %s", h->why);
+  EQ(h->mode.vic, 16u);
+  EQ(peek(P0->pv + 0x10), 88u << 16 | 1920u);       /* CTA 16's front porch */
+  EQ(peek(P0->pv + 0x0C), 148u << 16 | 44u);
+
+  /* 3. The mode does not run (the frames stop at 1280 by 720): the
+   * firmware's 640 by 480 and its own list come back, our slots are free
+   * again, and the head is not ours. */
+  seed_no_plane(c0, true);
+  M.stall_720 = true;
+  CHECK(!disp_capture(h, P0, &io), "no plane");
+  M.logn = 0;
+  CHECK(!disp_take_start(h, &io, &m720, 0x30000000ull, 5120u, 64u << 20), "720p stalls");
+  /* One plane entry written in all, the 720p desktop's: the firmware's
+   * mode put back shows our blank list, never a plane at address 0. */
+  {
+    unsigned planes = 0;
+
+    for (unsigned i = 0; i < M.logn; i++)
+      if (M.log[i].pa >= DISP_HVS + 0x4000 && M.log[i].pa < DISP_HVS + 0x8000 &&
+          (M.log[i].v & 0xC0000000u) == 0x40000000u && ((M.log[i].v >> 24) & 0x3Fu) != 0)
+        planes++;
+    EQ(planes, 1u);
+  }
+  CHECK(!h->ours, "not ours");
+  CHECK(strstr(h->why, "firmware's mode is back") != NULL, "why: %s", h->why);
+  EQ(peek(chreg(0, DISP_CH_LPTRS)), 0x20u);
+  EQ(peek(P0->pv + 0x10), 8u << 16 | 320u);
+  EQ(peek(P0->pv + 0x04) & (1u << 29), 0);
+  EQ(peek(chreg(0, DISP_CH_CTRL0)), 0x827F01DFu);
+  {
+    unsigned taken = 0;
+
+    for (uint32_t w = DISP_LIST_FROM; w < DISP_LIST_TO; w++)
+      if (list_at(w) != DISP_LIST_FREE)
+        taken++;
+    EQ(taken, 0u);
+  }
+
+  /* 4. Our blank list never taken: nothing else is touched. */
+  seed_no_plane(c0, true);
+  M.never_latch = true;
+  CHECK(!disp_capture(h, P0, &io), "no plane");
+  M.logn = 0;
+  CHECK(!disp_take_start(h, &io, &m, 0x30000000ull, 7680u, 64u << 20), "never latched");
+  CHECK(find_write(0, P0->pv + 0x04, 0, true) == ~0u, "the PV untouched");
+  CHECK(find_write(0, P0->phy + 0x2C, 0, true) == ~0u, "the PHY untouched");
+  EQ(peek(chreg(0, DISP_CH_LPTRS)), 0x20u);
+
+  /* 5. A port with the firmware's desktop is taken, not started. */
+  seed(c0);
+  CHECK(disp_capture(h, P0, &io), "the firmware's desktop");
+  CHECK(!disp_take_start(h, &io, &m, 0x30000000ull, 7680u, 64u << 20), "not started");
+  CHECK(strstr(h->why, "take it instead") != NULL, "why: %s", h->why);
+
+  /* 6. The desktop's head on HDMI 1's channel gets the big slots; a
+   * further head on channel 0 does not. */
+  seed(c0);
+  CHECK(disp_capture(h, P0, &io), "capture");
+  disp_set_primary(h, false);
+  CHECK(disp_take(h, &io), "take as a further head");
+  EQ(h->slot_words, DISP_SLOT_WORDS);
+  free(h);
+}
+
 int main(void)
 {
   printf("disptest: the Pi 5 display driver on the host\n");
@@ -982,6 +1271,10 @@ int main(void)
   test_sequences(false);
   test_sequences(true);
   test_ddc();
+  test_start_mode();
+  test_choose_port();
+  test_start_own(false);
+  test_start_own(true);
   printf("disptest: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }
