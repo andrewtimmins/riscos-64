@@ -103,7 +103,7 @@ int main(void)
   CHECK(strcmp(rkbtrace_step_name(0x53), "the RK808's DCDC_EN read (I2C0's first transfer)") == 0);
   CHECK(strcmp(rkbtrace_step_name(0x5A), "LDO8's ON_VSEL (&49) read and set") == 0);
   CHECK(strcmp(rkbtrace_step_name(0x65), "LDO8's SLP_VSEL (&4A) read and set") == 0);
-  for (unsigned st = 0x50; st <= 0x66; st++)
+  for (unsigned st = 0x50; st <= 0x69; st++)
     CHECK(strcmp(rkbtrace_step_name(st), "a step this HAL does not know") != 0);
 
   /* A full trace stops at its end, never past it. */
