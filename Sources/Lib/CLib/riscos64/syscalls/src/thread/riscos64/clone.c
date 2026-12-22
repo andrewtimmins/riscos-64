@@ -9,10 +9,12 @@
  * would clear (CLONE_CHILD_CLEARTID), which __riscos_thread_end clears,
  * never through OS_Thread 2 (Join).
  *
- * posix_spawn asks for CLONE_VM | CLONE_VFORK: a process sharing the
- * caller's memory until it execs.  That is not something OS_Process does;
- * a fork is, and does what posix_spawn needs, since its child tells the
- * parent of a failed exec through a pipe and not through memory. */
+ * CLONE_VM | CLONE_VFORK (posix_spawn's, Ladybird's): a process sharing
+ * the caller's memory until it execs or ends, the caller waiting until
+ * then, as Linux's: OS_Process 11 with R1 bit 0 and the child's stack
+ * (vfork_clone.s; Kernel c.fork).  Anything else that is not a thread is
+ * a fork, CLONE_VM without CLONE_VFORK included: a process running beside
+ * the caller in its memory is not something OS_Process makes. */
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -52,6 +54,14 @@ static _Noreturn void child(struct clone_start *s)
 	}
 }
 
+hidden long __riscos_vfork_clone(int (*func)(void *), void *arg, void *stack);
+
+/* A clone child's end, with what its function returned (vfork_clone.s). */
+hidden _Noreturn void __riscos_clone_exit(int status)
+{
+	for (;;) __syscall(SYS_exit_group, status);
+}
+
 hidden int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 {
 	va_list ap;
@@ -89,6 +99,11 @@ hidden int __clone(int (*func)(void *), void *stack, int flags, void *arg, ...)
 		return (int)r[0];
 	}
 
+	if ((flags & (CLONE_VM | CLONE_VFORK)) == (CLONE_VM | CLONE_VFORK)) {
+		if (!stack) return -EINVAL;
+		return (int)__riscos_vfork_clone(func, arg,
+		                                 (void *)((uintptr_t)stack & -(uintptr_t)16));
+	}
 	__riscos_regs(r);
 	r[0] = 11;                                      /* OS_Process 11: Fork */
 	if ((e = __riscos_call(OS_Process, r)) < 0) return e;
