@@ -52,6 +52,14 @@ Not merged to main, not pushed.
   OS_Byte 128,&FF keyboard count (unrelated) and "asleep for a minute, stopped by *Kill" (the wait got
   &124 Inet$ResolversFixed instead of &454: a stale error, a timing race in the *Kill path, which this
   branch does not change).
+- Open POSIX Test Suite subset (fork kill killpg mmap munmap shm_open shm_unlink pthread_exit
+  pthread_create pthread_join raise signal sigprocmask pthread_sigmask sigqueue; LTP master, 22/12):
+  197 tests, 166 build (31 lack headers, same with either SDK).  Before (main's kernel + CLib, rq 52):
+  155 PASS, 6 FAIL, 2 HUNG.  After (tprctl, rq 51): 156 PASS, 4 FAIL, 3 HUNG.  The differences:
+  mmap_13-1 and 14-1 FAIL before, PASS after; mmap_10-1 PASS before, HUNG (30 s cap) after: 100000
+  mmap/munmap pairs, timed again later at 11.1 s (tprctl) and 11.3 s (main) back to back, so load,
+  not a regression.  Common to both: kill_2-2, kill_3-1, sigqueue_3-1, 12-1 (EPERM signalling task 1
+  as nobody), mmap_24-1 and shm_open_23-1 hung, mmap_31-1 unsupported, shm 39-2/10-2 untested.
 - escape ok; fatfs ok (17 lines) and checkcard ok; devices fails at "copy" (a QEMU monitor sendkey
   under load; keyboard path not touched here).
 
