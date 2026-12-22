@@ -51,6 +51,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -61,13 +63,15 @@
 
 #include "filenames.h"
 #include "kernel.h"
+#include "osthread.h"
 #include "swis.h"
 
 extern char **environ;
 
 /* Messages (RiscOSBridgeWebView::Message) */
 enum { M_LOAD = 1, M_BACK, M_FORWARD, M_RELOAD, M_STOP, M_RESIZE, M_MOUSE, M_WHEEL, M_KEY, M_QUIT, M_TEXT,
-       M_FRAME = 101, M_URL, M_TITLE, M_LOADING, M_HISTORY, M_CURSOR };
+       M_FEATURES = 20, M_FRAMEDONE = 21,
+       M_FRAME = 101, M_URL, M_TITLE, M_LOADING, M_HISTORY, M_CURSOR, M_SHMFRAME = 117 };
 
 /* Ladybird's Gfx::StandardCursor, as M_CURSOR gives it */
 enum { CURSOR_ARROW = 2, CURSOR_IBEAM = 4, CURSOR_HAND = 11 };
@@ -145,6 +149,48 @@ static int last_mx = -1, last_my = -1;
 /* What arrives from the engine, until a whole message is there */
 static unsigned char *in_buf;
 static size_t in_len, in_room;
+
+/* Descriptors that came with the engine's messages (SCM_RIGHTS), oldest
+ * first: each belongs to the next ShmFrame that says it brings a buffer */
+static int in_fds[8], in_fd_count;
+
+/* The engine's shared frames (ShmFrame): its buffers, mapped here, the
+ * last few it used (it keeps as many) */
+#define SHM_SLOTS 4
+static struct shm_slot {
+  uint32_t id;
+  const unsigned char *pixels;
+  size_t bytes;
+  unsigned use;
+  long surface;                 /* its Wimp_Extend 65 buffer (ImportBuffer), 0 none */
+} shm_slots[SHM_SLOTS];
+static unsigned shm_use;
+
+/* How the engine's frames reach the screen: Web$Frames Pixels (each frame
+ * through the socket, as before), Shared (the engine's buffer mapped and
+ * copied into the page's sprite), or, by default, a surface: the page is a
+ * child window under the toolbar (Wimp_Extend 65, Doc.PRM.3-Desktop.
+ * 04-Surfaces) showing the engine's own buffer, which the Wimp copies as it
+ * is (XRGB8888 is Ladybird's BGRA8888) with nothing done here.  Shared if
+ * the Wimp has no surfaces. */
+enum { FRAMES_PIXELS, FRAMES_SHARED, FRAMES_SURFACE };
+static int frames = FRAMES_SURFACE;
+static int page_win = -1;                       /* the surface, FRAMES_SURFACE */
+static long surface_wait;                       /* buffer whose BufferRelease the engine waits for */
+static uint32_t surface_wait_id;
+static long surface_wait_since;
+
+/* The socket is waited on by a thread of its own, which wakes the task
+ * (its poll word, then Wimp_SendMessage 13: this Wimp watches no poll
+ * word itself, Doc.PRM.3-Desktop.01-Wimp) and waits until the task has
+ * read what came; the task polls the Wimp with no hurry while nothing
+ * needs it.  Before: the socket was read only on Wimp_PollIdle every
+ * 2 cs, and a 3 MB frame trickled through it (1 frame a second on the
+ * Pi 5, 22/12/2026). */
+static volatile uint32_t engine_word;
+static osmutex_t engine_lock = OSMUTEX_INIT;
+static oscond_t engine_read = OSCOND_INIT;
+static void start_engine_reader(void);
 
 static void fail(_kernel_oserror *e)
 {
@@ -448,6 +494,181 @@ static void got_frame(const unsigned char *p, uint32_t len)
   _swix(Wimp_ForceRedraw, _INR(0, 4), (long)win, (long)(x * s), (long)(-TOOLBAR_H - (y + h) * s - scroll_work), (long)((x + w) * s), (long)(-TOOLBAR_H - y * s - scroll_work));
 }
 
+/* A shared frame (ShmFrame): the engine's buffer, mapped once, and the
+ * damaged rectangle copied from it into the page's sprite, red and blue
+ * swapped (Ladybird's BGRA8888 is &AARRGGBB, the sprite &00BBGGRR) and
+ * anything not opaque put over white, as the page's default canvas is; then
+ * FrameDone, after which the engine may draw into the buffer again. */
+static void got_shm_frame(const unsigned char *p, uint32_t len)
+{
+  if (len < 36) return;
+  uint32_t id = get32(p), flags = get32(p + 16);
+  int fw = (int)get32(p + 4), fh = (int)get32(p + 8), stride = (int)get32(p + 12);
+  int x = (int)get32(p + 20), y = (int)get32(p + 24), w = (int)get32(p + 28), h = (int)get32(p + 32);
+  struct shm_slot *slot = NULL;
+  if (flags & 1) {
+    if (in_fd_count == 0) return;
+    int fd = in_fds[0];
+    memmove(in_fds, in_fds + 1, (size_t)--in_fd_count * sizeof in_fds[0]);
+    slot = &shm_slots[0];
+    for (int i = 1; i < SHM_SLOTS; i++)
+      if (shm_slots[i].use < slot->use) slot = &shm_slots[i];
+    if (slot->pixels) munmap((void *)slot->pixels, slot->bytes);
+    if (slot->surface) _swix(Wimp_Extend, _INR(0, 2), 65L, 3L, slot->surface);
+    slot->pixels = NULL;
+    slot->surface = 0;
+    slot->bytes = (size_t)stride * fh;
+    if (frames == FRAMES_SURFACE) {
+      long h = 0;
+      if (_swix(Wimp_Extend, _INR(0, 7) | _OUT(0), 65L, 2L, (long)fd, 0L, (long)fw, (long)fh, (long)stride, 0L, &h) == NULL)
+        slot->surface = h;
+      else {
+        /* the Wimp would not have it: the sprite from now on */
+        int del[1] = { page_win };
+        _swix(Wimp_DeleteWindow, _IN(1), del);
+        page_win = -1;
+        frames = FRAMES_SHARED;
+      }
+    }
+    if (frames != FRAMES_SURFACE) {
+      void *m = mmap(NULL, slot->bytes, PROT_READ, MAP_SHARED, fd, 0);
+      slot->pixels = m == MAP_FAILED ? NULL : m;
+    }
+    close(fd);
+    slot->id = id;
+  } else {
+    for (int i = 0; i < SHM_SLOTS; i++)
+      if ((shm_slots[i].pixels || shm_slots[i].surface) && shm_slots[i].id == id) slot = &shm_slots[i];
+  }
+  int32_t done[1] = { (int32_t)id };
+  if (frames == FRAMES_SURFACE && slot && slot->surface && w > 0 && h > 0 && x >= 0 && y >= 0 &&
+      x + w <= fw && y + h <= fh) {
+    /* Shown by the Wimp from the engine's buffer; the engine may draw into
+     * it again once the Wimp has copied it (BufferRelease, surface_event) */
+    slot->use = ++shm_use;
+    int box[4] = { x, y, x + w, y + h };
+    _swix(Wimp_Extend, _INR(0, 3), 65L, 4L, (long)page_win, slot->surface);
+    _swix(Wimp_Extend, _INR(0, 4), 65L, 5L, (long)page_win, 1L, box);
+    surface_wait = slot->surface;
+    surface_wait_id = id;
+    _swix(OS_ReadMonotonicTime, _OUT(0), &surface_wait_since);
+    _swix(Wimp_Extend, _INR(0, 3), 65L, 6L, (long)page_win, 0L);
+    return;
+  }
+  if (!slot || !slot->pixels || fw <= 0 || fh <= 0 || stride < fw * 4 || x < 0 || y < 0 || w <= 0 || h <= 0 ||
+      x + w > fw || y + h > fh) {
+    send_words(M_FRAMEDONE, done, 1);
+    return;
+  }
+  slot->use = ++shm_use;
+  if (fw != page_w || fh != page_h) make_sprite(fw, fh);
+  if (!area) { send_words(M_FRAMEDONE, done, 1); return; }
+  uint32_t *d = (uint32_t *)sprite_data();
+  for (int r = 0; r < h; r++) {
+    const uint32_t *from = (const uint32_t *)(slot->pixels + (size_t)(y + r) * stride) + x;
+    uint32_t *to = d + (size_t)(y + r) * fw + x;
+    for (int c = 0; c < w; c++) {
+      uint32_t v = from[c], a = v >> 24;
+      uint32_t out = ((v >> 16) & 0xFFu) | (v & 0xFF00u) | ((v & 0xFFu) << 16);
+      if (a != 0xFFu) {
+        /* premultiplied: c + white * (1 - a) */
+        uint32_t k = 0xFFu - a;
+        uint32_t r8 = (out & 0xFFu) + k, g8 = ((out >> 8) & 0xFFu) + k, b8 = ((out >> 16) & 0xFFu) + k;
+        out = (r8 > 255 ? 255 : r8) | (g8 > 255 ? 255 : g8) << 8 | (b8 > 255 ? 255 : b8) << 16;
+      }
+      to[c] = out;
+    }
+  }
+  send_words(M_FRAMEDONE, done, 1);
+  int s = 1 << eig;
+  _swix(Wimp_ForceRedraw, _INR(0, 4), (long)win, (long)(x * s), (long)(-TOOLBAR_H - (y + h) * s - scroll_work), (long)((x + w) * s), (long)(-TOOLBAR_H - y * s - scroll_work));
+}
+
+/* The engine told it may draw into the buffer it last sent again */
+static void surface_done(void)
+{
+  if (!surface_wait) return;
+  int32_t done[1] = { (int32_t)surface_wait_id };
+  surface_wait = 0;
+  send_words(M_FRAMEDONE, done, 1);
+}
+
+/* The page's window: a child of the main one (Wimp_OpenWindow's nested
+ * form, R2 "TASK", R3 the parent, alignment 0, as the WaylandServer opens a
+ * subsurface: c.server open_child) covering the page's part of it, between
+ * the toolbar and the status line, white where the buffer does not reach.
+ * Placed again whenever the main window's outline or offsets change. */
+static void page_create(void)
+{
+  int wb[23];
+  memset(wb, 0, sizeof wb);
+  wb[6] = -1;
+  wb[7] = (int)(0x80000000u | 0x10u);               /* new format; the Wimp redraws it (auto-redraw) */
+  unsigned char *c = (unsigned char *)&wb[8];
+  c[0] = 0xFF; c[1] = 2; c[2] = 7; c[3] = 0;        /* no title; work area white */
+  c[4] = 3; c[5] = 1; c[6] = 12;
+  wb[10] = 0; wb[11] = -8192; wb[12] = 8192; wb[13] = 0;
+  wb[16] = 1;
+  wb[18] = -1; wb[19] = -1;
+  long handle = 0;
+  if (_swix(Wimp_CreateWindow, _IN(1) | _OUT(0), wb, &handle) == NULL) page_win = (int)handle;
+}
+
+static void page_place(void)
+{
+  static int was[7];
+  int state[9] = { win };
+  if (page_win < 0 || _swix(Wimp_GetWindowState, _IN(1), state)) return;
+  if (!(state[8] & (1 << 16))) { was[0] = 0; return; }   /* not open: opened with it */
+  int now[7] = { 1, state[1], state[2], state[3], state[4], TOOLBAR_H, STATUS_LINE };
+  if (!memcmp(now, was, sizeof now)) return;
+  memcpy(was, now, sizeof was);
+  int block[8] = { page_win, state[1], state[2] + STATUS_LINE, state[3], state[4] - TOOLBAR_H, 0, 0, -1 };
+  if (block[4] < block[2]) block[4] = block[2];
+  _swix(Wimp_OpenWindow, _INR(1, 4), block, 0x4B534154L, (long)win, 0L);
+}
+
+/* Wimp_Poll 64 for the page: the Wimp has done with a buffer, and the
+ * pointer and the wheel over it (no Mouse_Click comes for the buffer) */
+static void open_menu(int x, int y, int bar);
+static void wheel(int dx, int dy);
+static void mouse(int kind, int x, int y, int button, int buttons);
+static void surface_event(const int *b)
+{
+  int ev = b[1];
+  if (ev == 2) { if (b[2] == surface_wait) surface_done(); return; }
+  if (b[0] != page_win) return;
+  int px = b[2] >> 8, py = b[3] >> 8;
+  switch (ev) {
+  case 3: pointer_in_window = 1; /* fall through */
+  case 5:
+    if (px == last_mx && py == last_my) break;
+    last_mx = px; last_my = py;
+    mouse(0, px, py, 0, 0);
+    break;
+  case 6: {
+    px = b[5] >> 8; py = b[6] >> 8;
+    if (b[2] == 0x112) {
+      if (b[3]) { int p[5]; if (_swix(Wimp_GetPointerInfo, _IN(1), p) == NULL) open_menu(p[0], p[1], 0); }
+      break;
+    }
+    int lb = b[2] == 0x111 ? MB_SECONDARY : MB_PRIMARY;
+    if (b[3]) {
+      /* the caret into the page, invisible, so that keys come here */
+      _swix(Wimp_SetCaretPosition, _INR(0, 5), (long)win, -1L, 0L, 0L, 1L << 25, 0L);
+      has_caret_in_page = 1;
+      mouse(0, px, py, 0, 0);
+      mouse(1, px, py, lb, lb);
+    } else {
+      mouse(2, px, py, lb, 0);
+    }
+    break;
+  }
+  case 8: wheel(b[2] * 60, -b[3] * 60); break;   /* 60 page pixels a notch, as scroll's */
+  default: break;
+  }
+}
+
 /* What shows beyond the last frame while a window grows, before the
  * engine paints the new size: white, the canvas a page has by default.
  * twebgui took the frame's bottom right pixel, which on the BBC's front
@@ -503,6 +724,10 @@ static void redraw(int *block)
     if (cy0 < floor_y) {
       cy0 = floor_y;
       if (cy0 >= cy1) { _swix(Wimp_GetRectangle, _IN(1) | _OUT(0), block, &more); continue; }
+    }
+    if (page_win >= 0) {                            /* the page is its own window's */
+      _swix(Wimp_GetRectangle, _IN(1) | _OUT(0), block, &more);
+      continue;
     }
     if (area && page_w > 0) {
       int *spr = (int *)((char *)area + area[2]);
@@ -578,7 +803,8 @@ static int to_page(int sx, int sy, int *px, int *py);
 static void pointer_where(void)
 {
   int p[5], px, py;
-  pointer_over_page = pointer_in_window && _swix(Wimp_GetPointerInfo, _IN(1), p) == NULL && p[3] == win &&
+  pointer_over_page = pointer_in_window && _swix(Wimp_GetPointerInfo, _IN(1), p) == NULL &&
+                      (p[3] == win || (page_win >= 0 && p[3] == page_win)) &&
                       p[4] == -1 && to_page(p[0], p[1], &px, &py);
   set_pointer();
 }
@@ -593,6 +819,7 @@ static void message(uint32_t type, const unsigned char *p, uint32_t len)
   size_t n = len < sizeof text - 1 ? len : sizeof text - 1;
   switch (type) {
   case M_FRAME: got_frame(p, len); break;
+  case M_SHMFRAME: got_shm_frame(p, len); break;
   case M_URL: memcpy(text, p, n); text[n] = 0; snprintf(shown_url, sizeof shown_url, "%s", text); set_url(text); bars_security(text); break;
   case M_TITLE: {
     /* UTF-8 from the engine; the title bar is Latin-1 */
@@ -638,6 +865,46 @@ static void message(uint32_t type, const unsigned char *p, uint32_t len)
   }
 }
 
+/* The reader thread: wakes the task when the socket has something, then
+ * waits for the task to have read it (engine_done).  It ends when the
+ * socket does. */
+static void engine_reader(void *arg)
+{
+  int fd = (int)(intptr_t)arg;
+  for (;;) {
+    struct pollfd p = { fd, POLLIN, 0 };
+    int r = poll(&p, 1, -1);
+    if (r < 0 && errno == EINTR) continue;
+    osmutex_lock(&engine_lock);
+    engine_word = 1;
+    osmutex_unlock(&engine_lock);
+    int block[64] = { 0 };
+    _swix(Wimp_SendMessage, _INR(0, 2), 13L, block, task);
+    if (r < 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return;
+    osmutex_lock(&engine_lock);
+    while (engine_word) oscond_wait(&engine_read, &engine_lock, 1000000000LL);
+    osmutex_unlock(&engine_lock);
+  }
+}
+
+static void start_engine_reader(void)
+{
+  static osthread_t reader;
+  osthread_attr_t attr = OSTHREAD_ATTR_DEFAULT;
+  attr.detached = true;
+  attr.name = "Web engine reader";
+  if (sock >= 0) osthread_create(&reader, &attr, engine_reader, (void *)(intptr_t)sock);
+}
+
+/* The task has read the socket: the reader may wait on it again */
+static void engine_done(void)
+{
+  osmutex_lock(&engine_lock);
+  engine_word = 0;
+  oscond_signal(&engine_read);
+  osmutex_unlock(&engine_lock);
+}
+
 static void read_engine(void)
 {
   for (;;) {
@@ -647,7 +914,25 @@ static void read_engine(void)
       if (!b) return;
       in_buf = b; in_room = room;
     }
-    ssize_t n = read(sock, in_buf + in_len, in_room - in_len);
+    struct iovec iov = { in_buf + in_len, in_room - in_len };
+    union { struct cmsghdr align; char b[CMSG_SPACE(sizeof(int) * 4)]; } control;
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    mh.msg_iov = &iov; mh.msg_iovlen = 1;
+    mh.msg_control = control.b; mh.msg_controllen = sizeof control.b;
+    ssize_t n = recvmsg(sock, &mh, 0);
+    if (n > 0) {
+      for (struct cmsghdr *c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+        int k = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < k; i++) {
+          int fd;
+          memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd);
+          if (in_fd_count < (int)(sizeof in_fds / sizeof in_fds[0])) in_fds[in_fd_count++] = fd;
+          else close(fd);
+        }
+      }
+    }
     if (n < 0) {
       if (errno == EINTR) continue;
       if (errno != EAGAIN) engine_stopped();
@@ -773,6 +1058,9 @@ static void start_engine(const char *dir, const char *url)
   fcntl(sock, F_SETFL, O_NONBLOCK);
   fcntl(sock, F_SETFD, FD_CLOEXEC);
   set_title("starting...");
+  int32_t features[1] = { 1 };                  /* shared frames (ShmFrame) */
+  if (frames != FRAMES_PIXELS) send_words(M_FEATURES, features, 1);
+  start_engine_reader();
 }
 
 /* --- input ------------------------------------------------------------ */
@@ -1117,7 +1405,7 @@ static void key(const int *b)
 static void wheel(int dx, int dy)
 {
   int px = want_w / 2, py = want_h / 2, p[5];
-  if (_swix(Wimp_GetPointerInfo, _IN(1), p) == NULL && p[3] == win)
+  if (_swix(Wimp_GetPointerInfo, _IN(1), p) == NULL && (p[3] == win || (page_win >= 0 && p[3] == page_win)))
     (void)to_page(p[0], p[1], &px, &py);
   int32_t m[4] = { px, py, dx, dy };
   send_words(M_WHEEL, m, 4);
@@ -1147,7 +1435,7 @@ static void pointer_moved(void)
 {
   int p[5];
   pointer_where();                            /* twebgui: the shape only over the page */
-  if (_swix(Wimp_GetPointerInfo, _IN(1), p) || p[3] != win) return;
+  if (_swix(Wimp_GetPointerInfo, _IN(1), p) || p[3] != win) return;   /* the page's own window: surface_event */
   int px, py;
   if (!to_page(p[0], p[1], &px, &py)) return;
   if (px == last_mx && py == last_my) return;
@@ -1241,6 +1529,18 @@ int main(int argc, char **argv)
   }
   snprintf(url_text, sizeof url_text, "%.1000s", url);
   create_window();
+  {
+    char v[16] = "";
+    long n = 0;
+    if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), "Web$Frames", v, (long)sizeof v - 1, 0L, 3L, &n) == NULL) v[n] = 0;
+    long version = 0, formats = 0;
+    if (!strcasecmp(v, "Pixels")) frames = FRAMES_PIXELS;
+    else if (!strcasecmp(v, "Shared")) frames = FRAMES_SHARED;
+    else if (_swix(Wimp_Extend, _INR(0, 1) | _OUTR(0, 1), 65L, 0L, &version, &formats) || version < 1 || !(formats & 1))
+      frames = FRAMES_SHARED;
+    if (frames == FRAMES_SURFACE) page_create();
+    if (page_win < 0 && frames == FRAMES_SURFACE) frames = FRAMES_SHARED;
+  }
   if (!is_child) create_bar_icon();
   menus_init("<Web$Dir>");                     /* twebgui hook: Templates for the menus */
   help_init();
@@ -1258,7 +1558,11 @@ int main(int argc, char **argv)
   for (;;) {
     long reason = 0, now = 0;
     _swix(OS_ReadMonotonicTime, _OUT(0), &now);
-    _swix(Wimp_PollIdle, _INR(0, 2) | _OUT(0), 0L, block, now + 2, &reason);
+    /* Null events while the pointer is over the page (its movement goes
+     * to the engine) or a resize waits to be sent; otherwise seldom: the
+     * engine's messages wake the task themselves (engine_reader). */
+    long idle = pointer_in_window || resize_pending || surface_wait ? 2 : 25;
+    _swix(Wimp_PollIdle, _INR(0, 3) | _OUT(0), (long)(1u << 22), block, now + idle, &engine_word, &reason);
     quiet_port();
     switch (reason) {
     case 0: pointer_moved(); find_idle(); choices_watch(); break;
@@ -1286,8 +1590,12 @@ int main(int argc, char **argv)
     case 10: scroll(block); break;
     case 12: has_caret_in_page = 0; break;
     case 17: case 18: case 19: user_message((int)reason, block); break;
+    case 64: surface_event(block); break;
     default: break;
     }
+    page_place();
+    if (surface_wait && now - surface_wait_since > 10) surface_done();   /* the Wimp kept it: shown where it is */
     if (sock >= 0) { send_resize(0); read_engine(); }
+    if (engine_word) engine_done();
   }
 }
