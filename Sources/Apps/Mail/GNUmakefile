@@ -31,10 +31,12 @@ WORK    := work
 OBJ     := $(WORK)/o
 APP     := $(WORK)/!Mail
 CFG     := ../../SystemRes/DesktopBoot/Configure
-SOURCES := main imap mime ical caldav calnet
+# c.calevent is part B's event window; c.calevent_stub stands in until it is here
+CALEVENT := $(if $(wildcard c/calevent),calevent,calevent_stub)
+SOURCES := main imap mime ical caldav calnet calview $(CALEVENT)
 CFG_SOURCES := plugin uikit uipage
 OBJECTS := $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES) $(CFG_SOURCES)))
-HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/ical.h $(OBJ)/inc/caldav.h $(OBJ)/inc/calnet.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
+HEADERS := $(OBJ)/inc/imap.h $(OBJ)/inc/mime.h $(OBJ)/inc/ical.h $(OBJ)/inc/caldav.h $(OBJ)/inc/calnet.h $(OBJ)/inc/calview.h $(OBJ)/inc/calevent.h $(OBJ)/inc/plugin.h $(OBJ)/inc/uipage.h
 
 .PHONY: all clean test mock caltest calmock
 .SECONDARY:
