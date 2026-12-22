@@ -182,10 +182,17 @@ static void test_show(void)
   check(R(VOP_BIG, VOP_WIN0_DSP_INFO) == (1919u | (1079u << 16)), "show: DSP_INFO");
   check(R(VOP_BIG, VOP_WIN0_DSP_ST) == (80u | (21u << 16)), "show: DSP_ST full screen");
   check(R(VOP_BIG, VOP_REG_CFG_DONE) == 1u, "show: CFG_DONE");
+  check(((ctrl >> 5) & 7u) == 4u, "show: line buffer LB_RGB_1920X5 for 1920");
+  /* A VOP just set up from reset reads its reset WIN0_CTRL0 (line buffer
+   * LB_RGB_3840X2): the mode is set by the width, not kept from the read. */
+  W(VOP_BIG, VOP_WIN0_CTRL0, 0x3A000040u);
+  check(vop_show(vop(VOP_BIG), &f, 1920, 1080, 32, 7680, 0xE8000000u), "show: over the reset value");
+  check(((R(VOP_BIG, VOP_WIN0_CTRL0) >> 5) & 7u) == 4u, "show: line buffer set, not the reset value kept");
 
   check(vop_show(vop(VOP_BIG), &f, 1280, 720, 16, 2560, 0xE8000000u), "show: 1280 x 720 x 16");
   ctrl = R(VOP_BIG, VOP_WIN0_CTRL0);
   check(((ctrl >> 1) & 7u) == VOP_FORMAT_RGB565, "show: RGB565");
+  check(((ctrl >> 5) & 7u) == 5u, "show: line buffer LB_RGB_1280X8 for 1280");
   check((R(VOP_BIG, VOP_WIN0_VIR) & 0x3FFFu) == 640u, "show: VIR 640 words");
   check(R(VOP_BIG, VOP_WIN0_ACT_INFO) == (1279u | (719u << 16)), "show: ACT_INFO 1280 x 720");
   check(R(VOP_BIG, VOP_WIN0_DSP_ST) == ((80u + 320u) | ((21u + 180u) << 16)), "show: centred");
