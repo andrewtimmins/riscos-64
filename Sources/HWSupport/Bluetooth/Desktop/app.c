@@ -140,10 +140,24 @@ static bool read_var(const char *name, char *out, size_t size)
   if (_swix(OS_ReadVarVal, _INR(0, 4) | _OUT(2), name, out, (long)size - 1, 0L, 3L, &n) != NULL || n <= 0)
     return false;
   out[n] = 0;
-  return true;
+  while (n > 0 && out[n - 1] == ' ')
+    out[--n] = 0;                           /* a *Set from a script may leave a space */
+  return n > 0;
 }
 
 static bool pretending(void) { return pretend[0] != 0; }
+
+/* The dot between the parts of a detail line, spaced: from the Messages
+ * (Dot), which MessageTrans gives in the desktop's alphabet; a literal
+ * here is UTF-8 and showed as two characters in Latin-1. */
+static const char *dot(void)
+{
+  static char d[16];
+
+  if (d[0] == 0)
+    snprintf(d, sizeof d, " %s ", text_of("Dot"));
+  return d;
+}
 
 /* --- what a device is ------------------------------------------------------------ */
 
@@ -262,7 +276,10 @@ static void uses_of(const raw_t *r, kind_t k, char *out, size_t size)
 
   out[0] = 0;
   if (pretending()) {
-    snprintf(out, size, "%s", k == K_AUDIO ? "audio · LDAC" : k == K_PHONE ? text_of("UCalls") : "");
+    if (k == K_AUDIO)
+      snprintf(out, size, "%s%sLDAC", text_of("UAudio"), dot());
+    else
+      snprintf(out, size, "%s", k == K_PHONE ? text_of("UCalls") : "");
     return;
   }
   if (_swix(Bluetooth_Roles, _IN(0) | _OUT(0), r->addr, &offers) != NULL)
@@ -272,7 +289,7 @@ static void uses_of(const raw_t *r, kind_t k, char *out, size_t size)
   else if ((offers & 32) != 0 || k == K_AUDIO) {
     if (_swix(Bluetooth_Audio, _INR(0, 1) | _OUT(0), 3L, sink, &codec) == NULL && codec > 0 && codec <= 5 &&
         memcmp(sink, r->addr, 6) == 0)
-      snprintf(out, size, "%s · %s", text_of("UAudio"), codecs[codec]);
+      snprintf(out, size, "%s%s%s", text_of("UAudio"), dot(), codecs[codec]);
     else
       snprintf(out, size, "%s", text_of("UAudio"));
   } else if ((offers & 4) != 0)
@@ -340,8 +357,8 @@ static void add_dev(const raw_t *r, int where)
     uses_of(r, k, use, sizeof use);
     if (r->battery & 0x80u)
       snprintf(bat, sizeof bat, text_of("Battery"), (unsigned)(r->battery & 0x7Fu));
-    snprintf(d->detail, sizeof d->detail, "%s%s%s%s%s", text_of("Connected"), bat[0] ? " · " : "", bat,
-             use[0] ? " · " : "", use);
+    snprintf(d->detail, sizeof d->detail, "%s%s%s%s%s", text_of("Connected"), bat[0] ? dot() : "", bat,
+             use[0] ? dot() : "", use);
     return;
   }
   st[0] = 0;
@@ -356,7 +373,7 @@ static void add_dev(const raw_t *r, int where)
       snprintf(st, sizeof st, "%s", text_of((r->kept & 1u) ? "DPairedU" : "DPaired"));
     break;
   }
-  snprintf(d->detail, sizeof d->detail, "%s%s%s", text_of(kind_word[k]), st[0] ? " · " : "", st);
+  snprintf(d->detail, sizeof d->detail, "%s%s%s", text_of(kind_word[k]), st[0] ? dot() : "", st);
 }
 
 static const bp_dev_t *dev_by_addr(const uint8_t a[6])
