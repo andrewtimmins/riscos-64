@@ -22,6 +22,8 @@
 
 #include "clock.h"
 #include "deadline.h"
+#include "hal.h"
+#include "halapi.h"
 #include "hotplug.h"
 #include "debug.h"
 #include "tasktimers.h"
@@ -64,36 +66,205 @@ static thread_t  *sleepers;              /* soonest first */
  * of higher capacity than another to do anything. */
 static unsigned capacity[CPU_MAX];
 static unsigned capacity_max = 1;
+static bool     capacity_mixed;          /* not every CPU the same */
+/* Placement by load on (*SchedInfo On or Off, for a before and after on
+ * one boot): off, as before 22/12/2026. */
+static bool     load_aware = true;
+#define LOAD_AWARE (capacity_mixed && load_aware)
+
+/* Placement by load (22/12/2026, !Web on the Pinebook Pro: its renderer,
+ * CPU-bound at a whole CPU, woke wherever its waker ran and spent much
+ * of its time on the A53s, never running the 10 ms without a break that
+ * the misfit move wants).  Each thread's recent share of a CPU
+ * (thread_t util, 0 to UTIL_ONE) is sampled as it wakes and at its CPU's
+ * ticks, at most every UTIL_SAMPLE_MS, and decays over UTIL_DECAY_MS: a
+ * sample a whole UTIL_DECAY_MS long replaces the average, a shorter one
+ * moves it in proportion.  A thread at UTIL_BUSY or more is busy: it
+ * wakes on its last CPU if that is big and free for it, else on an idle
+ * big one, else stays where it last ran if that is big; and on a small
+ * CPU it is a misfit after 1 ms, not 10.  A light thread woken by a big
+ * CPU goes to an idle small one if there is one, so the big ones stay
+ * free for the busy.  Only where capacity_mixed: on a Pi none of it runs,
+ * not even the sample. */
+#define UTIL_ONE       1024u
+#define UTIL_BUSY      512u
+#define UTIL_SAMPLE_MS 4u
+#define UTIL_DECAY_MS  32u
+#define UTIL_MARGIN    256u              /* busier by this much to take a big CPU's turn */
+#define MOVE_GAP_MS    20u               /* a thread moved for capacity stays this long */
+
+volatile uint64_t sched_big_wakes, sched_little_wakes;
+
+static void util_sample(thread_t *t, uint64_t now, bool running)
+{
+  uint64_t ms = timer_frequency() / 1000u, ran, period, frac, weight;
+
+  ran = t->cpu_ticks;
+  if (running && t->ran_since != 0 && now > t->ran_since)
+    ran += now - t->ran_since;
+  if (t->util_at == 0 || now < t->util_at || ran < t->util_ran) {
+    t->util_at = now;
+    t->util_ran = ran;
+    return;
+  }
+  period = now - t->util_at;
+  if (ms == 0 || period < ms * UTIL_SAMPLE_MS)
+    return;
+  frac = ran - t->util_ran >= period ? UTIL_ONE : (ran - t->util_ran) * UTIL_ONE / period;
+  weight = period >= ms * UTIL_DECAY_MS ? UTIL_ONE : period * UTIL_ONE / (ms * UTIL_DECAY_MS);
+  t->util = (uint32_t)(((uint64_t)t->util * (UTIL_ONE - weight) + frac * weight) / UTIL_ONE);
+  t->util_at = now;
+  t->util_ran = ran;
+}
 
 /* A thread that has run this long without a break on a CPU of lower
  * capacity, while one of higher capacity is idle, moves there at the next
  * tick (Linux's "misfit" task, much simplified). */
 #define MISFIT_MS 10u
 
+void sched_load_aware(bool on)
+{
+  load_aware = on;
+}
+
+bool sched_load_aware_on(void)
+{
+  return load_aware;
+}
+
+bool sched_capacity_mixed(void)
+{
+  return capacity_mixed;
+}
+
+unsigned sched_capacity_biggest(void)
+{
+  return capacity_max;
+}
+
 unsigned sched_capacity(unsigned n)
 {
   return n < CPU_MAX && capacity[n] != 0 ? capacity[n] : 1u;
 }
 
-static unsigned core_capacity(void)
+/* Each core type's speed, measured (22/12/2026): the first CPU of each
+ * type to start runs CAL_ROUNDS of a small integer mix (multiplies,
+ * shifts, a data-dependent branch, a 4 KB table), three times, and the
+ * fastest is its rate, in rounds a millisecond at the clock it had then.
+ * A guess of 1 for an A53 and 2 for an A72 was half what the Pinebook Pro
+ * does.  sched_clocks_changed scales each CPU's by its cluster's clock
+ * now against the clock at the measurement, so a big cluster held at
+ * 408 MHz counts as less than a little one at 1.4 GHz. */
+#define CAL_ROUNDS 4096u
+#define CORE_TYPES 4u
+
+static struct {
+  uint32_t midr;                           /* implementer, part and variant: 0 free */
+  uint32_t rate;                           /* rounds a millisecond, measured */
+  uint32_t khz;                            /* its cluster's clock then, once known */
+} core_types[CORE_TYPES];
+static uint8_t  core_type_of[CPU_MAX];
+static uint32_t cal_table[1024];
+
+static uint64_t __attribute__((noinline)) cal_mix(unsigned rounds)
 {
-  uint64_t midr;
-  unsigned part;
+  uint64_t a = 0x9E3779B97F4A7C15ull, b = 1, c = 2, d = 3;
+
+  for (unsigned i = 0; i < rounds; i++) {
+    a = a * 6364136223846793005ull + b;
+    b ^= a >> 17;
+    if ((a >> 40) & 1u)
+      c += b ^ cal_table[(a >> 22) & 1023u];
+    else
+      d = (d << 7 | d >> 57) ^ c;
+    cal_table[(b >> 13) & 1023u] = (uint32_t)(c + d);
+  }
+  return a ^ b ^ c ^ d;
+}
+
+static unsigned core_capacity(unsigned n)
+{
+  uint64_t midr, best = UINT64_MAX, f = timer_frequency();
+  uint32_t key;
+  unsigned type = CORE_TYPES;
 
   __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
-  part = (unsigned)(midr >> 4) & 0xFFFu;
-  if (((midr >> 24) & 0xFFu) != 0x41u)       /* not Arm's own design */
-    return 1u;
-  switch (part) {
-    case 0xD07:                              /* Cortex-A57 */
-    case 0xD08:                              /* Cortex-A72 */
-    case 0xD09:                              /* Cortex-A73 */
-    case 0xD0A:                              /* Cortex-A75 */
-    case 0xD0B:                              /* Cortex-A76 */
-      return 2u;
-    default:
+  key = (uint32_t)(midr & 0xFFF0FFF0u) | 1u;   /* revision and architecture out; never 0 */
+  for (unsigned i = 0; i < CORE_TYPES; i++)
+    if (core_types[i].midr == key) {
+      type = i;
+      break;
+    }
+  if (type == CORE_TYPES) {
+    volatile uint64_t sink;
+
+    (void)cal_mix(CAL_ROUNDS);                 /* the caches and the table warm */
+    for (int r = 0; r < 3; r++) {
+      uint64_t t0, t1;
+
+      __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t0) : : "memory");
+      sink = cal_mix(CAL_ROUNDS);
+      __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t1) : : "memory");
+      if (t1 > t0 && t1 - t0 < best)
+        best = t1 - t0;
+    }
+    (void)sink;
+    for (unsigned i = 0; i < CORE_TYPES && type == CORE_TYPES; i++)
+      if (__atomic_load_n(&core_types[i].midr, __ATOMIC_ACQUIRE) == 0) {
+        core_types[i].rate = best != UINT64_MAX && best != 0 && f != 0
+                                 ? (uint32_t)((uint64_t)CAL_ROUNDS * f / 1000u / best)
+                                 : 1u;
+        if (core_types[i].rate == 0)
+          core_types[i].rate = 1;
+        __atomic_store_n(&core_types[i].midr, key, __ATOMIC_RELEASE);
+        type = i;
+      }
+    if (type == CORE_TYPES)
       return 1u;
   }
+  if (n < CPU_MAX)
+    core_type_of[n] = (uint8_t)type;
+  return core_types[type].rate;
+}
+
+static void capacity_max_again(void)
+{
+  unsigned most = 1;
+
+  for (unsigned n = 0; n < CPU_MAX; n++)
+    if (capacity[n] > most)
+      most = capacity[n];
+  __atomic_store_n(&capacity_max, most, __ATOMIC_RELAXED);
+}
+
+void sched_clocks_changed(void)
+{
+  static hal_cpuperf_cluster_t info;
+  unsigned clusters;
+
+  if (!capacity_mixed)
+    return;
+  clusters = (unsigned)hal_cpuperf(HAL_CPUPERF_CLUSTERS, 0, 0);
+  for (unsigned cl = 0; cl < clusters && cl < 8u; cl++) {
+    uint32_t khz = (uint32_t)hal_cpuperf(HAL_CPUPERF_RATE, cl, 0);
+
+    info.size = sizeof info;
+    if (khz == 0 || hal_cpuperf(HAL_CPUPERF_CLUSTER_INFO, cl, (uintptr_t)&info) != 1)
+      continue;
+    for (unsigned n = 0; n < CPU_MAX && n < 32u; n++) {
+      unsigned type;
+
+      if ((info.cpus & (1u << n)) == 0 || capacity[n] == 0)
+        continue;
+      type = core_type_of[n];
+      if (core_types[type].khz == 0)
+        core_types[type].khz = khz;            /* the clock it was measured at */
+      capacity[n] = (unsigned)((uint64_t)core_types[type].rate * khz / core_types[type].khz);
+      if (capacity[n] == 0)
+        capacity[n] = 1;
+    }
+  }
+  capacity_max_again();
 }
 
 /* s.user */
@@ -191,7 +362,8 @@ static thread_t *take_below(runqueue_t *q, thread_t *except, int stealing, int t
 static bool takeable(const thread_t *t, const thread_t *except, int stealing)
 {
   return !((__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) && t != except) ||
-           (stealing && t->affinity != THREAD_ANY_CPU));
+           (stealing && t->affinity != THREAD_ANY_CPU) ||
+           (stealing == 2 && t->util >= UTIL_BUSY));
 }
 
 /* The first that may be taken, at a level from top down to above floor. */
@@ -261,6 +433,60 @@ static int running_level(unsigned n)
   return now == NULL || now == c->idle ? -1 : (int)now->priority;
 }
 
+static int running_level(unsigned n);
+
+/* An idle online CPU of the biggest capacity (big) or the smallest, other
+ * than skip, or CPU_MAX.  A hint, as running_level. */
+static unsigned idle_of(bool big, unsigned skip)
+{
+  unsigned best = CPU_MAX;
+
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    if (n == skip || !cpu_block(n)->online || queues[n].closed || running_level(n) >= 0)
+      continue;
+    if (best == CPU_MAX || (big ? sched_capacity(n) > sched_capacity(best)
+                                : sched_capacity(n) < sched_capacity(best)))
+      best = n;
+  }
+  return best;
+}
+
+/* Where a thread free to run anywhere goes as it wakes, woken by CPU self
+ * (only where capacity_mixed; else self, as ever). */
+static int wake_cpu(thread_t *t, unsigned self)
+{
+  int      last = t->cpu;
+  bool     last_ok = last >= 0 && last < CPU_MAX && cpu_block((unsigned)last)->online &&
+                     !queues[last].closed;
+  unsigned to;
+
+  if (t->util >= UTIL_BUSY) {
+    if (last_ok && sched_capacity((unsigned)last) == capacity_max &&
+        running_level((unsigned)last) < (int)t->priority)
+      return last;                          /* its own big CPU, free for it */
+    to = idle_of(true, CPU_MAX);
+    if (to != CPU_MAX && sched_capacity(to) == capacity_max) {
+      if ((int)to != last)
+        __atomic_add_fetch(&sched_big_wakes, 1, __ATOMIC_RELAXED);
+      return (int)to;
+    }
+    if (last_ok && sched_capacity((unsigned)last) == capacity_max)
+      return last;                          /* every big one busy: back to its own */
+    return (int)self;
+  }
+  if (sched_capacity(self) == capacity_max) {
+    if (last_ok && sched_capacity((unsigned)last) < capacity_max &&
+        running_level((unsigned)last) < 0)
+      return last;                          /* its own small CPU, idle */
+    to = idle_of(false, CPU_MAX);
+    if (to != CPU_MAX && sched_capacity(to) < capacity_max) {
+      __atomic_add_fetch(&sched_little_wakes, 1, __ATOMIC_RELAXED);
+      return (int)to;
+    }
+  }
+  return (int)self;
+}
+
 /* POSIX's SCHED_FIFO and SCHED_RR on more than one CPU, as Linux's
  * real-time classes: a ready thread that may run anywhere does not wait
  * while some CPU runs a lower-priority one.  Linux keeps it so by pushing
@@ -273,7 +499,7 @@ static int running_level(unsigned n)
  * waited while a lower one ran on another (pthread_create 1-6 on the Pi
  * 3B+, 17/11/2026: two of the four higher threads shared one CPU while the
  * creator ran on another, in 7 runs of 30). */
-static void push_to_lowest(int level, unsigned skip)
+static void push_to_lowest(int level, unsigned skip, bool big)
 {
   unsigned self = cpu_self()->number, to = CPU_MAX;
   int      lowest = level;
@@ -284,7 +510,8 @@ static void push_to_lowest(int level, unsigned skip)
       continue;
     at = running_level(n);
     if (at < lowest || (at == lowest && to != CPU_MAX &&
-                        sched_capacity(n) > sched_capacity(to))) {
+                        (big ? sched_capacity(n) > sched_capacity(to)
+                             : sched_capacity(n) < sched_capacity(to)))) {
       lowest = at;
       to = n;
     }
@@ -324,8 +551,20 @@ static thread_t *pull(unsigned me, int floor)
     if (from == CPU_MAX)
       return NULL;
     tried[from] = 1;
-    state = spinlock_acquire(&queues[from].lock);
-    t = take_between(&queues[from], NULL, 1, THREAD_PRIORITIES - 1, floor);
+    /* A smaller CPU leaves a busy thread queued on a bigger one that runs
+     * a light one: the busy one has that CPU at its next turn, and the
+     * light one comes here instead (sched_finish's push_to_lowest). */
+    {
+      const thread_t *there = cpu_block(from)->current;
+      int             how = LOAD_AWARE && sched_capacity(me) < sched_capacity(from) &&
+                                    there != NULL && there != cpu_block(from)->idle &&
+                                    there->util < UTIL_BUSY
+                                ? 2
+                                : 1;
+
+      state = spinlock_acquire(&queues[from].lock);
+      t = take_between(&queues[from], NULL, how, THREAD_PRIORITIES - 1, floor);
+    }
     spinlock_release(&queues[from].lock, state);
     if (t != NULL)
       return t;
@@ -377,7 +616,7 @@ void sched_enqueue(thread_t *t)
     if (outranks(t, (unsigned)cpu))
       ipi_send((unsigned)cpu);
     else if (t->affinity == THREAD_ANY_CPU)
-      push_to_lowest((int)t->priority, (unsigned)cpu);
+      push_to_lowest((int)t->priority, (unsigned)cpu, !LOAD_AWARE || t->util >= UTIL_BUSY);
   } else if (outranks(t, self)) {
     /* Here, and it outranks what runs here: at once, not at the next
      * interrupt (a thread made or woken by a SWI, at the SWI's return,
@@ -387,7 +626,7 @@ void sched_enqueue(thread_t *t)
   } else if (t->affinity == THREAD_ANY_CPU) {
     /* Not now here: a CPU running something lower (an idle one first)
      * takes it from here. */
-    push_to_lowest((int)t->priority, self);
+    push_to_lowest((int)t->priority, self, !LOAD_AWARE || t->util >= UTIL_BUSY);
   }
 }
 
@@ -415,8 +654,13 @@ void sched_wake(thread_t *t)
     __atomic_add_fetch(&sched_stray_wakes, 1, __ATOMIC_RELAXED);
     return;
   }
-  if (t->affinity == THREAD_ANY_CPU)
-    t->cpu = (int)c->number;
+  if (t->affinity == THREAD_ANY_CPU) {
+    if (LOAD_AWARE) {
+      util_sample(t, timer_count(), false);
+      t->cpu = wake_cpu(t, c->number);
+    } else
+      t->cpu = (int)c->number;
+  }
   sched_enqueue(t);
   if (t->cpu == (int)c->number && c->current != NULL &&
       (c->current == c->idle || t->priority > c->current->priority))
@@ -439,18 +683,40 @@ void sched_block(void)
 
 /* An idle online CPU of higher capacity than this one (capacity), or
  * CPU_MAX: where a misfit thread here should go.  A hint, as
- * running_level. */
-static unsigned bigger_idle(unsigned self)
+ * running_level.  For a busy thread t (util_sample), failing an idle one,
+ * the bigger CPU running the lightest thread, at t's level or below and
+ * UTIL_MARGIN lighter than t: t takes its turn there, and the light one
+ * comes to a smaller CPU (pull, sched_finish), Linux's active balance
+ * much simplified. */
+static unsigned bigger_idle(unsigned self, const thread_t *t)
 {
-  unsigned mine = sched_capacity(self), best = CPU_MAX;
+  unsigned mine = sched_capacity(self), best = CPU_MAX, lightest = UTIL_ONE + 1;
 
   if (mine >= capacity_max)
     return CPU_MAX;
   for (unsigned n = 0; n < CPU_MAX; n++) {
-    if (n == self || !cpu_block(n)->online || running_level(n) >= 0)
+    if (n == self || !cpu_block(n)->online || running_level(n) >= 0 || queues[n].closed)
       continue;
     if (sched_capacity(n) > mine && (best == CPU_MAX || sched_capacity(n) > sched_capacity(best)))
       best = n;
+  }
+  if (best != CPU_MAX || t == NULL || t->util < UTIL_BUSY || !LOAD_AWARE)
+    return best;
+  for (unsigned n = 0; n < CPU_MAX; n++) {
+    const thread_t *there;
+
+    if (n == self || !cpu_block(n)->online || queues[n].closed || sched_capacity(n) <= mine)
+      continue;
+    there = cpu_block(n)->current;
+    if (there == NULL || there == cpu_block(n)->idle || there->priority > t->priority ||
+        there->affinity != THREAD_ANY_CPU || there->util + UTIL_MARGIN > t->util ||
+        queues[n].levels != 0)
+      continue;
+    if (best == CPU_MAX || there->util < lightest ||
+        (there->util == lightest && sched_capacity(n) > sched_capacity(best))) {
+      best = n;
+      lightest = there->util;
+    }
   }
   return best;
 }
@@ -579,9 +845,13 @@ void schedule(void)
    * away from it (takeable, on_cpu); sched_finish tells it again then. */
   if (next == prev && prev != c->idle && prev->affinity == THREAD_ANY_CPU &&
       capacity_max > sched_capacity(c->number)) {
-    uint64_t ran = timer_count() - prev->ran_since;
-    uint64_t limit = timer_frequency() / 1000u * MISFIT_MS;
-    unsigned to = limit != 0 && ran >= limit ? bigger_idle(c->number) : CPU_MAX;
+    uint64_t now = timer_count(), ms = timer_frequency() / 1000u;
+    uint64_t ran = now - prev->ran_since;
+    uint64_t limit = ms * (LOAD_AWARE && prev->util >= UTIL_BUSY ? 1u : MISFIT_MS);
+    unsigned to = limit != 0 && ran >= limit &&
+                          (prev->moved_at == 0 || now - prev->moved_at >= ms * MOVE_GAP_MS)
+                      ? bigger_idle(c->number, prev)
+                      : CPU_MAX;
 
     if (to != CPU_MAX) {
       runqueue_t *bq = &queues[to];
@@ -589,6 +859,7 @@ void schedule(void)
 
       prev->state = THREAD_READY;
       prev->cpu = (int)to;
+      prev->moved_at = now;
       bheld = spinlock_acquire(&bq->lock);
       push(bq, prev);
       spinlock_release(&bq->lock, bheld);
@@ -624,8 +895,11 @@ chosen:
      * (sched_cpu_usage) sees all of it or none: no lock, and nothing
      * written that another CPU writes. */
     uint64_t now = timer_count();
-    if (prev->ran_since != 0)
+    if (prev->ran_since != 0) {
       prev->cpu_ticks += now - prev->ran_since;
+      if (capacity_mixed && capacity[c->number] == capacity_max)
+        prev->big_ticks += now - prev->ran_since;   /* its time on the biggest CPUs (*SchedInfo) */
+    }
     prev->ran_since = 0;
     next->ran_since = now;
     __atomic_store_n(&c->usage_seq, c->usage_seq + 1, __ATOMIC_RELAXED);
@@ -730,7 +1004,7 @@ void sched_finish(thread_t *prev)
       level = best_level(q, NULL, 1);
       spinlock_release(&q->lock, held);
       if (level >= 0)
-        push_to_lowest(level, self);
+        push_to_lowest(level, self, true);
     }
   }
 }
@@ -747,6 +1021,9 @@ void sched_tick(void)
    * off early. */
   if (c->current != NULL && c->current != c->idle && c->current->process != NULL)
     tasktimers_charge(c->current);
+  /* Its share of a CPU (util_sample), for placement by load. */
+  if (LOAD_AWARE && c->current != NULL && c->current != c->idle)
+    util_sample(c->current, timer_count(), true);
   /* The real-time limit's count (REALTIME_LIMIT). */
   if (c->current != NULL && c->current->priority >= THREAD_REALTIME_FIRST &&
       c->current->priority <= THREAD_REALTIME_LAST)
@@ -891,7 +1168,7 @@ void sched_set_priority(thread_t *t, unsigned level)
       else
         ipi_send(n);
     } else if (moved && t->affinity == THREAD_ANY_CPU)
-      push_to_lowest((int)level, n);
+      push_to_lowest((int)level, n, true);
   }
   if (!moved)
     t->priority = level;
@@ -946,12 +1223,14 @@ void sched_exit(void)
 void sched_start_cpu(thread_t *current, thread_t *idle)
 {
   cpu_t   *c = cpu_self();
-  unsigned cap = core_capacity();
+  unsigned cap = core_capacity(c->number);
 
   c->current = current;
   c->idle = idle;
   if (c->number < CPU_MAX) {
     capacity[c->number] = cap;
+    if (cap != sched_capacity(0) && c->number != 0)
+      __atomic_store_n(&capacity_mixed, true, __ATOMIC_RELAXED);
     if (cap > __atomic_load_n(&capacity_max, __ATOMIC_RELAXED))
       __atomic_store_n(&capacity_max, cap, __ATOMIC_RELAXED);
   }
