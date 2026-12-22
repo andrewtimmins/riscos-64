@@ -12,21 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# !Web, the native browser (Ladybird's engine; Doc.Plans to follow).  For
-# now its pictures only: the application and file type sprites and the
-# toolbar's (mkres), which Ports.apps.mkappsunix also gives the WebKit
+# !Web, the native browser: a Wimp front end (c.main) in front of Ladybird's
+# engine (the hub and its helpers, built in the Ladybird tree, which it
+# starts with --headless=riscos; LibWebView RiscOSBridgeWebView).  Its
+# pictures are mkres's, which Ports.apps.mkappsunix also gives the WebKit
 # !Web in place of Adwaita's icon.
 #
-#   gmake          work/res: !Sprites*, !SpritesP*, ToolSprites*
+#   gmake          work/!Web: !RunImage, !Run, !Boot, !Help, sprites
 #   gmake preview  work/preview.png, every picture at 1:1 and 2x
 #   gmake clean
+#   SDK=<dir>      another SDK than Sources.Lib.CLib's (a specs file and riscos64/)
 
-WORK := work
+include ../../../Tools/mk/aarch64.mk
+include ../../../Tools/mk/sdk.mk
+ifdef SDK
+SDK_FLAGS  := -B$(SDK)/ -specs=riscos64.specs
+SDK_LIBS   :=
+endif
+
+WORK   := work
+APP    := $(WORK)/!Web
 THEMES := ../../SystemRes/DesktopBoot/Themes/mkicons
 
 .PHONY: all preview clean
+.SECONDARY:
 
-all: $(WORK)/res/.made
+all: $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
+	@mkdir -p $(APP)
+	cp $(WORK)/res/*,ff9 $(APP)/
+
+$(WORK)/o/main.o: c/main $(SDK_LIBS)
+	@mkdir -p $(WORK)/o
+	$(CC) $(SDK_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
+
+$(WORK)/Web: $(WORK)/o/main.o $(SDK_LIBS)
+	$(CC) $(SDK_FLAGS) -o $@ $(WORK)/o/main.o
+
+$(APP)/!RunImage,e1f: $(WORK)/Web
+	@mkdir -p $(APP)
+	$(CROSS)strip -o $@ $<
+
+$(APP)/%: Resources/%
+	@mkdir -p $(APP)
+	cp $< $@
+
+$(APP)/!Help,fff: Resources/!Help
+	@mkdir -p $(APP)
+	cp $< $@
 
 $(WORK)/res/.made: mkres $(THEMES)
 	python3 -I mkres $(WORK)/res
