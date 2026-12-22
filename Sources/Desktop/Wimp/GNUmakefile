@@ -25,7 +25,7 @@ BIN      := $(TOOLS)/work/bin
 KERNELLIB     := ../../Lib/KernelLib
 WORK     := work
 OBJ      := $(WORK)/o
-SOURCES := wimp config task closedown message errors errorbox screenlock window open iconstate buffers paint icontext redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog displays surface surfacev effects motion desks theme frame aa panel barconf switch svgtheme session seats assist
+SOURCES := wimp config task closedown message errors errorbox screenlock window open iconstate buffers paint icontext redraw pages input caret keys menu sprites template region tools border textop command filter tiling planes measure watchdog displays surface surfacev effects motion desks theme frame aa panel barconf switch svgtheme fontfind session seats assist
 
 # The theme renderer (c.svgtheme, Doc.Plans.SVGTheme): plutovg and plutosvg
 # (MIT; plutovg's rasteriser and stroker are FreeType's, FTL), vendored in
