@@ -41,6 +41,8 @@ typedef struct {
   unsigned lbads, mdts, dstrd;
   bool     vwc, dsm, ignore_io, fatal, fail_next_write, gone;
   unsigned drop_next;                  /* commands ignored, then answered again */
+  unsigned lose_doorbell;              /* SQ doorbell writes lost on the link */
+  bool     stuck_rdy;                  /* CC.EN cleared leaves RDY set (until a power cycle) */
   unsigned lines;                      /* log lines the driver said */
   unsigned flushes, dsm_ranges, reads, writes, max_prp_pages;
   /* Held I/O: commands kept, finished in reverse when let go. */
@@ -250,6 +252,10 @@ static void sim_wr(void *ctx, unsigned off, uint32_t v)
   if (off >= NVME_DOORBELL) {
     unsigned idx = (off - NVME_DOORBELL) / stride;
     unsigned q = idx / 2u;
+    if ((idx & 1u) == 0 && q == 1 && sim->lose_doorbell > 0) {
+      sim->lose_doorbell--;
+      return;
+    }
     if ((idx & 1u) == 0) {
       uint64_t base = q == 0 ? sim->asq : sim->sq[1];
       while (sim->sq_head[q] != v) {
@@ -271,6 +277,8 @@ static void sim_wr(void *ctx, unsigned off, uint32_t v)
       sim->sq_head[0] = sim->cq_tail[0] = sim->sq_head[1] = sim->cq_tail[1] = 0;
       CHECK(((v >> 16) & 0xFu) == 6 && ((v >> 20) & 0xFu) == 4);
       sim->reg[NVME_CSTS / 4] |= NVME_CSTS_RDY;
+    } else if ((v & NVME_CC_EN) == 0 && sim->stuck_rdy) {
+      /* hung: RDY stays set */
     } else if ((v & NVME_CC_EN) == 0) {
       sim->reg[NVME_CSTS / 4] &= ~NVME_CSTS_RDY;
       sim->fatal = false;              /* a reset clears CSTS.CFS */
@@ -318,6 +326,7 @@ static const char *sim_slot_reset(void *ctx)
     return "no link (simulated)";
   sim->gone = false;
   sim->ignore_io = false;
+  sim->stuck_rdy = false;
   sim->reg[NVME_CC / 4] = 0;
   sim->reg[NVME_CSTS / 4] = 0;
   sim->io_made = false;
@@ -498,8 +507,9 @@ int main(void)
   CHECK(n.timeouts == 0 && n.errors == 0 && sim->io_made);
   CHECK(nvme_write(&n, 41, 1, a + 1) == NULL && memcmp(sim->disc + 41 * 512, a + 1, 512) == 0);
 
-  /* 8e. Up to NVME_SLOT_PER_HOUR cycles in an hour, then the drive is
-   * dropped and says so; *NVMeReset (nvme_recover) takes it back. */
+  /* 8e. Up to NVME_SLOT_PER_HOUR cycles in an hour, then more, further
+   * apart (22/12/2026: the boot disc is never given up for being lost
+   * too often); *NVMeReset (nvme_recover) works whatever the count. */
   for (unsigned i = 1; i < NVME_SLOT_PER_HOUR; i++) {
     sim->ignore_io = true;
     sim->gone = true;
@@ -508,10 +518,14 @@ int main(void)
   CHECK(n.slot_resets == NVME_SLOT_PER_HOUR && n.slot_in_hour == NVME_SLOT_PER_HOUR);
   sim->ignore_io = true;
   sim->gone = true;
-  CHECK(nvme_read(&n, 40, 1, b) != NULL && n.dead && strstr(n.why, "last hour") != NULL);
-  CHECK(n.slot_resets == NVME_SLOT_PER_HOUR);
-  CHECK(nvme_read(&n, 40, 1, b) != NULL);
-  CHECK(nvme_recover(&n) == NULL && !n.dead && n.slot_resets == NVME_SLOT_PER_HOUR + 1u);
+  {
+    uint64_t t = sim->now;
+    memset(b, 0, 512);
+    CHECK(nvme_read(&n, 40, 1, b) == NULL && !n.dead && memcmp(a, b, 512) == 0);
+    CHECK(sim->now - t >= (uint64_t)NVME_SLOT_BACKOFF_S * 1000000000u);   /* waited first */
+  }
+  CHECK(n.slot_resets == NVME_SLOT_PER_HOUR + 1u);
+  CHECK(nvme_recover(&n) == NULL && !n.dead && n.slot_resets == NVME_SLOT_PER_HOUR + 2u);
   memset(b, 0, 512);
   CHECK(nvme_read(&n, 40, 1, b) == NULL && memcmp(a, b, 512) == 0);
   /* An hour later the count starts again. */
@@ -520,16 +534,48 @@ int main(void)
   sim->gone = true;
   CHECK(nvme_read(&n, 40, 1, b) == NULL && !n.dead && n.slot_in_hour == 1);
 
-  /* 8f. Power cycles that do not bring it back: NVME_SLOT_TRIES tries,
-   * then dropped, and said why. */
+  /* 8f. Power cycles that do not bring it back: NVME_SLOT_TRIES tries a
+   * round, NVME_RECOVER_ROUNDS rounds, then dropped, and said why; the
+   * first command NVME_REVIVE_S later tries again and takes it back. */
   reset_sim(9, 5, 0);
   CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
+  CHECK(nvme_write(&n, 50, 1, a + 2) == NULL);
   slot_calls = 0;
   slot_fails = true;
   sim->ignore_io = true;
   sim->gone = true;
   CHECK(nvme_read(&n, 0, 1, b) != NULL && n.dead && strstr(n.why, "3 slot power cycles") != NULL);
-  CHECK(slot_calls == NVME_SLOT_TRIES && n.slot_recovered == 0 && !n.link_held);
+  CHECK(slot_calls == NVME_SLOT_TRIES * NVME_RECOVER_ROUNDS && n.slot_recovered == 0 &&
+        !n.link_held);
+  CHECK(nvme_read(&n, 50, 1, b) != NULL && slot_calls == NVME_SLOT_TRIES * NVME_RECOVER_ROUNDS);
+  slot_fails = false;
+  sim->now += (uint64_t)NVME_REVIVE_S * 1000000000u;
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 50, 1, b) == NULL && !n.dead && n.revivals == 1 &&
+        memcmp(a + 2, b, 512) == 0);
+
+  /* 8g. A lost doorbell write with the link up (22/12/2026): the command
+   * is kicked at STALL_KICK_MS and completes, with no controller reset. */
+  reset_sim(9, 5, 0);
+  CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
+  CHECK(nvme_write(&n, 60, 1, a + 3) == NULL);
+  sim->lose_doorbell = 1;
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 60, 1, b) == NULL && memcmp(a + 3, b, 512) == 0);
+  CHECK(n.kicks == 1 && n.kicks_recovered == 1 && n.resets == 0 && n.timeouts == 0);
+
+  /* 8h. A lost completion, and a controller that will not stop when it
+   * is reset (CSTS.RDY stays 1): the slot is power-cycled and the reset
+   * done again; the command put in again completes. */
+  slot_calls = 0;
+  sim->drop_next = 1;
+  sim->stuck_rdy = true;
+  memset(b, 0, 512);
+  CHECK(nvme_read(&n, 60, 1, b) == NULL && memcmp(a + 3, b, 512) == 0);
+  CHECK(n.kicks == 3 && n.timeouts == 1 && n.reset_escalations == 1 && slot_calls == 1 &&
+        !n.dead && n.recovered == 1);
+  CHECK(nvme_write(&n, 61, 1, a + 4) == NULL && memcmp(sim->disc + 61 * 512, a + 4, 512) == 0);
+
   /* Still there but answering all ones after the cycle: the same. */
   reset_sim(9, 5, 0);
   CHECK(nvme_start(&n, &plat_slot, &m) == NULL);
