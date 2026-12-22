@@ -37,11 +37,11 @@ THEMES := ../../SystemRes/DesktopBoot/Themes/mkicons
 .PHONY: all preview clean
 .SECONDARY:
 
-all: $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
+all: $(APP)/Templates,fec $(APP)/!RunImage,e1f $(APP)/!Run,feb $(APP)/!Boot,feb $(APP)/!Help,fff $(WORK)/res/.made
 	@mkdir -p $(APP)
 	cp $(WORK)/res/*,ff9 $(APP)/
 
-$(WORK)/o/main.o: c/main $(SDK_LIBS)
+$(WORK)/o/main.o: c/main c/menus $(SDK_LIBS)
 	@mkdir -p $(WORK)/o
 	$(CC) $(SDK_FLAGS) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter -D_GNU_SOURCE -x c -c -o $@ $<
 
@@ -51,6 +51,10 @@ $(WORK)/Web: $(WORK)/o/main.o $(SDK_LIBS)
 $(APP)/!RunImage,e1f: $(WORK)/Web
 	@mkdir -p $(APP)
 	$(CROSS)strip -o $@ $<
+
+$(APP)/Templates,fec: mktemplates
+	@mkdir -p $(APP)
+	python3 -I mktemplates $@
 
 $(APP)/%: Resources/%
 	@mkdir -p $(APP)
