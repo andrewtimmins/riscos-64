@@ -118,7 +118,8 @@ COMMON_DESKTOP := \
 
 # Wi-Fi, then Bluetooth (the two halves of the same chips, in Linux's order),
 # before the stack; printing; the stack, its clients and servers (idle until
-# started); the discs and their formats; the kernel's test modules; and
+# started; AcornURI and OnlineAccounts before CloudFS, which signs in through
+# them); the discs and their formats; the kernel's test modules; and
 # GPIO, CPUPerf and Portable (which answers CPUPerf's Service_Portable Freeze),
 # then the crash reporter (Desktop.CrashRep, OS_CrashLog), last so that no
 # other module's number moves for it.
@@ -133,6 +134,7 @@ COMMON_LATE := \
   Networking/NetPrinters:NetPrinters Networking/Cast:Cast Networking/AcornSSL:AcornSSL \
   Networking/WebDAV:WebDAV Networking/SFTPFS:SFTPFS FileSys/MTPFS:MTPFS \
   Networking/PhoneLink:PhoneLink HWSupport/ADB:ADB HWSupport/Joystick:Joystick \
+  Networking/URI:URI Networking/OnlineAccounts:OnlineAccounts \
   Networking/CloudFS:CloudFS Networking/WireGuard:WireGuard \
   HWSupport/SDCard:SDCard HWSupport/NVMe:NVMe HWSupport/AHCI:AHCI FileSys/FatFS:FatFS FileSys/NTFS:NTFS FileSys/CDFS:CDFS \
   FileSys/ExtFS:ExtFS FileSys/UFS:UFS FileSys/Btrfs:Btrfs FileSys/ADFS:ADFS FileSys/ArchiveFS:ArchiveFS \
