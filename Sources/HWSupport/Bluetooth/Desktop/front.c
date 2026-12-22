@@ -864,8 +864,13 @@ static void put_on_bar(void)
   long wide = 0, tall = 0, out = -1;
   _kernel_oserror *e;
 
-  if (_swix(Wimp_SpriteOp, _INR(0, 2) | _OUTR(3, 4), 40L, 0L, "bt_on", &wide, &tall) != NULL)
-    wide = tall = 34;
+  /* Classic's size, 34 pixels, as the drives' (c.binicon): not read from
+   * the pool, where the Modern theme's layer answers with its own 44
+   * pixel symbol, and an icon made in Modern then stood 20 units too
+   * tall, its sprite ten pixels above the drives', in Classic (Andy,
+   * 22/12/2026: "bluetooth doesn't look right").  The Modern panel lays
+   * status items out itself, whatever the box. */
+  wide = tall = 34;
   text("Bar:Bluetooth", icon_text, sizeof icon_text, NULL);
   ic.window = ICON_BAR_CREATE;
   ic.x0 = 0;
