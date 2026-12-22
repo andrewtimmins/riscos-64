@@ -50,17 +50,36 @@ static void test_choose(void)
 {
   choice_t c;
 
-  choose(false, false, &c);
-  CHECK(!c.tryboot && !c.uboot_first);
+  /* Started from the FIT (SPL and BL31). */
+  choose(0, false, true, &c);
+  CHECK(!c.tryboot && !c.uboot_first && !c.unfinished);
   CHECK(str_is(c.order[0], "Image") && str_is(c.order[1], "ImageOld") && c.order[2] == NULL);
-  choose(true, false, &c);
+  choose(TRYBOOT_WORD, false, true, &c);
   CHECK(c.tryboot && !c.uboot_first);
   CHECK(str_is(c.order[0], "Image.try") && str_is(c.order[1], "Image") &&
         str_is(c.order[2], "ImageOld") && c.order[3] == NULL);
-  choose(true, true, &c);                   /* the button wins over TryBoot */
-  CHECK(c.uboot_first && !c.tryboot && c.order[0] == NULL);
-  choose(false, true, &c);
+  choose(TRYBOOT_WORD, true, true, &c);     /* the button wins over TryBoot */
+  CHECK(c.uboot_first && !c.tryboot && c.order[0] == NULL && c.why != NULL);
+  choose(0, true, true, &c);
   CHECK(c.uboot_first && c.order[0] == NULL);
+  /* The last RKBoot did not finish (its watchdog restarted the machine):
+   * U-Boot proper, so a hang in RKBoot is never a loop. */
+  choose(RKBOOT_WORD, false, true, &c);
+  CHECK(c.unfinished && c.uboot_first && !c.tryboot && c.order[0] == NULL);
+  CHECK(c.why != NULL && strstr(c.why, "did not finish") != NULL);
+  choose(0x12345678u, false, true, &c);    /* any other word: an ordinary boot */
+  CHECK(!c.uboot_first && !c.try_flag && !c.unfinished && str_is(c.order[0], "Image"));
+
+  /* Started by today's U-Boot (booti, Image.try by *TryBoot): Image.rkb
+   * first, and never U-Boot proper for the word, which is not there. */
+  choose(0, false, false, &c);
+  CHECK(!c.uboot_first && str_is(c.order[0], "Image.rkb") && str_is(c.order[1], "Image") &&
+        str_is(c.order[2], "ImageOld") && c.order[3] == NULL);
+  choose(RKBOOT_WORD, false, false, &c);
+  CHECK(c.unfinished && !c.uboot_first && str_is(c.order[0], "Image.rkb"));
+  choose(TRYBOOT_WORD, false, false, &c);
+  CHECK(c.tryboot && str_is(c.order[0], "Image.rkb") && str_is(c.order[1], "Image.try") &&
+        c.order[4] == NULL);
 }
 
 static void test_rbootargs(void)

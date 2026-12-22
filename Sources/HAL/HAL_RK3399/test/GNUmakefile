@@ -21,7 +21,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 KINC    := $(abspath ../../../Kernel/h)
 
-TESTS   := voptest typectest pdtest rkboottest
+TESTS   := voptest typectest pdtest rkboottest wdtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do if [ $$t = rkboottest ]; then ./work/$$t work/fat.img work/fatfiles || exit 1; else ./work/$$t || exit 1; fi; done
@@ -50,6 +50,17 @@ work/rkboottest: rkboottest.c ../rkboot/c/choose ../rkboot/c/fdtw ../rkboot/c/fa
 	@ln -sf $(abspath ../rkboot/h/rkboot) work/inc/rkboot.h
 	$(CC) $(CFLAGS) -o $@ rkboottest.c -x c ../rkboot/c/choose ../rkboot/c/fdtw ../rkboot/c/fat \
 	  ../c/fdt -x none
+
+# c.watchdog against a model of WDT0 (wdtest.c), with its own headers so
+# that the registers and the counter are the model's.
+work/wdtest: wdtest.c ../c/watchdog ../h/watchdog stub-rkio.h stub-timer.h stub-log.h | work/inc
+	@mkdir -p work/wdinc
+	@ln -sf $(abspath stub-rkio.h) work/wdinc/rkio.h
+	@ln -sf $(abspath stub-timer.h) work/wdinc/timer.h
+	@ln -sf $(abspath stub-log.h) work/wdinc/log.h
+	@ln -sf $(KINC)/halapi work/wdinc/halapi.h
+	@ln -sf $(HALINC)/watchdog work/wdinc/watchdog.h
+	$(CC) $(filter-out -Iwork/inc,$(CFLAGS)) -Iwork/wdinc -o $@ wdtest.c -x c ../c/watchdog -x none
 
 work/fat.img:
 	@mkdir -p work/fatfiles
