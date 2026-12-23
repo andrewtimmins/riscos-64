@@ -49,7 +49,7 @@ SOURCES  := string format sprintf stdout strtol qsort abs malloc assert abort \
             bands userdb shares ntlm drives machname fsx fsxformat latin1 fsnames \
             $(CIPHER) $(FSCRYPT)
 OBJECTS  := $(OS_OBJECTS) $(addprefix $(OBJ)/,$(addsuffix .o,$(SOURCES))) $(OBJ)/errnos.o \
-            $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/aesce.o
+            $(OBJ)/crypt_sha512.o $(OBJ)/memcpy.s.o $(OBJ)/memset.s.o $(OBJ)/aesce.o
 
 # sha512-crypt: musl's own source, unchanged (h.crypt; Doc.Plans.Users2, 4.2).
 MUSL_CRYPT := ../CLib/upstream/src/crypt/crypt_sha512.c
@@ -64,7 +64,7 @@ OS_SWIS  := ../../Kernel/SWIs
 
 CFLAGS   := $(PRIVILEGED_CFLAGS) -I$(INC)
 
-.PHONY: all built headers test clean FORCE
+.PHONY: all built headers test test-mem clean FORCE
 .SECONDARY:
 
 # One build of it at a time: every component's makefile asks for it
@@ -202,6 +202,27 @@ $(HOST)/t_latin1: c/latin1 h/latin1 test/c/t_latin1
 
 test-ce: $(HOST)/t_cipher_ce
 	$(CE_RUN) -cpu max $(HOST)/t_cipher_ce | python3 -I test/cipher.py
+
+# memcpy, memmove and memset as they run on AArch64, the assembler for
+# every size, checked for every length to 256 and alignment pair under
+# qemu (test.c.t_memfast; T_MEMFAST_BENCH=1 times 1 to 64 bytes).  The
+# library's objects, built as here, with their symbols prefixed kl_ so
+# they meet nothing of the host's C library.
+MEM_FLAGS := -std=c11 -O2 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
+             -mgeneral-regs-only -mstrict-align -fno-stack-protector -I$(INC)
+$(HOST)/t_memfast: c/string s/memcpy s/memset test/c/t_memfast test/c/memcheck | headers
+	@mkdir -p $(HOST)/mem
+	$(CE_CC) $(MEM_FLAGS) -c -o $(HOST)/mem/string.o -x c c/string
+	$(CE_CC) $(MEM_FLAGS) -c -o $(HOST)/mem/memcpy.o -x assembler-with-cpp s/memcpy
+	$(CE_CC) $(MEM_FLAGS) -c -o $(HOST)/mem/memset.o -x assembler-with-cpp s/memset
+	for o in string memcpy memset; do \
+	  aarch64-linux-gnu-objcopy --prefix-symbols=kl_ $(HOST)/mem/$$o.o $(HOST)/mem/kl_$$o.o || exit 1; \
+	done
+	$(CE_CC) -std=c11 -O2 -static -Wall -Wextra -Werror -Itest/c -o $@ -x c test/c/t_memfast -x none \
+	  $(HOST)/mem/kl_string.o $(HOST)/mem/kl_memcpy.o $(HOST)/mem/kl_memset.o
+
+test-mem: $(HOST)/t_memfast
+	$(CE_RUN) $(HOST)/t_memfast
 
 test: all $(HOST)/t_clib $(HOST)/t_fsx $(HOST)/t_fsnames $(HOST)/t_cipher $(HOST)/t_fscrypt $(HOST)/t_latin1
 	$(HOST)/t_clib
