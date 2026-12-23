@@ -33,6 +33,7 @@
 #   tickerlocktest h.tickerlock: the locks a ticker's routine holds, their order
 #               against a module's own lock, every interleaving of the 14/12 hang
 #   quiettest   h.quietwatch: the other CPUs said while CPU 0 is quiet (the 18/12 hang)
+#   safetest    h.safelead: when the watchdog puts the discs back before the hardware's reset
 #   tickerduetest h.tickerdue: when a ticker comes due, a re-arm from its routine
 #   blockstreamtest h.blockstream: the block cache's sequential readers of a device,
 #               one as before, eight interleaved each with its own read-ahead
@@ -48,7 +49,7 @@ CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc
 KH      := $(abspath ../h)
 
-TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest tickerduetest pagekeeptest blockstreamtest
+TESTS   := crashtest heaptest nametest daspacetest hibtest lz4test ticktest hyptest lsesstest parttest seektest fsfeedtest tickerlocktest irqtest quiettest safetest tickerduetest pagekeeptest blockstreamtest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do ./work/$$t || exit 1; done
@@ -164,6 +165,10 @@ work/tickerlocktest: tickerlocktest.c ../h/tickerlock | work/inc
 work/quiettest: quiettest.c ../h/quietwatch | work/inc
 	@ln -sf $(KH)/quietwatch work/inc/quietwatch.h
 	$(CC) $(CFLAGS) -o $@ quiettest.c
+
+work/safetest: safetest.c ../h/safelead | work/inc
+	@ln -sf $(KH)/safelead work/inc/safelead.h
+	$(CC) $(CFLAGS) -o $@ safetest.c
 
 work/tickerduetest: tickerduetest.c ../h/tickerdue | work/inc
 	@ln -sf $(KH)/tickerdue work/inc/tickerdue.h
