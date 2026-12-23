@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 
@@ -124,6 +125,50 @@ int main(int argc, char **argv)
 		printf("asleep on it, a write 100 ms later wakes it at once\n");
 		if (took >= 400)
 			printf("  (it took %llu ms)\n", (unsigned long long)took);
+	}
+
+	/* Many eventfds, each its own edge: a write to one reports that one
+	 * alone.  73e4eef25 counted edges in 1,024 slots hashed by address,
+	 * and with more objects than slots some two shared one, so a write
+	 * to the one made up an edge of the other. */
+	{
+		enum { MANY = 1100 };
+		static int fds[MANY];
+		struct rlimit rl;
+		struct epoll_event got[8];
+		int ep2 = epoll_create1(0), made = 0, wrong = 0;
+
+		if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < MANY + 64) {
+			rl.rlim_cur = rl.rlim_max < MANY + 64 ? rl.rlim_max : MANY + 64;
+			(void)setrlimit(RLIMIT_NOFILE, &rl);
+		}
+		for (; made < MANY; made++) {
+			struct epoll_event e = { EPOLLIN | EPOLLET, { .u64 = (uint64_t)made } };
+
+			if ((fds[made] = eventfd(0, EFD_NONBLOCK)) < 0 ||
+			    epoll_ctl(ep2, EPOLL_CTL_ADD, fds[made], &e) != 0)
+				break;
+		}
+		CHECK(made == MANY);
+		CHECK(epoll_wait(ep2, got, 8, 0) == 0);
+		for (int i = 0; i < made; i++) {
+			int n;
+
+			if (write(fds[i], &one, 8) != 8) {
+				CHECK(0);
+				break;
+			}
+			n = epoll_wait(ep2, got, 8, 0);
+			if (n != 1 || got[0].data.u64 != (uint64_t)i)
+				wrong++;
+		}
+		CHECK(wrong == 0);
+		printf("%d eventfds: a write to each reported that one alone\n", MANY);
+		if (wrong != 0)
+			printf("  (%d writes reported another or more)\n", wrong);
+		for (int i = 0; i < made; i++)
+			close(fds[i]);
+		close(ep2);
 	}
 
 	close(sv[0]);
