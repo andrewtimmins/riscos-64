@@ -1,0 +1,288 @@
+/*
+ * Copyright 2026 RISC OS Developments Ltd
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+/* The last known time (h.clockkeep).
+ *
+ * A Pi 3 has no clock that runs while it is off, and a Pi 5 or a Pinebook
+ * Pro without a battery has none either, so until NetTime asks the network
+ * the clock read 1970: a file written then was dated 1980 on a FAT disc
+ * and 1900 on an ADFS one, and anything comparing dates with the files
+ * already on the disc (a make, a backup, a cache) was wrong.  Linux's
+ * answer on boards like these (fake-hwclock, systemd-timesyncd's clock
+ * file) is kept here: the time is written to a small file every 10
+ * minutes and at shutdown, and the next boot starts from it, so the clock
+ * is at worst behind by the time the machine was off.  With no file yet
+ * the floor is the kernel's build date (Sys$Build, GNUmakefile), which
+ * RISC OS 10's Updater also takes as the earliest a set clock can read
+ * (Configure2.PlugIns.Updater h.clockcheck).  Either way the clock is
+ * moved only forward and only if it reads earlier, so a battery-backed
+ * clock that Portable has read (the Pi 5's) stands, and NetTime corrects
+ * the rest as before.
+ *
+ * The file is "Clock", beside the configuration file the boot read
+ * (c.cmos: $.!Boot.Loader.CMOS, on the firmware's partition), which is
+ * the one place the boot already reads this early; a machine that read
+ * no configuration file keeps no time either, as it keeps no
+ * configuration (c.cmos write_back).  It is text, the seconds since 1970
+ * (UTC) and the date for a person reading it, and typed Data (&FFD), so
+ * that FatFS stores it by its plain name (c.cmos cmos_save). */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "clock.h"
+#include "clockkeep.h"
+#include "cmos.h"
+#include "datetime.h"
+#include "kernel.h"
+#include "log.h"
+#include "stdio.h"
+#include "string.h"
+#include "swis.h"
+#include "thread.h"
+
+#define KEEP_LEAF      "Clock"
+#define KEEP_EVERY_CS  60000u             /* 10 minutes */
+#define EPOCH_1900_S   2208988800ll       /* 1900 to 1970 */
+
+extern const char kernel_build_id[];
+
+static char    where[160];                /* the file, or empty if none is kept */
+static int64_t floor_s;                   /* the build date: earlier is never a real time */
+static bool    started;
+static int     busy;
+static bool    saved_once, failing;
+
+/* Days from 1970-01-01 to y-m-d (Howard Hinnant's days_from_civil). */
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
+{
+  y -= m <= 2;
+  int64_t  era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+/* This kernel's link time, from Sys$Build's "...-YYYYMMDDHHMMSS" (UTC);
+ * 0 if it has none. */
+static int64_t build_seconds(void)
+{
+  const char *dash = strrchr(kernel_build_id, '-');
+  unsigned    v[6] = { 0 }, widths[6] = { 4, 2, 2, 2, 2, 2 };
+  const char *p;
+
+  if (dash == NULL || strlen(dash + 1) != 14)
+    return 0;
+  p = dash + 1;
+  for (unsigned i = 0; i < 6; i++)
+    for (unsigned k = 0; k < widths[i]; k++, p++) {
+      if (*p < '0' || *p > '9')
+        return 0;
+      v[i] = v[i] * 10 + (unsigned)(*p - '0');
+    }
+  if (v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31)
+    return 0;
+  return days_from_civil(v[0], v[1], v[2]) * 86400 + v[3] * 3600 + v[4] * 60 + v[5];
+}
+
+/* "23/12/2026 10:41:07 UTC". */
+static void describe(int64_t secs, char *out, size_t size)
+{
+  date_t d;
+
+  if (secs < -EPOCH_1900_S)
+    secs = -EPOCH_1900_S;
+  date_fields((uint64_t)(secs + EPOCH_1900_S) * 100u, &d);
+  snprintf(out, size, "%02u/%02u/%02u%02u %02u:%02u:%02u UTC", d.day, d.month, d.century, d.year,
+           d.hours, d.minutes, d.seconds);
+}
+
+static int64_t now_seconds(void)
+{
+  int64_t ns = clock_realtime_ns();
+  return ns >= 0 ? ns / 1000000000 : -((-ns + 999999999) / 1000000000);
+}
+
+/* The file calls are the kernel's, whoever's thread this is (c.cmos
+ * write_back: the firmware partition's files are root's, and OS_Reset
+ * comes from the task manager, a program). */
+typedef struct { thread_t *t; bool for_program, as_kernel; } as_kernel_t;
+
+static void as_kernel_begin(as_kernel_t *k)
+{
+  k->t = thread_self();
+  if (k->t != NULL) {
+    k->for_program = k->t->for_program;
+    k->as_kernel = k->t->as_kernel;
+    k->t->for_program = false;
+    k->t->as_kernel = true;
+  }
+}
+
+static void as_kernel_end(const as_kernel_t *k)
+{
+  if (k->t != NULL) {
+    k->t->for_program = k->for_program;
+    k->t->as_kernel = k->as_kernel;
+  }
+}
+
+/* The seconds the file at path holds, if it is there and says some. */
+static bool read_file(const char *path, int64_t *secs)
+{
+  uint64_t type = 0, length = 0;
+  char     text[64];
+  int64_t  v = 0;
+  unsigned digits = 0;
+
+  if (_swix(OS_File, _INR(0, 1) | _OUT(0) | _OUT(4), 17L, path, &type, &length) != NULL ||
+      type != 1 || length == 0 || length >= sizeof text)
+    return false;
+  if (_swix(OS_File, _INR(0, 3), 16L, path, text, 0L) != NULL)
+    return false;
+  text[length] = '\0';
+  for (const char *p = text; *p >= '0' && *p <= '9' && digits < 18; p++, digits++)
+    v = v * 10 + (*p - '0');
+  if (digits == 0)
+    return false;
+  *secs = v;
+  return true;
+}
+
+/* Written as a new file beside the old, which is then deleted and the new
+ * one renamed over it (c.cmos cmos_save): a save cut short by the power
+ * going leaves the old one whole. */
+static const os_error_t *write_file(int64_t secs)
+{
+  char              text[80], temp[sizeof where + 4], date[40];
+  const os_error_t *e;
+  int               n;
+
+  describe(secs, date, sizeof date);
+  n = snprintf(text, sizeof text, "%lld %s\n", (long long)secs, date);
+  if (n < 0 || (size_t)n >= sizeof text)
+    n = 0;                                /* cannot be: the two fit in 80 */
+  snprintf(temp, sizeof temp, "%sNew", where);
+  e = (const os_error_t *)_swix(OS_File, _INR(0, 5), 10L, temp, 0xFFDL, 0L, text, text + n);
+  if (e == NULL) {
+    (void)_swix(OS_File, _INR(0, 1), 6L, where);
+    e = (const os_error_t *)_swix(OS_FSControl, _INR(0, 2), 25L, temp, where);
+  }
+  return e;
+}
+
+void clockkeep_save(const char *why)
+{
+  as_kernel_t       k;
+  const os_error_t *e;
+  int64_t           now;
+  char              date[40];
+
+  if (!__atomic_load_n(&started, __ATOMIC_ACQUIRE) || where[0] == '\0')
+    return;
+  if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE) != 0)
+    return;                               /* one is being written: it is as good */
+  now = now_seconds();
+  if (now < floor_s) {
+    /* Set back by somebody to before this kernel was built: not a time
+     * to start the next boot from. */
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  as_kernel_begin(&k);
+  e = write_file(now);
+  as_kernel_end(&k);
+  describe(now, date, sizeof date);
+  if (e != NULL) {
+    if (!failing || why != NULL)
+      klog("clock: the time could not be kept in %s%s%s: %s", where, why ? " at " : "",
+           why ? why : "", e->errmess);
+    failing = true;
+  } else {
+    if (why != NULL || !saved_once || failing)
+      klog("clock: %s kept in %s%s%s%s", date, where, why ? " at " : "", why ? why : "",
+           why ? "" : " (and every 10 minutes from now)");
+    saved_once = true;
+    failing = false;
+  }
+  __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+
+static void keeper(void *arg)
+{
+  (void)arg;
+  for (;;) {
+    thread_sleep(KEEP_EVERY_CS);
+    clockkeep_save(NULL);
+  }
+}
+
+void clockkeep_boot(void)
+{
+  const char *cmos = cmos_file();
+  int64_t     build = build_seconds(), kept = 0, now = now_seconds(), to;
+  bool        have_kept = false;
+  char        d_now[40], d_build[40], d_kept[40], d_to[40];
+
+  floor_s = build;
+  where[0] = '\0';
+  if (cmos != NULL) {
+    size_t n = strlen(cmos), m = strlen("CMOS");
+
+    if (n > m && strcmp(cmos + n - m, "CMOS") == 0 &&
+        n - m + sizeof KEEP_LEAF <= sizeof where) {
+      memcpy(where, cmos, n - m);
+      memcpy(where + n - m, KEEP_LEAF, sizeof KEEP_LEAF);
+    }
+  }
+  if (where[0] != '\0') {
+    char temp[sizeof where + 4];
+
+    have_kept = read_file(where, &kept);
+    /* No file, but the new one beside it: a save stopped between the
+     * delete and the rename, and the new one is whole. */
+    snprintf(temp, sizeof temp, "%sNew", where);
+    if (!have_kept)
+      have_kept = read_file(temp, &kept);
+  }
+  to = have_kept && kept > build ? kept : build;
+  describe(now, d_now, sizeof d_now);
+  describe(build, d_build, sizeof d_build);
+  describe(kept, d_kept, sizeof d_kept);
+  describe(to, d_to, sizeof d_to);
+  if (to > 0 && now < to) {
+    clock_set_realtime_ns(to * 1000000000);
+    if (have_kept && kept > build)
+      klog("clock: read %s, earlier than the time last kept (%s); set to it, for NetTime to "
+           "correct (this kernel was built %s)", d_now, d_kept, d_build);
+    else
+      klog("clock: read %s, earlier than this kernel's build date (%s); set to it, for NetTime "
+           "to correct%s%s%s", d_now, d_build, have_kept ? " (the time last kept, " : "",
+           have_kept ? d_kept : "", have_kept ? ", is earlier)" : "");
+  } else
+    klog("clock: reads %s, no earlier than the time last kept (%s) or this kernel's build "
+         "date (%s): left as it is", d_now, have_kept ? d_kept : "none", d_build);
+  if (where[0] == '\0') {
+    klog("clock: no configuration file was read, so the time is not kept for the next start");
+    return;
+  }
+  if (!have_kept)
+    klog("clock: no time kept in %s yet: it is written there every 10 minutes and at shutdown",
+         where);
+  __atomic_store_n(&started, true, __ATOMIC_RELEASE);
+  if (thread_create("clock keeper", keeper, NULL, 1, THREAD_ANY_CPU) == NULL)
+    klog("clock: no thread to keep the time every 10 minutes; it is kept at shutdown only");
+}
