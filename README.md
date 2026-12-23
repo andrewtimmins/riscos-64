@@ -39,8 +39,10 @@ Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/risc
 - **A Raspberry Pi SD card image** (`.img.xz`). The same card starts the Pi 3B, the Pi 3B+ and the Pi 5.
 - **A Pinebook Pro SD card image** (`.img.xz`). It boots from the microSD slot through the Pinebook's own U-Boot and leaves the SPI flash alone. The eMMC is not needed to start it; once running, the eMMC is an ordinary disc you can read and write (see [Platforms](#platforms)).
 - **A QEMU kit**: a Pi 3 kernel and a start script that runs the Pi card image in `qemu-system-aarch64 -M raspi3b`, with a USB tablet so the pointer follows the host's.
-- **Signed update packages** (`riscos64-release.json` and its `.sig`, with a package for each board), which **Update RISC OS** on Configure's System page reads to update a running machine. The first release carried none (every machine on it was current); later releases carry them.
+- **Signed update packages**: one for each board, each the whole system as a new card has it (the kernel, `!Boot` with `!Unix` and `!UnixGUI`, and the applications), leaving the person's own files and choices alone. `riscos64-release.json` and its `.sig` list the Pi 3 and Pi 5 packages, which **Update RISC OS** on Configure's System page finds and installs; any package can also be dragged onto the System page. A Pinebook Pro card from 19/12/2026 has too small a firmware partition to update in place, so it is rewritten from the new card image: the release notes give the steps to keep your files.
 - **The cross toolchain** for x86-64 Linux (GCC 16.2.0 and binutils 2.47, with their source), the same one `./build toolchain` installs.
+
+Card images from `v8.00-23122026` have a 512 MiB firmware partition (partition 1), room for the kernels, their fallbacks and a trial copy for years of updates.
 
 Write a card image to a card of **8 GB or more** with Raspberry Pi Imager or balenaEtcher (both take the `.img.xz` as it is), or from a Linux shell with `xzcat image.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync` (check the device name first: `dd` overwrites whatever it is given). On the first start a wizard creates the first account.
 
