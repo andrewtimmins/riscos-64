@@ -16,6 +16,7 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 
 static int ready_now(int ep)
@@ -169,6 +170,42 @@ int main(int argc, char **argv)
 		for (int i = 0; i < made; i++)
 			close(fds[i]);
 		close(ep2);
+	}
+
+	/* A task's end is an edge of pidfds alone: until 23/12/2026 it was
+	 * every descriptor's, and each of these was handed again whenever
+	 * any task on the machine ended. */
+	{
+		enum { MANY = 64, ENDS = 20 };
+		static int fds[MANY];
+		struct epoll_event got[8];
+		int ep3 = epoll_create1(0), made = 0, ended = 0;
+
+		for (; made < MANY; made++) {
+			struct epoll_event e = { EPOLLIN | EPOLLET, { .u64 = (uint64_t)made } };
+
+			if ((fds[made] = eventfd(1, EFD_NONBLOCK)) < 0 ||
+			    epoll_ctl(ep3, EPOLL_CTL_ADD, fds[made], &e) != 0)
+				break;
+		}
+		CHECK(made == MANY);
+		while (epoll_wait(ep3, got, 8, 0) > 0)
+			;                     /* each reported once */
+		for (int i = 0; i < ENDS; i++) {
+			int status;
+			pid_t c = fork();
+
+			if (c == 0)
+				_exit(0);
+			if (c > 0 && waitpid(c, &status, 0) == c)
+				ended++;
+		}
+		CHECK(ended == ENDS);
+		CHECK(epoll_wait(ep3, got, 8, 0) == 0);
+		printf("%d tasks ended: no edge of %d eventfds\n", ENDS, MANY);
+		for (int i = 0; i < made; i++)
+			close(fds[i]);
+		close(ep3);
 	}
 
 	close(sv[0]);
