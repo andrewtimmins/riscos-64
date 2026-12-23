@@ -94,6 +94,11 @@ static struct {
   unsigned tunings;
   bool     sm_stuck;                       /* a failed tuning block left the data state machine busy */
   bool     need_update;                    /* a controller reset wants a clock update command */
+  /* a card that stops answering (23/12/2026, the Pinebook Pro at SDR104):
+   * dead answers no command and holds DAT0 low until its power is cycled
+   * (dead_forever: not even then); no_cmd6 answers all but CMD6 */
+  bool     dead, dead_forever, no_cmd6;
+  unsigned power_cycles;
 } m;
 
 /* The UHS-I model: the HAL answers, the card says S18A, and CMD6/CMD19
@@ -153,6 +158,9 @@ long dw_test_hal(uint32_t reason, uintptr_t arg, uint32_t *out)
       return 1;
     case 2: m.hal_mv = (unsigned)arg; return 1;
     case 3:                                /* power: the card back to 3.3 V, deselected */
+      m.power_cycles++;
+      if (!m.dead_forever)
+        m.dead = m.no_cmd6 = false;
       m.hal_mv = 3300u;
       m.card_v18 = false;
       m.dat0_low = false;
@@ -387,7 +395,9 @@ static void run_command(uint32_t cmd)
   m.app = false;
   if (m.ncmd < 64)
     m.commands[m.ncmd++] = (app ? 100u : 0u) + index;
-  if (!m.card) {
+  if (!m.card || m.dead || (m.no_cmd6 && index == 6 && !app)) {
+    if (m.dead)
+      m.dat0_low = true;
     if (cmd & DW_CMD_RESP_EXPECT)
       set_int(DW_INT_RTO | DW_INT_CMD_DONE);
     else
@@ -447,6 +457,10 @@ static void run_command(uint32_t cmd)
       respond(sd_r1());
       break;
     case 16:
+      respond(sd_r1());
+      break;
+    case 13:
+      check((cmd & DW_CMD_WAIT_PRVDATA) == 0, "CMD13 does not wait for the data path (Linux's dw_mmc)");
       respond(sd_r1());
       break;
     case 12:
@@ -979,6 +993,71 @@ static void test_uhs(void)
   check(c->bus_mode == 1u && c->v18 && c->clock <= 50000000u, "SDR50 to SDR25 at 1.8 V, 49.5 MHz");
   m.crc_next = 1;
   check(dwmmc_read(700, 8, report) != NULL, "SDR25: no re-tuning, an error is an error");
+
+  /* 23/12/2026: the card stops answering anything at SDR104 (the Pinebook
+   * Pro under a 2 GB write): its power cycled, brought up again from CMD0
+   * a mode lower, the read done again and right; never "nothing". */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104) && dwmmc_card()->bus_mode == 3u, "hang: SDR104");
+  said[0] = 0;
+  m.dead = true;
+  check(reads_right(800, 64), "hang: the read comes back right");
+  c = dwmmc_card();
+  check(m.power_cycles >= 1u && !m.dead, "hang: the card's power cycled");
+  check(c->present && c->v18 && c->bus_mode == 2u && c->clock == 74250000u,
+        "hang: brought up again at SDR50, 74.25 MHz (one mode lower)");
+  check(strstr(said, "does not answer") != NULL && strstr(said, "brought up again at SDR50") != NULL,
+        "hang: said later, not printed under the lock");
+  check(strstr(said, "nothing that worked") == NULL, "hang: never down to nothing");
+  check(strstr(uhs_report(), "Brought up again from its power: 1 times (0 failed)") != NULL,
+        "hang: counted for *SDSpeed");
+  check(reads_right(0, 256), "hang: reads go on at SDR50");
+  /* Again at SDR50: high speed at 3.3 V. */
+  m.clock += 1000;                         /* past REINIT_GAP_CS */
+  said[0] = 0;
+  m.dead = true;
+  check(reads_right(900, 16), "hang at SDR50: the read right");
+  c = dwmmc_card();
+  check(c->present && !c->v18 && m.hal_mv == 3300u && c->bus_mode == 1u && c->clock == 49500000u,
+        "hang at SDR50: high speed at 3.3 V, 49.5 MHz");
+  /* And again at high speed: brought up again at high speed. */
+  m.clock += 1000;
+  m.dead = true;
+  check(reads_right(950, 16), "hang at high speed: the read right");
+  check(dwmmc_card()->bus_mode == 1u && !dwmmc_card()->v18, "hang at high speed: still high speed");
+  /* A card that a power cycle does not bring back: an error, not a wedge,
+   * and tried again later. */
+  m.clock += 1000;
+  m.dead = m.dead_forever = true;
+  check(dwmmc_read(10, 8, report) != NULL && !dwmmc_card()->present, "dead: the read fails, the slot empty");
+  check(strstr(uhs_report(), "could not be brought up again") != NULL, "dead: said in *SDSpeed");
+  check(dwmmc_read(10, 8, report) != NULL, "dead: within the gap, refused at once");
+  m.clock += 1000;
+  m.dead = m.dead_forever = false;
+  check(reads_right(10, 8), "dead: the card back, and found again after the gap");
+  /* CMD13 answered but CMD6 not (the re-tune finds no window, step_down's
+   * CMD6 refused): brought up again, not left "stepped down to nothing". */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104) && dwmmc_card()->bus_mode == 3u, "no CMD6: SDR104");
+  said[0] = 0;
+  window = window_sdr50_only;
+  m.no_cmd6 = true;
+  m.crc_next = 1;
+  check(reads_right(1200, 8), "no CMD6: the read right");
+  c = dwmmc_card();
+  check(c->present && c->v18 && c->bus_mode == 2u && c->clock == 74250000u && !m.no_cmd6,
+        "no CMD6: power cycled, SDR50 at 74.25 MHz");
+  check(strstr(said, "nothing that worked") == NULL && strstr(said, "would not step down") != NULL,
+        "no CMD6: said why, never nothing");
+
+  /* *SDSpeed Reset: the same path asked for on a card that works. */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104) && dwmmc_card()->bus_mode == 3u, "reset: SDR104");
+  {
+    unsigned before = m.power_cycles;
+    check(dwmmc_card_reset() == NULL && m.power_cycles == before + 1u, "reset: the power cycled");
+  }
+  check(dwmmc_card()->bus_mode == 2u && dwmmc_card()->clock == 74250000u && reads_right(5, 50),
+        "reset: SDR50 at 74.25 MHz, reads right");
+  check(dwmmc_card_reset() == NULL && !dwmmc_card()->v18 && dwmmc_card()->bus_mode == 1u &&
+        reads_right(5, 50), "reset again: high speed at 3.3 V, reads right");
 
   /* The top rate does not tune: the HAL's next rate down (CPLL / 3). */
   check(uhs_start(window_not_top, DWMMC_UHS_SDR104), "next rate: up");
