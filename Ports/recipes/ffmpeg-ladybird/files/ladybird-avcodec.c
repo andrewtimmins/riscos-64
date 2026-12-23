@@ -6,38 +6,70 @@
 
 // ladybird-avcodec: !Web's FFmpeg, in !Unix. The only program that links FFmpeg (libavcodec, libavutil and
 // libswresample, LGPL, as !Unix's shared libraries); the engine asks it over the socket at fd 3 and has no FFmpeg code
-// of its own. One process is one decoder session or one resampler, so sessions decode in parallel. It exits when the
-// socket closes. The protocol is LibMediaCodecs/FFmpeg/AVCodecHelperProtocol.h.
+// of its own. One process serves one engine process; each decoder session or resampler is a channel (AVCH_OPEN_CHANNEL)
+// served on a thread of its own, so sessions decode in parallel and a video starts without a process start. It exits
+// when the socket at fd 3 closes. The protocol is LibMediaCodecs/FFmpeg/AVCodecHelperProtocol.h.
 
+#include <stdint.h>
 #include <errno.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include "AVCodecHelperProtocol.h"
 
-static int s_fd = AVCH_HELPER_FD;
-static AVCodecContext* s_codec_context;
-static AVPacket* s_packet;
-static AVFrame* s_frame;
-static SwrContext* s_resampler;
-static int s_resampler_input_channels;
-static int s_resampler_output_channels;
+static __thread int s_fd = AVCH_HELPER_FD;
+static __thread AVCodecContext* s_codec_context;
+static __thread AVPacket* s_packet;
+static __thread AVFrame* s_frame;
+static __thread SwrContext* s_resampler;
+static __thread int s_resampler_input_channels;
+static __thread int s_resampler_output_channels;
 
-static unsigned char* s_buffer;
-static size_t s_buffer_size;
+static __thread unsigned char* s_buffer;
+static __thread size_t s_buffer_size;
+
+// Each channel's state is its thread's (__thread). The frame buffer the engine shares (AVCH_DECODER_SET_FRAME_BUFFER), and the descriptor that came with the last
+// request that carried one.
+static __thread unsigned char* s_frame_buffer;
+static __thread size_t s_frame_buffer_size;
+static __thread int s_received_fd = -1;
+static __thread int s_frame_pending;
 
 static int read_all(void* data, size_t size)
 {
     unsigned char* bytes = data;
     while (size > 0) {
-        ssize_t got = read(s_fd, bytes, size);
+        struct iovec vector = { bytes, size };
+        union {
+            struct cmsghdr header;
+            char space[CMSG_SPACE(sizeof(int))];
+        } control;
+        struct msghdr message;
+        memset(&message, 0, sizeof(message));
+        message.msg_iov = &vector;
+        message.msg_iovlen = 1;
+        message.msg_control = control.space;
+        message.msg_controllen = sizeof(control.space);
+        ssize_t got = recvmsg(s_fd, &message, 0);
+        if (got > 0 && message.msg_controllen >= sizeof(struct cmsghdr)) {
+            for (struct cmsghdr* header = CMSG_FIRSTHDR(&message); header; header = CMSG_NXTHDR(&message, header)) {
+                if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS) {
+                    if (s_received_fd >= 0)
+                        close(s_received_fd);
+                    memcpy(&s_received_fd, CMSG_DATA(header), sizeof(int));
+                }
+            }
+        }
         if (got < 0 && errno == EINTR)
             continue;
         if (got <= 0)
@@ -254,15 +286,9 @@ static int send_end_of_stream(void)
     return reply(avcodec_send_packet(s_codec_context, NULL), 0, 0, NULL, 0);
 }
 
-static int receive_frame(void)
+// Describes the frame received and writes its planes into the frame buffer; or says how big a buffer it needs.
+static int copy_out_frame(void)
 {
-    if (!s_codec_context)
-        return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
-    av_frame_unref(s_frame);
-    int result = avcodec_receive_frame(s_codec_context, s_frame);
-    if (result != 0)
-        return reply(result, 0, 0, NULL, 0);
-
     struct avch_frame frame;
     memset(&frame, 0, sizeof(frame));
     frame.format = s_frame->format;
@@ -276,6 +302,7 @@ static int receive_frame(void)
 
     uint64_t total = 0;
     unsigned char const* planes[AVCH_MAX_CHANNELS];
+    uint32_t sizes[AVCH_MAX_CHANNELS];
     int plane_count = 0;
     if (s_codec_context->codec_type == AVMEDIA_TYPE_AUDIO) {
         frame.is_audio = 1;
@@ -293,34 +320,81 @@ static int receive_frame(void)
         frame.plane_count = plane_count;
         frame.line_sizes[0] = (int32_t)plane_size;
         frame.plane_sizes[0] = plane_size;
-        for (int plane = 0; plane < plane_count; plane++)
+        for (int plane = 0; plane < plane_count; plane++) {
             planes[plane] = s_frame->extended_data[plane];
+            sizes[plane] = plane_size;
+        }
         total = (uint64_t)plane_size * (uint64_t)plane_count;
     } else {
-        size_t sizes[4] = { 0, 0, 0, 0 };
+        size_t plane_sizes[4] = { 0, 0, 0, 0 };
         ptrdiff_t line_sizes[4];
         for (int plane = 0; plane < 4; plane++)
             line_sizes[plane] = s_frame->linesize[plane];
-        if (av_image_fill_plane_sizes(sizes, s_frame->format, s_frame->height, line_sizes) < 0)
+        if (av_image_fill_plane_sizes(plane_sizes, s_frame->format, s_frame->height, line_sizes) < 0)
             return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
         for (int plane = 0; plane < 4; plane++) {
             frame.line_sizes[plane] = s_frame->linesize[plane];
-            frame.plane_sizes[plane] = s_frame->data[plane] ? (uint32_t)sizes[plane] : 0;
+            frame.plane_sizes[plane] = s_frame->data[plane] ? (uint32_t)plane_sizes[plane] : 0;
             planes[plane] = s_frame->data[plane];
+            sizes[plane] = frame.plane_sizes[plane];
             total += frame.plane_sizes[plane];
         }
         plane_count = 4;
     }
 
-    struct avch_reply header = { 0, 0, 0, (uint32_t)(sizeof(frame) + total), 0 };
-    if (write_all(&header, sizeof(header)) < 0 || write_all(&frame, sizeof(frame)) < 0)
-        return -1;
-    for (int plane = 0; plane < plane_count; plane++) {
-        uint32_t size = frame.is_audio ? frame.plane_sizes[0] : frame.plane_sizes[plane];
-        if (size > 0 && write_all(planes[plane], size) < 0)
-            return -1;
+    if (total > s_frame_buffer_size) {
+        s_frame_pending = 1;
+        return reply(AVCH_STATUS_NEEDS_FRAME_BUFFER, 0, (int64_t)total, NULL, 0);
     }
-    return 0;
+    s_frame_pending = 0;
+    unsigned char* into = s_frame_buffer;
+    for (int plane = 0; plane < plane_count; plane++) {
+        if (sizes[plane] > 0)
+            memcpy(into, planes[plane], sizes[plane]);
+        into += sizes[plane];
+    }
+    return reply(0, 0, 0, &frame, sizeof(frame));
+}
+
+static int receive_frame(void)
+{
+    if (!s_codec_context)
+        return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
+    s_frame_pending = 0;
+    av_frame_unref(s_frame);
+    int result = avcodec_receive_frame(s_codec_context, s_frame);
+    if (result != 0)
+        return reply(result, 0, 0, NULL, 0);
+    return copy_out_frame();
+}
+
+static int copy_frame(void)
+{
+    if (!s_codec_context || !s_frame_pending)
+        return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
+    return copy_out_frame();
+}
+
+static int set_frame_buffer(unsigned char const* payload, uint32_t length)
+{
+    uint64_t size;
+    int fd = s_received_fd;
+    s_received_fd = -1;
+    if (fd < 0 || length < sizeof(size)) {
+        if (fd >= 0)
+            close(fd);
+        return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
+    }
+    memcpy(&size, payload, sizeof(size));
+    void* mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED)
+        return reply(AVERROR(errno), 0, 0, NULL, 0);
+    if (s_frame_buffer)
+        munmap(s_frame_buffer, s_frame_buffer_size);
+    s_frame_buffer = mapping;
+    s_frame_buffer_size = size;
+    return reply(0, 0, 0, NULL, 0);
 }
 
 static int resampler_init(unsigned char const* payload, uint32_t length)
@@ -399,13 +473,33 @@ static int resampler_convert(unsigned char const* payload, uint32_t length)
     return status;
 }
 
-int main(int argc, char** argv)
-{
-    (void)argc;
-    (void)argv;
-    signal(SIGPIPE, SIG_IGN);
-    av_log_set_level(AV_LOG_ERROR);
+static void* serve(void* argument);
 
+// AVCH_OPEN_CHANNEL: serve the socket that came with the request on a thread of its own.
+static int open_channel(void)
+{
+    int fd = s_received_fd;
+    s_received_fd = -1;
+    if (fd < 0)
+        return reply(AVCH_STATUS_BAD_REQUEST, 0, 0, NULL, 0);
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 2 * 1024 * 1024);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    int error = pthread_create(&thread, &attributes, serve, (void*)(intptr_t)fd);
+    pthread_attr_destroy(&attributes);
+    if (error != 0) {
+        close(fd);
+        return reply(AVERROR(error), 0, 0, NULL, 0);
+    }
+    return reply(0, 0, 0, NULL, 0);
+}
+
+// One channel's requests, until its socket closes; then its decoder or resampler goes.
+static void* serve(void* argument)
+{
+    s_fd = (int)(intptr_t)argument;
     for (;;) {
         struct avch_request request;
         if (read_all(&request, sizeof(request)) < 0)
@@ -430,6 +524,12 @@ int main(int argc, char** argv)
         case AVCH_DECODER_RECEIVE_FRAME:
             result = receive_frame();
             break;
+        case AVCH_DECODER_SET_FRAME_BUFFER:
+            result = set_frame_buffer(payload, request.length);
+            break;
+        case AVCH_DECODER_COPY_FRAME:
+            result = copy_frame();
+            break;
         case AVCH_DECODER_FLUSH:
             if (s_codec_context)
                 avcodec_flush_buffers(s_codec_context);
@@ -440,6 +540,9 @@ int main(int argc, char** argv)
             break;
         case AVCH_RESAMPLER_GET_DELAY:
             result = resampler_get_delay(payload, request.length);
+            break;
+        case AVCH_OPEN_CHANNEL:
+            result = open_channel();
             break;
         case AVCH_RESAMPLER_CONVERT:
             result = resampler_convert(payload, request.length);
@@ -452,9 +555,32 @@ int main(int argc, char** argv)
             break;
     }
 
+
     av_packet_free(&s_packet);
     av_frame_free(&s_frame);
     avcodec_free_context(&s_codec_context);
     swr_free(&s_resampler);
+    if (s_frame_buffer)
+        munmap(s_frame_buffer, s_frame_buffer_size);
+    s_frame_buffer = NULL;
+    if (s_received_fd >= 0)
+        close(s_received_fd);
+    s_received_fd = -1;
+    free(s_buffer);
+    s_buffer = NULL;
+    s_buffer_size = 0;
+    if (s_fd != AVCH_HELPER_FD)
+        close(s_fd);
+    return NULL;
+}
+
+int main(int argc, char** argv)
+{
+    (void)argc;
+    (void)argv;
+    signal(SIGPIPE, SIG_IGN);
+    av_log_set_level(AV_LOG_ERROR);
+    // The engine's process holds fd 3 open while it lives; when it goes, so does this, channels and all.
+    serve((void*)(intptr_t)AVCH_HELPER_FD);
     return 0;
 }

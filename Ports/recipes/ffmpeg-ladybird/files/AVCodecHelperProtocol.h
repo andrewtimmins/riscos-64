@@ -14,7 +14,7 @@
 
 #include <stdint.h>
 
-#define AVCH_PROTOCOL_VERSION 1
+#define AVCH_PROTOCOL_VERSION 3
 // /usr is !Boot.Resources.!Unix (UnixFS$/usr).
 #define AVCH_HELPER_PATH "/usr/libexec/ladybird-avcodec"
 #define AVCH_HELPER_FD 3
@@ -27,6 +27,14 @@ enum {
     AVCH_DECODER_SEND_END_OF_STREAM = 4,
     AVCH_DECODER_RECEIVE_FRAME = 5,
     AVCH_DECODER_FLUSH = 6,
+    // The frame buffer: memory (a memfd) both ends map, sent with SCM_RIGHTS on this request's header; its payload is
+    // the uint64_t size. Frames are written there, so only their description crosses the socket.
+    AVCH_DECODER_SET_FRAME_BUFFER = 7,
+    // After AVCH_STATUS_NEEDS_FRAME_BUFFER and a bigger buffer: the frame that did not fit, written there.
+    AVCH_DECODER_COPY_FRAME = 8,
+    // Version 3: the header carries a socket (SCM_RIGHTS); the helper serves it on a thread of its own as if it were a
+    // helper of its own (any op but HELLO), until it closes. One helper per engine process, one channel per session.
+    AVCH_OPEN_CHANNEL = 9,
     AVCH_RESAMPLER_INIT = 20,
     AVCH_RESAMPLER_GET_DELAY = 21,
     AVCH_RESAMPLER_CONVERT = 22,
@@ -41,6 +49,8 @@ enum {
     AVCH_STATUS_EXTRADATA_FAILED = -0x41564305,
     AVCH_STATUS_CHANNEL_LAYOUT_FAILED = -0x41564306,
     AVCH_STATUS_BAD_REQUEST = -0x41564307,
+    // RECEIVE_FRAME has a frame of value64 bytes, more than the frame buffer holds.
+    AVCH_STATUS_NEEDS_FRAME_BUFFER = -0x41564308,
 };
 
 struct avch_request {
@@ -92,7 +102,8 @@ struct avch_packet {
     // The data, then the new extradata, follow.
 };
 
-// RECEIVE_FRAME's reply when it has a frame; the planes follow, each plane_sizes[n] bytes.
+// RECEIVE_FRAME's (and COPY_FRAME's) reply when it has a frame. The planes are in the frame buffer from its start, back
+// to back, each plane_sizes[n] bytes (audio: plane_count planes of plane_sizes[0] bytes).
 struct avch_frame {
     int32_t is_audio;
     int32_t format;
@@ -105,7 +116,6 @@ struct avch_frame {
     int32_t color_trc;
     int32_t colorspace;
     int32_t color_range;
-    // Audio: the planes are plane_count planes of plane_sizes[0] bytes.
     int32_t frame_count;
     int32_t planar_format;
     int32_t is_planar;
