@@ -5,6 +5,8 @@
  * "ok" or "FAIL"; exit status the number of failures. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/auxv.h>
 
@@ -30,6 +32,28 @@ static unsigned long swi_simd3(unsigned long *two)
 	return x0;
 }
 
+/* An EL0 read of an ID register (MRS ID_AA64ISAR0_EL1), which Linux
+ * emulates when it sets HWCAP_CPUID: here it is an undefined instruction,
+ * SIGILL, which is why cpuid stays clear. */
+static sigjmp_buf ill_jump;
+static void ill_handler(int sig) { (void)sig; siglongjmp(ill_jump, 1); }
+
+static int id_read_traps(void)
+{
+	struct sigaction sa = { 0 }, old;
+	volatile int trapped = 0;
+	unsigned long v;
+
+	sa.sa_handler = ill_handler;
+	sigaction(SIGILL, &sa, &old);
+	if (sigsetjmp(ill_jump, 1) == 0)
+		__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(v));
+	else
+		trapped = 1;
+	sigaction(SIGILL, &old, NULL);
+	return trapped;
+}
+
 int main(void)
 {
 	unsigned long h = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2), k2, k;
@@ -48,6 +72,7 @@ int main(void)
 	CHECK(h == k, "AT_HWCAP is the kernel's view (OS_SIMD 3 R0)");
 	CHECK(h2 == k2, "AT_HWCAP2 is the kernel's view (OS_SIMD 3 R1)");
 	CHECK((h & (1ul << 11)) == 0, "no cpuid (EL0 ID register reads are not emulated)");
+	CHECK(id_read_traps(), "an EL0 MRS of ID_AA64ISAR0_EL1 is SIGILL, as cpuid's absence says");
 	printf("hwcaptest: %d failed\n", fails);
 	return fails;
 }
