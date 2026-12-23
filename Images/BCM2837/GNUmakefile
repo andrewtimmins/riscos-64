@@ -202,9 +202,11 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	# *SelfTest at the kernel's prompt with the desktop up, which is the
 	# only place the font self-test's check that Message_FontChanged
 	# redraws the screen can run (Kernel c.testfont); the pattern asks for
-	# that self-test's line only.
+	# that self-test's line only.  A whole *SelfTest with the desktop up
+	# took 7 to 12 minutes in QEMU (23/12/2026) after 3 or 4 of the boot
+	# and the lines before it: 25 minutes.
 	@python3 test/mkcard $(WORK)/bootcard.img $(KERNEL)/test/$(WORK)/TestProg --boot > /dev/null
-	@TIMEOUT=400 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
+	@TIMEOUT=1500 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) \
 	  -drive file=$(WORK)/bootcard.img,if=sd,format=raw" sh test/boot $(IMAGE) \
 	  test/bootcard.pattern test/bootcard.input
 	# The same again on exFAT, which is the other format the one module
