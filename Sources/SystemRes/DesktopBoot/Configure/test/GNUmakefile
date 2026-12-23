@@ -24,7 +24,7 @@
 CC      := cc
 CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Iwork/inc -D_DEFAULT_SOURCE
 
-all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest work/systest work/updtest
+all: work/screentest work/nettest work/netshots work/pageshots work/mousetest work/boardtest work/kbtest work/archtest work/themetest work/clicktest work/oldertest work/systest work/updtest work/committest
 	./work/clicktest
 	./work/oldertest '$(PRINTDEFS)'
 	./work/archtest
@@ -39,6 +39,7 @@ all: work/screentest work/nettest work/netshots work/pageshots work/mousetest wo
 	./work/netshots
 	./work/systest
 	./work/updtest
+	./work/committest
 	./work/pageshots
 	@mkdir -p work/plsprites
 	python3 ../../../../Networking/PhoneLink/App/mkapp work/plsprites/Templates work/plsprites/Sprites \
@@ -80,6 +81,21 @@ work/o/curve25519.o: ../../../../Networking/SFTPFS/c/curve25519 $(DROPBEAR)
 	$(CC) $(UP_FLAGS) -DDROPBEAR_CURVE25519_C='"$(DROPBEAR)"' -x c -c -o $@ $<
 
 UPD_OBJS := work/o/sha256.o work/o/sha512.o work/o/platform_util.o work/o/curve25519.o
+
+# The System updater's commit (c.sysinstall commit_set, its routines taken
+# from the source by mkcommitpart) over a host directory: renames, the
+# person's additions kept, and the undo when any rename fails.
+work/commitpart.c: mkcommitpart ../c/sysinstall
+	@mkdir -p work
+	python3 -I mkcommitpart ../c/sysinstall $@
+
+work/commitinc/swis.h work/commitinc/kernel.h: committest.c
+	@mkdir -p work/commitinc
+	@printf '#ifndef swis_h\n#define swis_h\n#include "kernel.h"\nextern _kernel_oserror *_swix(int swi_no, unsigned int, ...);\n#define _IN(i) (1U << (i))\n#define _INR(i,j) (~0U << (i) ^ ~0U << ((j) + 1))\n#define _OUT(i) (1U << (31 - (i)))\n#define _OUTR(i,j) (~0U >> (i) ^ ~0U >> ((j) + 1))\n#endif\n' > work/commitinc/swis.h
+	@printf '#ifndef kernel_h\n#define kernel_h\ntypedef struct { int errnum; char errmess[252]; } _kernel_oserror;\n#endif\n' > work/commitinc/kernel.h
+
+work/committest: committest.c work/commitpart.c work/commitinc/swis.h work/commitinc/kernel.h work/inc/sysupdate.h
+	$(CC) -std=c11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-format-truncation -D_DEFAULT_SOURCE -Iwork/commitinc -Iwork/inc -o $@ committest.c
 
 work/systest: systest.c ../c/sysmerge ../c/sysupdate ../../../../Desktop/AI/c/aijson work/inc/sysmerge.h \
               work/inc/sysupdate.h work/inc/aijson.h $(UPD_OBJS)

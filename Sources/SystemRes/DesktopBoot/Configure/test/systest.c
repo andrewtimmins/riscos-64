@@ -351,7 +351,7 @@ static void u_done(void *ctx, const char *name, FILE *f, bool ok)
 
 static bool unpack(const char *pkg, const su_keys_t *k, su_manifest_t *m, char *why, size_t size)
 {
-  su_out_t out = { u_create, u_done, NULL };
+  su_out_t out = { u_create, u_done, NULL, NULL };
   FILE    *f = fopen(pkg, "rb");
   bool     ok;
 
