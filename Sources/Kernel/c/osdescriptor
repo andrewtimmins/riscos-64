@@ -79,7 +79,7 @@ static void timer_expired(ktimer_t *kt)
   (void)futex_wake_kernel((const uint32_t *)&ft->open->expiries, 0xFFFFFFFFu);
   if (ft->open->interval != 0)
     timers_add(&ft->kt, ft->kt.when + (uint64_t)ft->open->interval);
-  epoll_changed_key(ft->open);            /* it is readable now */
+  epoll_changed_edge(ft->open, &ft->open->edge);            /* it is readable now */
 }
 
 /* The most an event counter may hold: a write that would take it past
@@ -384,6 +384,10 @@ typedef struct {
    * channels in R2 wakes only the waits on those handles; their
    * addresses are the keys, the bytes themselves never used. */
   char                  channels[64];
+  /* EPOLLET: each handle's own count of its changes, count of them
+   * (c.epoll epoll_changed_edge), moved on by OS_Descriptor 21 (all), 44
+   * (a channel's handles) and 45 (the handles named). */
+  uint64_t             *edges;
 } source_t;
 
 static spinlock_t sources_lock = SPINLOCK_INIT;
@@ -422,6 +426,12 @@ static bool source_changed(unsigned chunk, uint64_t mask)
   source_t   *src = source_of(chunk);
   const char *channels = src != NULL ? src->channels : NULL;
 
+  /* Each handle on those channels has an edge (OS_Descriptor 45 names
+   * the handles themselves). */
+  if (src != NULL && src->edges != NULL)
+    for (unsigned h = 0; h < src->count; h++)
+      if (mask == 0 || (mask >> (h & 63u) & 1u) != 0)
+        __atomic_add_fetch(&src->edges[h], 1u, __ATOMIC_ACQ_REL);
   spinlock_release(&sources_lock, state);
   if (channels == NULL)
     return false;
@@ -435,6 +445,50 @@ static bool source_changed(unsigned chunk, uint64_t mask)
       epoll_changed_key(&channels[b]);
     }
   return true;
+}
+
+/* OS_Descriptor 45: the handles whose bits are set in the words at
+ * bits (handles of them, from 0) have changed: each has an edge, and what
+ * waits on their channels looks again.  False if chunk is not a source. */
+static bool source_handles_changed(unsigned chunk, const uint64_t *bits, unsigned handles)
+{
+  uint64_t    state = spinlock_acquire(&sources_lock);
+  source_t   *src = source_of(chunk);
+  const char *channels = src != NULL ? src->channels : NULL;
+  uint64_t    mask = 0;
+
+  if (src != NULL) {
+    if (handles > src->count)
+      handles = src->count;
+    for (unsigned h = 0; h < handles; h++)
+      if ((bits[h / 64u] >> (h % 64u) & 1u) != 0) {
+        if (src->edges != NULL)
+          __atomic_add_fetch(&src->edges[h], 1u, __ATOMIC_ACQ_REL);
+        mask |= 1ull << (h & 63u);
+      }
+  }
+  spinlock_release(&sources_lock, state);
+  if (channels == NULL)
+    return false;
+  while (mask != 0) {
+    unsigned b = (unsigned)__builtin_ctzll(mask);
+
+    mask &= mask - 1;
+    epoll_changed_key(&channels[b]);
+  }
+  return true;
+}
+
+/* EPOLLET: handle's own count of changes, or 0 if the source has gone. */
+static uint64_t source_edge(unsigned chunk, unsigned handle)
+{
+  uint64_t  state = spinlock_acquire(&sources_lock);
+  source_t *src = source_of(chunk);
+  uint64_t  edge = src != NULL && src->edges != NULL && handle < src->count
+                     ? __atomic_load_n(&src->edges[handle], __ATOMIC_ACQUIRE) : 0;
+
+  spinlock_release(&sources_lock, state);
+  return edge;
 }
 
 static const os_error_t *source_not_there(void)
@@ -460,12 +514,17 @@ const os_error_t *descriptor_source_register(unsigned chunk, unsigned count,
 {
   uint64_t  state;
   source_t *free_slot = NULL;
+  uint64_t *edges;
 
   if (count == 0 || ready == NULL || release == NULL || (chunk & 0x3Fu) != 0)
     return kernel_error(0x4C5, "DescBadReason:Bad OS_Descriptor call");
+  if ((edges = system_heap_claim((uint64_t)count * sizeof edges[0])) == NULL)
+    return no_room();
+  memset(edges, 0, (size_t)count * sizeof edges[0]);
   state = spinlock_acquire(&sources_lock);
   if (source_of(chunk) != NULL) {
     spinlock_release(&sources_lock, state);
+    system_heap_free(edges);
     return kernel_error(0x4D6, "SourceThere:Another source answers for those descriptors");
   }
   for (unsigned i = 0; i < SOURCES && free_slot == NULL; i++)
@@ -473,8 +532,10 @@ const os_error_t *descriptor_source_register(unsigned chunk, unsigned count,
       free_slot = &sources[i];
   if (free_slot == NULL) {
     spinlock_release(&sources_lock, state);
+    system_heap_free(edges);
     return kernel_error(0x4D7, "SourceFull:No room for another source of descriptors");
   }
+  free_slot->edges = edges;
   free_slot->chunk = chunk;
   free_slot->ready = ready;
   free_slot->release = release;
@@ -528,12 +589,15 @@ const os_error_t *descriptor_source_remove(unsigned chunk)
     __atomic_store_n(&open->detached, true, __ATOMIC_RELEASE);
   }
   device_names_drop(src->chunk);
+  uint64_t *edges = src->edges;
+  src->edges = NULL;
   src->count = 0;
   src->ready = NULL;
   src->release = NULL;
   src->rw = NULL;
   src->workspace = NULL;
   spinlock_release(&sources_lock, state);
+  system_heap_free(edges);
   epoll_changed();                        /* its handles are EPOLLNVAL now: look again */
   return NULL;
 }
@@ -988,6 +1052,98 @@ uint32_t descriptor_ready_within(process_t *p, unsigned fd, unsigned depth)
  * module's source's channel for each handle (source_key, OS_Descriptor 21
  * with the source in R1 and the channels in R2).  The rest hear every change, as everything did
  * before. */
+/* EPOLLET: the sum of the edge counts of the objects fd of p waits on
+ * (the objects descriptor_wait_keys gives as keys), and of the changes
+ * that named nothing; for a descriptor that has none of its own, any
+ * change at all (the generation).  A moved sum is a new edge (c.epoll). */
+uint64_t descriptor_edge_sum(process_t *p, unsigned fd)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  uint64_t     sum = epoll_edge_everyone();
+
+  if (open == NULL) {
+    spinlock_release(&p->lock, state);
+    return sum;                           /* EPOLLNVAL, which look sees at once */
+  }
+  switch (open->kind) {
+  case DESCRIPTOR_FILE:
+  case DESCRIPTOR_DEVICE:
+  case DESCRIPTOR_BLOCK:
+    break;                                /* always ready: no edges but everyone's */
+  case DESCRIPTOR_RING:
+    if (open->ring != NULL)
+      sum += ioring_edge(open->ring);
+    break;
+  case DESCRIPTOR_PIPE:
+    if (open->pipe != NULL)
+      sum += __atomic_load_n(&open->pipe->edge, __ATOMIC_ACQUIRE);
+    break;
+  case DESCRIPTOR_MQUEUE:
+    if (open->mqueue != NULL)
+      sum += mqueue_edge(open->mqueue);
+    break;
+  case DESCRIPTOR_SOCKPAIR:
+    if (open->mqueue != NULL)
+      sum += mqueue_edge(open->mqueue);
+    if (open->mqueue_peer != NULL)
+      sum += mqueue_edge(open->mqueue_peer);
+    break;
+  case DESCRIPTOR_EVENT:
+  case DESCRIPTOR_TIMER:
+    sum += __atomic_load_n(&open->edge, __ATOMIC_ACQUIRE);
+    break;
+  case DESCRIPTOR_INOTIFY:
+    if (open->inotify != NULL)
+      sum += inotify_edge(open->inotify);
+    break;
+  case DESCRIPTOR_PIDFD:
+    sum += epoll_exits_edge();            /* any task's end (epoll_exited) */
+    break;
+  case DESCRIPTOR_SOURCE: {
+    unsigned chunk = open->source, handle = open->handle;
+
+    spinlock_release(&p->lock, state);
+    return sum + source_edge(chunk, handle);
+  }
+  case DESCRIPTOR_UNIXSOCK:
+    if (open->usock != NULL) {
+      hold(open);
+      spinlock_release(&p->lock, state);
+      sum += usock_edge(open->usock);
+      let_go(open);
+      return sum;
+    }
+    break;
+  default:
+    sum = epoll_generation();             /* a terminal, a signal set, a pty, a queue */
+    break;
+  }
+  spinlock_release(&p->lock, state);
+  return sum;
+}
+
+/* What fd of p is, for a diagnostic (epoll's lost wake): its
+ * DESCRIPTOR_ kind, 0 if it is not open, and for a module's handle the
+ * source's chunk and the handle. */
+unsigned descriptor_kind_of(process_t *p, unsigned fd, unsigned *source, unsigned *handle)
+{
+  uint64_t     state = spinlock_acquire(&p->lock);
+  open_file_t *open = open_of(p, fd);
+  unsigned     kind = 0;
+
+  *source = *handle = 0;
+  if (open != NULL) {
+    kind = open->kind;
+    if (kind == DESCRIPTOR_SOURCE) {
+      *source = open->source;
+      *handle = open->handle;
+    }
+  }
+  spinlock_release(&p->lock, state);
+  return kind;
+}
+
 int descriptor_wait_keys(process_t *p, unsigned fd, const void **keys, unsigned most)
 {
   uint64_t     state = spinlock_acquire(&p->lock);
@@ -1234,7 +1390,7 @@ void descriptor_event_count(process_t *p, open_file_t *open, uint64_t n)
   if (open->count <= EVENT_MOST - n)
     open->count += n;
   spinlock_release(&p->lock, state);
-  epoll_changed_key(open);
+  epoll_changed_edge(open, &open->edge);
 }
 
 /* BlockOpen (reason &2A): an administrator's descriptor on a block
@@ -1916,7 +2072,7 @@ static const os_error_t *event_io(process_t *me, open_file_t *open, bool write,
     if (ready) {
       __atomic_add_fetch(&open->event_wake, 1u, __ATOMIC_ACQ_REL);
       (void)futex_wake_kernel(&open->event_wake, 0xFFFFFFFFu);
-      epoll_changed_key(open);            /* the other way round is ready now */
+      epoll_changed_edge(open, &open->edge);            /* the other way round is ready now */
       if (!write)
         memcpy((void *)(uintptr_t)buffer, &value, 8);
       *done = 8;
@@ -3006,10 +3162,22 @@ const os_error_t *swi_descriptor(swi_t *s)
   /* A module's, from any thread, with or without a task: a source of
    * descriptors (20) and its word that something changed (21).  Not a
    * program's: the routine given is called in the kernel. */
-  if ((uint32_t)s->r[0] == 20 || (uint32_t)s->r[0] == 21 || (uint32_t)s->r[0] == 44) {
+  if ((uint32_t)s->r[0] == 20 || (uint32_t)s->r[0] == 21 || (uint32_t)s->r[0] == 44 ||
+      (uint32_t)s->r[0] == 45) {
     if ((s->frame->spsr & 0xF) == 0)
-      return kernel_error(0x4DF, "DescNotPriv:OS_Descriptor 20, 21, 27, 31 and 44 are for "
-                                 "modules, not programs");
+      return kernel_error(0x4DF, "DescNotPriv:OS_Descriptor 20, 21, 27, 31, 44 and 45 are "
+                                 "for modules, not programs");
+    if ((uint32_t)s->r[0] == 45) {         /* ChangedHandles */
+      /* R1 the source; R2 a bitmap of handles, R3 how many handles it
+       * covers (from 0): each set is a change of its own, an edge for
+       * EPOLLET exactly, and what waits on it looks again.  44's channels
+       * are handle AND 63, so two sockets 64 apart shared their edges. */
+      if (s->r[1] == 0 || s->r[2] == 0 ||
+          !source_handles_changed((unsigned)s->r[1], (const uint64_t *)(uintptr_t)s->r[2],
+                                  (unsigned)s->r[3]))
+        epoll_changed();
+      return NULL;
+    }
     if ((uint32_t)s->r[0] != 20) {         /* 21 Changed, 44 ChangedChannels */
       /* R1 the source whose descriptors may be ready: only what waits on
        * one of them looks again; 0, or not a source, everything.  For 44,
@@ -3795,7 +3963,7 @@ const os_error_t *swi_descriptor(swi_t *s)
     }
     __atomic_store_n(&open->mask, s->r[2] & ~SIGNAL_UNBLOCKABLE, __ATOMIC_RELEASE);
     spinlock_release(&me->lock, state);
-    epoll_changed_key(open);              /* it may be readable now, or not */
+    epoll_changed_edge(open, &open->edge);              /* it may be readable now, or not */
     return NULL;
   }
   case 34: {                               /* PidOpen: a task as a descriptor (pidfd) */
