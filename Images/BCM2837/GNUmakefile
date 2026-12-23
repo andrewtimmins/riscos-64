@@ -174,6 +174,13 @@ test: $(IMAGE) $(WORK)/test-prompt/kernel8.img \
 	  $(WORK)/test-prompt/kernel8.img test/boot.expected test/boot.input
 	@QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS)" sh test/boot \
 	  $(WORK)/test-prompt/kernel8.img test/escape.pattern test/escape.input
+	# vfork and exec of a dynamic program (TestPIE, through TestInterp at
+	# 4 GB) by two tasks at once, each with threads writing memory: a
+	# parent must wait for its own child's exec, not any task's (Kernel
+	# c.process, process_vfork_wait; the Pi 5's stop of 22/12/2026).  The
+	# boot's self-tests are the boot test's, so not run again here.
+	@TIMEOUT=900 QEMU="$(QEMU)" QEMUARGS="$(QEMUARGS) -append selftest=off" sh test/boot \
+	  $(WORK)/test-prompt/kernel8.img test/vfork.pattern test/vfork.input
 	# The USB keyboard and mouse, which cannot be worked down the serial
 	# line: the input switches to QEMU's monitor (Ctrl-A c) and presses
 	# keys and moves the mouse on the emulated ones, then switches back and
