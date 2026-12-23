@@ -34,7 +34,7 @@ RiscOS-64 is copyright RISC OS Developments Ltd. It is an independent project an
 
 ## Download
 
-Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/riscos-64/releases). The current release is **RISC OS 8.00, `v8.00-DDMMYYYY`**: see [What's new](#whats-new-in-this-release) for what it adds. Each release has:
+Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/riscos-64/releases). The current release is **RISC OS 8.00, `v8.00-23122026`**: see [What's new](#whats-new-in-this-release) for what it adds. Each release has:
 
 - **A Raspberry Pi SD card image** (`.img.xz`). The same card starts the Pi 3B, the Pi 3B+ and the Pi 5.
 - **A Pinebook Pro SD card image** (`.img.xz`). It boots from the microSD slot through the Pinebook's own U-Boot and leaves the SPI flash alone. The eMMC is not needed to start it; once running, the eMMC is an ordinary disc you can read and write (see [Platforms](#platforms)).
@@ -425,7 +425,7 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 
 ## Project status
 
-RiscOS-64 is under active development, and card images are published as releases (the current one is `v8.00-DDMMYYYY`). This README describes the `main` branch as of 22/12/2026.
+RiscOS-64 is under active development, and card images are published as releases (the current one is `v8.00-23122026`). This README describes the `main` branch as of 22/12/2026.
 
 **In the system:** the kernel and the HALs for the Pi 3, the Pi 5 and the Pinebook Pro; the module set above; the desktop with the Paper and Classic themes, the tabbed task window and the Filer toolbar; the `!Web` browser; the Wi-Fi and Bluetooth panels; line editing at the `*` prompt; accounts, the lock screen and fast user switching; ADFS (including G), FAT, NTFS, ExtFS, Btrfs, UFS, CDFS, ArchiveFS, RAMFS, RAID and the network filing systems; compressed memory; networking, Wi-Fi and Bluetooth; PhoneLink, ADB and MTP; casting and screen recording; the LinuxSubsystem, Wayland, Xwayland and Wine; Mesa on every board; the hypervisor and `!VMs`; the System page with signed updates; the crash reporter; UTF-8 as an option; the SDK with OSLib 7.00, `!Studio` and `asmport`; and the App Store.
 
