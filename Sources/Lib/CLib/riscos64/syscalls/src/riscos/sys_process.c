@@ -184,15 +184,17 @@ static long interpreter(const char *path, char *line, char **name, char **argume
  * ENOEXEC, on which a shell runs it as a script itself (POSIX's sh,
  * "Command Search and Execution").  Any other type is run as *Run runs it:
  * an Obey file, a BASIC program, a 32-bit Absolute through the translator. */
-static long exec_depth(const char *path, char *const argv[], char *const envp[], int depth)
+#define EXEC_LINE 4096
+#define EXEC_ENV  65536
+static long exec_depth(const char *path, char *const argv[], char *const envp[], int depth,
+                       char *line, char *env, size_t env_size)
 {
-	static char line[4096], env[65536];
 	char first[INTERPRETER_LINE] = { 0 }, *name = NULL, *argument = NULL;
 	unsigned long load = 0;
 	size_t at, envat = 0;
 	long out[10], e;
 
-	if ((e = riscos_name(path, line + 1, sizeof line - 1, &load)) < 0) return e;
+	if ((e = riscos_name(path, line + 1, EXEC_LINE - 1, &load)) < 0) return e;
 	if ((e = interpreter(path, first, &name, &argument)) < 0) return e;
 	if (e == 1) {
 		/* interpreter [argument] path argv[1]... */
@@ -207,7 +209,7 @@ static long exec_depth(const char *path, char *const argv[], char *const envp[],
 			more[k++] = (char *)path;
 			for (size_t i = 1; i < argc; i++) more[k++] = argv[i];
 			more[k] = NULL;
-			return exec_depth(name, more, envp, depth + 1);
+			return exec_depth(name, more, envp, depth + 1, line, env, env_size);
 		}
 	}
 	if ((load >> 20) == 0xFFF && (((load >> 8) & 0xFFF) == 0xFFF || ((load >> 8) & 0xFFF) == 0xFFD) &&
@@ -221,7 +223,7 @@ static long exec_depth(const char *path, char *const argv[], char *const envp[],
 	for (int i = 1; argv && argv[i]; i++) {
 		size_t length = strlen(argv[i]);
 		int quote = length == 0 || strpbrk(argv[i], " \t") != NULL;
-		if (at + length + 4 >= sizeof line) break;
+		if (at + length + 4 >= EXEC_LINE) break;
 		line[at++] = ' ';
 		if (quote) line[at++] = '"';
 		memcpy(line + at, argv[i], length);
@@ -231,7 +233,7 @@ static long exec_depth(const char *path, char *const argv[], char *const envp[],
 	line[at] = 0;
 	for (int i = 0; envp && envp[i]; i++) {
 		size_t length = strlen(envp[i]) + 1;
-		if (envat + length + 1 >= sizeof env) return -E2BIG;
+		if (envat + length + 1 > env_size) return -E2BIG;
 		memcpy(env + envat, envp[i], length);
 		envat += length;
 	}
@@ -259,9 +261,26 @@ static long exec_depth(const char *path, char *const argv[], char *const envp[],
 	return 0;
 }
 
+/* The command line and the environment block on the caller's stack, each
+ * call its own: until 23/12/2026 they were static, and two threads of a
+ * task exec'ing at once from vfork children (posix_spawn), which share
+ * the task's memory, could each start the other's program or with the
+ * other's environment.  Nothing is claimed from the heap, which a vfork
+ * child shares with its parent's other threads.  The environment's block
+ * is as big as it needs to be, up to the 64 KB that was always the most
+ * (E2BIG past it). */
 static long exec(const char *path, char *const argv[], char *const envp[])
 {
-	return exec_depth(path, argv, envp, 0);
+	size_t need = 1;
+
+	for (int i = 0; envp && envp[i]; i++) {
+		need += strlen(envp[i]) + 1;
+		if (need >= EXEC_ENV) return -E2BIG;
+	}
+	{
+		char line[EXEC_LINE], env[need];
+		return exec_depth(path, argv, envp, 0, line, env, need);
+	}
 }
 
 /* The task a pidfd is on (OS_Descriptor 5, 2: its kind and task), or
