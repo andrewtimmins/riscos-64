@@ -73,8 +73,7 @@ Since the previous build on GitHub (19/12/2026):
 - **Reliability.** A kernel deadlock when cancelling a thread, a hang in the kernel's I/O rings and several Wimp lock faults are fixed; Wi-Fi rejoins and DHCP renewals are more robust after a link drops.
 - **For programs being ported:** `vfork`, sealed `memfd` files, `prctl`, edge-triggered `epoll`, `SEEK_DATA` and `SEEK_HOLE`, and native threads that may use the C library freely. The browser's engine is among the programs that use them.
 - **Updates that finish themselves, all or nothing.** An update package is the whole system, as a new card has it. Installing it checks the hard disc's room first, then starts the new kernel once as a trial. Early in that trial start, before the desktop, the System updater checks every file against the package's signed list ("checking files 40%" on screen and over serial), then puts the new system in place by renaming, so the disc is either all old or all new. The old parts are kept in `$.Scratch.BootBackups`. If a part is in use, nothing changes and the computer restarts to try again, at most twice. If the firmware's partition has no room for the trial, the fallback kernel moves to `!Boot.Resources.Kernels`, and a notice says so.
-- **The Pinebook Pro's SD card recovers by itself.** A card that stops answering, as could happen during a very large copy, is brought back at a slightly lower speed instead of needing the computer switched off and on.
-- **A watchdog restart always starts again from the card.** If the computer stops and the hardware watchdog restarts it, the SD card is first put back as the start-up firmware expects it (Pinebook Pro and Pi 5).
+- **A watchdog restart always starts again from the card.** If the Pi 5 stops and the hardware watchdog restarts it, the SD card is first put back as the start-up firmware expects it.
 - **The desktop.** Volume, Search, Printers and PhoneLink have status icons on the icon bar in both looks (Classic's drawn in the RISC OS 5.30 manner), and the wallpapers are redrawn with crisp edges.
 
 ---
@@ -234,6 +233,8 @@ RISC OS has always used 8-bit alphabets (Latin-1 in the UK). RiscOS-64 keeps tha
 | Raspberry Pi 4 | Not supported: there is no Pi 4 HAL in the tree. |
 
 One Pi card image starts the Pi 3B, the Pi 3B+ and the Pi 5: the card's `config.txt` gives each its own kernel.
+
+Pinebook Pro: a very large copy to or from the SD card (about 2 GB at once) can make the card stop reading until the computer is switched off and on; a fix is coming in the next update.
 
 Pinebook Pro: on some cold starts the screen stays dark after the splash (the backlight does not come on). The system is running; switch off by holding the power button, then start again.
 
