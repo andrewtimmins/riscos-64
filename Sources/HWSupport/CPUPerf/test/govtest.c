@@ -72,8 +72,10 @@ static void test_load(void)
 
   gov_init(&c, big, 8, 600000);
   check(c.current == 1 && c.cap == 7, "init: 600 MHz is point 1, the cap the top");
-  check(gov_step(&c, 90, GOV_AUTO, 1000) == 7, "a load of 90 goes straight to the top");
-  check(gov_step(&c, 100, GOV_AUTO, 1000) == 7, "and 100");
+  check(gov_step(&c, 90, GOV_AUTO, 1000) == 2, "a load of 90 goes up one point, not to the top");
+  check(gov_step(&c, 100, GOV_AUTO, 1000) == 2, "and 100");
+  c.current = 6;
+  check(gov_step(&c, 100, GOV_AUTO, 1000) == 7, "and from the point below the top, the top");
   c.current = 7;
   c.changed_ms = 1000;
   i = gov_step(&c, 10, GOV_AUTO, 1050);
@@ -83,12 +85,12 @@ static void test_load(void)
   c.current = 2;                            /* 816 MHz */
   c.changed_ms = 0;
   i = gov_step(&c, 70, GOV_AUTO, 5000);
-  check(i == 7, "70% at 816 MHz: straight to the top");
+  check(i == 3, "70% at 816 MHz: one point up");
   i = gov_step(&c, 60, GOV_AUTO, 5000);
   check(i == 3, "60% at 816 MHz wants 979 MHz at 50%: up to 1008 at once");
   i = gov_step(&c, 50, GOV_AUTO, 5000);
   check(i == 2, "50% at 816 MHz stays");
-  check(gov_step(&c, 50, GOV_PERFORMANCE, 5000) == 7, "performance: the cap");
+  check(gov_step(&c, 50, GOV_PERFORMANCE, 5000) == 3, "performance: towards the cap, a point at a time");
   check(gov_step(&c, 99, GOV_POWERSAVE, 5000) == 0, "powersave: the slowest");
 }
 
@@ -134,8 +136,8 @@ static void test_share(void)
   /* One thread busy on one A72 while the cluster sits at 408 MHz: the
    * busiest CPU's share is the cluster's load, and it goes straight up. */
   gov_init(&c, big, 8, 408000);
-  check(gov_step(&c, gov_share(0, 0, 18000000u, 2000000u), GOV_AUTO, 100) == 7,
-        "one CPU 90% busy at 408 MHz: straight to the top");
+  check(gov_step(&c, gov_share(0, 0, 18000000u, 2000000u), GOV_AUTO, 100) == 1,
+        "one CPU 90% busy at 408 MHz: up one point");
   c.current = 0;
   check(gov_step(&c, gov_share(0, 0, 8000000u, 12000000u), GOV_AUTO, 100) == 0,
         "40% at 408 MHz wants 326 MHz at 50%: stays at the slowest");
@@ -199,9 +201,15 @@ static void test_settings(void)
   gov_init(&c, big, 8, 408000);
   gov_range(&c, 600, 1416);
   check(c.min == 1 && c.max == 5, "Min 600 Max 1416: points 1 to 5");
+  c.current = 4;
   check(gov_step(&c, 100, GOV_CUSTOM, 100) == 5, "Custom, full load: Max, not the top");
+  c.current = 5;
+  check(gov_step(&c, 100, GOV_CUSTOM, 100) == 5, "Custom, full load at Max: stays");
+  c.current = 0;
   check(gov_step(&c, 0, GOV_CUSTOM, 100) == 1, "Custom, idle at 408: up to Min");
+  c.current = 6;
   check(gov_step(&c, 100, GOV_AUTO, 100) == 7, "Auto ignores the range");
+  c.current = 0;
   gov_range(&c, 1000, 900);
   check(c.min == 2 && c.max == 3, "Min 1000 Max 900 crossed: 816 to 1008");
   gov_range(&c, 0, 0);
@@ -209,6 +217,7 @@ static void test_settings(void)
   gov_range(&c, 1500, 0);
   check(c.min == 6 && c.max == 7, "Min 1500: from 1608");
   c.cap = 4;
+  c.current = 3;
   check(gov_step(&c, 100, GOV_CUSTOM, 100) == 4, "the heat cap is below Min: heat wins");
 }
 
