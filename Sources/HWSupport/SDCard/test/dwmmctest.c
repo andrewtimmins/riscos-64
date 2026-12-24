@@ -1137,6 +1137,28 @@ static void test_uhs(void)
   window = NULL;
 }
 
+/* 24/12/2026: after Service_PreReset (dwmmc_going_down) a card that stops
+ * answering is never power cycled: HAL_Reset's SAFE does that on another
+ * CPU, and two cycles at once left the card unpowered at the reset. */
+static void test_going_down(void)
+{
+  unsigned before;
+
+  m.clock += 1000;                         /* past REINIT_GAP_CS */
+  check(uhs_start(window_good, DWMMC_UHS_SDR104) && reads_right(20, 8), "going down: up and reading");
+  dwmmc_going_down();
+  check(reads_right(30, 8), "going down: a card that answers still reads");
+  before = m.power_cycles;
+  m.clock += 1000;
+  m.dead = true;
+  check(dwmmc_read(40, 8, report) != NULL, "going down: a card that stops answering is an error");
+  check(m.power_cycles == before, "going down: its power never cycled");
+  m.clock += 1000;
+  check(dwmmc_read(40, 8, report) != NULL && m.power_cycles == before,
+        "going down: nor after the gap");
+  m.dead = false;
+}
+
 int main(void)
 {
   m.mem = calloc(SECTORS, 512);
@@ -1152,6 +1174,7 @@ int main(void)
   test_transfers();
   test_dma();
   test_uhs();
+  test_going_down();                     /* last: it cannot be undone */
   printf("dwmmctest: %u checks, %u failed\n", checks, failures);
   return failures != 0;
 }

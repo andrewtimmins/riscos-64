@@ -21,7 +21,7 @@ CFLAGS  := -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function -Iwork/inc
 HALINC  := $(abspath ../h)
 KINC    := $(abspath ../../../Kernel/h)
 
-TESTS   := voptest typectest pdtest rkboottest wdtest tracetest
+TESTS   := voptest typectest pdtest rkboottest wdtest tracetest sduhstest
 
 all: $(addprefix work/,$(TESTS))
 	@for t in $(TESTS); do if [ $$t = rkboottest ]; then ./work/$$t work/fat.img work/fatfiles || exit 1; else ./work/$$t || exit 1; fi; done
@@ -61,6 +61,17 @@ work/wdtest: wdtest.c ../c/watchdog ../h/watchdog stub-rkio.h stub-timer.h stub-
 	@ln -sf $(KINC)/halapi work/wdinc/halapi.h
 	@ln -sf $(HALINC)/watchdog work/wdinc/watchdog.h
 	$(CC) $(filter-out -Iwork/inc,$(CFLAGS)) -Iwork/wdinc -o $@ wdtest.c -x c ../c/watchdog -x none
+
+# c.sduhs against a model of the Pinebook Pro's SD slot (sduhstest.c): two
+# threads are two CPUs, a driver's power cycle and HAL_Reset's SAFE.
+work/sduhstest: sduhstest.c ../c/sduhs ../h/board sduhsstub/rk3399.h sduhsstub/rkio.h stub-log.h | work/inc
+	@mkdir -p work/sduhsinc
+	@ln -sf $(abspath sduhsstub/rk3399.h) work/sduhsinc/rk3399.h
+	@ln -sf $(abspath sduhsstub/rkio.h) work/sduhsinc/rkio.h
+	@ln -sf $(abspath stub-log.h) work/sduhsinc/log.h
+	@ln -sf $(KINC)/halapi work/sduhsinc/halapi.h
+	@ln -sf $(HALINC)/board work/sduhsinc/board.h
+	$(CC) $(filter-out -Iwork/inc,$(CFLAGS)) -Iwork/sduhsinc -o $@ sduhstest.c -x c ../c/sduhs -x none -lpthread
 
 work/tracetest: tracetest.c ../c/rkbtrace ../h/rkbtrace ../h/rk3399 | work/inc
 	@ln -sf $(HALINC)/rkbtrace work/inc/rkbtrace.h
