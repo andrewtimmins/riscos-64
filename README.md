@@ -44,6 +44,14 @@ Releases are on the [GitHub Releases page](https://github.com/andrewtimmins/risc
 
 Card images from `v8.00-23122026` have a 512 MiB firmware partition (partition 1), room for the kernels, their fallbacks and a trial copy for years of updates.
 
+### Installing and updating
+
+**New users:** write the card image for your board (below) and start from it. A wizard creates the first account; Escape skips it with a default account.
+
+**Pi 3, Pi 3B+ and Pi 5 from 19/12/2026:** open Configure's System page and choose **Update RISC OS**, or download `riscos64-update-BCM2837-....tar` (Pi 3) or `riscos64-update-BCM2712-....tar` (Pi 5) and drag it onto the System page. It needs about 6 GB free on the hard disc. The board restarts twice: once to try the new kernel and finish the update, once into it. The release notes cover a card whose firmware partition is too small, and what to do if no "RISC OS updated" notice appears.
+
+**Pinebook Pro from 19/12/2026:** that card's firmware partition (64 MiB) cannot hold the new kernel beside the old one. Copy Home, Users, Public and `!Boot.Choices` to a USB stick, write the new card image, and copy them back; the release notes give the steps. Cards from this release on update in place.
+
 Write a card image to a card of **8 GB or more** with Raspberry Pi Imager or balenaEtcher (both take the `.img.xz` as it is), or from a Linux shell with `xzcat image.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync` (check the device name first: `dd` overwrites whatever it is given). On the first start a wizard creates the first account.
 
 The cards carry RiscOS-64, its own applications (among them the **!Web** browser), the Configure pages and the classic RISC OS 5.30 applications. They carry **no Linux or Windows applications**: the runtimes for them (`!UnixGUI` and `!Win`) are there, and `$.Apps.Linux` and `$.Apps.Windows` are empty, ready for the programs you choose to install with `!AppStore`.
@@ -64,6 +72,10 @@ Since the previous build on GitHub (19/12/2026):
 - **Steadier NVMe on the Pi 5.** A drive on the M.2 HAT that stops answering is recovered on its own (its slot is power-cycled and the drive reset) instead of being lost.
 - **Reliability.** A kernel deadlock when cancelling a thread, a hang in the kernel's I/O rings and several Wimp lock faults are fixed; Wi-Fi rejoins and DHCP renewals are more robust after a link drops.
 - **For programs being ported:** `vfork`, sealed `memfd` files, `prctl`, edge-triggered `epoll`, `SEEK_DATA` and `SEEK_HOLE`, and native threads that may use the C library freely. The browser's engine is among the programs that use them.
+- **Updates that finish themselves, all or nothing.** An update package is the whole system, as a new card has it. Installing it checks the hard disc's room first, then starts the new kernel once as a trial. Early in that trial start, before the desktop, the System updater checks every file against the package's signed list ("checking files 40%" on screen and over serial), then puts the new system in place by renaming, so the disc is either all old or all new. The old parts are kept in `$.Scratch.BootBackups`. If a part is in use, nothing changes and the computer restarts to try again, at most twice. If the firmware's partition has no room for the trial, the fallback kernel moves to `!Boot.Resources.Kernels`, and a notice says so.
+- **The Pinebook Pro's SD card recovers by itself.** A card that stops answering, as could happen during a very large copy, is brought back at a slightly lower speed instead of needing the computer switched off and on.
+- **A watchdog restart always starts again from the card.** If the computer stops and the hardware watchdog restarts it, the SD card is first put back as the start-up firmware expects it (Pinebook Pro and Pi 5).
+- **The Pinebook Pro's panel lights on every start.** The display controller the picture moves to is reset first, so the panel no longer stays black after some starts.
 - **The desktop.** Volume, Search, Printers and PhoneLink have status icons on the icon bar in both looks (Classic's drawn in the RISC OS 5.30 manner), and the wallpapers are redrawn with crisp edges.
 
 ---
@@ -427,7 +439,7 @@ The SDK makes it easy to write for RiscOS-64 and easy to bring existing software
 
 ## Project status
 
-RiscOS-64 is under active development, and card images are published as releases (the current one is `v8.00-23122026`). This README describes the `main` branch as of 22/12/2026.
+RiscOS-64 is under active development, and card images are published as releases (the current one is `v8.00-23122026`). This README describes the `main` branch as of 23/12/2026.
 
 **In the system:** the kernel and the HALs for the Pi 3, the Pi 5 and the Pinebook Pro; the module set above; the desktop with the Paper and Classic themes, the tabbed task window and the Filer toolbar; the `!Web` browser; the Wi-Fi and Bluetooth panels; line editing at the `*` prompt; accounts, the lock screen and fast user switching; ADFS (including G), FAT, NTFS, ExtFS, Btrfs, UFS, CDFS, ArchiveFS, RAMFS, RAID and the network filing systems; compressed memory; networking, Wi-Fi and Bluetooth; PhoneLink, ADB and MTP; casting and screen recording; the LinuxSubsystem, Wayland, Xwayland and Wine; Mesa on every board; the hypervisor and `!VMs`; the System page with signed updates; the crash reporter; UTF-8 as an option; the SDK with OSLib 7.00, `!Studio` and `asmport`; and the App Store.
 
